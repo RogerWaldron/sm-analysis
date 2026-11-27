@@ -1,0 +1,573 @@
+import Foundation
+
+private struct TestFailure: Error, CustomStringConvertible {
+    let description: String
+}
+
+private func expect(_ condition: Bool, _ message: String, file: StaticString = #fileID, line: UInt = #line) throws {
+    if !condition {
+        throw TestFailure(description: "\(file):\(line): \(message)")
+    }
+}
+
+private func expectEqual<T: Equatable>(
+    _ actual: T,
+    _ expected: T,
+    _ message: String = "",
+    file: StaticString = #fileID,
+    line: UInt = #line
+) throws {
+    if actual != expected {
+        let prefix = message.isEmpty ? "" : "\(message): "
+        throw TestFailure(description: "\(file):\(line): \(prefix)expected \(expected), got \(actual)")
+    }
+}
+
+private func makeHTTPResponse(url: URL, status: Int = 200) -> HTTPURLResponse {
+    HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
+}
+
+private func decodeVideo(
+    platform: String,
+    postId: String,
+    handle: String,
+    title: String = "Sample Video",
+    views: Int? = nil,
+    likes: Int? = nil,
+    publishedAt: Double? = nil
+) throws -> Video {
+    var obj: [String: Any] = [
+        "platform": platform,
+        "postId": postId,
+        "creatorId": "creator-\(handle.lowercased())",
+        "handle": handle,
+        "title": title,
+        "checkedAt": 1_700_000_000.0,
+        "hashtags": ["asl"],
+        "downloaded": false,
+    ]
+    if let views { obj["views"] = views }
+    if let likes { obj["likes"] = likes }
+    if let publishedAt { obj["publishedAt"] = publishedAt }
+    let data = try JSONSerialization.data(withJSONObject: obj)
+    return try JSONDecoder().decode(Video.self, from: data)
+}
+
+private func decodeCreator(
+    id: String,
+    displayName: String,
+    accounts: [(platform: String, handle: String, followers: Int?)],
+    tracksContent: Bool = true,
+    tracksAds: Bool = false
+) throws -> Creator {
+    let accountObjs: [[String: Any]] = accounts.map { acc in
+        var dict: [String: Any] = ["platform": acc.platform, "handle": acc.handle]
+        if let followers = acc.followers { dict["followerCount"] = followers }
+        return dict
+    }
+    let obj: [String: Any] = [
+        "id": id,
+        "displayName": displayName,
+        "trackContent": tracksContent,
+        "trackAds": tracksAds,
+        "accounts": accountObjs,
+    ]
+    let data = try JSONSerialization.data(withJSONObject: obj)
+    return try JSONDecoder().decode(Creator.self, from: data)
+}
+
+private actor AsyncGate {
+    private var started = false
+    private var startWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Error>] = []
+
+    func signalStartedAndWait() async throws {
+        started = true
+        let waiters = startWaiters
+        startWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    cont.resume(throwing: CancellationError())
+                } else {
+                    releaseWaiters.append(cont)
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelAll() }
+        }
+    }
+
+    func waitUntilStarted() async {
+        if started { return }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            if started {
+                cont.resume()
+            } else {
+                startWaiters.append(cont)
+            }
+        }
+    }
+
+    func releaseAll() {
+        let waiters = releaseWaiters
+        releaseWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+
+    func cancelAll() {
+        let waiters = releaseWaiters
+        releaseWaiters.removeAll()
+        for waiter in waiters { waiter.resume(throwing: CancellationError()) }
+    }
+}
+
+private actor RecordingBox<T: Sendable> {
+    var values: [T] = []
+    func append(_ value: T) { values.append(value) }
+    func snapshot() -> [T] { values }
+}
+
+@main
+struct CatalogTests {
+    static func main() async {
+        let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("DomainTypes value objects & case-insensitive lookup", testDomainTypes),
+            ("AnalyticsCore & CohortOutlierDetector generics", testAnalyticsAndOutliers),
+            ("FirecrawlHealthChecker & scrapers with stub HTTP", testScrapersAndHealthChecker),
+            ("CatalogClient with stub CLICommandRunner", testCatalogClient),
+            ("BatchRefreshRunner happy path & momentum deltas", testBatchRefreshHappyPath),
+            ("BatchRefreshRunner partial failure continues cleanly", testBatchRefreshPartialFailure),
+            ("BatchRefreshRunner structured Task cancellation", testBatchRefreshCancellation),
+            ("NicheExplorerCoordinator cancels stale analysis race", testNicheExplorerAnalysisCancellation),
+        ]
+
+        var passed = 0
+        for (name, body) in suites {
+            do {
+                try await body()
+                passed += 1
+                print("PASS  \(name)")
+            } catch {
+                fputs("FAIL  \(name): \(error)\n", stderr)
+                exit(1)
+            }
+        }
+        print("All \(passed)/\(suites.count) Swift catalog tests passed.")
+    }
+
+    private static func testDomainTypes() async throws {
+        // Platform decoding & URL generation
+        let yt = try JSONDecoder().decode(Platform.self, from: Data("\"YOUTUBE\"".utf8))
+        let tt = try JSONDecoder().decode(Platform.self, from: Data("\"tiktok\"".utf8))
+        try expectEqual(yt, .youtube)
+        try expectEqual(tt, .tiktok)
+        try expectEqual(yt.displayName, "YouTube")
+        try expectEqual(tt.followerUnitShort, "fol")
+        try expectEqual(yt.followerUnitShort, "subs")
+
+        // CreatorHandle normalization, equality, hashing & placeholders
+        let h1 = CreatorHandle("  @MrBeast  ")
+        let h2 = CreatorHandle("mrbeast")
+        try expectEqual(h1, h2, "Handles should compare case-insensitively")
+        try expectEqual(h1.rawValue, "MrBeast")
+        try expectEqual(h1.display, "@MrBeast")
+        try expectEqual(Set([h1, h2]).count, 1)
+        try expect(CreatorHandle("youtube_shorts").isPlaceholder, "youtube_shorts should be placeholder")
+        try expect(!h1.isPlaceholder, "Real handle should not be placeholder")
+
+        // AccountKey / Library lookup across mixed-case handles
+        let creator = try decodeCreator(
+            id: "c1",
+            displayName: "MrBeast",
+            accounts: [("youtube", "MrBeast", 250_000_000)],
+            tracksContent: true,
+            tracksAds: true
+        )
+        let library = Library(creators: [creator])
+        let tracking = library.trackingState(platform: .youtube, handle: CreatorHandle("@mrbeast"))
+        try expect(tracking.content && tracking.ads, "Mixed-case lookup must match tracked creator")
+        try expectEqual(library.followerCount(platform: .youtube, handle: CreatorHandle("MRBEAST")), 250_000_000)
+
+        // SessionContext sum type
+        let anon = SessionContext(mode: "anonymous", label: "ShouldBeIgnored")
+        try expectEqual(anon, .anonymous)
+        try expectEqual(anon.label, nil)
+        try expect(SessionLensFilter.anonymous.matches(anon), "Anonymous lens matches anonymous session")
+        let auth = SessionContext(mode: "authenticated", label: "  ASL Persona ")
+        try expectEqual(auth, .authenticated(label: "ASL Persona"))
+        try expectEqual(auth.badgeLabel, "Logged in: ASL Persona")
+        try expect(SessionLensFilter.authenticated.matches(auth), "Authenticated lens matches auth session")
+
+        // EngagementMetrics math
+        let metrics = EngagementMetrics(views: 10_000, likes: 500, comments: 50, shares: 50)
+        try expectEqual(metrics.likeRate, 0.05)
+        try expectEqual(metrics.engagementRate, 0.06)
+        let zeroViews = EngagementMetrics(views: 0, likes: 10)
+        try expectEqual(zeroViews.likeRate, nil)
+    }
+
+    private static func testAnalyticsAndOutliers() async throws {
+        try expectEqual(AnalyticsCore.median([100, 300, 200]), 200.0)
+        try expectEqual(AnalyticsCore.median([100, 200, 300, 400]), 250.0)
+        try expectEqual(AnalyticsCore.median([0, 0]), nil)
+
+        let fixedNow = Date(timeIntervalSince1970: 1_700_000_000 + 10 * 86_400)
+        let video = try decodeVideo(
+            platform: "youtube",
+            postId: "abc12345678",
+            handle: "SignCoach",
+            views: 50_000,
+            likes: 2_500,
+            publishedAt: 1_700_000_000
+        )
+        try expectEqual(AnalyticsCore.effectiveViewsPerDay(for: video, now: fixedNow), 5_000.0)
+        try expect(AnalyticsCore.isWithinRecency(video.publishedAt, maxAgeSeconds: 30 * 86_400, now: fixedNow), "10d old video within 30d window")
+        try expect(!AnalyticsCore.isWithinRecency(video.publishedAt, maxAgeSeconds: 5 * 86_400, now: fixedNow), "10d old video outside 5d window")
+
+        // Generic OutlierDetector with PostKey IDs
+        let normalPosts: [OutlierMetricItem<PostKey>] = (1...5).map { idx in
+            OutlierMetricItem(
+                id: PostKey(platform: .tiktok, postId: "p\(idx)"),
+                metrics: EngagementMetrics(views: 1_000 + idx * 50, likes: 40)
+            )
+        }
+        let breakoutKey = PostKey(platform: .tiktok, postId: "breakout")
+        let breakout = OutlierMetricItem(
+            id: breakoutKey,
+            metrics: EngagementMetrics(views: 25_000, likes: 1_500)
+        )
+        let detected = CohortOutlierDetector.detect(in: normalPosts + [breakout])
+        try expect(detected[breakoutKey] != nil, "Breakout post should be flagged")
+        try expectEqual(detected.count, 1, "Only breakout post should be flagged")
+    }
+
+    private static func testScrapersAndHealthChecker() async throws {
+        // Health checker
+        let online = await FirecrawlHealthChecker.checkLocal(baseURL: "http://localhost:3002") { req in
+            (Data(), makeHTTPResponse(url: req.url!, status: 200))
+        }
+        try expect(online, "HTTP 200 should report Firecrawl Local online")
+
+        let offline = await FirecrawlHealthChecker.checkLocal(baseURL: "http://localhost:3002") { _ in
+            throw URLError(.cannotConnectToHost)
+        }
+        try expect(!offline, "Connection error should report Firecrawl Local offline")
+
+        // FirecrawlLocalScraper.scrapeTopicVideos with stubbed embedded TikTok JSON
+        let embeddedTikTok = """
+        <html><script type="application/json">
+        {"item":{"id":"7345678901234567890","desc":"Learn #asl greetings fast!","author":{"uniqueId":"SignStar"},"video":{"cover":"https://img.example/cover.jpg"},"statsV2":{"playCount":120000,"diggCount":8400,"commentCount":150,"shareCount":600}}}
+        </script></html>
+        """
+        let firecrawlPayload: [String: Any] = [
+            "data": ["markdown": "", "rawHtml": embeddedTikTok, "html": embeddedTikTok, "links": []]
+        ]
+        let firecrawlData = try JSONSerialization.data(withJSONObject: firecrawlPayload)
+        let scrapedPosts = try await FirecrawlLocalScraper.scrapeTopicVideos(
+            topic: "asl",
+            localBaseURL: "http://localhost:3002",
+            httpLoader: { req in
+                (firecrawlData, makeHTTPResponse(url: req.url!, status: 200))
+            }
+        )
+        try expectEqual(scrapedPosts.count, 1)
+        try expectEqual(scrapedPosts[0].platform, .tiktok)
+        try expectEqual(scrapedPosts[0].handle, CreatorHandle("signstar"))
+        try expectEqual(scrapedPosts[0].views, 120_000)
+        try expect(scrapedPosts[0].hashtags.contains("asl"), "Should extract #asl hashtag")
+
+        // FirecrawlAlexandriaClient terms-required error decoding
+        let termsJSON = """
+        {"error":{"code":"THIRD_PARTY_DATA_TERMS_REQUIRED","requiresAction":{"url":"https://firecrawl.dev/terms"}}}
+        """
+        var sawTermsError = false
+        do {
+            _ = try await FirecrawlAlexandriaClient.searchTikTokNiche(
+                query: "asl",
+                sort: .views,
+                limit: 10,
+                backend: .local,
+                localBaseURL: "http://localhost:3002",
+                apiKey: nil,
+                httpLoader: { req in
+                    (Data(termsJSON.utf8), makeHTTPResponse(url: req.url!, status: 403))
+                }
+            )
+        } catch FirecrawlError.termsRequired(let url, _) {
+            sawTermsError = (url?.absoluteString == "https://firecrawl.dev/terms")
+        }
+        try expect(sawTermsError, "Should throw FirecrawlError.termsRequired with parsed URL")
+
+        // YouTubeLocalScraper.resolveCreatorHandles & fetchCreatorFollowers in parallel TaskGroup
+        let resolved = await YouTubeLocalScraper.resolveCreatorHandles(
+            for: ["vid00000001", "vid00000002"],
+            httpLoader: { req in
+                let query = req.url?.absoluteString ?? ""
+                let author = query.contains("vid00000001") ? "https://www.youtube.com/@SignAcademy" : "https://www.youtube.com/@HandTalk"
+                let json = Data("{\"author_url\":\"\(author)\"}".utf8)
+                return (json, makeHTTPResponse(url: req.url!, status: 200))
+            }
+        )
+        try expectEqual(resolved["vid00000001"], CreatorHandle("signacademy"))
+        try expectEqual(resolved["vid00000002"], CreatorHandle("handtalk"))
+
+        let followers = await YouTubeLocalScraper.fetchCreatorFollowers(
+            platform: .youtube,
+            handles: [CreatorHandle("@SignAcademy"), CreatorHandle("youtube_shorts")],
+            localBaseURL: "http://localhost:3002",
+            httpLoader: { req in
+                let html = #"{"subscriberCountText":{"simpleText":"42.5K subscribers"}}"#
+                return (Data(html.utf8), makeHTTPResponse(url: req.url!, status: 200))
+            }
+        )
+        try expectEqual(followers.count, 1, "Placeholder handle must be filtered out")
+        try expectEqual(followers[CreatorHandle("signacademy")], 42_500)
+    }
+
+    private static func testCatalogClient() async throws {
+        let recordedCommands = RecordingBox<[String]>()
+        let recordedJSON = RecordingBox<Data>()
+
+        let ytShort = NichePost(
+            rank: 1,
+            platform: .youtube,
+            postId: "short123456",
+            handle: CreatorHandle("SignTutor"),
+            session: .authenticated(label: "Persona A"),
+            caption: "Quick ASL #shorts",
+            postUrl: "https://www.youtube.com/shorts/short123456",
+            thumbnailUrl: "https://i.ytimg.com/vi/short123456/hqdefault.jpg",
+            publishedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            hashtags: ["shorts"],
+            views: 9_000,
+            likes: 450,
+            comments: 20,
+            shares: nil
+        )
+
+        let report = try await CatalogClient.recordChecks(
+            posts: [ytShort],
+            topic: "asl",
+            source: "Unit test",
+            session: .authenticated(label: "Persona A"),
+            now: Date(timeIntervalSince1970: 1_700_100_000),
+            runner: { args in
+                await recordedCommands.append(args)
+                if args.count == 2 && args[0] == "record-checks" {
+                    let payload = try Data(contentsOf: URL(fileURLWithPath: args[1]))
+                    await recordedJSON.append(payload)
+                }
+                return Data(#"{"saved":1,"errors":[]}"#.utf8)
+            }
+        )
+        try expectEqual(report.saved, 1)
+        let payloads = await recordedJSON.snapshot()
+        try expectEqual(payloads.count, 1)
+        let decoded = try JSONSerialization.jsonObject(with: payloads[0]) as? [[String: Any]]
+        try expectEqual(decoded?.first?["platform"] as? String, "youtube")
+        try expectEqual(decoded?.first?["creator"] as? String, "SignTutor")
+        try expectEqual(decoded?.first?["sessionMode"] as? String, "authenticated")
+        try expectEqual(decoded?.first?["sessionLabel"] as? String, "Persona A")
+        let videos = decoded?.first?["videos"] as? [[String: Any]]
+        try expectEqual(videos?.first?["creativeFormat"] as? String, "YouTube Short")
+
+        // setTracking CLI args
+        try await CatalogClient.setTracking(
+            handle: CreatorHandle("@Alice"),
+            platform: .tiktok,
+            content: true,
+            ads: false,
+            runner: { args in
+                await recordedCommands.append(args)
+                return Data()
+            }
+        )
+        let allArgs = await recordedCommands.snapshot()
+        try expectEqual(allArgs.last, ["set-tracking", "Alice", "--platform", "tiktok", "--content", "true", "--ads", "false"])
+    }
+
+    @MainActor
+    private static func testBatchRefreshHappyPath() async throws {
+        let beforeVideo = try decodeVideo(platform: "tiktok", postId: "100", handle: "Alice", title: "ASL Intro", views: 1_000)
+        let afterVideo = try decodeVideo(platform: "tiktok", postId: "100", handle: "Alice", title: "ASL Intro", views: 2_500)
+        let creator = try decodeCreator(id: "c1", displayName: "Alice", accounts: [("tiktok", "Alice", 5_000)])
+
+        let beforeLib = Library(creators: [creator], videos: [beforeVideo])
+        let afterLib = Library(creators: [creator], videos: [afterVideo])
+        var recordedNow = false
+
+        let runner = BatchRefreshRunner()
+        let plan = BatchRefreshPlan(
+            terms: ["asl"],
+            includeTikTok: true,
+            includeYouTube: true,
+            includeTrackedCreators: true,
+            trackedCreators: [creator],
+            localBaseURL: "http://localhost:3002"
+        )
+        try expectEqual(plan.plannedStepsCount, 3)
+
+        let deps = BatchRefreshDependencies(
+            scrapeTikTok: { _, _ in
+                [NichePost(rank: 1, platform: .tiktok, postId: "100", handle: CreatorHandle("Alice"), session: .anonymous, caption: "ASL Intro", postUrl: "https://www.tiktok.com/@Alice/video/100", thumbnailUrl: nil, publishedAt: nil, hashtags: ["asl"], views: 2_500, likes: 120, comments: nil, shares: nil)]
+            },
+            scrapeYouTube: { _, _ in [] },
+            importPosts: { posts, _, _, _ in posts.count },
+            fetchFollowers: { _, handles in handles.count },
+            latestLibrary: { afterLib },
+            recordRefreshNow: { recordedNow = true }
+        )
+
+        let task = runner.start(plan: plan, librarySnapshot: beforeLib, dependencies: deps)
+        try expect(task != nil, "Runner should start task")
+        await task?.value
+
+        try expect(recordedNow, "recordRefreshNow must be invoked")
+        guard case .finished(let completed, let total, let summary, let cancelled, let logs, let deltas) = runner.state else {
+            throw TestFailure(description: "Expected .finished state, got \(runner.state)")
+        }
+        try expectEqual(completed, 3)
+        try expectEqual(total, 3)
+        try expect(!cancelled, "Run should not be marked cancelled")
+        try expectEqual(logs.count, 3)
+        try expect(logs.allSatisfy(\.succeeded), "All 3 steps should succeed")
+        try expect(summary.contains("Refresh complete: 1 video snapshot(s) saved, 1 creator(s) updated."), "Unexpected summary: \(summary)")
+        try expectEqual(deltas.count, 1)
+        try expectEqual(deltas[0].deltaViews, 1_500)
+    }
+
+    @MainActor
+    private static func testBatchRefreshPartialFailure() async throws {
+        let runner = BatchRefreshRunner()
+        let plan = BatchRefreshPlan(
+            terms: ["asl"],
+            includeTikTok: true,
+            includeYouTube: true,
+            includeTrackedCreators: false,
+            trackedCreators: [],
+            localBaseURL: "http://localhost:3002"
+        )
+        let deps = BatchRefreshDependencies(
+            scrapeTikTok: { _, _ in throw FirecrawlError.apiError("TikTok timeout") },
+            scrapeYouTube: { _, _ in
+                [NichePost(rank: 1, platform: .youtube, postId: "yt1", handle: CreatorHandle("Bob"), session: .anonymous, caption: "YT ASL", postUrl: "https://www.youtube.com/watch?v=yt1", thumbnailUrl: nil, publishedAt: nil, hashtags: [], views: 500, likes: nil, comments: nil, shares: nil)]
+            },
+            importPosts: { posts, _, _, _ in posts.count },
+            fetchFollowers: { _, _ in 0 },
+            latestLibrary: { Library() },
+            recordRefreshNow: {}
+        )
+
+        let task = runner.start(plan: plan, librarySnapshot: Library(), dependencies: deps)
+        await task?.value
+
+        guard case .finished(let completed, let total, let summary, let cancelled, let logs, _) = runner.state else {
+            throw TestFailure(description: "Expected .finished state")
+        }
+        try expectEqual(completed, 2)
+        try expectEqual(total, 2)
+        try expect(!cancelled, "Partial error should not mark run as cancelled")
+        try expectEqual(logs.count, 2)
+        try expect(!logs[0].succeeded && logs[1].succeeded, "First step should fail and second should succeed")
+        try expect(summary.contains("1 warning"), "Summary should note warning count: \(summary)")
+    }
+
+    @MainActor
+    private static func testBatchRefreshCancellation() async throws {
+        let gate = AsyncGate()
+        let runner = BatchRefreshRunner()
+        let plan = BatchRefreshPlan(
+            terms: ["asl", "spanish"],
+            includeTikTok: true,
+            includeYouTube: false,
+            includeTrackedCreators: false,
+            trackedCreators: [],
+            localBaseURL: "http://localhost:3002"
+        )
+        let deps = BatchRefreshDependencies(
+            scrapeTikTok: { _, _ in
+                try await gate.signalStartedAndWait()
+                return []
+            },
+            scrapeYouTube: { _, _ in [] },
+            importPosts: { _, _, _, _ in 0 },
+            fetchFollowers: { _, _ in 0 },
+            latestLibrary: { Library() },
+            recordRefreshNow: {}
+        )
+
+        let task = runner.start(plan: plan, librarySnapshot: Library(), dependencies: deps)
+        await gate.waitUntilStarted()
+        try expect(runner.state.isRunning, "Runner should be in .running state while awaiting scrape")
+
+        runner.cancel()
+        await task?.value
+
+        guard case .finished(let completed, let total, let summary, let cancelled, let logs, _) = runner.state else {
+            throw TestFailure(description: "Expected .finished after cancel, got \(runner.state)")
+        }
+        try expect(cancelled, "State must record cancelled == true")
+        try expectEqual(completed, 0, "Cancelled in-flight step should not be logged as failure")
+        try expectEqual(total, 2)
+        try expect(logs.isEmpty, "Cancelled in-flight scrape should not emit an error log")
+        try expect(summary.hasPrefix("Stopped early:"), "Summary should report Stopped early: \(summary)")
+    }
+
+    @MainActor
+    private static func testNicheExplorerAnalysisCancellation() async throws {
+        let coordinator = NicheExplorerCoordinator()
+        let gateA = AsyncGate()
+        let responseA = NicheSearchResponse(query: "old query", posts: [], totalIndexed: 0, fetchedAt: Date())
+        let responseB = NicheSearchResponse(query: "new query", posts: [], totalIndexed: 0, fetchedAt: Date())
+
+        let slowTaskA = coordinator.runAnalysis(responseA, scope: .all) { _, scope in
+            _ = try? await gateA.signalStartedAndWait()
+            return NicheInsights(
+                scope: scope,
+                overview: "STALE_A",
+                commonPatterns: [],
+                whatToPostNext: "Old",
+                relatedNiches: [],
+                dataGaps: "",
+                generatedByModel: false
+            )
+        }
+
+        await gateA.waitUntilStarted()
+        try expect(coordinator.analysisState.isAnalyzing, "Should be analyzing while A is running")
+
+        // Launch newer analysis B while A is still in flight — A must be cancelled and cannot overwrite B!
+        let fastTaskB = coordinator.runAnalysis(responseB, scope: .organic) { _, scope in
+            NicheInsights(
+                scope: scope,
+                overview: "FRESH_B",
+                commonPatterns: [],
+                whatToPostNext: "New",
+                relatedNiches: [],
+                dataGaps: "",
+                generatedByModel: false
+            )
+        }
+
+        await fastTaskB.value
+        await gateA.releaseAll()
+        await slowTaskA.value
+
+        try expect(!coordinator.analysisState.isAnalyzing, "Analysis should be finished")
+        try expectEqual(coordinator.analysisState.insights?.overview, "FRESH_B", "Stale analysis A must not overwrite fresh analysis B")
+
+        // resetAnalysis cancels in-flight task and returns to .idle
+        let gateC = AsyncGate()
+        let taskC = coordinator.runAnalysis(responseB, scope: .all) { _, scope in
+            _ = try? await gateC.signalStartedAndWait()
+            return NicheInsights(scope: scope, overview: "SHOULD_NOT_LAND", commonPatterns: [], whatToPostNext: "", relatedNiches: [], dataGaps: "", generatedByModel: false)
+        }
+        await gateC.waitUntilStarted()
+        coordinator.resetAnalysis()
+        await taskC.value
+        try expectEqual(coordinator.analysisState.insights?.overview, nil, "resetAnalysis must prevent cancelled task from landing")
+    }
+}

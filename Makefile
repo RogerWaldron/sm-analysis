@@ -1,7 +1,7 @@
 export MACOSX_DEPLOYMENT_TARGET := 26.0
 APP_BUNDLE = target/SM Analysis.app/Contents
 
-.PHONY: build app catalog-app check check-playlist
+.PHONY: build app catalog-app check check-playlist test-swift
 
 build: target/debug/sm-analysis-playlist
 	cargo build
@@ -21,11 +21,20 @@ catalog-app: target/debug/sm-analysis-playlist
 	xcrun --sdk macosx swiftc -swift-version 6 -target arm64-apple-macosx26.0 -module-cache-path target/swift-modules -parse-as-library -o "$(APP_BUNDLE)/MacOS/SMAnalysis" mac/Catalog/*.swift
 	codesign --force --sign - "target/SM Analysis.app"
 
-check: check-playlist
+check: check-playlist test-swift
 
 check-playlist: target/debug/playlist-probe
 	target/debug/playlist-probe
 	cargo test --test tiktok
+
+test-swift: target/debug/catalog-tests
+	target/debug/catalog-tests
+
+CATALOG_LIB_SOURCES = $(filter-out mac/Catalog/CatalogApp.swift,$(wildcard mac/Catalog/*.swift))
+
+target/debug/catalog-tests: tests/CatalogTests.swift $(CATALOG_LIB_SOURCES)
+	mkdir -p target/debug target/swift-modules
+	xcrun --sdk macosx swiftc -swift-version 6 -target arm64-apple-macosx26.0 -module-cache-path target/swift-modules -parse-as-library -o $@ $^
 
 target/debug/playlist-probe: tests/PlaylistProbe.swift mac/Playlist/TikTokPlaylist.swift
 	mkdir -p target/debug target/swift-modules

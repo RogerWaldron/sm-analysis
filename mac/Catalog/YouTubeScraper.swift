@@ -4,7 +4,8 @@ enum YouTubeLocalScraper {
     static func scrapeSuggestedSearches(
         keyword: String,
         localBaseURL: String,
-        authHeader: String? = nil
+        authHeader: String? = nil,
+        httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async throws -> [String] {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -23,7 +24,7 @@ enum YouTubeLocalScraper {
         ]
         var suggestions: [String] = []
         if let url = components.url?.absoluteString,
-           let page = try? await FirecrawlLocalScraper.scrapePage(url: url, localBaseURL: localBaseURL, authHeader: authHeader) {
+           let page = try? await FirecrawlLocalScraper.scrapePage(url: url, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader) {
             let combined = page.markdown + "\n" + page.html
             if let start = combined.firstIndex(of: "["),
                let end = combined.lastIndex(of: "]"),
@@ -42,7 +43,7 @@ enum YouTubeLocalScraper {
             search.path = "/results"
             search.queryItems = [URLQueryItem(name: "search_query", value: trimmed)]
             if let url = search.url?.absoluteString {
-                let page = try await FirecrawlLocalScraper.scrapePage(url: url, localBaseURL: localBaseURL, authHeader: authHeader)
+                let page = try await FirecrawlLocalScraper.scrapePage(url: url, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
                 for match in page.html.matches(of: /"refinementCardRenderer".*?"simpleText"\s*:\s*"([^"\\]{2,80})"/) {
                     suggestions.append(String(match.1))
                 }
@@ -54,7 +55,8 @@ enum YouTubeLocalScraper {
     static func scrapeTopCreators(
         topic: String,
         localBaseURL: String,
-        authHeader: String? = nil
+        authHeader: String? = nil,
+        httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async throws -> [ScrapedNicheUser] {
         let trimmed = topic.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -70,14 +72,15 @@ enum YouTubeLocalScraper {
             URLQueryItem(name: "sp", value: "EgIQAg=="),
         ]
         guard let url = components.url?.absoluteString else { return [] }
-        let page = try await FirecrawlLocalScraper.scrapePage(url: url, localBaseURL: localBaseURL, authHeader: authHeader)
+        let page = try await FirecrawlLocalScraper.scrapePage(url: url, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
         return parseChannels(from: page, limit: 10)
     }
 
     static func scrapeTopicVideos(
         topic: String,
         localBaseURL: String,
-        authHeader: String? = nil
+        authHeader: String? = nil,
+        httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async throws -> [NichePost] {
         let trimmed = topic.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -89,13 +92,13 @@ enum YouTubeLocalScraper {
         components.path = "/results"
         components.queryItems = [URLQueryItem(name: "search_query", value: trimmed)]
         guard let url = components.url?.absoluteString else { return [] }
-        let page = try await FirecrawlLocalScraper.scrapePage(url: url, localBaseURL: localBaseURL, authHeader: authHeader)
+        let page = try await FirecrawlLocalScraper.scrapePage(url: url, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
         let parsed = parseVideos(from: page)
         let placeholderIds = parsed
             .filter { $0.handle.isPlaceholder }
             .map(\.postId)
         guard !placeholderIds.isEmpty else { return parsed }
-        let resolved = await resolveCreatorHandles(for: placeholderIds)
+        let resolved = await resolveCreatorHandles(for: placeholderIds, httpLoader: httpLoader)
         guard !resolved.isEmpty else { return parsed }
         return parsed.map { post in
             guard let realHandle = resolved[post.postId] else { return post }
@@ -120,7 +123,10 @@ enum YouTubeLocalScraper {
 
     /// Resolves real YouTube channel handles for Shorts/videos whose search shelf omitted the author.
     /// Uses YouTube's public oEmbed endpoint in parallel batches (no API key or browser needed).
-    static func resolveCreatorHandles(for videoIds: [String]) async -> [String: CreatorHandle] {
+    static func resolveCreatorHandles(
+        for videoIds: [String],
+        httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
+    ) async -> [String: CreatorHandle] {
         let uniqueIds = Array(NSOrderedSet(array: videoIds)).compactMap { $0 as? String }
         guard !uniqueIds.isEmpty else { return [:] }
         var resolved: [String: CreatorHandle] = [:]
@@ -131,7 +137,7 @@ enum YouTubeLocalScraper {
             await withTaskGroup(of: (String, CreatorHandle?).self) { group in
                 for videoId in batch {
                     group.addTask {
-                        let handle = await fetchOEmbedHandle(videoId: videoId)
+                        let handle = await fetchOEmbedHandle(videoId: videoId, httpLoader: httpLoader)
                         return (videoId, handle)
                     }
                 }
@@ -146,7 +152,10 @@ enum YouTubeLocalScraper {
         return resolved
     }
 
-    private static func fetchOEmbedHandle(videoId: String) async -> CreatorHandle? {
+    private static func fetchOEmbedHandle(
+        videoId: String,
+        httpLoader: HTTPDataLoader
+    ) async -> CreatorHandle? {
         var components = URLComponents()
         components.scheme = "https"
         components.host = "www.youtube.com"
@@ -158,7 +167,7 @@ enum YouTubeLocalScraper {
         guard let url = components.url else { return nil }
         var request = URLRequest(url: url)
         request.timeoutInterval = 6
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
+        guard let (data, response) = try? await httpLoader(request),
               let http = response as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
@@ -187,7 +196,8 @@ enum YouTubeLocalScraper {
     static func fetchCreatorFollowers(
         platform: Platform,
         handles: [CreatorHandle],
-        localBaseURL: String
+        localBaseURL: String,
+        httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async -> [CreatorHandle: Int] {
         var seen = Set<CreatorHandle>()
         let cleaned = handles.filter { !$0.isPlaceholder && seen.insert($0).inserted }
@@ -203,9 +213,9 @@ enum YouTubeLocalScraper {
                     group.addTask {
                         let count: Int? = switch platform {
                         case .youtube:
-                            await fetchYouTubeSubscriberCount(handle: handle)
+                            await fetchYouTubeSubscriberCount(handle: handle, httpLoader: httpLoader)
                         case .tiktok:
-                            await fetchTikTokFollowerCount(handle: handle, localBaseURL: localBaseURL)
+                            await fetchTikTokFollowerCount(handle: handle, localBaseURL: localBaseURL, httpLoader: httpLoader)
                         }
                         return (handle, count)
                     }
@@ -221,13 +231,16 @@ enum YouTubeLocalScraper {
         return results
     }
 
-    private static func fetchYouTubeSubscriberCount(handle: CreatorHandle) async -> Int? {
+    private static func fetchYouTubeSubscriberCount(
+        handle: CreatorHandle,
+        httpLoader: HTTPDataLoader
+    ) async -> Int? {
         guard let url = Platform.youtube.profileURL(handle: handle) else { return nil }
         var request = URLRequest(url: url)
         request.timeoutInterval = 7
         request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
         request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
+        guard let (data, response) = try? await httpLoader(request),
               let http = response as? HTTPURLResponse,
               (200...299).contains(http.statusCode) else { return nil }
         let html = String(decoding: data, as: UTF8.self)
@@ -243,13 +256,17 @@ enum YouTubeLocalScraper {
         return nil
     }
 
-    private static func fetchTikTokFollowerCount(handle: CreatorHandle, localBaseURL: String) async -> Int? {
+    private static func fetchTikTokFollowerCount(
+        handle: CreatorHandle,
+        localBaseURL: String,
+        httpLoader: HTTPDataLoader
+    ) async -> Int? {
         let profileURL = "\(Platform.tiktok.profileBaseURL)\(handle.rawValue)"
         if let url = URL(string: profileURL) {
             var request = URLRequest(url: url)
             request.timeoutInterval = 7
             request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
-            if let (data, response) = try? await URLSession.shared.data(for: request),
+            if let (data, response) = try? await httpLoader(request),
                let http = response as? HTTPURLResponse,
                (200...299).contains(http.statusCode) {
                 let html = String(decoding: data, as: UTF8.self)
@@ -258,7 +275,7 @@ enum YouTubeLocalScraper {
                 }
             }
         }
-        if let page = try? await FirecrawlLocalScraper.scrapePage(url: profileURL, localBaseURL: localBaseURL) {
+        if let page = try? await FirecrawlLocalScraper.scrapePage(url: profileURL, localBaseURL: localBaseURL, httpLoader: httpLoader) {
             if let m = page.html.firstMatch(of: /"followerCount"\s*:\s*(\d+)/), let n = Int(m.1), n > 0 {
                 return n
             }

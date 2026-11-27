@@ -82,8 +82,10 @@ enum CatalogClient {
         return try await operation(file)
     }
 
-    static func fetchLibrary() async throws -> Library {
-        let data = try await CatalogTool.run(["library"])
+    static func fetchLibrary(
+        runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
+    ) async throws -> Library {
+        let data = try await runner(["library"])
         return try JSONDecoder().decode(Library.self, from: data)
     }
 
@@ -92,7 +94,8 @@ enum CatalogClient {
         topic: String,
         source: String,
         session: SessionContext,
-        now: Date = Date()
+        now: Date = Date(),
+        runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
     ) async throws -> BatchRecordReport {
         guard !posts.isEmpty else { return BatchRecordReport(saved: 0, errors: []) }
         let tsNow = Int64(now.timeIntervalSince1970)
@@ -133,7 +136,7 @@ enum CatalogClient {
         }
 
         return try await withTempJSONFile(checks) { file in
-            let data = try await CatalogTool.run(["record-checks", file.path])
+            let data = try await runner(["record-checks", file.path])
             if let report = try? JSONDecoder().decode(BatchRecordReport.self, from: data) {
                 return report
             }
@@ -147,7 +150,8 @@ enum CatalogClient {
         platform: Platform,
         session: SessionContext,
         suggestions: [String]?,
-        users: [ScrapedNicheUser]?
+        users: [ScrapedNicheUser]?,
+        runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
     ) async throws {
         let payload = NicheSavePayload(
             platform: platform.rawValue,
@@ -160,30 +164,38 @@ enum CatalogClient {
             }
         )
         try await withTempJSONFile(payload) { file in
-            _ = try await CatalogTool.run(["niche-save", file.path])
+            _ = try await runner(["niche-save", file.path])
         }
     }
 
-    static func setFollowersBatch(platform: Platform, counts: [CreatorHandle: Int]) async throws -> Int {
+    static func setFollowersBatch(
+        platform: Platform,
+        counts: [CreatorHandle: Int],
+        runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
+    ) async throws -> Int {
         guard !counts.isEmpty else { return 0 }
         let payload = FollowersBatchPayload(
             platform: platform.rawValue,
             entries: counts.map { FollowerEntryPayload(handle: $0.key.canonical, followers: $0.value) }
         )
         return try await withTempJSONFile(payload) { file in
-            let out = try await CatalogTool.run(["set-followers-batch", file.path])
+            let out = try await runner(["set-followers-batch", file.path])
             return Int(String(decoding: out, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)) ?? counts.count
         }
     }
 
-    static func saveComments(video: Video, comments: [ScrapedCommentItem]) async throws -> Int {
+    static func saveComments(
+        video: Video,
+        comments: [ScrapedCommentItem],
+        runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
+    ) async throws -> Int {
         let payload = SaveCommentsPayload(
             platform: video.platform.rawValue,
             postId: video.postId,
             comments: comments.map { CommentItemPayload(author: $0.author, text: $0.text, likes: $0.likes) }
         )
         return try await withTempJSONFile(payload) { file in
-            let out = try await CatalogTool.run(["save-comments", file.path])
+            let out = try await runner(["save-comments", file.path])
             return Int(String(decoding: out, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)) ?? comments.count
         }
     }
@@ -194,7 +206,8 @@ enum CatalogClient {
         format: String?,
         hook: String?,
         cta: String?,
-        deconstruction: CreativeDeconstruction?
+        deconstruction: CreativeDeconstruction?,
+        runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
     ) async throws {
         var args = ["tag-video", video.postId, "--platform", video.platform.rawValue]
         if let brand = brand?.trimmingCharacters(in: .whitespacesAndNewlines), !brand.isEmpty { args += ["--brand", brand] }
@@ -203,15 +216,21 @@ enum CatalogClient {
         if let cta = cta?.trimmingCharacters(in: .whitespacesAndNewlines), !cta.isEmpty { args += ["--cta", cta] }
         if let deconstruction {
             try await withTempJSONFile(deconstruction) { file in
-                _ = try await CatalogTool.run(args + ["--deconstruction-file", file.path])
+                _ = try await runner(args + ["--deconstruction-file", file.path])
             }
         } else {
-            _ = try await CatalogTool.run(args)
+            _ = try await runner(args)
         }
     }
 
-    static func setTracking(handle: CreatorHandle, platform: Platform, content: Bool, ads: Bool) async throws {
-        _ = try await CatalogTool.run([
+    static func setTracking(
+        handle: CreatorHandle,
+        platform: Platform,
+        content: Bool,
+        ads: Bool,
+        runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
+    ) async throws {
+        _ = try await runner([
             "set-tracking", handle.rawValue,
             "--platform", platform.rawValue,
             "--content", content ? "true" : "false",
@@ -219,34 +238,50 @@ enum CatalogClient {
         ])
     }
 
-    static func setAdOverride(video: Video, state: AdOverrideState) async throws {
-        _ = try await CatalogTool.run([
+    static func setAdOverride(
+        video: Video,
+        state: AdOverrideState,
+        runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
+    ) async throws {
+        _ = try await runner([
             "set-ad-override", video.postId,
             "--platform", video.platform.rawValue,
             "--state", state.rawValue,
         ])
     }
 
-    static func setTopicState(term: String, state: TopicWorkspaceState) async throws {
-        _ = try await CatalogTool.run([
+    static func setTopicState(
+        term: String,
+        state: TopicWorkspaceState,
+        runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
+    ) async throws {
+        _ = try await runner([
             "set-topic-state", term,
             "--state", state.rawValue,
         ])
     }
 
-    static func downloadAd(url: String, topic: String?, cookieFile: String) async throws -> String {
+    static func downloadAd(
+        url: String,
+        topic: String?,
+        cookieFile: String,
+        runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
+    ) async throws -> String {
         var args = ["download-url", url, "--cookie-file", cookieFile, "--ad"]
         if let topic = topic?.trimmingCharacters(in: .whitespacesAndNewlines), !topic.isEmpty {
             args += ["--topic", topic]
         }
-        let data = try await CatalogTool.run(args)
+        let data = try await runner(args)
         return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    static func recordRawCheck(_ data: Data) async throws {
+    static func recordRawCheck(
+        _ data: Data,
+        runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
+    ) async throws {
         let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString + ".json")
         defer { try? FileManager.default.removeItem(at: file) }
         try data.write(to: file)
-        _ = try await CatalogTool.run(["record-check", file.path])
+        _ = try await runner(["record-check", file.path])
     }
 }

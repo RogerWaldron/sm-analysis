@@ -162,7 +162,10 @@ struct CommandPaletteSheet: View {
 }
 
 enum FirecrawlHealthChecker {
-    static func checkLocal(baseURL: String) async -> Bool {
+    static func checkLocal(
+        baseURL: String,
+        httpLoader: HTTPDataLoader = DefaultAsyncDependencies.httpLoader
+    ) async -> Bool {
         let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let url = URL(string: trimmed) else { return false }
@@ -170,7 +173,7 @@ enum FirecrawlHealthChecker {
         req.httpMethod = "GET"
         req.timeoutInterval = 2.5
         do {
-            let (_, resp) = try await URLSession.shared.data(for: req)
+            let (_, resp) = try await httpLoader(req)
             if let http = resp as? HTTPURLResponse {
                 return (200...499).contains(http.statusCode)
             }

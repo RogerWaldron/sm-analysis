@@ -272,7 +272,8 @@ enum FirecrawlAlexandriaClient {
         limit: Int,
         backend: FirecrawlBackend,
         localBaseURL: String,
-        apiKey: String?
+        apiKey: String?,
+        httpLoader: HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async throws -> NicheSearchResponse {
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedQuery.isEmpty else {
@@ -325,7 +326,7 @@ enum FirecrawlAlexandriaClient {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await URLSession.shared.data(for: request)
+            (data, response) = try await httpLoader(request)
         } catch let urlError as URLError where backend == .local
             && (urlError.code == .cannotConnectToHost || urlError.code == .networkConnectionLost || urlError.code == .cannotFindHost) {
             throw FirecrawlError.localServerUnavailable(url: baseURLString)
@@ -807,6 +808,110 @@ struct DerivedTopicCreator: Identifiable, Sendable {
     }
 }
 
+enum ExplorerStatus: Equatable, Sendable {
+    case idle
+    case searching
+    case scraping(String)
+    case importing
+    case succeeded(String)
+    case partial(message: String, warning: String)
+    case failed(message: String, termsURL: URL? = nil)
+
+    var isSearching: Bool {
+        if case .searching = self { true } else { false }
+    }
+
+    var isScraping: Bool {
+        if case .scraping = self { true } else { false }
+    }
+
+    var isImporting: Bool {
+        if case .importing = self { true } else { false }
+    }
+
+    var isBusy: Bool { isSearching || isScraping || isImporting }
+}
+
+enum AnalysisState: Sendable {
+    case idle
+    case analyzing(previous: NicheInsights?)
+    case ready(NicheInsights)
+
+    var isAnalyzing: Bool {
+        if case .analyzing = self { true } else { false }
+    }
+
+    var insights: NicheInsights? {
+        switch self {
+        case .idle: nil
+        case .analyzing(let previous): previous
+        case .ready(let value): value
+        }
+    }
+}
+
+/// Coordinates async operations and structured cancellation for `NicheExplorerView`.
+/// Cancelling stale analysis tasks ensures an older query/filter never overwrites newer insights.
+@MainActor
+@Observable
+final class NicheExplorerCoordinator {
+    var status: ExplorerStatus = .idle
+    var analysisState: AnalysisState = .idle
+
+    @ObservationIgnored private var operationTask: Task<Void, Never>?
+    @ObservationIgnored private var analysisTask: Task<Void, Never>?
+
+    func resetAnalysis() {
+        analysisTask?.cancel()
+        analysisTask = nil
+        analysisState = .idle
+    }
+
+    @discardableResult
+    func runAnalysis(
+        _ result: NicheSearchResponse,
+        scope: NicheContentFilter,
+        analyzer: @escaping @Sendable (NicheSearchResponse, NicheContentFilter) async -> NicheInsights = {
+            await NicheAnalyzer.analyze($0, scope: $1)
+        }
+    ) -> Task<Void, Never> {
+        analysisTask?.cancel()
+        analysisState = .analyzing(previous: analysisState.insights)
+        let task = Task { [weak self] in
+            let computed = await analyzer(result, scope)
+            guard !Task.isCancelled, let self else { return }
+            self.analysisState = .ready(computed)
+        }
+        analysisTask = task
+        return task
+    }
+
+    @discardableResult
+    func runOperation(
+        initialStatus: ExplorerStatus,
+        allowWhileBusy: Bool = false,
+        work: @escaping @MainActor () async -> ExplorerStatus
+    ) -> Task<Void, Never>? {
+        if !allowWhileBusy && status.isBusy { return nil }
+        operationTask?.cancel()
+        status = initialStatus
+        let task = Task { [weak self] in
+            let finalStatus = await work()
+            guard !Task.isCancelled, let self else { return }
+            self.status = finalStatus
+        }
+        operationTask = task
+        return task
+    }
+
+    func cancelAll() {
+        operationTask?.cancel()
+        operationTask = nil
+        analysisTask?.cancel()
+        analysisTask = nil
+    }
+}
+
 struct NicheExplorerView: View {
     let library: Library
     @Binding var query: String
@@ -828,54 +933,14 @@ struct NicheExplorerView: View {
     @State private var activeHashtag: String?
     @State private var localSort: NicheLocalSort = .apiOrder
     @State private var resultLimit = 20
-    private enum ExplorerStatus {
-        case idle
-        case searching
-        case scraping(String)
-        case importing
-        case succeeded(String)
-        case partial(message: String, warning: String)
-        case failed(message: String, termsURL: URL? = nil)
-
-        var isSearching: Bool {
-            if case .searching = self { true } else { false }
-        }
-
-        var isScraping: Bool {
-            if case .scraping = self { true } else { false }
-        }
-
-        var isImporting: Bool {
-            if case .importing = self { true } else { false }
-        }
-
-        var isBusy: Bool { isSearching || isScraping || isImporting }
-    }
-
-    private enum AnalysisState {
-        case idle
-        case analyzing(previous: NicheInsights?)
-        case ready(NicheInsights)
-
-        var isAnalyzing: Bool {
-            if case .analyzing = self { true } else { false }
-        }
-
-        var insights: NicheInsights? {
-            switch self {
-            case .idle: nil
-            case .analyzing(let previous): previous
-            case .ready(let value): value
-            }
-        }
-    }
-
     @State private var response: NicheSearchResponse?
-    @State private var analysisState: AnalysisState = .idle
+    @State private var coordinator = NicheExplorerCoordinator()
     @State private var selectedIDs = Set<PostKey>()
-    @State private var status: ExplorerStatus = .idle
     @State private var generatedBrief: CreativeBrief?
     @State private var showKeySheet = false
+
+    private var status: ExplorerStatus { coordinator.status }
+    private var analysisState: AnalysisState { coordinator.analysisState }
     @State private var backend: FirecrawlBackend = FirecrawlKeyStore.loadBackend()
     @State private var localURLInput = FirecrawlKeyStore.loadLocalURL()
     @State private var apiKeyInput = FirecrawlKeyStore.load() ?? ""
@@ -1150,7 +1215,7 @@ struct NicheExplorerView: View {
             if let current = activeResponse, !current.posts.isEmpty {
                 runAnalysis(current, scope: contentFilter)
             } else {
-                analysisState = .idle
+                coordinator.resetAnalysis()
             }
         }
         .onChange(of: contentFilter) { _, newScope in
@@ -1162,7 +1227,7 @@ struct NicheExplorerView: View {
             activeHashtag = nil
             activeCreatorFilter = nil
             selectedIDs.removeAll()
-            analysisState = .idle
+            coordinator.resetAnalysis()
             if sourceMode == .ownDB, !normalizedQuery.isEmpty, let base = ownDBResponse {
                 let currentCount = base.posts.filter { $0.platform == platformFilter }.count
                 if currentCount == 0 {
@@ -1180,7 +1245,10 @@ struct NicheExplorerView: View {
             activeHashtag = nil
             activeCreatorFilter = nil
             selectedIDs.removeAll()
-            analysisState = .idle
+            coordinator.resetAnalysis()
+        }
+        .onDisappear {
+            coordinator.cancelAll()
         }
     }
 
@@ -2058,7 +2126,7 @@ struct NicheExplorerView: View {
                         }
                         showKeySheet = false
                     } catch {
-                        status = .failed(message: error.localizedDescription)
+                        coordinator.status = .failed(message: error.localizedDescription)
                     }
                 }
                 .keyboardShortcut(.defaultAction)
@@ -2069,8 +2137,7 @@ struct NicheExplorerView: View {
     }
 
     private func updateCreatorTracking(handle: CreatorHandle, platform: Platform, content: Bool, ads: Bool) {
-        status = .idle
-        Task {
+        coordinator.runOperation(initialStatus: .idle, allowWhileBusy: true) {
             do {
                 try await onSetTracking(handle, platform, content, ads)
                 let label: String = switch (content, ads) {
@@ -2079,13 +2146,13 @@ struct NicheExplorerView: View {
                 case (false, true): "Ads"
                 case (false, false): ""
                 }
-                status = .succeeded(
+                return .succeeded(
                     label.isEmpty
                         ? "Stopped tracking @\(handle) (\(platform.displayName))."
                         : "Now tracking @\(handle) (\(platform.displayName)) for \(label)."
                 )
             } catch {
-                status = .failed(message: error.localizedDescription)
+                return .failed(message: error.localizedDescription)
             }
         }
     }
@@ -2132,10 +2199,10 @@ struct NicheExplorerView: View {
             effectiveFormat = .shortForm
         }
         guard !chosen.isEmpty else {
-            status = .failed(message: "No matching videos to include in a brief.")
+            coordinator.status = .failed(message: "No matching videos to include in a brief.")
             return
         }
-        if case .failed = status { status = .idle }
+        if case .failed = coordinator.status { coordinator.status = .idle }
         let outliers = cohortOutliers
         let items = chosen.map { post in
             let matchingVideo = library.videos.first { $0.postKey == post.postKey }
@@ -2168,91 +2235,87 @@ struct NicheExplorerView: View {
 
     private func scrapeSuggestionsOnly() {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty, !status.isBusy else { return }
-        status = .scraping("Scraping \(platformFilter.displayName) suggested searches…")
+        guard !q.isEmpty else { return }
         let base = localURLInput
         let platform = platformFilter
         let session = activeSession
         let authHeader = activeSessionProfile?.loadHeaderValue()
-        Task {
+        coordinator.runOperation(initialStatus: .scraping("Scraping \(platform.displayName) suggested searches…")) {
             do {
                 let suggestions = platform == .youtube
                     ? try await YouTubeLocalScraper.scrapeSuggestedSearches(keyword: q, localBaseURL: base, authHeader: authHeader)
                     : try await FirecrawlLocalScraper.scrapeSuggestedSearches(keyword: q, localBaseURL: base, authHeader: authHeader)
                 try await onSaveNiche(q, platform, session, suggestions, nil)
-                status = .succeeded("Saved \(suggestions.count) \(platform.displayName) suggested search(es) (\(session.modeKey)) for \"\(q)\" into SQLite.")
+                return .succeeded("Saved \(suggestions.count) \(platform.displayName) suggested search(es) (\(session.modeKey)) for \"\(q)\" into SQLite.")
             } catch {
-                status = .failed(message: error.localizedDescription)
+                return .failed(message: error.localizedDescription)
             }
         }
     }
 
     private func scrapeTopUsersOnly() {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty, !status.isBusy else { return }
-        status = .scraping("Scraping top 10 \(platformFilter.displayName) creators…")
+        guard !q.isEmpty else { return }
         let base = localURLInput
         let platform = platformFilter
         let session = activeSession
         let authHeader = activeSessionProfile?.loadHeaderValue()
-        Task {
+        coordinator.runOperation(initialStatus: .scraping("Scraping top 10 \(platform.displayName) creators…")) {
             do {
                 let users = platform == .youtube
                     ? try await YouTubeLocalScraper.scrapeTopCreators(topic: q, localBaseURL: base, authHeader: authHeader)
                     : try await FirecrawlLocalScraper.scrapeTopUsers(topic: q, localBaseURL: base, authHeader: authHeader)
                 try await onSaveNiche(q, platform, session, nil, users)
-                status = .succeeded("Saved \(users.count) top \(platform.displayName) creator(s) (\(session.modeKey)) for \"\(q)\" into SQLite.")
+                return .succeeded("Saved \(users.count) top \(platform.displayName) creator(s) (\(session.modeKey)) for \"\(q)\" into SQLite.")
             } catch {
-                status = .failed(message: error.localizedDescription)
+                return .failed(message: error.localizedDescription)
             }
         }
     }
 
     private func scrapeVideosOnly() {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty, !status.isBusy else { return }
-        status = .scraping("Scraping \(platformFilter.displayName) videos & tags…")
+        guard !q.isEmpty else { return }
         let base = localURLInput
         let platform = platformFilter
         let session = activeSession
         let authHeader = activeSessionProfile?.loadHeaderValue()
-        Task {
+        coordinator.runOperation(initialStatus: .scraping("Scraping \(platform.displayName) videos & tags…")) {
             do {
                 let posts = platform == .youtube
                     ? try await YouTubeLocalScraper.scrapeTopicVideos(topic: q, localBaseURL: base, authHeader: authHeader)
                     : try await FirecrawlLocalScraper.scrapeTopicVideos(topic: q, localBaseURL: base, authHeader: authHeader)
                 let withViews = posts.filter { $0.views != nil }.count
                 let saved = try await onImport(posts, q, "Firecrawl Local \(platform.displayName) search", session)
-                status = .succeeded("Saved \(saved) \(platform.displayName) video(s) (\(withViews) with views) (\(session.modeKey)) for \"\(q)\" into SQLite.")
+                return .succeeded("Saved \(saved) \(platform.displayName) video(s) (\(withViews) with views) (\(session.modeKey)) for \"\(q)\" into SQLite.")
             } catch {
-                status = .failed(message: error.localizedDescription)
+                return .failed(message: error.localizedDescription)
             }
         }
     }
 
-    private func finishMultiStepScrape(successPrefix: String, notes: [String], failures: [String]) {
+    private func multiStepScrapeStatus(successPrefix: String, notes: [String], failures: [String]) -> ExplorerStatus {
         let warning = failures.joined(separator: " · ")
         switch (notes.isEmpty, failures.isEmpty) {
         case (false, true):
-            status = .succeeded(successPrefix + notes.joined(separator: ", ") + ".")
+            return .succeeded(successPrefix + notes.joined(separator: ", ") + ".")
         case (false, false):
-            status = .partial(message: successPrefix + notes.joined(separator: ", ") + ".", warning: warning)
+            return .partial(message: successPrefix + notes.joined(separator: ", ") + ".", warning: warning)
         case (true, false):
-            status = .failed(message: warning)
+            return .failed(message: warning)
         case (true, true):
-            status = .idle
+            return .idle
         }
     }
 
     private func scrapeAllForTopic() {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty, !status.isBusy else { return }
+        guard !q.isEmpty else { return }
         let base = localURLInput
         let platform = platformFilter
         let session = activeSession
         let authHeader = activeSessionProfile?.loadHeaderValue()
-        status = .scraping("1/3 Scraping \(platform.displayName) suggested searches…")
-        Task {
+        coordinator.runOperation(initialStatus: .scraping("1/3 Scraping \(platform.displayName) suggested searches…")) {
             var notes: [String] = []
             var failures: [String] = []
             do {
@@ -2263,7 +2326,7 @@ struct NicheExplorerView: View {
                 notes.append("\(suggestions.count) suggestions")
             } catch { failures.append("Suggestions: \(error.localizedDescription)") }
 
-            status = .scraping("2/3 Scraping top 10 \(platform.displayName) creators…")
+            coordinator.status = .scraping("2/3 Scraping top 10 \(platform.displayName) creators…")
             do {
                 let users = platform == .youtube
                     ? try await YouTubeLocalScraper.scrapeTopCreators(topic: q, localBaseURL: base, authHeader: authHeader)
@@ -2272,7 +2335,7 @@ struct NicheExplorerView: View {
                 notes.append("\(users.count) creators")
             } catch { failures.append("Creators: \(error.localizedDescription)") }
 
-            status = .scraping("3/3 Scraping \(platform.displayName) videos & tags…")
+            coordinator.status = .scraping("3/3 Scraping \(platform.displayName) videos & tags…")
             do {
                 let posts = platform == .youtube
                     ? try await YouTubeLocalScraper.scrapeTopicVideos(topic: q, localBaseURL: base, authHeader: authHeader)
@@ -2282,7 +2345,7 @@ struct NicheExplorerView: View {
                 notes.append("\(saved) videos (\(withViews) with views)")
             } catch { failures.append("Videos: \(error.localizedDescription)") }
 
-            finishMultiStepScrape(
+            return multiStepScrapeStatus(
                 successPrefix: "Saved to SQLite (\(platform.displayName) · \(session.modeKey)) for \"\(q)\": ",
                 notes: notes,
                 failures: failures
@@ -2292,14 +2355,13 @@ struct NicheExplorerView: View {
 
     private func scrapeBothPlatforms() {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty, !status.isBusy else { return }
+        guard !q.isEmpty else { return }
         let base = localURLInput
         let session = activeSession
         let ttAuth = sessionProfiles.first { $0.platform == .tiktok && $0.id == ResearchSessionStore.activeProfileID(for: .tiktok) }?.loadHeaderValue()
         let ytAuth = sessionProfiles.first { $0.platform == .youtube && $0.id == ResearchSessionStore.activeProfileID(for: .youtube) }?.loadHeaderValue()
 
-        status = .scraping("Scraping TikTok + YouTube for \"\(q)\"…")
-        Task {
+        coordinator.runOperation(initialStatus: .scraping("Scraping TikTok + YouTube for \"\(q)\"…")) {
             var notes: [String] = []
             var failures: [String] = []
 
@@ -2323,7 +2385,7 @@ struct NicheExplorerView: View {
                 failures.append("YouTube metadata: \(error.localizedDescription)")
             }
 
-            status = .scraping("Scraping TikTok + YouTube videos for \"\(q)\"…")
+            coordinator.status = .scraping("Scraping TikTok + YouTube videos for \"\(q)\"…")
             do {
                 let ttPosts = try await FirecrawlLocalScraper.scrapeTopicVideos(topic: q, localBaseURL: base, authHeader: ttAuth)
                 let savedTT = try await onImport(ttPosts, q, "Firecrawl Local TikTok search", session)
@@ -2340,7 +2402,7 @@ struct NicheExplorerView: View {
                 failures.append("YouTube: \(error.localizedDescription)")
             }
 
-            finishMultiStepScrape(
+            return multiStepScrapeStatus(
                 successPrefix: "Cross-platform scrape saved for \"\(q)\" — ",
                 notes: notes,
                 failures: failures
@@ -2356,17 +2418,16 @@ struct NicheExplorerView: View {
             showKeySheet = true
             return
         }
-        guard !status.isBusy else { return }
-        status = .searching
+        guard !coordinator.status.isBusy else { return }
         activeHashtag = nil
         selectedIDs.removeAll()
-        analysisState = .idle
+        coordinator.resetAnalysis()
         let currentQuery = query
         let currentSort = apiSort
         let currentLimit = resultLimit
         let currentScope = contentFilter
 
-        Task {
+        coordinator.runOperation(initialStatus: .searching) {
             do {
                 let result = try await FirecrawlAlexandriaClient.searchTikTokNiche(
                     query: currentQuery,
@@ -2377,40 +2438,34 @@ struct NicheExplorerView: View {
                     apiKey: apiKey
                 )
                 response = result
-                status = .idle
                 runAnalysis(result, scope: currentScope)
+                return .idle
             } catch let err as FirecrawlError {
                 if case .termsRequired(let url, let message) = err {
-                    status = .failed(message: message, termsURL: url)
-                } else {
-                    status = .failed(message: err.localizedDescription)
+                    return .failed(message: message, termsURL: url)
                 }
+                return .failed(message: err.localizedDescription)
             } catch {
-                status = .failed(message: error.localizedDescription)
+                return .failed(message: error.localizedDescription)
             }
         }
     }
 
     private func runAnalysis(_ result: NicheSearchResponse, scope: NicheContentFilter) {
-        analysisState = .analyzing(previous: analysisState.insights)
-        Task {
-            let computed = await NicheAnalyzer.analyze(result, scope: scope)
-            analysisState = .ready(computed)
-        }
+        coordinator.runAnalysis(result, scope: scope)
     }
 
     private func importSelected() {
-        guard let response, !status.isBusy else { return }
+        guard let response else { return }
         let chosen = response.posts.filter { selectedIDs.contains($0.id) }
         guard !chosen.isEmpty else { return }
-        status = .importing
-        Task {
+        coordinator.runOperation(initialStatus: .importing) {
             do {
                 let imported = try await onImport(chosen, response.query, "Firecrawl Alexandria (Oriane)", .anonymous)
                 selectedIDs.removeAll()
-                status = .succeeded("Imported \(imported) post(s) into the local catalog.")
+                return .succeeded("Imported \(imported) post(s) into the local catalog.")
             } catch {
-                status = .failed(message: error.localizedDescription)
+                return .failed(message: error.localizedDescription)
             }
         }
     }
@@ -2423,7 +2478,12 @@ enum FirecrawlLocalScraper {
         let links: [String]
     }
 
-    static func scrapePage(url targetURL: String, localBaseURL: String, authHeader: String? = nil) async throws -> PageResult {
+    static func scrapePage(
+        url targetURL: String,
+        localBaseURL: String,
+        authHeader: String? = nil,
+        httpLoader: HTTPDataLoader = DefaultAsyncDependencies.httpLoader
+    ) async throws -> PageResult {
         let base = localBaseURL
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -2448,7 +2508,7 @@ enum FirecrawlLocalScraper {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await URLSession.shared.data(for: request)
+            (data, response) = try await httpLoader(request)
         } catch let urlError as URLError
             where urlError.code == .cannotConnectToHost
                 || urlError.code == .networkConnectionLost
@@ -2485,7 +2545,12 @@ enum FirecrawlLocalScraper {
         return components.url?.absoluteString ?? "https://www.tiktok.com"
     }
 
-    static func scrapeSuggestedSearches(keyword: String, localBaseURL: String, authHeader: String? = nil) async throws -> [String] {
+    static func scrapeSuggestedSearches(
+        keyword: String,
+        localBaseURL: String,
+        authHeader: String? = nil,
+        httpLoader: HTTPDataLoader = DefaultAsyncDependencies.httpLoader
+    ) async throws -> [String] {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw FirecrawlError.apiError("Enter a keyword to scrape suggested searches.")
@@ -2498,7 +2563,7 @@ enum FirecrawlLocalScraper {
             URLQueryItem(name: "region", value: "US"),
             URLQueryItem(name: "priority_region", value: "US"),
         ])
-        if let sugPage = try? await scrapePage(url: sugURL, localBaseURL: localBaseURL, authHeader: authHeader) {
+        if let sugPage = try? await scrapePage(url: sugURL, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader) {
             suggestions.append(contentsOf: extractSuggestions(from: sugPage, original: trimmed))
         }
         if suggestions.isEmpty {
@@ -2508,7 +2573,7 @@ enum FirecrawlLocalScraper {
                 URLQueryItem(name: "q", value: trimmed),
                 URLQueryItem(name: "t", value: ts),
             ])
-            let page = try await scrapePage(url: searchURL, localBaseURL: localBaseURL, authHeader: authHeader)
+            let page = try await scrapePage(url: searchURL, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
             suggestions.append(contentsOf: extractSuggestions(from: page, original: trimmed))
         }
         return dedupeStrings(
@@ -2540,7 +2605,12 @@ enum FirecrawlLocalScraper {
         return dedupeStrings(results, excluding: original, limit: 20)
     }
 
-    static func scrapeTopUsers(topic: String, localBaseURL: String, authHeader: String? = nil) async throws -> [ScrapedNicheUser] {
+    static func scrapeTopUsers(
+        topic: String,
+        localBaseURL: String,
+        authHeader: String? = nil,
+        httpLoader: HTTPDataLoader = DefaultAsyncDependencies.httpLoader
+    ) async throws -> [ScrapedNicheUser] {
         let trimmed = topic.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw FirecrawlError.apiError("Enter a topic to scrape top users.")
@@ -2551,7 +2621,7 @@ enum FirecrawlLocalScraper {
             URLQueryItem(name: "q", value: trimmed),
             URLQueryItem(name: "t", value: ts),
         ])
-        let page = try await scrapePage(url: url, localBaseURL: localBaseURL, authHeader: authHeader)
+        let page = try await scrapePage(url: url, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
         return parseUsers(from: page, limit: 10)
     }
 
@@ -2621,7 +2691,12 @@ enum FirecrawlLocalScraper {
         return users
     }
 
-    static func scrapeTopicVideos(topic: String, localBaseURL: String, authHeader: String? = nil) async throws -> [NichePost] {
+    static func scrapeTopicVideos(
+        topic: String,
+        localBaseURL: String,
+        authHeader: String? = nil,
+        httpLoader: HTTPDataLoader = DefaultAsyncDependencies.httpLoader
+    ) async throws -> [NichePost] {
         let trimmed = topic.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw FirecrawlError.apiError("Enter a topic to scrape videos and tags.")
@@ -2632,7 +2707,7 @@ enum FirecrawlLocalScraper {
             URLQueryItem(name: "q", value: trimmed),
             URLQueryItem(name: "t", value: ts),
         ])
-        var page = try await scrapePage(url: videoURL, localBaseURL: localBaseURL, authHeader: authHeader)
+        var page = try await scrapePage(url: videoURL, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
         var posts = parseTopicVideos(from: page)
         if posts.isEmpty {
             let generalURL = tiktokURL(path: "/search", queryItems: [
@@ -2640,7 +2715,7 @@ enum FirecrawlLocalScraper {
                 URLQueryItem(name: "q", value: trimmed),
                 URLQueryItem(name: "t", value: ts),
             ])
-            page = try await scrapePage(url: generalURL, localBaseURL: localBaseURL, authHeader: authHeader)
+            page = try await scrapePage(url: generalURL, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
             posts = parseTopicVideos(from: page)
         }
         return posts

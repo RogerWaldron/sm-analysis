@@ -158,23 +158,270 @@ enum BatchRefreshState {
     }
 }
 
+struct BatchRefreshPlan: Sendable {
+    let terms: [String]
+    let includeTikTok: Bool
+    let includeYouTube: Bool
+    let includeTrackedCreators: Bool
+    let trackedCreators: [Creator]
+    let localBaseURL: String
+
+    var plannedStepsCount: Int {
+        let perTopic = (includeTikTok ? 1 : 0) + (includeYouTube ? 1 : 0)
+        var count = terms.count * perTopic
+        if includeTrackedCreators && !trackedCreators.isEmpty {
+            let hasTT = trackedCreators.contains { $0.accounts.contains { $0.platform == .tiktok } }
+            let hasYT = trackedCreators.contains { $0.accounts.contains { $0.platform == .youtube } }
+            if hasTT { count += 1 }
+            if hasYT { count += 1 }
+        }
+        return count
+    }
+}
+
+struct BatchRefreshDependencies {
+    var scrapeTikTok: @Sendable (String, String) async throws -> [NichePost]
+    var scrapeYouTube: @Sendable (String, String) async throws -> [NichePost]
+    var importPosts: @MainActor ([NichePost], String, String, SessionContext) async throws -> Int
+    var fetchFollowers: @MainActor (Platform, [CreatorHandle]) async throws -> Int
+    var latestLibrary: @MainActor () -> Library
+    var recordRefreshNow: @MainActor () -> Void
+
+    static func live(
+        onImportPosts: @escaping @MainActor ([NichePost], String, String, SessionContext) async throws -> Int,
+        onFetchFollowers: @escaping @MainActor (Platform, [CreatorHandle]) async throws -> Int,
+        latestLibrary: @escaping @MainActor () -> Library,
+        recordRefreshNow: @escaping @MainActor () -> Void = { BatchRefreshStore.recordRefreshNow() }
+    ) -> BatchRefreshDependencies {
+        BatchRefreshDependencies(
+            scrapeTikTok: { term, baseURL in
+                try await FirecrawlLocalScraper.scrapeTopicVideos(topic: term, localBaseURL: baseURL)
+            },
+            scrapeYouTube: { term, baseURL in
+                try await YouTubeLocalScraper.scrapeTopicVideos(topic: term, localBaseURL: baseURL)
+            },
+            importPosts: onImportPosts,
+            fetchFollowers: onFetchFollowers,
+            latestLibrary: latestLibrary,
+            recordRefreshNow: recordRefreshNow
+        )
+    }
+}
+
+/// Testable `@MainActor` runner that owns the structured `Task` lifecycle and `BatchRefreshState` transitions.
+@MainActor
+@Observable
+final class BatchRefreshRunner {
+    private(set) var state: BatchRefreshState = .idle
+    @ObservationIgnored private var activeTask: Task<Void, Never>?
+
+    private static func isCancellationError(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let urlError = error as? URLError, urlError.code == .cancelled { return true }
+        return false
+    }
+
+    @discardableResult
+    func start(
+        plan: BatchRefreshPlan,
+        librarySnapshot: Library,
+        dependencies: BatchRefreshDependencies
+    ) -> Task<Void, Never>? {
+        guard !state.isRunning, plan.plannedStepsCount > 0 else { return nil }
+        let beforeViews: [PostKey: Int] = Dictionary(
+            uniqueKeysWithValues: librarySnapshot.videos.compactMap { v in
+                v.views.map { (v.postKey, $0) }
+            }
+        )
+
+        state.start(total: plan.plannedStepsCount)
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer { self.activeTask = nil }
+
+            var totalVideosSaved = 0
+            var totalCreatorsUpdated = 0
+            var failedCount = 0
+
+            for term in plan.terms {
+                if Task.isCancelled || self.state.isCancelling { break }
+                if plan.includeTikTok {
+                    self.state.setStepLabel("Scraping TikTok for \"\(term)\"…")
+                    do {
+                        let posts = try await dependencies.scrapeTikTok(term, plan.localBaseURL)
+                        try Task.checkCancellation()
+                        let saved = try await dependencies.importPosts(
+                            posts,
+                            term,
+                            "Batch refresh (TikTok)",
+                            .anonymous
+                        )
+                        totalVideosSaved += saved
+                        let withViews = posts.filter { $0.views != nil }.count
+                        self.state.recordStep(BatchRefreshLogItem(
+                            label: "TikTok · \(term)",
+                            detail: "Saved \(saved) video(s) (\(withViews) with views)",
+                            succeeded: true
+                        ))
+                    } catch {
+                        if Self.isCancellationError(error) || Task.isCancelled || self.state.isCancelling {
+                            self.state.requestCancel()
+                            break
+                        }
+                        failedCount += 1
+                        self.state.recordStep(BatchRefreshLogItem(
+                            label: "TikTok · \(term)",
+                            detail: error.localizedDescription,
+                            succeeded: false
+                        ))
+                    }
+                }
+
+                if Task.isCancelled || self.state.isCancelling { break }
+                if plan.includeYouTube {
+                    self.state.setStepLabel("Scraping YouTube Shorts & Long-Form for \"\(term)\"…")
+                    do {
+                        let posts = try await dependencies.scrapeYouTube(term, plan.localBaseURL)
+                        try Task.checkCancellation()
+                        let saved = try await dependencies.importPosts(
+                            posts,
+                            term,
+                            "Batch refresh (YouTube)",
+                            .anonymous
+                        )
+                        totalVideosSaved += saved
+                        let withViews = posts.filter { $0.views != nil }.count
+                        self.state.recordStep(BatchRefreshLogItem(
+                            label: "YouTube · \(term)",
+                            detail: "Saved \(saved) video(s) (\(withViews) with views)",
+                            succeeded: true
+                        ))
+                    } catch {
+                        if Self.isCancellationError(error) || Task.isCancelled || self.state.isCancelling {
+                            self.state.requestCancel()
+                            break
+                        }
+                        failedCount += 1
+                        self.state.recordStep(BatchRefreshLogItem(
+                            label: "YouTube · \(term)",
+                            detail: error.localizedDescription,
+                            succeeded: false
+                        ))
+                    }
+                }
+            }
+
+            if !Task.isCancelled && !self.state.isCancelling && plan.includeTrackedCreators && !plan.trackedCreators.isEmpty {
+                let ttHandles = plan.trackedCreators.flatMap { $0.accounts.filter { $0.platform == .tiktok }.map(\.handle) }
+                if !ttHandles.isEmpty {
+                    self.state.setStepLabel("Refreshing follower counts for \(ttHandles.count) tracked TikTok creator(s)…")
+                    do {
+                        let updated = try await dependencies.fetchFollowers(.tiktok, ttHandles)
+                        try Task.checkCancellation()
+                        totalCreatorsUpdated += updated
+                        self.state.recordStep(BatchRefreshLogItem(
+                            label: "Tracked TikTok creators",
+                            detail: "Updated follower counts for \(updated) creator(s)",
+                            succeeded: true
+                        ))
+                    } catch {
+                        if Self.isCancellationError(error) || Task.isCancelled || self.state.isCancelling {
+                            self.state.requestCancel()
+                        } else {
+                            failedCount += 1
+                            self.state.recordStep(BatchRefreshLogItem(
+                                label: "Tracked TikTok creators",
+                                detail: error.localizedDescription,
+                                succeeded: false
+                            ))
+                        }
+                    }
+                }
+
+                if !Task.isCancelled && !self.state.isCancelling {
+                    let ytHandles = plan.trackedCreators.flatMap { $0.accounts.filter { $0.platform == .youtube }.map(\.handle) }
+                    if !ytHandles.isEmpty {
+                        self.state.setStepLabel("Refreshing subscriber counts for \(ytHandles.count) tracked YouTube creator(s)…")
+                        do {
+                            let updated = try await dependencies.fetchFollowers(.youtube, ytHandles)
+                            try Task.checkCancellation()
+                            totalCreatorsUpdated += updated
+                            self.state.recordStep(BatchRefreshLogItem(
+                                label: "Tracked YouTube creators",
+                                detail: "Updated subscriber counts for \(updated) creator(s)",
+                                succeeded: true
+                            ))
+                        } catch {
+                            if Self.isCancellationError(error) || Task.isCancelled || self.state.isCancelling {
+                                self.state.requestCancel()
+                            } else {
+                                failedCount += 1
+                                self.state.recordStep(BatchRefreshLogItem(
+                                    label: "Tracked YouTube creators",
+                                    detail: error.localizedDescription,
+                                    succeeded: false
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
+
+            let afterLibrary = dependencies.latestLibrary()
+            let computedDeltas = afterLibrary.videos.compactMap { v -> MomentumDeltaItem? in
+                guard let prev = beforeViews[v.postKey], let now = v.views, now > prev else { return nil }
+                return MomentumDeltaItem(
+                    id: v.postKey,
+                    platform: v.platform,
+                    handle: v.handle,
+                    title: v.name,
+                    previousViews: prev,
+                    latestViews: now
+                )
+            }.sorted { $0.deltaViews > $1.deltaViews }
+
+            dependencies.recordRefreshNow()
+
+            let wasCancelled = Task.isCancelled || self.state.isCancelling
+            if wasCancelled {
+                self.state.requestCancel()
+            }
+            let statusPrefix = wasCancelled ? "Stopped early" : "Refresh complete"
+            let creatorNote = totalCreatorsUpdated > 0 ? ", \(totalCreatorsUpdated) creator(s) updated" : ""
+            let failNote = failedCount > 0 ? " (\(failedCount) warning\(failedCount == 1 ? "" : "s"))" : ""
+            let summary = "\(statusPrefix): \(totalVideosSaved) video snapshot(s) saved\(creatorNote)\(failNote)."
+            self.state.finish(summary: summary, deltas: computedDeltas)
+        }
+        activeTask = task
+        return task
+    }
+
+    func cancel() {
+        state.requestCancel()
+        activeTask?.cancel()
+    }
+}
+
 struct BatchRefreshSheet: View {
     let keptNiches: [String]
     let allActiveTerms: [String]
     let trackedCreators: [Creator]
     let librarySnapshot: Library
-    let onImportPosts: ([NichePost], String, String, SessionContext) async throws -> Int
-    let onFetchFollowers: (Platform, [CreatorHandle]) async throws -> Int
-    let latestLibrary: () -> Library
+    let onImportPosts: @MainActor ([NichePost], String, String, SessionContext) async throws -> Int
+    let onFetchFollowers: @MainActor (Platform, [CreatorHandle]) async throws -> Int
+    let latestLibrary: @MainActor () -> Library
 
     @Environment(\.dismiss) private var dismiss
     @State private var scope: BatchRefreshScope = .keptNiches
     @State private var includeTikTok = true
     @State private var includeYouTube = true
     @State private var includeTrackedCreators = true
-    @State private var state: BatchRefreshState = .idle
+    @State private var runner = BatchRefreshRunner()
     @State private var lastRefresh: Date? = BatchRefreshStore.lastRefreshDate
     @State private var autoSchedule: AutoRefreshSchedule = BatchRefreshStore.schedule
+
+    private var state: BatchRefreshState { runner.state }
 
     private var targetTerms: [String] {
         switch scope {
@@ -183,16 +430,19 @@ struct BatchRefreshSheet: View {
         }
     }
 
+    private var currentPlan: BatchRefreshPlan {
+        BatchRefreshPlan(
+            terms: targetTerms,
+            includeTikTok: includeTikTok,
+            includeYouTube: includeYouTube,
+            includeTrackedCreators: includeTrackedCreators,
+            trackedCreators: trackedCreators,
+            localBaseURL: FirecrawlKeyStore.loadLocalURL()
+        )
+    }
+
     private var plannedStepsCount: Int {
-        let perTopic = (includeTikTok ? 1 : 0) + (includeYouTube ? 1 : 0)
-        var count = targetTerms.count * perTopic
-        if includeTrackedCreators && !trackedCreators.isEmpty {
-            let hasTT = trackedCreators.contains { $0.accounts.contains { $0.platform == .tiktok } }
-            let hasYT = trackedCreators.contains { $0.accounts.contains { $0.platform == .youtube } }
-            if hasTT { count += 1 }
-            if hasYT { count += 1 }
-        }
-        return count
+        currentPlan.plannedStepsCount
     }
 
     var body: some View {
@@ -260,7 +510,7 @@ struct BatchRefreshSheet: View {
                     SwissHairline()
                     HStack {
                         ProgressView().controlSize(.mini)
-                        Text(cancelling ? "Stopping after current step… \(label)" : label)
+                        Text(cancelling ? "Stopping… \(label)" : label)
                             .font(SwissFont.micro)
                             .foregroundStyle(SwissColor.ink)
                             .lineLimit(1)
@@ -357,7 +607,7 @@ struct BatchRefreshSheet: View {
                     .foregroundStyle(SwissColor.inkSecondary)
                 Spacer()
                 if state.isRunning {
-                    Button(state.isCancelling ? "Stopping…" : "Stop") { state.requestCancel() }
+                    Button(state.isCancelling ? "Stopping…" : "Stop") { runner.cancel() }
                         .buttonStyle(SwissOutlineButtonStyle(destructive: true))
                         .disabled(state.isCancelling)
                 } else {
@@ -375,156 +625,21 @@ struct BatchRefreshSheet: View {
                 scope = .allActive
             }
         }
+        .onDisappear {
+            runner.cancel()
+        }
     }
 
     private func runBatchRefresh() {
-        guard !state.isRunning else { return }
-        let terms = targetTerms
-        let localURL = FirecrawlKeyStore.loadLocalURL()
-        let beforeViews: [PostKey: Int] = Dictionary(
-            uniqueKeysWithValues: librarySnapshot.videos.compactMap { v in
-                v.views.map { (v.postKey, $0) }
+        let deps = BatchRefreshDependencies.live(
+            onImportPosts: onImportPosts,
+            onFetchFollowers: onFetchFollowers,
+            latestLibrary: latestLibrary,
+            recordRefreshNow: {
+                BatchRefreshStore.recordRefreshNow()
+                lastRefresh = BatchRefreshStore.lastRefreshDate
             }
         )
-
-        state.start(total: plannedStepsCount)
-
-        Task {
-            var totalVideosSaved = 0
-            var totalCreatorsUpdated = 0
-            var failedCount = 0
-
-            for term in terms {
-                if state.isCancelling { break }
-                if includeTikTok {
-                    state.setStepLabel("Scraping TikTok for \"\(term)\"…")
-                    do {
-                        let posts = try await FirecrawlLocalScraper.scrapeTopicVideos(
-                            topic: term,
-                            localBaseURL: localURL
-                        )
-                        let saved = try await onImportPosts(
-                            posts,
-                            term,
-                            "Batch refresh (TikTok)",
-                            .anonymous
-                        )
-                        totalVideosSaved += saved
-                        let withViews = posts.filter { $0.views != nil }.count
-                        state.recordStep(BatchRefreshLogItem(
-                            label: "TikTok · \(term)",
-                            detail: "Saved \(saved) video(s) (\(withViews) with views)",
-                            succeeded: true
-                        ))
-                    } catch {
-                        failedCount += 1
-                        state.recordStep(BatchRefreshLogItem(
-                            label: "TikTok · \(term)",
-                            detail: error.localizedDescription,
-                            succeeded: false
-                        ))
-                    }
-                }
-
-                if state.isCancelling { break }
-                if includeYouTube {
-                    state.setStepLabel("Scraping YouTube Shorts & Long-Form for \"\(term)\"…")
-                    do {
-                        let posts = try await YouTubeLocalScraper.scrapeTopicVideos(
-                            topic: term,
-                            localBaseURL: localURL
-                        )
-                        let saved = try await onImportPosts(
-                            posts,
-                            term,
-                            "Batch refresh (YouTube)",
-                            .anonymous
-                        )
-                        totalVideosSaved += saved
-                        let withViews = posts.filter { $0.views != nil }.count
-                        state.recordStep(BatchRefreshLogItem(
-                            label: "YouTube · \(term)",
-                            detail: "Saved \(saved) video(s) (\(withViews) with views)",
-                            succeeded: true
-                        ))
-                    } catch {
-                        failedCount += 1
-                        state.recordStep(BatchRefreshLogItem(
-                            label: "YouTube · \(term)",
-                            detail: error.localizedDescription,
-                            succeeded: false
-                        ))
-                    }
-                }
-            }
-
-            if !state.isCancelling && includeTrackedCreators && !trackedCreators.isEmpty {
-                let ttHandles = trackedCreators.flatMap { $0.accounts.filter { $0.platform == .tiktok }.map(\.handle) }
-                if !ttHandles.isEmpty {
-                    state.setStepLabel("Refreshing follower counts for \(ttHandles.count) tracked TikTok creator(s)…")
-                    do {
-                        let updated = try await onFetchFollowers(.tiktok, ttHandles)
-                        totalCreatorsUpdated += updated
-                        state.recordStep(BatchRefreshLogItem(
-                            label: "Tracked TikTok creators",
-                            detail: "Updated follower counts for \(updated) creator(s)",
-                            succeeded: true
-                        ))
-                    } catch {
-                        failedCount += 1
-                        state.recordStep(BatchRefreshLogItem(
-                            label: "Tracked TikTok creators",
-                            detail: error.localizedDescription,
-                            succeeded: false
-                        ))
-                    }
-                }
-
-                if !state.isCancelling {
-                    let ytHandles = trackedCreators.flatMap { $0.accounts.filter { $0.platform == .youtube }.map(\.handle) }
-                    if !ytHandles.isEmpty {
-                        state.setStepLabel("Refreshing subscriber counts for \(ytHandles.count) tracked YouTube creator(s)…")
-                        do {
-                            let updated = try await onFetchFollowers(.youtube, ytHandles)
-                            totalCreatorsUpdated += updated
-                            state.recordStep(BatchRefreshLogItem(
-                                label: "Tracked YouTube creators",
-                                detail: "Updated subscriber counts for \(updated) creator(s)",
-                                succeeded: true
-                            ))
-                        } catch {
-                            failedCount += 1
-                            state.recordStep(BatchRefreshLogItem(
-                                label: "Tracked YouTube creators",
-                                detail: error.localizedDescription,
-                                succeeded: false
-                            ))
-                        }
-                    }
-                }
-            }
-
-            let afterLibrary = latestLibrary()
-            let computedDeltas = afterLibrary.videos.compactMap { v -> MomentumDeltaItem? in
-                guard let prev = beforeViews[v.postKey], let now = v.views, now > prev else { return nil }
-                return MomentumDeltaItem(
-                    id: v.postKey,
-                    platform: v.platform,
-                    handle: v.handle,
-                    title: v.name,
-                    previousViews: prev,
-                    latestViews: now
-                )
-            }.sorted { $0.deltaViews > $1.deltaViews }
-
-            BatchRefreshStore.recordRefreshNow()
-            lastRefresh = BatchRefreshStore.lastRefreshDate
-
-            let statusPrefix = state.isCancelling ? "Stopped early" : "Refresh complete"
-            let creatorNote = totalCreatorsUpdated > 0 ? ", \(totalCreatorsUpdated) creator(s) updated" : ""
-            let failNote = failedCount > 0 ? " (\(failedCount) warning\(failedCount == 1 ? "" : "s"))" : ""
-            let summary = "\(statusPrefix): \(totalVideosSaved) video snapshot(s) saved\(creatorNote)\(failNote)."
-            state.finish(summary: summary, deltas: computedDeltas)
-        }
+        runner.start(plan: currentPlan, librarySnapshot: librarySnapshot, dependencies: deps)
     }
 }
