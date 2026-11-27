@@ -11,30 +11,77 @@ struct CatalogApp: App {
 }
 
 struct CatalogView: View {
+    private enum ActiveSheet: Identifiable {
+        case importPlaylist
+        case trackCreator
+        case linkAccount(Creator)
+        case observation(Video?)
+        case commandPalette
+        case batchRefresh
+
+        var id: String {
+            switch self {
+            case .importPlaylist: "importPlaylist"
+            case .trackCreator: "trackCreator"
+            case .linkAccount(let creator): "linkAccount-\(creator.id)"
+            case .observation(let video): "observation-\(video?.id ?? "new")"
+            case .commandPalette: "commandPalette"
+            case .batchRefresh: "batchRefresh"
+            }
+        }
+    }
+
+    private enum CatalogLoadState {
+        case uninitialized
+        case initialLoading
+        case ready
+        case busy(String?)
+        case backgroundRefreshing(String)
+
+        var isLoaded: Bool {
+            switch self {
+            case .uninitialized, .initialLoading: false
+            case .ready, .busy, .backgroundRefreshing: true
+            }
+        }
+
+        var isInitialLoading: Bool {
+            if case .initialLoading = self { true } else { false }
+        }
+
+        var isBusy: Bool {
+            switch self {
+            case .initialLoading, .busy: true
+            case .uninitialized, .ready, .backgroundRefreshing: false
+            }
+        }
+
+        var activityLabel: String? {
+            switch self {
+            case .busy(let label): label
+            case .backgroundRefreshing(let label): label
+            case .uninitialized, .initialLoading, .ready: nil
+            }
+        }
+    }
+
     @State private var library = Library()
     @State private var route: WorkspaceRoute = .allVideos
     @State private var filter = GalleryFilter()
     @State private var selected: String?
-    @State private var showTrack = false
-    @State private var showObservation = false
-    @State private var editingVideo: Video?
+    @State private var activeSheet: ActiveSheet?
+    @State private var pendingSheet: ActiveSheet?
     @State private var handle = ""
-    @State private var showImport = false
     @State private var playlistLink = ""
     @State private var chosen = Set<String>()
-    @State private var activity: String?
-    @State private var busy = false
-    @State private var loaded = false
+    @State private var loadState: CatalogLoadState = .uninitialized
     @State private var error: String?
 
-    @State private var showCommandPalette = false
-    @State private var showBatchRefresh = false
     @State private var localFirecrawlOnline: Bool? = nil
     @State private var nicheQuery = ""
     @State private var nichePlatform: NichePlatformFilter = .tiktok
     @State private var adPlatform: NichePlatformFilter = .tiktok
     @State private var adTopic: String?
-    @State private var showLinkAccount = false
     @State private var linkHandle = ""
     @State private var linkPlatform: NichePlatformFilter = .youtube
     @State private var outreachNotesDraft = ""
@@ -188,7 +235,7 @@ struct CatalogView: View {
                     HStack(spacing: 8) {
                         Button {
                             handle = ""
-                            showTrack = true
+                            activeSheet = .trackCreator
                         } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: "plus")
@@ -228,16 +275,16 @@ struct CatalogView: View {
         }
         .frame(minWidth: 680, maxWidth: .infinity, minHeight: 460, maxHeight: .infinity)
         .toolbar {
-            Button("Jump (⌘K)", systemImage: "command") { showCommandPalette = true }
+            Button("Jump (⌘K)", systemImage: "command") { activeSheet = .commandPalette }
                 .keyboardShortcut("k", modifiers: .command)
                 .help("Open Command Palette (⌘K)")
-            Button("Refresh All", systemImage: "arrow.trianglehead.2.clockwise.rotate.90") { showBatchRefresh = true }
+            Button("Refresh All", systemImage: "arrow.trianglehead.2.clockwise.rotate.90") { activeSheet = .batchRefresh }
                 .labelStyle(.titleAndIcon)
                 .help("Batch refresh saved niches and tracked creators")
             Menu {
-                Button("Import TikTok Playlist…", systemImage: "link.badge.plus") { showImport = true }
+                Button("Import TikTok Playlist…", systemImage: "link.badge.plus") { activeSheet = .importPlaylist }
                     .keyboardShortcut("i")
-                Button("Record Video Observation…", systemImage: "plus.rectangle") { editingVideo = nil; showObservation = true }
+                Button("Record Video Observation…", systemImage: "plus.rectangle") { activeSheet = .observation(nil) }
                 Button("Import Check JSON…", systemImage: "square.and.arrow.down") {
                     chooseFile(types: [.json]) { run(["record-check", $0.path]) }
                 }
@@ -254,72 +301,86 @@ struct CatalogView: View {
             Button("Reload", systemImage: "arrow.clockwise") { run() }
                 .keyboardShortcut("r")
         }
-        .disabled(busy)
+        .disabled(loadState.isBusy)
         .task {
-            if !loaded { run() }
+            if !loadState.isLoaded { run() }
             checkFirecrawlHealth()
         }
         .onChange(of: visible.map(\.id)) { _, ids in
             chosen.formIntersection(ids)
             if let selected, !ids.contains(selected) { self.selected = nil }
         }
-        .sheet(isPresented: $showImport) {
+        .sheet(item: $activeSheet, onDismiss: {
+            if let next = pendingSheet {
+                pendingSheet = nil
+                activeSheet = next
+            }
+        }) { sheet in
+            sheetContent(for: sheet)
+        }
+        .alert("Catalog error", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+            Button("OK") {}
+        } message: { Text(error ?? "") }
+    }
+
+    @ViewBuilder
+    private func sheetContent(for sheet: ActiveSheet) -> some View {
+        switch sheet {
+        case .importPlaylist:
             VStack(alignment: .leading, spacing: 16) {
                 Text("Import TikTok playlist").font(.title2.bold())
                 TextField("Playlist link", text: $playlistLink, prompt: Text("Paste a TikTok creator playlist URL"))
                     .textFieldStyle(.roundedBorder)
                 HStack {
                     Spacer()
-                    Button("Cancel", role: .cancel) { showImport = false }
+                    Button("Cancel", role: .cancel) { activeSheet = nil }
                     Button("Import playlist") { importPlaylist() }.keyboardShortcut(.defaultAction)
                         .disabled(playlistLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }.padding(22).frame(width: 470)
-        }
-        .sheet(isPresented: $showTrack) {
+
+        case .trackCreator:
             Form {
                 TextField("Creator handle", text: $handle).onSubmit { track() }
                 HStack {
-                    Button("Cancel", role: .cancel) { showTrack = false }
+                    Button("Cancel", role: .cancel) { activeSheet = nil }
                     Button("Track creator") { track() }.disabled(handle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         .keyboardShortcut(.defaultAction)
                 }
             }.padding(22).frame(width: 340)
-        }
-        .sheet(isPresented: $showLinkAccount) {
-            if let creator {
-                VStack(alignment: .leading, spacing: 14) {
-                    Text("Link Platform Account to \(creator.displayName)").font(.title3.bold())
-                    Picker("Platform", selection: $linkPlatform) {
-                        ForEach(NichePlatformFilter.allCases) { Text($0.rawValue).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
-                    TextField("Handle (e.g. @asl_for_teens)", text: $linkHandle)
-                        .textFieldStyle(.roundedBorder)
-                    HStack {
-                        Spacer()
-                        Button("Cancel", role: .cancel) { showLinkAccount = false }
-                        Button("Link account") {
-                            showLinkAccount = false
-                            run(["link-account", creator.id, linkHandle, "--platform", linkPlatform.platformKey])
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(linkHandle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
+
+        case .linkAccount(let targetCreator):
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Link Platform Account to \(targetCreator.displayName)").font(.title3.bold())
+                Picker("Platform", selection: $linkPlatform) {
+                    ForEach(NichePlatformFilter.allCases) { Text($0.rawValue).tag($0) }
                 }
-                .padding(22)
-                .frame(width: 400)
+                .pickerStyle(.segmented)
+                TextField("Handle (e.g. @asl_for_teens)", text: $linkHandle)
+                    .textFieldStyle(.roundedBorder)
+                HStack {
+                    Spacer()
+                    Button("Cancel", role: .cancel) { activeSheet = nil }
+                    Button("Link account") {
+                        activeSheet = nil
+                        run(["link-account", targetCreator.id, linkHandle, "--platform", linkPlatform.platformKey])
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(linkHandle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
             }
-        }
-        .sheet(isPresented: $showObservation) {
+            .padding(22)
+            .frame(width: 400)
+
+        case .observation(let video):
             ObservationForm(
-                creatorHandle: editingVideo?.handle ?? creator?.primaryAccount?.handle ?? "",
-                video: editingVideo
+                creatorHandle: video?.handle ?? creator?.primaryAccount?.handle ?? "",
+                video: video
             ) { data in
                 try await record(data)
             }
-        }
-        .sheet(isPresented: $showCommandPalette) {
+
+        case .commandPalette:
             CommandPaletteSheet(
                 allTerms: keptNiches + researchSearchTerms,
                 savedNiches: savedNiches,
@@ -336,11 +397,11 @@ struct CatalogView: View {
                     navigate(to: .nicheExplorer)
                     nicheQuery = term
                 case .batchRefresh:
-                    showBatchRefresh = true
+                    pendingSheet = .batchRefresh
                 }
             }
-        }
-        .sheet(isPresented: $showBatchRefresh) {
+
+        case .batchRefresh:
             BatchRefreshSheet(
                 keptNiches: keptNiches,
                 allActiveTerms: keptNiches + researchSearchTerms,
@@ -355,9 +416,6 @@ struct CatalogView: View {
                 latestLibrary: { library }
             )
         }
-        .alert("Catalog error", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
-            Button("OK") {}
-        } message: { Text(error ?? "") }
     }
 
     @ViewBuilder private var detailContent: some View {
@@ -403,7 +461,7 @@ struct CatalogView: View {
                 library: library,
                 onOpenDashboard: { navigate(to: .topic($0)) },
                 onToggleSavedNiche: { toggleSavedNiche($0) },
-                onBatchRefresh: { showBatchRefresh = true }
+                onBatchRefresh: { activeSheet = .batchRefresh }
             )
         case .archive:
             ArchivedDashboardsView(
@@ -554,7 +612,7 @@ struct CatalogView: View {
                         onLinkPlatform: {
                             linkHandle = ""
                             linkPlatform = creator.accounts.contains { $0.platform == "tiktok" } ? .youtube : .tiktok
-                            showLinkAccount = true
+                            activeSheet = .linkAccount(creator)
                         },
                         onSetTracking: { content, ads in
                             if let primary = creator.primaryAccount {
@@ -586,7 +644,7 @@ struct CatalogView: View {
                     }
                 }
 
-                if let activity {
+                if let activity = loadState.activityLabel {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.mini)
                         Text(activity).font(SwissFont.micro).foregroundStyle(SwissColor.inkSecondary)
@@ -607,7 +665,7 @@ struct CatalogView: View {
                 Inspector(video: video,
                           evidence: library.outliers.filter { $0.platform == video.platform && $0.posts.contains(video.postId) },
                           selectTag: { filter.hashtag = $0 },
-                          record: { editingVideo = video; showObservation = true },
+                          record: { activeSheet = .observation(video) },
                           attach: { chooseFile(types: [.movie], startingIn: library.mediaFolder) { run(["attach-movie", video.postId, $0.path, "--platform", video.platform]) } },
                           toggleAd: { state in
                               Task {
@@ -624,7 +682,7 @@ struct CatalogView: View {
     }
 
     @ViewBuilder private var gallery: some View {
-        if !loaded && busy {
+        if loadState.isInitialLoading {
             ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if visible.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
@@ -839,11 +897,11 @@ struct CatalogView: View {
     }
 
     private func importPlaylist() {
-        showImport = false
-        busy = true
-        activity = "Reading playlist metadata…"
+        guard !loadState.isBusy else { return }
+        activeSheet = nil
+        loadState = .busy("Reading playlist metadata…")
         Task {
-            defer { busy = false; activity = nil }
+            defer { loadState = .ready }
             do {
                 let data = try await CatalogTool.run(["import-playlist", playlistLink])
                 let id = try JSONDecoder().decode(String.self, from: data)
@@ -855,13 +913,13 @@ struct CatalogView: View {
 
     private func downloadSelection(_ playlist: CatalogPlaylist) {
         let posts = visible.filter { chosen.contains($0.id) }
-        guard !posts.isEmpty, !busy else { return }
-        busy = true
+        guard !posts.isEmpty, !loadState.isBusy else { return }
+        loadState = .busy("Starting downloads…")
         Task {
-            defer { busy = false; activity = nil }
+            defer { loadState = .ready }
             var errors = [String]()
             for (i, video) in posts.enumerated() {
-                activity = "Downloading \(i + 1) of \(posts.count) · \(video.name)"
+                loadState = .busy("Downloading \(i + 1) of \(posts.count) · \(video.name)")
                 do {
                     _ = try await CatalogTool.run(["download", playlist.id, video.postId])
                     chosen.remove(video.id)
@@ -874,7 +932,7 @@ struct CatalogView: View {
 
     private func track() {
         guard !handle.isEmpty else { return }
-        showTrack = false
+        activeSheet = nil
         run(["track", handle])
     }
 
@@ -892,7 +950,7 @@ struct CatalogView: View {
         // One-time migration of legacy UserDefaults saved/archived state into SQLite.
         let dbSaved = Set((decoded.savedNiches ?? []).map(AnalyticsCore.normalizedTerm))
         let dbArchived = Set((decoded.archivedTopics ?? []).map(AnalyticsCore.normalizedTerm))
-        if !loaded && dbSaved.isEmpty && dbArchived.isEmpty {
+        if !loadState.isLoaded && dbSaved.isEmpty && dbArchived.isEmpty {
             let legacySaved = SavedNicheStore.load()
             let legacyArchived = ArchivedTopicStore.load()
             if !legacySaved.isEmpty || !legacyArchived.isEmpty {
@@ -913,7 +971,9 @@ struct CatalogView: View {
             filter.searchTerm = nil
         }
         if let tag = filter.hashtag, !tags.contains(tag) { filter.hashtag = nil }
-        loaded = true
+        if !loadState.isLoaded {
+            loadState = .ready
+        }
     }
 
     private func record(_ data: Data) async throws {
@@ -934,9 +994,13 @@ struct CatalogView: View {
 
     private func runQuietBackgroundRefresh(baseURL: String) async {
         let terms = keptNiches
-        guard !terms.isEmpty else { return }
-        activity = "Auto-refreshing \(terms.count) kept niche(s)…"
-        defer { activity = nil }
+        guard !terms.isEmpty, !loadState.isBusy else { return }
+        loadState = .backgroundRefreshing("Auto-refreshing \(terms.count) kept niche(s)…")
+        defer {
+            if case .backgroundRefreshing = loadState {
+                loadState = .ready
+            }
+        }
         var failures: [String] = []
         for term in terms {
             do {
@@ -963,10 +1027,19 @@ struct CatalogView: View {
     }
 
     private func run(_ command: [String] = []) {
-        guard !busy else { return }
-        busy = true
+        guard !loadState.isBusy else { return }
+        loadState = loadState.isLoaded ? .busy(nil) : .initialLoading
         Task {
-            defer { busy = false }
+            defer {
+                switch loadState {
+                case .initialLoading:
+                    loadState = .uninitialized
+                case .busy:
+                    loadState = .ready
+                case .uninitialized, .ready, .backgroundRefreshing:
+                    break
+                }
+            }
             do {
                 if !command.isEmpty { _ = try await CatalogTool.run(command) }
                 try await reload()

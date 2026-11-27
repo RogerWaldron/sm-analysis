@@ -77,6 +77,86 @@ enum BatchRefreshStore {
     }
 }
 
+enum BatchRefreshState {
+    case idle
+    case running(
+        step: Int,
+        total: Int,
+        label: String,
+        cancelling: Bool,
+        logs: [BatchRefreshLogItem]
+    )
+    case finished(
+        completed: Int,
+        total: Int,
+        summary: String,
+        cancelled: Bool,
+        logs: [BatchRefreshLogItem],
+        deltas: [MomentumDeltaItem]
+    )
+
+    var isRunning: Bool {
+        if case .running = self { true } else { false }
+    }
+
+    var isCancelling: Bool {
+        if case .running(_, _, _, let cancelling, _) = self { cancelling } else { false }
+    }
+
+    var logs: [BatchRefreshLogItem] {
+        switch self {
+        case .idle: []
+        case .running(_, _, _, _, let logs): logs
+        case .finished(_, _, _, _, let logs, _): logs
+        }
+    }
+
+    var deltas: [MomentumDeltaItem] {
+        switch self {
+        case .finished(_, _, _, _, _, let deltas): deltas
+        case .idle, .running: []
+        }
+    }
+
+    mutating func start(total: Int) {
+        self = .running(
+            step: 0,
+            total: total,
+            label: "Starting refresh…",
+            cancelling: false,
+            logs: []
+        )
+    }
+
+    mutating func setStepLabel(_ newLabel: String) {
+        guard case .running(let step, let total, _, let cancelling, let logs) = self else { return }
+        self = .running(step: step, total: total, label: newLabel, cancelling: cancelling, logs: logs)
+    }
+
+    mutating func recordStep(_ item: BatchRefreshLogItem) {
+        guard case .running(let step, let total, let label, let cancelling, var logs) = self else { return }
+        logs.append(item)
+        self = .running(step: step + 1, total: total, label: label, cancelling: cancelling, logs: logs)
+    }
+
+    mutating func requestCancel() {
+        guard case .running(let step, let total, let label, _, let logs) = self else { return }
+        self = .running(step: step, total: total, label: label, cancelling: true, logs: logs)
+    }
+
+    mutating func finish(summary: String, deltas: [MomentumDeltaItem]) {
+        guard case .running(let step, let total, _, let cancelling, let logs) = self else { return }
+        self = .finished(
+            completed: step,
+            total: total,
+            summary: summary,
+            cancelled: cancelling,
+            logs: logs,
+            deltas: deltas
+        )
+    }
+}
+
 struct BatchRefreshSheet: View {
     let keptNiches: [String]
     let allActiveTerms: [String]
@@ -91,14 +171,7 @@ struct BatchRefreshSheet: View {
     @State private var includeTikTok = true
     @State private var includeYouTube = true
     @State private var includeTrackedCreators = true
-    @State private var running = false
-    @State private var cancelled = false
-    @State private var completedSteps = 0
-    @State private var totalSteps = 0
-    @State private var currentStepLabel = ""
-    @State private var logs: [BatchRefreshLogItem] = []
-    @State private var deltas: [MomentumDeltaItem] = []
-    @State private var finishedSummary: String?
+    @State private var state: BatchRefreshState = .idle
     @State private var lastRefresh: Date? = BatchRefreshStore.lastRefreshDate
     @State private var autoSchedule: AutoRefreshSchedule = BatchRefreshStore.schedule
 
@@ -139,7 +212,7 @@ struct BatchRefreshSheet: View {
                 Spacer()
                 Button("Close") { dismiss() }
                     .buttonStyle(SwissOutlineButtonStyle(compact: true))
-                    .disabled(running)
+                    .disabled(state.isRunning)
             }
 
             SwissHairline(strong: true)
@@ -149,18 +222,18 @@ struct BatchRefreshSheet: View {
                     SwissKicker("Scope")
                     Button("Kept Niches (\(keptNiches.count))") { scope = .keptNiches }
                         .buttonStyle(SwissOutlineButtonStyle(active: scope == .keptNiches, compact: true))
-                        .disabled(running)
+                        .disabled(state.isRunning)
                     Button("All Active (\(allActiveTerms.count))") { scope = .allActive }
                         .buttonStyle(SwissOutlineButtonStyle(active: scope == .allActive, compact: true))
-                        .disabled(running)
+                        .disabled(state.isRunning)
                     Spacer()
                 }
 
                 HStack(spacing: 18) {
-                    Toggle("TikTok videos", isOn: $includeTikTok).disabled(running)
-                    Toggle("YouTube Shorts + Long-Form", isOn: $includeYouTube).disabled(running)
+                    Toggle("TikTok videos", isOn: $includeTikTok).disabled(state.isRunning)
+                    Toggle("YouTube Shorts + Long-Form", isOn: $includeYouTube).disabled(state.isRunning)
                     Toggle("Tracked creators (\(trackedCreators.count))", isOn: $includeTrackedCreators)
-                        .disabled(running || trackedCreators.isEmpty)
+                        .disabled(state.isRunning || trackedCreators.isEmpty)
                 }
                 .font(SwissFont.body)
 
@@ -172,42 +245,58 @@ struct BatchRefreshSheet: View {
                             BatchRefreshStore.schedule = option
                         }
                         .buttonStyle(SwissOutlineButtonStyle(active: autoSchedule == option, compact: true))
-                        .disabled(running)
+                        .disabled(state.isRunning)
                     }
                     Spacer()
                 }
             }
 
-            if running || totalSteps > 0 {
+            switch state {
+            case .idle:
+                EmptyView()
+            case .running(let step, let total, let label, let cancelling, _):
                 VStack(alignment: .leading, spacing: 6) {
                     SwissHairline()
                     HStack {
-                        if running {
-                            ProgressView().controlSize(.mini)
-                            Text(currentStepLabel).font(SwissFont.micro).foregroundStyle(SwissColor.ink).lineLimit(1)
-                        } else if let finishedSummary {
-                            Rectangle()
-                                .fill(cancelled ? SwissColor.caution : SwissColor.positive)
-                                .frame(width: 6, height: 6)
-                            Text(finishedSummary).font(SwissFont.microStrong).foregroundStyle(SwissColor.ink)
-                        }
+                        ProgressView().controlSize(.mini)
+                        Text(cancelling ? "Stopping after current step… \(label)" : label)
+                            .font(SwissFont.micro)
+                            .foregroundStyle(SwissColor.ink)
+                            .lineLimit(1)
                         Spacer()
-                        Text("\(completedSteps)/\(max(1, totalSteps))")
+                        Text("\(step)/\(max(1, total))")
                             .font(SwissFont.microTabular)
                             .foregroundStyle(SwissColor.inkSecondary)
                     }
                     .padding(.top, 4)
-                    ProgressView(value: Double(completedSteps), total: Double(max(1, totalSteps)))
+                    ProgressView(value: Double(step), total: Double(max(1, total)))
+                        .tint(SwissColor.ink)
+                }
+            case .finished(let completed, let total, let summary, let cancelled, _, _):
+                VStack(alignment: .leading, spacing: 6) {
+                    SwissHairline()
+                    HStack {
+                        Rectangle()
+                            .fill(cancelled ? SwissColor.caution : SwissColor.positive)
+                            .frame(width: 6, height: 6)
+                        Text(summary).font(SwissFont.microStrong).foregroundStyle(SwissColor.ink)
+                        Spacer()
+                        Text("\(completed)/\(max(1, total))")
+                            .font(SwissFont.microTabular)
+                            .foregroundStyle(SwissColor.inkSecondary)
+                    }
+                    .padding(.top, 4)
+                    ProgressView(value: Double(completed), total: Double(max(1, total)))
                         .tint(SwissColor.ink)
                 }
             }
 
-            if !deltas.isEmpty {
+            if !state.deltas.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     SwissHairline()
                     SwissKicker("Accelerating Videos", color: SwissColor.positive)
                         .padding(.top, 4)
-                    ForEach(deltas.prefix(5)) { item in
+                    ForEach(state.deltas.prefix(5)) { item in
                         HStack(spacing: 10) {
                             Text("@\(item.handle)")
                                 .font(SwissFont.microStrong)
@@ -227,12 +316,12 @@ struct BatchRefreshSheet: View {
                 }
             }
 
-            if !logs.isEmpty {
+            if !state.logs.isEmpty {
                 VStack(alignment: .leading, spacing: 0) {
                     SwissHairline()
                     ScrollView {
                         VStack(alignment: .leading, spacing: 6) {
-                            ForEach(logs) { item in
+                            ForEach(state.logs) { item in
                                 HStack(alignment: .top, spacing: 8) {
                                     Rectangle()
                                         .fill(item.succeeded ? SwissColor.positive : SwissColor.accent)
@@ -266,9 +355,10 @@ struct BatchRefreshSheet: View {
                     .font(SwissFont.microTabular)
                     .foregroundStyle(SwissColor.inkSecondary)
                 Spacer()
-                if running {
-                    Button("Stop") { cancelled = true }
+                if state.isRunning {
+                    Button(state.isCancelling ? "Stopping…" : "Stop") { state.requestCancel() }
                         .buttonStyle(SwissOutlineButtonStyle(destructive: true))
+                        .disabled(state.isCancelling)
                 } else {
                     Button("Start Refresh") { runBatchRefresh() }
                         .buttonStyle(SwissPrimaryButtonStyle())
@@ -287,6 +377,7 @@ struct BatchRefreshSheet: View {
     }
 
     private func runBatchRefresh() {
+        guard !state.isRunning else { return }
         let terms = targetTerms
         let localURL = FirecrawlKeyStore.loadLocalURL()
         let beforeViews: [String: Int] = Dictionary(
@@ -295,13 +386,7 @@ struct BatchRefreshSheet: View {
             }
         )
 
-        running = true
-        cancelled = false
-        logs = []
-        deltas = []
-        finishedSummary = nil
-        completedSteps = 0
-        totalSteps = plannedStepsCount
+        state.start(total: plannedStepsCount)
 
         Task {
             var totalVideosSaved = 0
@@ -309,9 +394,9 @@ struct BatchRefreshSheet: View {
             var failedCount = 0
 
             for term in terms {
-                if cancelled { break }
+                if state.isCancelling { break }
                 if includeTikTok {
-                    currentStepLabel = "Scraping TikTok for \"\(term)\"…"
+                    state.setStepLabel("Scraping TikTok for \"\(term)\"…")
                     do {
                         let posts = try await FirecrawlLocalScraper.scrapeTopicVideos(
                             topic: term,
@@ -326,25 +411,24 @@ struct BatchRefreshSheet: View {
                         )
                         totalVideosSaved += saved
                         let withViews = posts.filter { $0.views != nil }.count
-                        logs.append(BatchRefreshLogItem(
+                        state.recordStep(BatchRefreshLogItem(
                             label: "TikTok · \(term)",
                             detail: "Saved \(saved) video(s) (\(withViews) with views)",
                             succeeded: true
                         ))
                     } catch {
                         failedCount += 1
-                        logs.append(BatchRefreshLogItem(
+                        state.recordStep(BatchRefreshLogItem(
                             label: "TikTok · \(term)",
                             detail: error.localizedDescription,
                             succeeded: false
                         ))
                     }
-                    completedSteps += 1
                 }
 
-                if cancelled { break }
+                if state.isCancelling { break }
                 if includeYouTube {
-                    currentStepLabel = "Scraping YouTube Shorts & Long-Form for \"\(term)\"…"
+                    state.setStepLabel("Scraping YouTube Shorts & Long-Form for \"\(term)\"…")
                     do {
                         let posts = try await YouTubeLocalScraper.scrapeTopicVideos(
                             topic: term,
@@ -359,73 +443,70 @@ struct BatchRefreshSheet: View {
                         )
                         totalVideosSaved += saved
                         let withViews = posts.filter { $0.views != nil }.count
-                        logs.append(BatchRefreshLogItem(
+                        state.recordStep(BatchRefreshLogItem(
                             label: "YouTube · \(term)",
                             detail: "Saved \(saved) video(s) (\(withViews) with views)",
                             succeeded: true
                         ))
                     } catch {
                         failedCount += 1
-                        logs.append(BatchRefreshLogItem(
+                        state.recordStep(BatchRefreshLogItem(
                             label: "YouTube · \(term)",
                             detail: error.localizedDescription,
                             succeeded: false
                         ))
                     }
-                    completedSteps += 1
                 }
             }
 
-            if !cancelled && includeTrackedCreators && !trackedCreators.isEmpty {
+            if !state.isCancelling && includeTrackedCreators && !trackedCreators.isEmpty {
                 let ttHandles = trackedCreators.flatMap { $0.accounts.filter { $0.platform == "tiktok" }.map(\.handle) }
                 if !ttHandles.isEmpty {
-                    currentStepLabel = "Refreshing follower counts for \(ttHandles.count) tracked TikTok creator(s)…"
+                    state.setStepLabel("Refreshing follower counts for \(ttHandles.count) tracked TikTok creator(s)…")
                     do {
                         let updated = try await onFetchFollowers("tiktok", ttHandles)
                         totalCreatorsUpdated += updated
-                        logs.append(BatchRefreshLogItem(
+                        state.recordStep(BatchRefreshLogItem(
                             label: "Tracked TikTok creators",
                             detail: "Updated follower counts for \(updated) creator(s)",
                             succeeded: true
                         ))
                     } catch {
                         failedCount += 1
-                        logs.append(BatchRefreshLogItem(
+                        state.recordStep(BatchRefreshLogItem(
                             label: "Tracked TikTok creators",
                             detail: error.localizedDescription,
                             succeeded: false
                         ))
                     }
-                    completedSteps += 1
                 }
 
-                if !cancelled {
+                if !state.isCancelling {
                     let ytHandles = trackedCreators.flatMap { $0.accounts.filter { $0.platform == "youtube" }.map(\.handle) }
                     if !ytHandles.isEmpty {
-                        currentStepLabel = "Refreshing subscriber counts for \(ytHandles.count) tracked YouTube creator(s)…"
+                        state.setStepLabel("Refreshing subscriber counts for \(ytHandles.count) tracked YouTube creator(s)…")
                         do {
                             let updated = try await onFetchFollowers("youtube", ytHandles)
                             totalCreatorsUpdated += updated
-                            logs.append(BatchRefreshLogItem(
+                            state.recordStep(BatchRefreshLogItem(
                                 label: "Tracked YouTube creators",
                                 detail: "Updated subscriber counts for \(updated) creator(s)",
                                 succeeded: true
                             ))
                         } catch {
                             failedCount += 1
-                            logs.append(BatchRefreshLogItem(
+                            state.recordStep(BatchRefreshLogItem(
                                 label: "Tracked YouTube creators",
                                 detail: error.localizedDescription,
                                 succeeded: false
                             ))
                         }
-                        completedSteps += 1
                     }
                 }
             }
 
             let afterLibrary = latestLibrary()
-            deltas = afterLibrary.videos.compactMap { v -> MomentumDeltaItem? in
+            let computedDeltas = afterLibrary.videos.compactMap { v -> MomentumDeltaItem? in
                 guard let prev = beforeViews[v.id], let now = v.views, now > prev else { return nil }
                 return MomentumDeltaItem(
                     id: v.id,
@@ -440,11 +521,11 @@ struct BatchRefreshSheet: View {
             BatchRefreshStore.recordRefreshNow()
             lastRefresh = BatchRefreshStore.lastRefreshDate
 
-            let statusPrefix = cancelled ? "Stopped early" : "Refresh complete"
+            let statusPrefix = state.isCancelling ? "Stopped early" : "Refresh complete"
             let creatorNote = totalCreatorsUpdated > 0 ? ", \(totalCreatorsUpdated) creator(s) updated" : ""
             let failNote = failedCount > 0 ? " (\(failedCount) warning\(failedCount == 1 ? "" : "s"))" : ""
-            finishedSummary = "\(statusPrefix): \(totalVideosSaved) video snapshot(s) saved\(creatorNote)\(failNote)."
-            running = false
+            let summary = "\(statusPrefix): \(totalVideosSaved) video snapshot(s) saved\(creatorNote)\(failNote)."
+            state.finish(summary: summary, deltas: computedDeltas)
         }
     }
 }
