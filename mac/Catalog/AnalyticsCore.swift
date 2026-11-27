@@ -27,11 +27,261 @@ enum TopicWorkspaceState: String, Sendable {
     case archived
 }
 
+enum ScorecardFormatFilter: String, CaseIterable, Identifiable, Sendable {
+    case all = "All"
+    case tiktok = "TikTok"
+    case ytShorts = "YT Shorts"
+    case ytLong = "YT Long-Form"
+
+    var id: String { rawValue }
+}
+
+struct FormatSliceMetrics: Equatable, Sendable {
+    let videoCount: Int
+    let outlierCount: Int
+    let adCount: Int
+    let adPercent: Double
+    let topCreatorHandle: String?
+    let topCreatorShare: Double?
+    let uniqueCreators: Int
+    let medianViews: Double?
+    let maxViews: Int?
+    let opportunityScore: Int
+}
+
+struct NicheScorecardRow: Identifiable, Sendable {
+    let term: String
+    let isKeptNiche: Bool
+    let tiktokSlice: FormatSliceMetrics
+    let ytShortsSlice: FormatSliceMetrics
+    let ytLongSlice: FormatSliceMetrics
+    let allSlice: FormatSliceMetrics
+
+    var id: String { term.lowercased() }
+
+    func metrics(for format: ScorecardFormatFilter) -> FormatSliceMetrics {
+        switch format {
+        case .all: allSlice
+        case .tiktok: tiktokSlice
+        case .ytShorts: ytShortsSlice
+        case .ytLong: ytLongSlice
+        }
+    }
+
+    func bestChannelLabel(for format: ScorecardFormatFilter) -> (name: String, median: Double)? {
+        let candidates: [(String, Double?)] = switch format {
+        case .tiktok:
+            [("TikTok", tiktokSlice.medianViews)]
+        case .ytShorts:
+            [("YT Shorts", ytShortsSlice.medianViews)]
+        case .ytLong:
+            [("YT Long-Form", ytLongSlice.medianViews)]
+        case .all:
+            [
+                ("TikTok", tiktokSlice.medianViews),
+                ("YT Shorts", ytShortsSlice.medianViews),
+                ("YT Long-Form", ytLongSlice.medianViews),
+            ]
+        }
+        return candidates
+            .compactMap { name, med in med.map { (name, $0) } }
+            .max { $0.1 < $1.1 }
+    }
+}
+
+struct DerivedTopicCreator: Identifiable, Sendable {
+    let platform: Platform
+    let handle: CreatorHandle
+    let videoCount: Int
+    let sponsoredCount: Int
+    let totalViews: Int
+    let bestViews: Int?
+    let outlierVideoCount: Int
+    let bestVideoOutlier: PostOutlierSummary?
+    let creatorOutlier: PostOutlierSummary?
+
+    var id: AccountKey { AccountKey(platform: platform, handle: handle) }
+    var bestOutlierSignal: OutlierSignal? {
+        bestVideoOutlier?.best ?? creatorOutlier?.best
+    }
+    var bestOutlierMultiplier: Double {
+        max(bestVideoOutlier?.maxMultiplier ?? 0, creatorOutlier?.maxMultiplier ?? 0)
+    }
+    var outlierDetailTooltip: String? {
+        let lines = (bestVideoOutlier?.signals ?? []).map(\.detailText)
+            + (creatorOutlier?.signals ?? []).map { "Creator total: \($0.detailText)" }
+        return lines.isEmpty ? nil : lines.joined(separator: "\n")
+    }
+}
+
+struct CreatorAggregationInput: Sendable {
+    let platform: Platform
+    let handle: CreatorHandle
+    let postKey: PostKey
+    let metrics: EngagementMetrics
+    let isLikelyAd: Bool
+}
+
 /// Pure, referentially transparent analytics functions.
 /// Every time-dependent calculation accepts `now: Date` explicitly rather than reading global clock state.
 enum AnalyticsCore {
     static func normalizedTerm(_ raw: String) -> String {
         raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    /// Parses compact metric strings such as `"42.5K"`, `"1.2M"`, `"12,400"`, or `"2B"`.
+    static func parseCompactCount(_ raw: String) -> Int? {
+        let cleaned = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: ",", with: "")
+        guard let match = cleaned.firstMatch(of: /([0-9]+(?:\.[0-9]+)?)\s*([kmb])?/),
+              let base = Double(match.1) else { return nil }
+        let mult: Double = switch match.2.map(String.init) {
+        case "k": 1_000
+        case "m": 1_000_000
+        case "b": 1_000_000_000
+        default: 1
+        }
+        let total = Int((base * mult).rounded())
+        return total > 0 ? total : nil
+    }
+
+    static func computeFormatSlice(
+        videos: [Video],
+        outlierCount: Int,
+        medianOverride: Double? = nil
+    ) -> FormatSliceMetrics {
+        let adCount = videos.filter(\.isLikelyAd).count
+        let adPercent = videos.isEmpty ? 0.0 : Double(adCount) / Double(videos.count)
+
+        let withViews = videos.filter { ($0.views ?? 0) > 0 }
+        let totalViews = withViews.compactMap(\.views).reduce(0, +)
+        let byCreator = Dictionary(grouping: withViews, by: \.handle)
+        let topCreator = byCreator
+            .map { handle, group in (handle: handle.rawValue, views: group.compactMap(\.views).reduce(0, +)) }
+            .max { $0.views < $1.views }
+        let topShare: Double? = (totalViews > 0)
+            ? topCreator.map { Double($0.views) / Double(totalViews) }
+            : nil
+
+        let med = medianOverride ?? median(videos.compactMap(\.views))
+        let bestMed = med ?? 0
+        let reachScore = bestMed > 0 ? min(45.0, max(0.0, (log10(bestMed) - 2.0) * 11.25)) : 0.0
+        let opennessScore = topShare.map { (1.0 - min(1.0, max(0.0, $0))) * 25.0 } ?? 10.0
+        let breakoutRate = videos.isEmpty ? 0.0 : Double(outlierCount) / Double(videos.count)
+        let breakoutScore = min(15.0, breakoutRate * 60.0)
+        let commercialScore = min(15.0, adPercent * 75.0)
+        let score = videos.isEmpty ? 0 : Int((reachScore + opennessScore + breakoutScore + commercialScore).rounded())
+
+        return FormatSliceMetrics(
+            videoCount: videos.count,
+            outlierCount: outlierCount,
+            adCount: adCount,
+            adPercent: adPercent,
+            topCreatorHandle: topCreator?.handle,
+            topCreatorShare: topShare,
+            uniqueCreators: Set(videos.map(\.handle)).count,
+            medianViews: med,
+            maxViews: videos.compactMap(\.views).max(),
+            opportunityScore: score
+        )
+    }
+
+    static func buildScorecardRow(
+        for term: String,
+        library: Library,
+        savedNiches: Set<String>
+    ) -> NicheScorecardRow {
+        let q = normalizedTerm(term)
+        let videos = videos(in: library, matchingTerm: term)
+        let tiktok = videos.filter { $0.platform == .tiktok }
+        let ytShorts = videos.filter { $0.platform == .youtube && $0.isYouTubeShort }
+        let ytLong = videos.filter { $0.platform == .youtube && !$0.isYouTubeShort }
+
+        let ttOutliers = CohortOutlierDetector.detect(in: tiktok.map {
+            OutlierMetricItem(id: $0.postKey, metrics: $0.metrics)
+        }).count
+        let ytShortOutliers = CohortOutlierDetector.detect(in: ytShorts.map {
+            OutlierMetricItem(id: $0.postKey, metrics: $0.metrics)
+        }).count
+        let ytLongOutliers = CohortOutlierDetector.detect(in: ytLong.map {
+            OutlierMetricItem(id: $0.postKey, metrics: $0.metrics)
+        }).count
+
+        let ttSlice = computeFormatSlice(videos: tiktok, outlierCount: ttOutliers)
+        let ytShortSlice = computeFormatSlice(videos: ytShorts, outlierCount: ytShortOutliers)
+        let ytLongSlice = computeFormatSlice(videos: ytLong, outlierCount: ytLongOutliers)
+        let bestAllMed = [ttSlice.medianViews, ytShortSlice.medianViews, ytLongSlice.medianViews].compactMap { $0 }.max()
+        let allSlice = computeFormatSlice(
+            videos: videos,
+            outlierCount: ttOutliers + ytShortOutliers + ytLongOutliers,
+            medianOverride: bestAllMed
+        )
+
+        return NicheScorecardRow(
+            term: term,
+            isKeptNiche: savedNiches.contains(q),
+            tiktokSlice: ttSlice,
+            ytShortsSlice: ytShortSlice,
+            ytLongSlice: ytLongSlice,
+            allSlice: allSlice
+        )
+    }
+
+    static func deriveTopicCreators(
+        from items: [CreatorAggregationInput],
+        postOutliers: [PostKey: PostOutlierSummary],
+        fallbackPlatform: Platform
+    ) -> [DerivedTopicCreator] {
+        guard !items.isEmpty else { return [] }
+        let grouped = Dictionary(grouping: items, by: \.handle)
+
+        let cohortItems: [OutlierMetricItem<CreatorHandle>] = grouped.map { handle, group in
+            let views = group.compactMap(\.metrics.views)
+            let likes = group.compactMap(\.metrics.likes)
+            let comments = group.compactMap(\.metrics.comments)
+            let shares = group.compactMap(\.metrics.shares)
+            return OutlierMetricItem(
+                id: handle,
+                views: views.isEmpty ? nil : views.reduce(0, +),
+                likes: likes.isEmpty ? nil : likes.reduce(0, +),
+                comments: comments.isEmpty ? nil : comments.reduce(0, +),
+                shares: shares.isEmpty ? nil : shares.reduce(0, +)
+            )
+        }
+        let creatorOutliers = CohortOutlierDetector.detect(in: cohortItems)
+
+        let derived: [DerivedTopicCreator] = grouped.map { handle, group in
+            let displayHandle = group.first?.handle ?? handle
+            let platform = group.first?.platform ?? fallbackPlatform
+            let viewsList = group.compactMap(\.metrics.views)
+            let matchingOutliers = group.compactMap { postOutliers[$0.postKey] }
+            return DerivedTopicCreator(
+                platform: platform,
+                handle: displayHandle,
+                videoCount: group.count,
+                sponsoredCount: group.filter(\.isLikelyAd).count,
+                totalViews: viewsList.reduce(0, +),
+                bestViews: viewsList.max(),
+                outlierVideoCount: matchingOutliers.count,
+                bestVideoOutlier: matchingOutliers.max { $0.maxMultiplier < $1.maxMultiplier },
+                creatorOutlier: creatorOutliers[handle]
+            )
+        }
+
+        return derived.sorted { lhs, rhs in
+            if lhs.bestOutlierMultiplier != rhs.bestOutlierMultiplier {
+                return lhs.bestOutlierMultiplier > rhs.bestOutlierMultiplier
+            }
+            if lhs.totalViews != rhs.totalViews {
+                return lhs.totalViews > rhs.totalViews
+            }
+            if lhs.videoCount != rhs.videoCount {
+                return lhs.videoCount > rhs.videoCount
+            }
+            return lhs.handle < rhs.handle
+        }
     }
 
     static func median(_ values: [Int]) -> Double? {

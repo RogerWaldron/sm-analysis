@@ -4,26 +4,26 @@ import UniformTypeIdentifiers
 enum SavedNicheStore {
     private static let key = "SMAnalysis.savedNiches"
 
-    static func load() -> Set<String> {
-        let arr = UserDefaults.standard.stringArray(forKey: key) ?? []
+    static func load(defaults: UserDefaults = .standard) -> Set<String> {
+        let arr = defaults.stringArray(forKey: key) ?? []
         return Set(arr.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
     }
 
-    static func save(_ niches: Set<String>) {
-        UserDefaults.standard.set(Array(niches).sorted(), forKey: key)
+    static func save(_ niches: Set<String>, defaults: UserDefaults = .standard) {
+        defaults.set(Array(niches).sorted(), forKey: key)
     }
 }
 
 enum ArchivedTopicStore {
     private static let key = "SMAnalysis.archivedTopics"
 
-    static func load() -> Set<String> {
-        let arr = UserDefaults.standard.stringArray(forKey: key) ?? []
+    static func load(defaults: UserDefaults = .standard) -> Set<String> {
+        let arr = defaults.stringArray(forKey: key) ?? []
         return Set(arr.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
     }
 
-    static func save(_ topics: Set<String>) {
-        UserDefaults.standard.set(Array(topics).sorted(), forKey: key)
+    static func save(_ topics: Set<String>, defaults: UserDefaults = .standard) {
+        defaults.set(Array(topics).sorted(), forKey: key)
     }
 }
 
@@ -230,41 +230,19 @@ struct SearchTermDashboardView: View {
     }
 
     private var topWinningCreators: [DerivedTopicCreator] {
-        let videos = scopedVideos
-        guard !videos.isEmpty else { return [] }
-        let postOutliers = outliers
-        let grouped = Dictionary(grouping: videos, by: \.handle)
-
-        let cohortItems: [OutlierMetricItem<CreatorHandle>] = grouped.map { handle, group in
-            let views = group.compactMap(\.views)
-            let likes = group.compactMap(\.likes)
-            let comments = group.compactMap(\.comments)
-            let shares = group.compactMap(\.shares)
-            return OutlierMetricItem(
-                id: handle,
-                views: views.isEmpty ? nil : views.reduce(0, +),
-                likes: likes.isEmpty ? nil : likes.reduce(0, +),
-                comments: comments.isEmpty ? nil : comments.reduce(0, +),
-                shares: shares.isEmpty ? nil : shares.reduce(0, +)
-            )
-        }
-        let creatorOutliers = CohortOutlierDetector.detect(in: cohortItems)
-
-        let derived: [DerivedTopicCreator] = grouped.map { handle, group in
-            let viewsList = group.compactMap(\.views)
-            let matchingOutliers = group.compactMap { postOutliers[$0.postKey] }
-            return DerivedTopicCreator(
-                platform: platformFilter,
-                handle: group.first?.handle ?? handle,
-                videoCount: group.count,
-                sponsoredCount: group.filter(\.isLikelyAd).count,
-                totalViews: viewsList.reduce(0, +),
-                bestViews: viewsList.max(),
-                outlierVideoCount: matchingOutliers.count,
-                bestVideoOutlier: matchingOutliers.max { $0.maxMultiplier < $1.maxMultiplier },
-                creatorOutlier: creatorOutliers[handle]
-            )
-        }
+        let derived = AnalyticsCore.deriveTopicCreators(
+            from: scopedVideos.map {
+                CreatorAggregationInput(
+                    platform: $0.platform,
+                    handle: $0.handle,
+                    postKey: $0.postKey,
+                    metrics: $0.metrics,
+                    isLikelyAd: $0.isLikelyAd
+                )
+            },
+            postOutliers: outliers,
+            fallbackPlatform: platformFilter
+        )
 
         let sorted: [DerivedTopicCreator] = switch videoSort {
         case .punchAboveWeight:
@@ -280,13 +258,7 @@ struct SearchTermDashboardView: View {
                 return lhs.videoCount > rhs.videoCount
             }
         default:
-            derived.sorted { lhs, rhs in
-                if lhs.bestOutlierMultiplier != rhs.bestOutlierMultiplier {
-                    return lhs.bestOutlierMultiplier > rhs.bestOutlierMultiplier
-                }
-                if lhs.totalViews != rhs.totalViews { return lhs.totalViews > rhs.totalViews }
-                return lhs.videoCount > rhs.videoCount
-            }
+            derived
         }
         return Array(sorted.prefix(10))
     }

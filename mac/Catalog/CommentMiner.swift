@@ -28,18 +28,20 @@ enum CommentMiner {
     static func scrapeComments(
         for video: Video,
         localBaseURL: String,
-        authHeader: String? = nil
+        authHeader: String? = nil,
+        httpLoader: HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async throws -> [ScrapedCommentItem] {
         guard let targetURL = AnalyticsCore.postURL(for: video)?.absoluteString else { return [] }
         let page = try await FirecrawlLocalScraper.scrapePage(
             url: targetURL,
             localBaseURL: localBaseURL,
-            authHeader: authHeader
+            authHeader: authHeader,
+            httpLoader: httpLoader
         )
         return parseComments(from: page, platform: video.platform)
     }
 
-    private static func parseComments(from page: FirecrawlLocalScraper.PageResult, platform: Platform) -> [ScrapedCommentItem] {
+    static func parseComments(from page: FirecrawlLocalScraper.PageResult, platform: Platform) -> [ScrapedCommentItem] {
         var items: [ScrapedCommentItem] = []
         var seen = Set<String>()
 

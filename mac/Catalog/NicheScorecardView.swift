@@ -8,15 +8,6 @@ private enum ScorecardScope: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-private enum ScorecardFormatFilter: String, CaseIterable, Identifiable {
-    case all = "All"
-    case tiktok = "TikTok"
-    case ytShorts = "YT Shorts"
-    case ytLong = "YT Long-Form"
-
-    var id: String { rawValue }
-}
-
 private enum ScorecardSort: String, CaseIterable, Identifiable {
     case opportunity = "Opportunity"
     case medianReach = "Median Views"
@@ -27,64 +18,13 @@ private enum ScorecardSort: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-private struct FormatSliceMetrics {
-    let videoCount: Int
-    let outlierCount: Int
-    let adCount: Int
-    let adPercent: Double
-    let topCreatorHandle: String?
-    let topCreatorShare: Double?
-    let uniqueCreators: Int
-    let medianViews: Double?
-    let maxViews: Int?
-    let opportunityScore: Int
-}
-
-private struct NicheScorecardRow: Identifiable {
-    let term: String
-    let isKeptNiche: Bool
-    let tiktokSlice: FormatSliceMetrics
-    let ytShortsSlice: FormatSliceMetrics
-    let ytLongSlice: FormatSliceMetrics
-    let allSlice: FormatSliceMetrics
-
-    var id: String { term.lowercased() }
-
-    func metrics(for format: ScorecardFormatFilter) -> FormatSliceMetrics {
-        switch format {
-        case .all: allSlice
-        case .tiktok: tiktokSlice
-        case .ytShorts: ytShortsSlice
-        case .ytLong: ytLongSlice
-        }
-    }
-
+private extension NicheScorecardRow {
     func concentrationLabel(for format: ScorecardFormatFilter) -> (text: String, color: Color) {
         guard let share = metrics(for: format).topCreatorShare else { return ("—", SwissColor.inkTertiary) }
         let pct = (share * 100).formatted(.number.precision(.fractionLength(0)))
         if share < 0.35 { return ("Open · \(pct)%", SwissColor.positive) }
         if share < 0.65 { return ("Moderate · \(pct)%", SwissColor.caution) }
         return ("Dominated · \(pct)%", SwissColor.accent)
-    }
-
-    func bestChannelLabel(for format: ScorecardFormatFilter) -> (name: String, median: Double)? {
-        let candidates: [(String, Double?)] = switch format {
-        case .tiktok:
-            [("TikTok", tiktokSlice.medianViews)]
-        case .ytShorts:
-            [("YT Shorts", ytShortsSlice.medianViews)]
-        case .ytLong:
-            [("YT Long-Form", ytLongSlice.medianViews)]
-        case .all:
-            [
-                ("TikTok", tiktokSlice.medianViews),
-                ("YT Shorts", ytShortsSlice.medianViews),
-                ("YT Long-Form", ytLongSlice.medianViews),
-            ]
-        }
-        return candidates
-            .compactMap { name, med in med.map { (name, $0) } }
-            .max { $0.1 < $1.1 }
     }
 }
 
@@ -109,78 +49,8 @@ struct NicheScorecardView: View {
         }
     }
 
-    private func computeSlice(videos: [Video], outlierCount: Int, medianOverride: Double? = nil) -> FormatSliceMetrics {
-        let adCount = videos.filter(\.isLikelyAd).count
-        let adPercent = videos.isEmpty ? 0.0 : Double(adCount) / Double(videos.count)
-
-        let withViews = videos.filter { ($0.views ?? 0) > 0 }
-        let totalViews = withViews.compactMap(\.views).reduce(0, +)
-        let byCreator = Dictionary(grouping: withViews, by: \.handle)
-        let topCreator = byCreator
-            .map { handle, group in (handle: handle.rawValue, views: group.compactMap(\.views).reduce(0, +)) }
-            .max { $0.views < $1.views }
-        let topShare: Double? = (totalViews > 0)
-            ? topCreator.map { Double($0.views) / Double(totalViews) }
-            : nil
-
-        let med = medianOverride ?? AnalyticsCore.median(videos.compactMap(\.views))
-        let bestMed = med ?? 0
-        let reachScore = bestMed > 0 ? min(45.0, max(0.0, (log10(bestMed) - 2.0) * 11.25)) : 0.0
-        let opennessScore = topShare.map { (1.0 - min(1.0, max(0.0, $0))) * 25.0 } ?? 10.0
-        let breakoutRate = videos.isEmpty ? 0.0 : Double(outlierCount) / Double(videos.count)
-        let breakoutScore = min(15.0, breakoutRate * 60.0)
-        let commercialScore = min(15.0, adPercent * 75.0)
-        let score = videos.isEmpty ? 0 : Int((reachScore + opennessScore + breakoutScore + commercialScore).rounded())
-
-        return FormatSliceMetrics(
-            videoCount: videos.count,
-            outlierCount: outlierCount,
-            adCount: adCount,
-            adPercent: adPercent,
-            topCreatorHandle: topCreator?.handle,
-            topCreatorShare: topShare,
-            uniqueCreators: Set(videos.map(\.handle)).count,
-            medianViews: med,
-            maxViews: videos.compactMap(\.views).max(),
-            opportunityScore: score
-        )
-    }
-
     private func buildRow(for term: String) -> NicheScorecardRow {
-        let q = AnalyticsCore.normalizedTerm(term)
-        let videos = AnalyticsCore.videos(in: library, matchingTerm: term)
-        let tiktok = videos.filter { $0.platform == .tiktok }
-        let ytShorts = videos.filter { $0.platform == .youtube && $0.isYouTubeShort }
-        let ytLong = videos.filter { $0.platform == .youtube && !$0.isYouTubeShort }
-
-        let ttOutliers = CohortOutlierDetector.detect(in: tiktok.map {
-            OutlierMetricItem(id: $0.postKey, metrics: $0.metrics)
-        }).count
-        let ytShortOutliers = CohortOutlierDetector.detect(in: ytShorts.map {
-            OutlierMetricItem(id: $0.postKey, metrics: $0.metrics)
-        }).count
-        let ytLongOutliers = CohortOutlierDetector.detect(in: ytLong.map {
-            OutlierMetricItem(id: $0.postKey, metrics: $0.metrics)
-        }).count
-
-        let ttSlice = computeSlice(videos: tiktok, outlierCount: ttOutliers)
-        let ytShortSlice = computeSlice(videos: ytShorts, outlierCount: ytShortOutliers)
-        let ytLongSlice = computeSlice(videos: ytLong, outlierCount: ytLongOutliers)
-        let bestAllMed = [ttSlice.medianViews, ytShortSlice.medianViews, ytLongSlice.medianViews].compactMap { $0 }.max()
-        let allSlice = computeSlice(
-            videos: videos,
-            outlierCount: ttOutliers + ytShortOutliers + ytLongOutliers,
-            medianOverride: bestAllMed
-        )
-
-        return NicheScorecardRow(
-            term: term,
-            isKeptNiche: savedNiches.contains(q),
-            tiktokSlice: ttSlice,
-            ytShortsSlice: ytShortSlice,
-            ytLongSlice: ytLongSlice,
-            allSlice: allSlice
-        )
+        AnalyticsCore.buildScorecardRow(for: term, library: library, savedNiches: savedNiches)
     }
 
     private var rows: [NicheScorecardRow] {

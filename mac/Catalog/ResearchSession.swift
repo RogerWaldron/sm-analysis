@@ -42,31 +42,31 @@ enum ResearchSessionStore {
     private static let profilesKey = "SMAnalysis.researchSessionProfiles"
     private static let activePrefix = "SMAnalysis.activeResearchSession."
 
-    static func loadProfiles() -> [ResearchSessionProfile] {
-        guard let data = UserDefaults.standard.data(forKey: profilesKey),
+    static func loadProfiles(defaults: UserDefaults = .standard) -> [ResearchSessionProfile] {
+        guard let data = defaults.data(forKey: profilesKey),
               let decoded = try? JSONDecoder().decode([ResearchSessionProfile].self, from: data) else {
             return []
         }
         return decoded
     }
 
-    static func saveProfiles(_ profiles: [ResearchSessionProfile]) {
+    static func saveProfiles(_ profiles: [ResearchSessionProfile], defaults: UserDefaults = .standard) {
         if let data = try? JSONEncoder().encode(profiles) {
-            UserDefaults.standard.set(data, forKey: profilesKey)
+            defaults.set(data, forKey: profilesKey)
         }
     }
 
     /// Returns the active profile ID for a platform, or nil when Anonymous (logged-out) is active.
-    static func activeProfileID(for platform: Platform) -> String? {
-        let saved = UserDefaults.standard.string(forKey: activePrefix + platform.rawValue)
+    static func activeProfileID(for platform: Platform, defaults: UserDefaults = .standard) -> String? {
+        let saved = defaults.string(forKey: activePrefix + platform.rawValue)
         return (saved?.isEmpty == false) ? saved : nil
     }
 
-    static func setActiveProfileID(_ id: String?, for platform: Platform) {
+    static func setActiveProfileID(_ id: String?, for platform: Platform, defaults: UserDefaults = .standard) {
         if let id, !id.isEmpty {
-            UserDefaults.standard.set(id, forKey: activePrefix + platform.rawValue)
+            defaults.set(id, forKey: activePrefix + platform.rawValue)
         } else {
-            UserDefaults.standard.removeObject(forKey: activePrefix + platform.rawValue)
+            defaults.removeObject(forKey: activePrefix + platform.rawValue)
         }
     }
 }

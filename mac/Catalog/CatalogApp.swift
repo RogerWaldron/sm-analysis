@@ -31,41 +31,7 @@ struct CatalogView: View {
         }
     }
 
-    private enum CatalogLoadState {
-        case uninitialized
-        case initialLoading
-        case ready
-        case busy(String?)
-        case backgroundRefreshing(String)
-
-        var isLoaded: Bool {
-            switch self {
-            case .uninitialized, .initialLoading: false
-            case .ready, .busy, .backgroundRefreshing: true
-            }
-        }
-
-        var isInitialLoading: Bool {
-            if case .initialLoading = self { true } else { false }
-        }
-
-        var isBusy: Bool {
-            switch self {
-            case .initialLoading, .busy: true
-            case .uninitialized, .ready, .backgroundRefreshing: false
-            }
-        }
-
-        var activityLabel: String? {
-            switch self {
-            case .busy(let label): label
-            case .backgroundRefreshing(let label): label
-            case .uninitialized, .initialLoading, .ready: nil
-            }
-        }
-    }
-
-    @State private var library = Library()
+    @State private var store = CatalogStore()
     @State private var route: WorkspaceRoute = .allVideos
     @State private var filter = GalleryFilter()
     @State private var selected: PostKey?
@@ -74,10 +40,7 @@ struct CatalogView: View {
     @State private var handle = ""
     @State private var playlistLink = ""
     @State private var chosen = Set<PostKey>()
-    @State private var loadState: CatalogLoadState = .uninitialized
-    @State private var error: String?
 
-    @State private var localFirecrawlOnline: Bool? = nil
     @State private var nicheQuery = ""
     @State private var nichePlatform: Platform = .tiktok
     @State private var adPlatform: Platform = .tiktok
@@ -86,51 +49,20 @@ struct CatalogView: View {
     @State private var linkPlatform: Platform = .youtube
     @State private var outreachNotesDraft = ""
 
-    /// Single source of truth derived directly from SQLite (`library.savedNiches` / `library.archivedTopics`).
-    private var savedNiches: Set<String> {
-        Set((library.savedNiches ?? []).map(AnalyticsCore.normalizedTerm))
-    }
-
-    private var archivedTopics: Set<String> {
-        Set((library.archivedTopics ?? []).map(AnalyticsCore.normalizedTerm))
-    }
+    private var library: Library { store.library }
+    private var loadState: CatalogLoadState { store.loadState }
+    private var localFirecrawlOnline: Bool? { store.localFirecrawlOnline }
+    private var savedNiches: Set<String> { store.savedNiches }
+    private var archivedTopics: Set<String> { store.archivedTopics }
 
     private var playlist: CatalogPlaylist? { library.playlists.first { $0.id == filter.playlistID } }
     private var visible: [Video] { filter.apply(to: library) }
     private var creator: Creator? { library.creators.first { $0.id == filter.creatorID } }
     private var searchTerms: [String] { filter.searchTerms(in: library) }
 
-    private var allSearchTerms: [String] {
-        var seen = Set<String>()
-        var terms: [String] = []
-        let candidates = GalleryFilter().searchTerms(in: library)
-            + library.nicheSuggestions.map(\.query)
-            + library.nicheCreators.map(\.query)
-        for raw in candidates {
-            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !clean.isEmpty, seen.insert(clean.lowercased()).inserted else { continue }
-            terms.append(clean)
-        }
-        return terms.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
-    }
-
-    private var keptNiches: [String] {
-        allSearchTerms.filter {
-            let key = AnalyticsCore.normalizedTerm($0)
-            return savedNiches.contains(key) && !archivedTopics.contains(key)
-        }
-    }
-
-    private var researchSearchTerms: [String] {
-        allSearchTerms.filter {
-            let key = AnalyticsCore.normalizedTerm($0)
-            return !savedNiches.contains(key) && !archivedTopics.contains(key)
-        }
-    }
-
-    private var archivedSearchTerms: [String] {
-        allSearchTerms.filter { archivedTopics.contains(AnalyticsCore.normalizedTerm($0)) }
-    }
+    private var keptNiches: [String] { store.keptNiches }
+    private var researchSearchTerms: [String] { store.researchSearchTerms }
+    private var archivedSearchTerms: [String] { store.archivedSearchTerms }
 
     private var tags: [String] {
         let base = filter.searchTerm.map { term in
@@ -318,9 +250,9 @@ struct CatalogView: View {
         }) { sheet in
             sheetContent(for: sheet)
         }
-        .alert("Catalog error", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+        .alert("Catalog error", isPresented: Binding(get: { store.error != nil }, set: { if !$0 { store.error = nil } })) {
             Button("OK") {}
-        } message: { Text(error ?? "") }
+        } message: { Text(store.error ?? "") }
     }
 
     @ViewBuilder
@@ -670,9 +602,9 @@ struct CatalogView: View {
                           toggleAd: { state in
                               Task {
                                   do {
-                                      try await setAdOverrideAsync(video, state: state)
+                                      try await store.setAdOverride(video, state: state)
                                   } catch {
-                                      self.error = error.localizedDescription
+                                      store.error = error.localizedDescription
                                   }
                               }
                           })
@@ -751,17 +683,8 @@ struct CatalogView: View {
     }
 
     private func updateTopicState(_ term: String, to state: TopicWorkspaceState, thenRoute: WorkspaceRoute? = nil) {
-        let key = AnalyticsCore.normalizedTerm(term)
-        guard !key.isEmpty else { return }
         if let thenRoute { route = thenRoute }
-        Task {
-            do {
-                try await CatalogClient.setTopicState(term: key, state: state)
-                try await reload()
-            } catch {
-                self.error = error.localizedDescription
-            }
-        }
+        store.updateTopicState(term, to: state)
     }
 
     private func toggleSavedNiche(_ term: String) {
@@ -794,84 +717,31 @@ struct CatalogView: View {
     }
 
     private func downloadAd(url: String, topic: String?, cookieFile: String) async throws -> String {
-        let path = try await CatalogClient.downloadAd(url: url, topic: topic, cookieFile: cookieFile)
-        try await reload()
-        return path
+        try await store.downloadAd(url: url, topic: topic, cookieFile: cookieFile)
     }
 
     private func importNichePosts(_ posts: [NichePost], topic: String, source: String, session: SessionContext) async throws -> Int {
-        let report = try await CatalogClient.recordChecks(
-            posts: posts,
-            topic: topic,
-            source: source,
-            session: session
-        )
-        try await reload()
-        return report.saved
+        try await store.importNichePosts(posts, topic: topic, source: source, session: session)
     }
 
     private func resolveYouTubeCreators(_ videos: [Video], topic: String) async throws -> Int {
-        let resolved = await YouTubeLocalScraper.resolveCreatorHandles(for: videos.map(\.postId))
-        guard !resolved.isEmpty else { return 0 }
-        let posts: [NichePost] = videos.enumerated().compactMap { idx, video in
-            guard let realHandle = resolved[video.postId] else { return nil }
-            let url = AnalyticsCore.postURL(for: video)?.absoluteString ?? "https://www.youtube.com/watch?v=\(video.postId)"
-            return NichePost(
-                rank: idx + 1,
-                platform: .youtube,
-                postId: video.postId,
-                handle: realHandle,
-                session: video.session,
-                caption: video.title ?? video.name,
-                postUrl: url,
-                thumbnailUrl: video.thumbnailUrl,
-                publishedAt: video.publishedAt.map { Date(timeIntervalSince1970: $0) },
-                hashtags: video.hashtags,
-                views: video.views,
-                likes: video.likes,
-                comments: video.comments,
-                shares: video.shares
-            )
-        }
-        guard !posts.isEmpty else { return 0 }
-        return try await importNichePosts(
-            posts,
-            topic: topic,
-            source: "YouTube oEmbed creator lookup",
-            session: .anonymous
-        )
+        try await store.resolveYouTubeCreators(videos, topic: topic)
     }
 
     private func fetchAndSaveFollowers(platform: Platform, handles: [CreatorHandle]) async throws -> Int {
-        let counts = await YouTubeLocalScraper.fetchCreatorFollowers(
-            platform: platform,
-            handles: handles,
-            localBaseURL: FirecrawlKeyStore.loadLocalURL()
-        )
-        let saved = try await CatalogClient.setFollowersBatch(platform: platform, counts: counts)
-        if saved > 0 { try await reload() }
-        return saved
+        try await store.fetchAndSaveFollowers(platform: platform, handles: handles)
     }
 
     private func setAdOverrideAsync(_ video: Video, state: AdOverrideState) async throws {
-        try await CatalogClient.setAdOverride(video: video, state: state)
-        try await reload()
+        try await store.setAdOverride(video, state: state)
     }
 
     private func saveNicheMetadata(query: String, platform: Platform, session: SessionContext, suggestions: [String]?, users: [ScrapedNicheUser]?) async throws {
-        try await CatalogClient.saveNicheMetadata(
-            query: query,
-            platform: platform,
-            session: session,
-            suggestions: suggestions,
-            users: users
-        )
-        try await reload()
+        try await store.saveNicheMetadata(query: query, platform: platform, session: session, suggestions: suggestions, users: users)
     }
 
     private func setTrackingAsync(handle: CreatorHandle, platform: Platform, content: Bool, ads: Bool) async throws {
-        try await CatalogClient.setTracking(handle: handle, platform: platform, content: content, ads: ads)
-        try await reload()
+        try await store.setTracking(handle: handle, platform: platform, content: content, ads: ads)
     }
 
     private func tagVideo(
@@ -882,47 +752,26 @@ struct CatalogView: View {
         cta: String?,
         deconstruction: CreativeDeconstruction?
     ) async throws {
-        try await CatalogClient.tagVideo(video, brand: brand, format: format, hook: hook, cta: cta, deconstruction: deconstruction)
-        try await reload()
+        try await store.tagVideo(video, brand: brand, format: format, hook: hook, cta: cta, deconstruction: deconstruction)
     }
 
     private func saveVideoComments(_ video: Video, comments: [ScrapedCommentItem]) async throws -> Int {
-        let count = try await CatalogClient.saveComments(video: video, comments: comments)
-        try await reload()
-        return count
+        try await store.saveVideoComments(video, comments: comments)
     }
 
     private func importPlaylist() {
         guard !loadState.isBusy else { return }
         activeSheet = nil
-        loadState = .busy("Reading playlist metadata…")
-        Task {
-            defer { loadState = .ready }
-            do {
-                let data = try await CatalogTool.run(["import-playlist", playlistLink])
-                let id = try JSONDecoder().decode(String.self, from: data)
-                try await reload()
-                navigate(to: .playlist(id))
-            } catch { self.error = error.localizedDescription }
+        store.importPlaylist(link: playlistLink) { id in
+            pruneStaleFilters()
+            navigate(to: .playlist(id))
         }
     }
 
     private func downloadSelection(_ playlist: CatalogPlaylist) {
         let posts = visible.filter { chosen.contains($0.id) }
-        guard !posts.isEmpty, !loadState.isBusy else { return }
-        loadState = .busy("Starting downloads…")
-        Task {
-            defer { loadState = .ready }
-            var errors = [String]()
-            for (i, video) in posts.enumerated() {
-                loadState = .busy("Downloading \(i + 1) of \(posts.count) · \(video.name)")
-                do {
-                    _ = try await CatalogTool.run(["download", playlist.id, video.postId])
-                    chosen.remove(video.id)
-                } catch { errors.append("\(video.name): \(error.localizedDescription)") }
-            }
-            do { try await reload() } catch { errors.append(error.localizedDescription) }
-            if !errors.isEmpty { error = errors.joined(separator: "\n") }
+        store.downloadSelection(playlistID: playlist.id, posts: posts) { key in
+            chosen.remove(key)
         }
     }
 
@@ -940,106 +789,25 @@ struct CatalogView: View {
         if panel.runModal() == .OK, let url = panel.url { then(url) }
     }
 
-    private func reload() async throws {
-        var decoded = try await CatalogClient.fetchLibrary()
-
-        // One-time migration of legacy UserDefaults saved/archived state into SQLite.
-        let dbSaved = Set((decoded.savedNiches ?? []).map(AnalyticsCore.normalizedTerm))
-        let dbArchived = Set((decoded.archivedTopics ?? []).map(AnalyticsCore.normalizedTerm))
-        if !loadState.isLoaded && dbSaved.isEmpty && dbArchived.isEmpty {
-            let legacySaved = SavedNicheStore.load()
-            let legacyArchived = ArchivedTopicStore.load()
-            if !legacySaved.isEmpty || !legacyArchived.isEmpty {
-                for term in legacySaved {
-                    try await CatalogClient.setTopicState(term: term, state: .saved)
-                }
-                for term in legacyArchived {
-                    try await CatalogClient.setTopicState(term: term, state: .archived)
-                }
-                SavedNicheStore.save([])
-                ArchivedTopicStore.save([])
-                decoded = try await CatalogClient.fetchLibrary()
-            }
-        }
-
-        library = decoded
+    private func pruneStaleFilters() {
         if let term = filter.searchTerm, !searchTerms.contains(where: { $0.caseInsensitiveCompare(term) == .orderedSame }) {
             filter.searchTerm = nil
         }
         if let tag = filter.hashtag, !tags.contains(tag) { filter.hashtag = nil }
-        if !loadState.isLoaded {
-            loadState = .ready
-        }
     }
 
     private func record(_ data: Data) async throws {
-        try await CatalogClient.recordRawCheck(data)
-        try await reload()
+        try await store.recordRawCheck(data)
+        pruneStaleFilters()
     }
 
     private func checkFirecrawlHealth() {
-        let baseURL = FirecrawlKeyStore.loadLocalURL()
-        Task {
-            let online = await FirecrawlHealthChecker.checkLocal(baseURL: baseURL)
-            localFirecrawlOnline = online
-            if online && BatchRefreshStore.isDueForBackgroundRefresh && !keptNiches.isEmpty {
-                await runQuietBackgroundRefresh(baseURL: baseURL)
-            }
-        }
-    }
-
-    private func runQuietBackgroundRefresh(baseURL: String) async {
-        let terms = keptNiches
-        guard !terms.isEmpty, !loadState.isBusy else { return }
-        loadState = .backgroundRefreshing("Auto-refreshing \(terms.count) kept niche(s)…")
-        defer {
-            if case .backgroundRefreshing = loadState {
-                loadState = .ready
-            }
-        }
-        var failures: [String] = []
-        for term in terms {
-            do {
-                let ttPosts = try await FirecrawlLocalScraper.scrapeTopicVideos(topic: term, localBaseURL: baseURL)
-                if !ttPosts.isEmpty {
-                    _ = try await importNichePosts(ttPosts, topic: term, source: "Auto refresh TikTok", session: .anonymous)
-                }
-            } catch {
-                failures.append("TikTok (\(term)): \(error.localizedDescription)")
-            }
-            do {
-                let ytPosts = try await YouTubeLocalScraper.scrapeTopicVideos(topic: term, localBaseURL: baseURL)
-                if !ytPosts.isEmpty {
-                    _ = try await importNichePosts(ytPosts, topic: term, source: "Auto refresh YouTube", session: .anonymous)
-                }
-            } catch {
-                failures.append("YouTube (\(term)): \(error.localizedDescription)")
-            }
-        }
-        BatchRefreshStore.recordRefreshNow()
-        if !failures.isEmpty {
-            error = "Auto-refresh completed with errors:\n" + failures.prefix(3).joined(separator: "\n")
-        }
+        store.checkFirecrawlHealth()
     }
 
     private func run(_ command: [String] = []) {
-        guard !loadState.isBusy else { return }
-        loadState = loadState.isLoaded ? .busy(nil) : .initialLoading
-        Task {
-            defer {
-                switch loadState {
-                case .initialLoading:
-                    loadState = .uninitialized
-                case .busy:
-                    loadState = .ready
-                case .uninitialized, .ready, .backgroundRefreshing:
-                    break
-                }
-            }
-            do {
-                if !command.isEmpty { _ = try await CatalogTool.run(command) }
-                try await reload()
-            } catch { self.error = error.localizedDescription }
+        store.run(command) {
+            pruneStaleFilters()
         }
     }
 }

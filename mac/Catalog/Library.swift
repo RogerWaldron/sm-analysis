@@ -48,17 +48,7 @@ struct Library: Decodable, Sendable {
     }
 
     static func parseCompactFollowerCount(_ raw: String) -> Int? {
-        let cleaned = raw.lowercased().replacingOccurrences(of: ",", with: "")
-        guard let match = cleaned.firstMatch(of: /([0-9]+(?:\.[0-9]+)?)\s*([kmb])?/),
-              let base = Double(match.1) else { return nil }
-        let mult: Double = switch match.2.map(String.init) {
-        case "k": 1_000
-        case "m": 1_000_000
-        case "b": 1_000_000_000
-        default: 1
-        }
-        let total = Int((base * mult).rounded())
-        return total > 0 ? total : nil
+        AnalyticsCore.parseCompactCount(raw)
     }
 }
 

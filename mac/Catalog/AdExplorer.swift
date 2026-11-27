@@ -48,6 +48,57 @@ enum AdSort: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum AdExplorerStatus: Equatable, Sendable {
+    case idle
+    case busy(String)
+    case succeeded(String)
+    case partial(message: String, warning: String)
+    case failed(String)
+
+    var isBusy: Bool {
+        if case .busy = self { true } else { false }
+    }
+}
+
+/// Testable `@MainActor` coordinator for `AdExplorerView` downloads and status transitions.
+@MainActor
+@Observable
+final class AdExplorerCoordinator {
+    var status: AdExplorerStatus = .idle
+    @ObservationIgnored private var activeTask: Task<Void, Never>?
+
+    @discardableResult
+    func runOperation(
+        activity: String,
+        work: @escaping @MainActor () async -> AdExplorerStatus
+    ) -> Task<Void, Never>? {
+        guard !status.isBusy else { return nil }
+        status = .busy(activity)
+        let task = Task { [weak self] in
+            let finalStatus = await work()
+            guard !Task.isCancelled, let self else { return }
+            self.activeTask = nil
+            self.status = finalStatus
+        }
+        activeTask = task
+        return task
+    }
+
+    func updateActivity(_ label: String) {
+        if status.isBusy {
+            status = .busy(label)
+        }
+    }
+
+    func cancel() {
+        activeTask?.cancel()
+        activeTask = nil
+        if status.isBusy {
+            status = .idle
+        }
+    }
+}
+
 struct AdExplorerView: View {
     let library: Library
     @Binding var platformFilter: Platform
@@ -72,13 +123,12 @@ struct AdExplorerView: View {
     @State private var selectedID: PostKey?
     @State private var chosen = Set<PostKey>()
     @State private var cookieFilePath: String = UserDefaults.standard.string(forKey: "SMAnalysis.tiktokAuthFile") ?? ""
-    @State private var busy = false
-    @State private var activity: String?
-    @State private var statusMessage: String?
-    @State private var errorMessage: String?
+    @State private var coordinator = AdExplorerCoordinator()
     @State private var showDirectURLSheet = false
     @State private var directURL = ""
     @State private var directTopic = ""
+
+    private var busy: Bool { coordinator.status.isBusy }
 
     private var platformProfiles: [ResearchSessionProfile] {
         sessionProfiles.filter { $0.platform == platformFilter }
@@ -226,6 +276,9 @@ struct AdExplorerView: View {
         .sheet(item: $generatedBrief) { brief in
             CreativeBriefSheet(brief: brief)
         }
+        .onDisappear {
+            coordinator.cancel()
+        }
     }
 
     private var headerBar: some View {
@@ -354,21 +407,23 @@ struct AdExplorerView: View {
                     .padding(.vertical, 4)
             }
 
-            if activity != nil || statusMessage != nil || errorMessage != nil {
-                HStack(spacing: 12) {
-                    if let activity {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.mini)
-                            Text(activity).font(SwissFont.micro).foregroundStyle(SwissColor.ink)
-                        }
-                    }
-                    if let statusMessage {
-                        Text(statusMessage).font(SwissFont.micro).foregroundStyle(SwissColor.positive)
-                    }
-                    if let errorMessage {
-                        Text(errorMessage).font(SwissFont.micro).foregroundStyle(SwissColor.accent)
-                    }
+            switch coordinator.status {
+            case .idle:
+                EmptyView()
+            case .busy(let label):
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text(label).font(SwissFont.micro).foregroundStyle(SwissColor.ink)
                 }
+            case .succeeded(let message):
+                Text(message).font(SwissFont.micro).foregroundStyle(SwissColor.positive)
+            case .partial(let message, let warning):
+                HStack(spacing: 12) {
+                    Text(message).font(SwissFont.micro).foregroundStyle(SwissColor.positive)
+                    Text(warning).font(SwissFont.micro).foregroundStyle(SwissColor.accent)
+                }
+            case .failed(let message):
+                Text(message).font(SwissFont.micro).foregroundStyle(SwissColor.accent)
             }
         }
         .padding(.horizontal, 28)
@@ -512,20 +567,15 @@ struct AdExplorerView: View {
 
     private func downloadSingle(_ ad: Video) {
         guard !busy, let cookiePath = ensureCookieFile() else { return }
-        let url = "https://www.tiktok.com/@\(ad.handle)/video/\(ad.postId)"
+        let url = AnalyticsCore.postURL(for: ad)?.absoluteString ?? "https://www.tiktok.com/@\(ad.handle)/video/\(ad.postId)"
         let topic = ad.topic ?? selectedTopic
-        busy = true
-        activity = "Downloading @\(ad.handle)…"
-        errorMessage = nil
-        statusMessage = nil
-        Task {
-            defer { busy = false; activity = nil }
+        coordinator.runOperation(activity: "Downloading @\(ad.handle)…") {
             do {
                 let savedPath = try await onDownloadAd(url, topic, cookiePath)
                 chosen.remove(ad.id)
-                statusMessage = "Saved to \(savedPath)"
+                return .succeeded("Saved to \(savedPath)")
             } catch {
-                errorMessage = error.localizedDescription
+                return .failed(error.localizedDescription)
             }
         }
     }
@@ -533,16 +583,13 @@ struct AdExplorerView: View {
     private func downloadSelection() {
         let posts = visibleAds.filter { chosen.contains($0.id) }
         guard !posts.isEmpty, !busy, let cookiePath = ensureCookieFile() else { return }
-        busy = true
-        errorMessage = nil
-        statusMessage = nil
-        Task {
-            defer { busy = false; activity = nil }
+        coordinator.runOperation(activity: "Starting ad downloads…") {
             var errors: [String] = []
             var savedCount = 0
             for (idx, ad) in posts.enumerated() {
-                activity = "Downloading ad \(idx + 1) of \(posts.count) · @\(ad.handle)"
-                let url = "https://www.tiktok.com/@\(ad.handle)/video/\(ad.postId)"
+                if Task.isCancelled { break }
+                coordinator.updateActivity("Downloading ad \(idx + 1) of \(posts.count) · @\(ad.handle)")
+                let url = AnalyticsCore.postURL(for: ad)?.absoluteString ?? "https://www.tiktok.com/@\(ad.handle)/video/\(ad.postId)"
                 let topic = ad.topic ?? selectedTopic
                 do {
                     _ = try await onDownloadAd(url, topic, cookiePath)
@@ -552,11 +599,13 @@ struct AdExplorerView: View {
                     errors.append("@\(ad.handle) (\(ad.postId)): \(error.localizedDescription)")
                 }
             }
-            if savedCount > 0 {
-                statusMessage = "Downloaded \(savedCount) ad(s) into <search_term>/Ads."
-            }
-            if !errors.isEmpty {
-                errorMessage = errors.joined(separator: "\n")
+            let summary = "Downloaded \(savedCount) ad(s) into <search_term>/Ads."
+            let errText = errors.joined(separator: "\n")
+            switch (savedCount > 0, !errors.isEmpty) {
+            case (true, false): return .succeeded(summary)
+            case (true, true): return .partial(message: summary, warning: errText)
+            case (false, true): return .failed(errText)
+            case (false, false): return .idle
             }
         }
     }
@@ -565,17 +614,12 @@ struct AdExplorerView: View {
         let url = directURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !url.isEmpty, !busy, let cookiePath = ensureCookieFile() else { return }
         let topic = directTopic.trimmingCharacters(in: .whitespacesAndNewlines)
-        busy = true
-        activity = "Downloading ad…"
-        errorMessage = nil
-        statusMessage = nil
-        Task {
-            defer { busy = false; activity = nil }
+        coordinator.runOperation(activity: "Downloading ad…") {
             do {
                 let savedPath = try await onDownloadAd(url, topic.isEmpty ? nil : topic, cookiePath)
-                statusMessage = "Saved ad to \(savedPath)"
+                return .succeeded("Saved ad to \(savedPath)")
             } catch {
-                errorMessage = error.localizedDescription
+                return .failed(error.localizedDescription)
             }
         }
     }
@@ -590,10 +634,10 @@ struct AdExplorerView: View {
             sourceAds = Array(visibleAds.prefix(5))
         }
         guard !sourceAds.isEmpty else {
-            errorMessage = "No ads available to include in a brief."
+            coordinator.status = .failed("No ads available to include in a brief.")
             return
         }
-        errorMessage = nil
+        if case .failed = coordinator.status { coordinator.status = .idle }
         let outliers = adOutliers
         let refs = sourceAds.map { ad in
             let url = AnalyticsCore.postURL(for: ad)?.absoluteString ?? "https://www.tiktok.com/@\(ad.handle)/video/\(ad.postId)"
@@ -964,7 +1008,7 @@ private struct AdInspector: View {
         localBusy = true
         inspectorMessage = nil
         inspectorError = nil
-        let baseURL = UserDefaults.standard.string(forKey: "SMAnalysis.firecrawlLocalURL") ?? "http://localhost:3002"
+        let baseURL = FirecrawlKeyStore.loadLocalURL()
         Task {
             defer { localBusy = false }
             do {

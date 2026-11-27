@@ -136,8 +136,13 @@ struct CatalogTests {
         let suites: [(String, @Sendable () async throws -> Void)] = [
             ("DomainTypes value objects & case-insensitive lookup", testDomainTypes),
             ("AnalyticsCore & CohortOutlierDetector generics", testAnalyticsAndOutliers),
+            ("AnalyticsCore scorecard opportunity scoring & creator aggregation", testScorecardAndCreatorAggregation),
+            ("Unified parsers & CommentMiner with stub HTTP", testParsersAndCommentMiner),
+            ("Persistence stores with isolated UserDefaults & injected Date", testPersistenceStores),
             ("FirecrawlHealthChecker & scrapers with stub HTTP", testScrapersAndHealthChecker),
             ("CatalogClient with stub CLICommandRunner", testCatalogClient),
+            ("CatalogStore load state, legacy migration & background refresh", testCatalogStore),
+            ("AdExplorerCoordinator status transitions & cancellation", testAdExplorerCoordinator),
             ("BatchRefreshRunner happy path & momentum deltas", testBatchRefreshHappyPath),
             ("BatchRefreshRunner partial failure continues cleanly", testBatchRefreshPartialFailure),
             ("BatchRefreshRunner structured Task cancellation", testBatchRefreshCancellation),
@@ -569,5 +574,220 @@ struct CatalogTests {
         coordinator.resetAnalysis()
         await taskC.value
         try expectEqual(coordinator.analysisState.insights?.overview, nil, "resetAnalysis must prevent cancelled task from landing")
+    }
+
+    private static func testScorecardAndCreatorAggregation() async throws {
+        // Empty slice scores 0
+        let empty = AnalyticsCore.computeFormatSlice(videos: [], outlierCount: 0)
+        try expectEqual(empty.opportunityScore, 0)
+        try expectEqual(empty.videoCount, 0)
+
+        // Open, high-reach, commercial TikTok slice vs dominated low-reach YouTube slice
+        let ttVideos = [
+            try decodeVideo(platform: "tiktok", postId: "t1", handle: "Alice", title: "Learn ASL #ad", views: 200_000, likes: 12_000),
+            try decodeVideo(platform: "tiktok", postId: "t2", handle: "Bob", title: "ASL tips", views: 180_000, likes: 9_000),
+            try decodeVideo(platform: "tiktok", postId: "t3", handle: "Carol", title: "ASL basics", views: 150_000, likes: 7_500),
+            try decodeVideo(platform: "tiktok", postId: "t4", handle: "Dave", title: "ASL app #sponsored", views: 190_000, likes: 11_000),
+        ]
+        let ytLong = [
+            try decodeVideo(platform: "youtube", postId: "y1", handle: "Monopoly", title: "Full ASL Course", views: 2_000, likes: 80),
+            try decodeVideo(platform: "youtube", postId: "y2", handle: "Monopoly", title: "ASL Lesson 2", views: 1_500, likes: 50),
+        ]
+        let lib = Library(videos: ttVideos + ytLong)
+        let row = AnalyticsCore.buildScorecardRow(for: "asl", library: lib, savedNiches: ["asl"])
+        try expect(row.isKeptNiche, "Row should reflect kept niche status")
+        try expectEqual(row.tiktokSlice.videoCount, 4)
+        try expectEqual(row.tiktokSlice.adCount, 2)
+        try expectEqual(row.tiktokSlice.uniqueCreators, 4)
+        try expectEqual(row.ytLongSlice.videoCount, 2)
+        try expectEqual(row.ytLongSlice.uniqueCreators, 1)
+        try expect(row.tiktokSlice.opportunityScore > row.ytLongSlice.opportunityScore,
+                   "Open high-reach commercial slice must score above single-creator low-reach slice")
+        try expectEqual(row.bestChannelLabel(for: .all)?.name, "TikTok")
+
+        // Creator aggregation merges mixed-case handles & tallies ads
+        let inputs = [
+            CreatorAggregationInput(platform: .tiktok, handle: CreatorHandle("Alice"), postKey: PostKey(platform: .tiktok, postId: "1"), metrics: EngagementMetrics(views: 10_000, likes: 500), isLikelyAd: true),
+            CreatorAggregationInput(platform: .tiktok, handle: CreatorHandle("alice"), postKey: PostKey(platform: .tiktok, postId: "2"), metrics: EngagementMetrics(views: 25_000, likes: 1_200), isLikelyAd: false),
+            CreatorAggregationInput(platform: .tiktok, handle: CreatorHandle("Bob"), postKey: PostKey(platform: .tiktok, postId: "3"), metrics: EngagementMetrics(views: 5_000, likes: 100), isLikelyAd: false),
+        ]
+        let creators = AnalyticsCore.deriveTopicCreators(from: inputs, postOutliers: [:], fallbackPlatform: .tiktok)
+        try expectEqual(creators.count, 2)
+        try expectEqual(creators[0].handle, CreatorHandle("alice"))
+        try expectEqual(creators[0].videoCount, 2)
+        try expectEqual(creators[0].sponsoredCount, 1)
+        try expectEqual(creators[0].totalViews, 35_000)
+        try expectEqual(creators[0].bestViews, 25_000)
+    }
+
+    private static func testParsersAndCommentMiner() async throws {
+        // Unified compact number parser
+        try expectEqual(AnalyticsCore.parseCompactCount("42.5K"), 42_500)
+        try expectEqual(AnalyticsCore.parseCompactCount("1.2M"), 1_200_000)
+        try expectEqual(AnalyticsCore.parseCompactCount("12,400"), 12_400)
+        try expectEqual(AnalyticsCore.parseCompactCount("2B"), 2_000_000_000)
+        try expectEqual(AnalyticsCore.parseCompactCount("0"), nil)
+        try expectEqual(AnalyticsCore.parseCompactCount("none"), nil)
+
+        // Relative date parser with deterministic `now`
+        let anchor = Date(timeIntervalSince1970: 1_700_000_000)
+        try expectEqual(YouTubeLocalScraper.parseRelativeDate("3 days ago", now: anchor), anchor.addingTimeInterval(-3 * 86_400))
+        try expectEqual(YouTubeLocalScraper.parseRelativeDate("2 weeks ago", now: anchor), anchor.addingTimeInterval(-14 * 86_400))
+        try expectEqual(YouTubeLocalScraper.parseRelativeDate("1 year ago", now: anchor), anchor.addingTimeInterval(-365 * 86_400))
+        try expectEqual(YouTubeLocalScraper.parseRelativeDate("just now", now: anchor), nil)
+
+        // CommentMiner with stub HTTP transport
+        let ttVideo = try decodeVideo(platform: "tiktok", postId: "999", handle: "SignStar")
+        let ttHTML = #"{"comments":[{"text":"Does this app work offline?"},{"text":"Does this app work offline?"},{"text":"short"},{"text":"https://spam.example.com"},{"text":"Love the finger spelling drills!"}]}"#
+        let fcPayload = try JSONSerialization.data(withJSONObject: [
+            "data": ["markdown": "", "rawHtml": ttHTML, "html": ttHTML, "links": []]
+        ])
+        let scraped = try await CommentMiner.scrapeComments(
+            for: ttVideo,
+            localBaseURL: "http://localhost:3002",
+            httpLoader: { req in (fcPayload, makeHTTPResponse(url: req.url!, status: 200)) }
+        )
+        try expectEqual(scraped.count, 2, "Should dedupe and filter short/URL comments")
+        try expectEqual(scraped[0].text, "Does this app work offline?")
+        try expectEqual(scraped[1].text, "Love the finger spelling drills!")
+    }
+
+    private static func testPersistenceStores() async throws {
+        let suiteName = "SMAnalysis.CatalogTests.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            throw TestFailure(description: "Failed to create isolated UserDefaults suite")
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // BatchRefreshStore scheduling with injected Date & UserDefaults
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        try expect(!BatchRefreshStore.isDueForBackgroundRefresh(now: t0, defaults: defaults), "Off schedule should never be due")
+        BatchRefreshStore.saveSchedule(.daily, defaults: defaults)
+        try expect(BatchRefreshStore.isDueForBackgroundRefresh(now: t0, defaults: defaults), "Daily schedule with no prior refresh should be due")
+        BatchRefreshStore.recordRefreshNow(now: t0, defaults: defaults)
+        try expect(!BatchRefreshStore.isDueForBackgroundRefresh(now: t0.addingTimeInterval(12 * 3600), defaults: defaults), "12h elapsed should not be due for daily")
+        try expect(BatchRefreshStore.isDueForBackgroundRefresh(now: t0.addingTimeInterval(25 * 3600), defaults: defaults), "25h elapsed should be due for daily")
+
+        // ResearchSessionStore isolation
+        let profile = ResearchSessionProfile(id: "p1", name: "ASL Persona", platform: .tiktok, authFilePath: "/tmp/cookie.txt", notes: "test")
+        ResearchSessionStore.saveProfiles([profile], defaults: defaults)
+        ResearchSessionStore.setActiveProfileID("p1", for: .tiktok, defaults: defaults)
+        try expectEqual(ResearchSessionStore.loadProfiles(defaults: defaults), [profile])
+        try expectEqual(ResearchSessionStore.activeProfileID(for: .tiktok, defaults: defaults), "p1")
+        try expectEqual(ResearchSessionStore.activeProfileID(for: .youtube, defaults: defaults), nil)
+
+        // FirecrawlKeyStore isolation
+        FirecrawlKeyStore.saveBackend(.cloud, defaults: defaults)
+        FirecrawlKeyStore.saveLocalURL("http://localhost:4040", defaults: defaults)
+        try expectEqual(FirecrawlKeyStore.loadBackend(defaults: defaults), .cloud)
+        try expectEqual(FirecrawlKeyStore.loadLocalURL(defaults: defaults), "http://localhost:4040")
+    }
+
+    @MainActor
+    private static func testCatalogStore() async throws {
+        let suiteName = "SMAnalysis.CatalogStoreTests.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            throw TestFailure(description: "Failed to create isolated UserDefaults suite")
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Seed legacy UserDefaults to verify one-time migration into SQLite via CLI runner
+        SavedNicheStore.save(["asl"], defaults: defaults)
+        ArchivedTopicStore.save(["oldtopic"], defaults: defaults)
+        BatchRefreshStore.saveSchedule(.daily, defaults: defaults)
+
+        let commands = RecordingBox<[String]>()
+        let fixedNow = Date(timeIntervalSince1970: 1_700_500_000)
+
+        let store = CatalogStore(
+            cliRunner: { args in
+                await commands.append(args)
+                if args == ["library"] {
+                    let prior = await commands.snapshot()
+                    let migrated = prior.contains { $0.first == "set-topic-state" }
+                    let savedList = migrated ? ["asl"] : []
+                    let archivedList = migrated ? ["oldtopic"] : []
+                    let json: [String: Any] = [
+                        "playlists": [],
+                        "creators": [],
+                        "videos": [
+                            [
+                                "platform": "tiktok",
+                                "postId": "1234567890",
+                                "creatorId": "c1",
+                                "handle": "Alice",
+                                "topic": "asl",
+                                "checkedAt": 1_700_000_000.0,
+                                "hashtags": ["asl"],
+                                "downloaded": false,
+                            ]
+                        ],
+                        "outliers": [],
+                        "nicheSuggestions": [],
+                        "nicheCreators": [],
+                        "savedNiches": savedList,
+                        "archivedTopics": archivedList,
+                    ]
+                    return try JSONSerialization.data(withJSONObject: json)
+                }
+                return Data(#"{"saved":1,"errors":[]}"#.utf8)
+            },
+            httpLoader: { req in
+                // Health check & quiet background refresh stub
+                let emptyFirecrawl = try JSONSerialization.data(withJSONObject: [
+                    "data": ["markdown": "", "rawHtml": "", "html": "", "links": []]
+                ])
+                return (emptyFirecrawl, makeHTTPResponse(url: req.url!, status: 200))
+            },
+            defaults: defaults,
+            now: { fixedNow }
+        )
+
+        try expectEqual(store.loadState, .uninitialized)
+        let loadTask = store.run()
+        await loadTask?.value
+
+        try expectEqual(store.loadState, .ready)
+        try expectEqual(store.keptNiches, ["asl"])
+        try expect(SavedNicheStore.load(defaults: defaults).isEmpty, "Legacy saved niches must be cleared after migration")
+        try expect(ArchivedTopicStore.load(defaults: defaults).isEmpty, "Legacy archived topics must be cleared after migration")
+
+        let ranArgs = await commands.snapshot()
+        try expect(ranArgs.contains(["set-topic-state", "asl", "--state", "saved"]), "Must migrate saved niche via CLI")
+        try expect(ranArgs.contains(["set-topic-state", "oldtopic", "--state", "archived"]), "Must migrate archived topic via CLI")
+
+        // Health check triggers quiet background refresh because daily schedule is due
+        let healthTask = store.checkFirecrawlHealth(baseURL: "http://localhost:3002")
+        await healthTask.value
+        try expectEqual(store.localFirecrawlOnline, true)
+        try expectEqual(store.loadState, .ready, "Background refresh must return loadState to .ready")
+        try expectEqual(BatchRefreshStore.lastRefreshDate(defaults: defaults), fixedNow, "Background refresh must record timestamp")
+    }
+
+    @MainActor
+    private static func testAdExplorerCoordinator() async throws {
+        let coordinator = AdExplorerCoordinator()
+        let gate = AsyncGate()
+
+        let task = coordinator.runOperation(activity: "Downloading ad…") {
+            _ = try? await gate.signalStartedAndWait()
+            return .succeeded("Done")
+        }
+        await gate.waitUntilStarted()
+        try expectEqual(coordinator.status, .busy("Downloading ad…"))
+        // Guard against concurrent overlap while busy
+        let blocked = coordinator.runOperation(activity: "Second") { .succeeded("Nope") }
+        try expect(blocked == nil, "Coordinator must reject overlapping busy operation")
+
+        coordinator.cancel()
+        await task?.value
+        try expectEqual(coordinator.status, .idle, "Cancelled operation must reset to .idle")
+
+        let okTask = coordinator.runOperation(activity: "Downloading…") {
+            coordinator.updateActivity("Downloading 1 of 1…")
+            return .succeeded("Saved 1 ad")
+        }
+        await okTask?.value
+        try expectEqual(coordinator.status, .succeeded("Saved 1 ad"))
     }
 }

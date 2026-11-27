@@ -198,8 +198,8 @@ enum FirecrawlKeyStore {
     private static let localURLDefaultsKey = "SMAnalysis.firecrawlLocalURL"
     static let defaultLocalURL = "http://localhost:3002"
 
-    static func loadBackend() -> FirecrawlBackend {
-        if let raw = UserDefaults.standard.string(forKey: backendDefaultsKey),
+    static func loadBackend(defaults: UserDefaults = .standard) -> FirecrawlBackend {
+        if let raw = defaults.string(forKey: backendDefaultsKey),
            let backend = FirecrawlBackend(rawValue: raw) {
             return backend
         }
@@ -207,24 +207,27 @@ enum FirecrawlKeyStore {
         return .local
     }
 
-    static func saveBackend(_ backend: FirecrawlBackend) {
-        UserDefaults.standard.set(backend.rawValue, forKey: backendDefaultsKey)
+    static func saveBackend(_ backend: FirecrawlBackend, defaults: UserDefaults = .standard) {
+        defaults.set(backend.rawValue, forKey: backendDefaultsKey)
     }
 
-    static func loadLocalURL() -> String {
+    static func loadLocalURL(defaults: UserDefaults = .standard) -> String {
         if let env = ProcessInfo.processInfo.environment["FIRECRAWL_API_URL"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !env.isEmpty {
             return env
         }
-        let saved = UserDefaults.standard.string(forKey: localURLDefaultsKey)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return (saved?.isEmpty == false) ? saved! : defaultLocalURL
+        if let saved = defaults.string(forKey: localURLDefaultsKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !saved.isEmpty {
+            return saved
+        }
+        return defaultLocalURL
     }
 
-    static func saveLocalURL(_ url: String) {
+    static func saveLocalURL(_ url: String, defaults: UserDefaults = .standard) {
         let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        UserDefaults.standard.set(trimmed.isEmpty ? defaultLocalURL : trimmed, forKey: localURLDefaultsKey)
+        defaults.set(trimmed.isEmpty ? defaultLocalURL : trimmed, forKey: localURLDefaultsKey)
     }
     private static var keyFileURL: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -783,31 +786,6 @@ enum TopCreatorsMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-struct DerivedTopicCreator: Identifiable, Sendable {
-    let platform: Platform
-    let handle: CreatorHandle
-    let videoCount: Int
-    let sponsoredCount: Int
-    let totalViews: Int
-    let bestViews: Int?
-    let outlierVideoCount: Int
-    let bestVideoOutlier: PostOutlierSummary?
-    let creatorOutlier: PostOutlierSummary?
-
-    var id: AccountKey { AccountKey(platform: platform, handle: handle) }
-    var bestOutlierSignal: OutlierSignal? {
-        bestVideoOutlier?.best ?? creatorOutlier?.best
-    }
-    var bestOutlierMultiplier: Double {
-        max(bestVideoOutlier?.maxMultiplier ?? 0, creatorOutlier?.maxMultiplier ?? 0)
-    }
-    var outlierDetailTooltip: String? {
-        let lines = (bestVideoOutlier?.signals ?? []).map(\.detailText)
-            + (creatorOutlier?.signals ?? []).map { "Creator total: \($0.detailText)" }
-        return lines.isEmpty ? nil : lines.joined(separator: "\n")
-    }
-}
-
 enum ExplorerStatus: Equatable, Sendable {
     case idle
     case searching
@@ -1081,59 +1059,22 @@ struct NicheExplorerView: View {
     }
 
     private var derivedTopCreators: [DerivedTopicCreator] {
-        let posts = cohortPosts
-        guard !posts.isEmpty else { return [] }
-        let postOutliers = cohortOutliers
-        let grouped = Dictionary(grouping: posts, by: \.handle)
-
-        let creatorCohortItems: [OutlierMetricItem<CreatorHandle>] = grouped.map { handle, group in
-            let views = group.compactMap(\.views)
-            let likes = group.compactMap(\.likes)
-            let comments = group.compactMap(\.comments)
-            let shares = group.compactMap(\.shares)
-            return OutlierMetricItem(
-                id: handle,
-                views: views.isEmpty ? nil : views.reduce(0, +),
-                likes: likes.isEmpty ? nil : likes.reduce(0, +),
-                comments: comments.isEmpty ? nil : comments.reduce(0, +),
-                shares: shares.isEmpty ? nil : shares.reduce(0, +)
+        Array(
+            AnalyticsCore.deriveTopicCreators(
+                from: cohortPosts.map {
+                    CreatorAggregationInput(
+                        platform: $0.platform,
+                        handle: $0.handle,
+                        postKey: $0.postKey,
+                        metrics: $0.metrics,
+                        isLikelyAd: $0.isLikelyAd
+                    )
+                },
+                postOutliers: cohortOutliers,
+                fallbackPlatform: platformFilter
             )
-        }
-        let creatorOutliers = CohortOutlierDetector.detect(in: creatorCohortItems)
-
-        let derived: [DerivedTopicCreator] = grouped.map { handle, group in
-            let displayHandle = group.first?.handle ?? handle
-            let platform = group.first?.platform ?? platformFilter
-            let viewsList = group.compactMap(\.views)
-            let totalViews = viewsList.reduce(0, +)
-            let bestViews = viewsList.max()
-            let matchingOutliers = group.compactMap { postOutliers[$0.postKey] }
-            let bestVideoOutlier = matchingOutliers.max { $0.maxMultiplier < $1.maxMultiplier }
-            return DerivedTopicCreator(
-                platform: platform,
-                handle: displayHandle,
-                videoCount: group.count,
-                sponsoredCount: group.filter(\.isLikelyAd).count,
-                totalViews: totalViews,
-                bestViews: bestViews,
-                outlierVideoCount: matchingOutliers.count,
-                bestVideoOutlier: bestVideoOutlier,
-                creatorOutlier: creatorOutliers[handle]
-            )
-        }
-
-        return Array(derived.sorted { lhs, rhs in
-            if lhs.bestOutlierMultiplier != rhs.bestOutlierMultiplier {
-                return lhs.bestOutlierMultiplier > rhs.bestOutlierMultiplier
-            }
-            if lhs.totalViews != rhs.totalViews {
-                return lhs.totalViews > rhs.totalViews
-            }
-            if lhs.videoCount != rhs.videoCount {
-                return lhs.videoCount > rhs.videoCount
-            }
-            return lhs.handle < rhs.handle
-        }.prefix(10))
+            .prefix(10)
+        )
     }
 
     private var visiblePosts: [NichePost] {
@@ -2894,37 +2835,18 @@ enum FirecrawlLocalScraper {
 
     private static func parseCompactNumber(_ raw: String) -> Int? {
         let cleaned = raw.lowercased().replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let match = cleaned.firstMatch(of: /^([0-9]+(?:\.[0-9]+)?)\s*([kmb])?$/),
-              let base = Double(match.1) else { return nil }
-        let mult: Double = switch match.2.map(String.init) {
-        case "k": 1_000
-        case "m": 1_000_000
-        case "b": 1_000_000_000
-        default: 1
-        }
-        return Int(base * mult)
+        guard cleaned.firstMatch(of: /^([0-9]+(?:\.[0-9]+)?)\s*([kmb])?$/) != nil else { return nil }
+        return AnalyticsCore.parseCompactCount(cleaned)
     }
 
     private static func parseCompactMetric(in text: String) -> Int? {
-        if let boldMatch = text.firstMatch(of: /\*\*([0-9]+(?:\.[0-9]+)?)\s*([KMBkmb])\*\*/),
-           let base = Double(boldMatch.1) {
-            let mult: Double = switch String(boldMatch.2).lowercased() {
-            case "k": 1_000
-            case "m": 1_000_000
-            case "b": 1_000_000_000
-            default: 1
-            }
-            return Int(base * mult)
+        if let boldMatch = text.firstMatch(of: /\*\*([0-9]+(?:\.[0-9]+)?\s*[KMBkmb])\*\*/),
+           let value = AnalyticsCore.parseCompactCount(String(boldMatch.1)) {
+            return value
         }
-        if let plainMatch = text.firstMatch(of: /\b([0-9]+(?:\.[0-9]+)?)\s*([KMBkmb])\b/),
-           let base = Double(plainMatch.1) {
-            let mult: Double = switch String(plainMatch.2).lowercased() {
-            case "k": 1_000
-            case "m": 1_000_000
-            case "b": 1_000_000_000
-            default: 1
-            }
-            return Int(base * mult)
+        if let plainMatch = text.firstMatch(of: /\b([0-9]+(?:\.[0-9]+)?\s*[KMBkmb])\b/),
+           let value = AnalyticsCore.parseCompactCount(String(plainMatch.1)) {
+            return value
         }
         return nil
     }

@@ -52,29 +52,41 @@ enum BatchRefreshStore {
     private static let scheduleDaysKey = "SMAnalysis.autoRefreshDays"
 
     static var lastRefreshDate: Date? {
-        let ts = UserDefaults.standard.double(forKey: lastRefreshKey)
+        lastRefreshDate(defaults: .standard)
+    }
+
+    static func lastRefreshDate(defaults: UserDefaults) -> Date? {
+        let ts = defaults.double(forKey: lastRefreshKey)
         return ts > 0 ? Date(timeIntervalSince1970: ts) : nil
     }
 
-    static func recordRefreshNow() {
-        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: lastRefreshKey)
+    static func recordRefreshNow(now: Date = Date(), defaults: UserDefaults = .standard) {
+        defaults.set(now.timeIntervalSince1970, forKey: lastRefreshKey)
     }
 
     static var schedule: AutoRefreshSchedule {
-        get {
-            let days = UserDefaults.standard.integer(forKey: scheduleDaysKey)
-            return AutoRefreshSchedule(rawValue: days) ?? .off
-        }
-        set {
-            UserDefaults.standard.set(newValue.rawValue, forKey: scheduleDaysKey)
-        }
+        get { loadSchedule(defaults: .standard) }
+        set { saveSchedule(newValue, defaults: .standard) }
+    }
+
+    static func loadSchedule(defaults: UserDefaults = .standard) -> AutoRefreshSchedule {
+        let days = defaults.integer(forKey: scheduleDaysKey)
+        return AutoRefreshSchedule(rawValue: days) ?? .off
+    }
+
+    static func saveSchedule(_ schedule: AutoRefreshSchedule, defaults: UserDefaults = .standard) {
+        defaults.set(schedule.rawValue, forKey: scheduleDaysKey)
     }
 
     static var isDueForBackgroundRefresh: Bool {
-        let interval = schedule.rawValue
+        isDueForBackgroundRefresh(now: Date(), defaults: .standard)
+    }
+
+    static func isDueForBackgroundRefresh(now: Date, defaults: UserDefaults = .standard) -> Bool {
+        let interval = loadSchedule(defaults: defaults).rawValue
         guard interval > 0 else { return false }
-        guard let last = lastRefreshDate else { return true }
-        return Date().timeIntervalSince(last) >= Double(interval) * 86_400.0
+        guard let last = lastRefreshDate(defaults: defaults) else { return true }
+        return now.timeIntervalSince(last) >= Double(interval) * 86_400.0
     }
 }
 

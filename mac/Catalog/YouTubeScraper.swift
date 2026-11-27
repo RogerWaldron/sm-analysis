@@ -519,7 +519,7 @@ enum YouTubeLocalScraper {
         return nil
     }
 
-    private static func parseRelativeDate(_ raw: String) -> Date? {
+    static func parseRelativeDate(_ raw: String, now: Date = Date()) -> Date? {
         let lower = raw.lowercased()
         guard let match = lower.firstMatch(of: /(\d+)\s+(minute|hour|day|week|month|year)s?\s+ago/) else {
             return nil
@@ -534,7 +534,7 @@ enum YouTubeLocalScraper {
         case "year": 86_400 * 365
         default: 86_400
         }
-        return Date().addingTimeInterval(-Double(count) * secondsPerUnit)
+        return now.addingTimeInterval(-Double(count) * secondsPerUnit)
     }
 
     private static func collectDictionaries(named key: String, in value: Any, into results: inout [[String: Any]]) {
@@ -560,18 +560,7 @@ enum YouTubeLocalScraper {
     }
 
     private static func parseCompactCount(_ raw: String) -> Int? {
-        let cleaned = raw.lowercased().replacingOccurrences(of: ",", with: "")
-        if let match = cleaned.firstMatch(of: /([0-9]+(?:\.[0-9]+)?)\s*([kmb])?/) {
-            guard let base = Double(match.1) else { return nil }
-            let mult: Double = switch match.2.map(String.init) {
-            case "k": 1_000
-            case "m": 1_000_000
-            case "b": 1_000_000_000
-            default: 1
-            }
-            return Int(base * mult)
-        }
-        return nil
+        AnalyticsCore.parseCompactCount(raw)
     }
 
     private static func dedupe(_ items: [String], excluding: String, limit: Int) -> [String] {
