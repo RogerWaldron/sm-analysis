@@ -176,18 +176,8 @@ struct HookPatternBreakdownCard: View {
     @State private var refining = false
     @State private var expandedPattern: HookTitlePattern?
 
-    private func median(_ values: [Int]) -> Double {
-        let sorted = values.filter { $0 > 0 }.sorted()
-        guard !sorted.isEmpty else { return 0 }
-        let mid = sorted.count / 2
-        if sorted.count.isMultiple(of: 2) {
-            return Double(sorted[mid - 1] + sorted[mid]) / 2.0
-        }
-        return Double(sorted[mid])
-    }
-
     private var sliceMedianViews: Double {
-        median(videos.compactMap(\.views))
+        AnalyticsCore.median(videos.compactMap(\.views)) ?? 0
     }
 
     private var buckets: [HookPatternBucket] {
@@ -201,7 +191,7 @@ struct HookPatternBreakdownCard: View {
 
         return grouped.compactMap { pattern, group -> HookPatternBucket? in
             let views = group.compactMap(\.views).filter { $0 > 0 }
-            let med = median(views)
+            let med = AnalyticsCore.median(views) ?? 0
             let mult: Double? = (baseMed > 0 && med > 0) ? (med / baseMed) : nil
             let topVid = group.max { ($0.views ?? -1) < ($1.views ?? -1) }
             return HookPatternBucket(
@@ -222,9 +212,10 @@ struct HookPatternBreakdownCard: View {
     private var autoTakeaway: String? {
         if let aiTakeaway { return aiTakeaway }
         let scored = buckets.filter { $0.medianViews > 0 && $0.withViewsCount >= 1 }
-        guard scored.count >= 2, let best = scored.first else { return nil }
-        let baseline = scored.first(where: { $0.pattern == .howToTutorial && $0.pattern != best.pattern }) ?? scored.last!
-        guard baseline.medianViews > 0 else { return nil }
+        guard scored.count >= 2,
+              let best = scored.first,
+              let baseline = scored.first(where: { $0.pattern == .howToTutorial && $0.pattern != best.pattern }) ?? scored.last,
+              baseline.medianViews > 0 else { return nil }
         let ratio = best.medianViews / baseline.medianViews
         if ratio >= 1.25 {
             return "\(best.pattern.rawValue) averages \(ratio.formatted(.number.precision(.fractionLength(1))))× higher median views (\(SwissNumber.compact(best.medianViews))) than \(baseline.pattern.rawValue) (\(SwissNumber.compact(baseline.medianViews))) in \(sliceLabel)."

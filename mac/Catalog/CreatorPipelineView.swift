@@ -14,16 +14,16 @@ struct CreatorPipelineView: View {
     }
 
     private func bestRatio(for creator: Creator) -> (ratio: Double, views: Int, followers: Int)? {
-        let vids = library.videos.filter { $0.creatorId == creator.id }
-        var best: (Double, Int, Int)?
-        for v in vids {
-            guard let views = v.views,
-                  let paw = library.punchAboveWeight(views: views, platform: v.platform, handle: v.handle) else { continue }
-            if best == nil || paw.ratio > best!.0 {
-                best = (paw.ratio, views, paw.followers)
+        library.videos
+            .filter { $0.creatorId == creator.id }
+            .compactMap { v -> (ratio: Double, views: Int, followers: Int)? in
+                guard let views = v.views,
+                      let paw = library.punchAboveWeight(views: views, platform: v.platform, handle: v.handle) else {
+                    return nil
+                }
+                return (paw.ratio, views, paw.followers)
             }
-        }
-        return best
+            .max { $0.ratio < $1.ratio }
     }
 
     private func creatorVideosCount(_ creator: Creator) -> Int {
@@ -203,11 +203,10 @@ struct CreatorPipelineView: View {
                                     .controlSize(.small)
                                     .frame(width: 132)
 
-                                    Text(creator.outreachNotes?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-                                        ? creator.outreachNotes!
-                                        : "—")
+                                    let cleanNotes = creator.outreachNotes?.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    Text(cleanNotes?.isEmpty == false ? (cleanNotes ?? "—") : "—")
                                         .font(SwissFont.micro)
-                                        .foregroundStyle(creator.outreachNotes != nil ? SwissColor.inkSecondary : SwissColor.inkTertiary)
+                                        .foregroundStyle(cleanNotes?.isEmpty == false ? SwissColor.inkSecondary : SwissColor.inkTertiary)
                                         .lineLimit(1)
                                         .frame(width: 190, alignment: .leading)
 

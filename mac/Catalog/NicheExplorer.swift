@@ -925,13 +925,7 @@ struct NicheExplorerView: View {
     private var ownDBResponse: NicheSearchResponse? {
         let q = normalizedQuery
         guard !q.isEmpty else { return nil }
-        let matching = library.videos.filter { video in
-            let inTopic = video.topic?.lowercased().contains(q) == true
-            let inTitle = video.title?.lowercased().contains(q) == true
-            let inTags = video.hashtags.contains { $0.contains(q) }
-            let inCreator = video.handle.lowercased().contains(q)
-            return inTopic || inTitle || inTags || inCreator
-        }
+        let matching = AnalyticsCore.videos(in: library, matchingTerm: q, includeHandle: true)
         let sorted = matching.sorted { $0.checkedAt != $1.checkedAt ? $0.checkedAt > $1.checkedAt : $0.postId > $1.postId }
         let posts = sorted.enumerated().map { idx, v in
             let url = v.platform == "youtube"
@@ -2316,21 +2310,24 @@ struct NicheExplorerView: View {
             var notes: [String] = []
             var failures: [String] = []
 
-            async let ttSugTask = try? FirecrawlLocalScraper.scrapeSuggestedSearches(keyword: q, localBaseURL: base, authHeader: ttAuth)
-            async let ytSugTask = try? YouTubeLocalScraper.scrapeSuggestedSearches(keyword: q, localBaseURL: base, authHeader: ytAuth)
-            async let ttUserTask = try? FirecrawlLocalScraper.scrapeTopUsers(topic: q, localBaseURL: base, authHeader: ttAuth)
-            async let ytUserTask = try? YouTubeLocalScraper.scrapeTopCreators(topic: q, localBaseURL: base, authHeader: ytAuth)
-
-            let (ttSug, ytSug, ttUsers, ytUsers) = await (ttSugTask, ytSugTask, ttUserTask, ytUserTask)
-            if let ttSug, !ttSug.isEmpty {
-                try? await onSaveNiche(q, "tiktok", mode, label, ttSug, ttUsers)
-            } else if let ttUsers, !ttUsers.isEmpty {
-                try? await onSaveNiche(q, "tiktok", mode, label, nil, ttUsers)
+            do {
+                let ttSug = try await FirecrawlLocalScraper.scrapeSuggestedSearches(keyword: q, localBaseURL: base, authHeader: ttAuth)
+                let ttUsers = try? await FirecrawlLocalScraper.scrapeTopUsers(topic: q, localBaseURL: base, authHeader: ttAuth)
+                if !ttSug.isEmpty || (ttUsers?.isEmpty == false) {
+                    try await onSaveNiche(q, "tiktok", mode, label, ttSug.isEmpty ? nil : ttSug, ttUsers)
+                }
+            } catch {
+                failures.append("TikTok metadata: \(error.localizedDescription)")
             }
-            if let ytSug, !ytSug.isEmpty {
-                try? await onSaveNiche(q, "youtube", mode, label, ytSug, ytUsers)
-            } else if let ytUsers, !ytUsers.isEmpty {
-                try? await onSaveNiche(q, "youtube", mode, label, nil, ytUsers)
+
+            do {
+                let ytSug = try await YouTubeLocalScraper.scrapeSuggestedSearches(keyword: q, localBaseURL: base, authHeader: ytAuth)
+                let ytUsers = try? await YouTubeLocalScraper.scrapeTopCreators(topic: q, localBaseURL: base, authHeader: ytAuth)
+                if !ytSug.isEmpty || (ytUsers?.isEmpty == false) {
+                    try await onSaveNiche(q, "youtube", mode, label, ytSug.isEmpty ? nil : ytSug, ytUsers)
+                }
+            } catch {
+                failures.append("YouTube metadata: \(error.localizedDescription)")
             }
 
             scrapingStatus = "Scraping TikTok + YouTube videos for \"\(q)\"…"

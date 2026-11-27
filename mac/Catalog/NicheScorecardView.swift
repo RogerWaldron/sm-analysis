@@ -109,16 +109,6 @@ struct NicheScorecardView: View {
         }
     }
 
-    private func median(_ values: [Int]) -> Double? {
-        let sorted = values.filter { $0 > 0 }.sorted()
-        guard !sorted.isEmpty else { return nil }
-        let mid = sorted.count / 2
-        if sorted.count.isMultiple(of: 2) {
-            return Double(sorted[mid - 1] + sorted[mid]) / 2.0
-        }
-        return Double(sorted[mid])
-    }
-
     private func computeSlice(videos: [Video], outlierCount: Int, medianOverride: Double? = nil) -> FormatSliceMetrics {
         let adCount = videos.filter(\.isLikelyAd).count
         let adPercent = videos.isEmpty ? 0.0 : Double(adCount) / Double(videos.count)
@@ -129,11 +119,11 @@ struct NicheScorecardView: View {
         let topCreator = byCreator
             .map { handle, group in (handle: group.first?.handle ?? handle, views: group.compactMap(\.views).reduce(0, +)) }
             .max { $0.views < $1.views }
-        let topShare: Double? = (totalViews > 0 && topCreator != nil)
-            ? Double(topCreator!.views) / Double(totalViews)
+        let topShare: Double? = (totalViews > 0)
+            ? topCreator.map { Double($0.views) / Double(totalViews) }
             : nil
 
-        let med = medianOverride ?? median(videos.compactMap(\.views))
+        let med = medianOverride ?? AnalyticsCore.median(videos.compactMap(\.views))
         let bestMed = med ?? 0
         let reachScore = bestMed > 0 ? min(45.0, max(0.0, (log10(bestMed) - 2.0) * 11.25)) : 0.0
         let opennessScore = topShare.map { (1.0 - min(1.0, max(0.0, $0))) * 25.0 } ?? 10.0
@@ -157,13 +147,8 @@ struct NicheScorecardView: View {
     }
 
     private func buildRow(for term: String) -> NicheScorecardRow {
-        let q = term.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let videos = library.videos.filter { video in
-            let inTopic = video.topic?.lowercased().contains(q) == true
-            let inTitle = video.title?.lowercased().contains(q) == true
-            let inTags = video.hashtags.contains { $0.contains(q) }
-            return inTopic || inTitle || inTags
-        }
+        let q = AnalyticsCore.normalizedTerm(term)
+        let videos = AnalyticsCore.videos(in: library, matchingTerm: term)
         let tiktok = videos.filter { $0.platform == "tiktok" }
         let ytShorts = videos.filter { $0.platform == "youtube" && $0.isYouTubeShort }
         let ytLong = videos.filter { $0.platform == "youtube" && !$0.isYouTubeShort }

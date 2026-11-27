@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum CommandPaletteAction: Identifiable {
-    case workspace(id: String, title: String, subtitle: String)
+    case route(WorkspaceRoute, title: String, subtitle: String)
     case topic(term: String, isSaved: Bool, videoCount: Int)
     case creator(id: String, name: String, summary: String)
     case scrapeQuery(term: String)
@@ -9,7 +9,7 @@ enum CommandPaletteAction: Identifiable {
 
     var id: String {
         switch self {
-        case .workspace(let id, _, _): "ws:\(id)"
+        case .route(let r, _, _): "route:\(r.hashValue)"
         case .topic(let term, _, _): "topic:\(term.lowercased())"
         case .creator(let id, _, _): "creator:\(id)"
         case .scrapeQuery(let term): "scrape:\(term.lowercased())"
@@ -19,7 +19,7 @@ enum CommandPaletteAction: Identifiable {
 
     var title: String {
         switch self {
-        case .workspace(_, let title, _): title
+        case .route(_, let title, _): title
         case .topic(let term, _, _): term
         case .creator(_, let name, _): name
         case .scrapeQuery(let term): "Explore \"\(term)\" in Niche Explorer"
@@ -29,7 +29,7 @@ enum CommandPaletteAction: Identifiable {
 
     var kicker: String {
         switch self {
-        case .workspace: "VIEW"
+        case .route: "VIEW"
         case .topic(_, let isSaved, _): isSaved ? "NICHE" : "SEARCH TERM"
         case .creator: "CREATOR"
         case .scrapeQuery: "DISCOVER"
@@ -39,7 +39,7 @@ enum CommandPaletteAction: Identifiable {
 
     var detail: String {
         switch self {
-        case .workspace(_, _, let subtitle): subtitle
+        case .route(_, _, let subtitle): subtitle
         case .topic(_, _, let count): "\(count) video\(count == 1 ? "" : "s")"
         case .creator(_, _, let summary): summary
         case .scrapeQuery: "TikTok + YouTube"
@@ -64,22 +64,18 @@ struct CommandPaletteSheet: View {
 
     private var items: [CommandPaletteAction] {
         let workspaces: [CommandPaletteAction] = [
-            .workspace(id: "niche-scorecard", title: "Compare Niches", subtitle: "Scorecard across TikTok, Shorts & Long-Form"),
-            .workspace(id: "niche-explorer", title: "Niche Explorer", subtitle: "Scrape keywords, suggestions & top creators"),
-            .workspace(id: "ad-explorer", title: "Ad Explorer", subtitle: "Swipe file, OCR deconstruction & VoC"),
-            .workspace(id: "creator-pipeline", title: "Creator Pipeline", subtitle: "UGC outreach CRM across tracked creators"),
-            .workspace(id: "hook-bank", title: "Hook & VoC Bank", subtitle: "Aggregated hooks, CTAs & buyer objections"),
-            .workspace(id: "", title: "All Videos", subtitle: "Full media gallery"),
+            .route(.scorecard, title: "Compare Niches", subtitle: "Scorecard across TikTok, Shorts & Long-Form"),
+            .route(.nicheExplorer, title: "Niche Explorer", subtitle: "Scrape keywords, suggestions & top creators"),
+            .route(.adExplorer, title: "Ad Explorer", subtitle: "Swipe file, OCR deconstruction & VoC"),
+            .route(.creatorPipeline, title: "Creator Pipeline", subtitle: "UGC outreach CRM across tracked creators"),
+            .route(.hookBank, title: "Hook & VoC Bank", subtitle: "Aggregated hooks, CTAs & buyer objections"),
+            .route(.allVideos, title: "All Videos", subtitle: "Full media gallery"),
             .batchRefresh,
         ]
 
         let topicItems: [CommandPaletteAction] = allTerms.map { term in
-            let q = term.lowercased()
-            let count = library.videos.filter {
-                $0.topic?.lowercased().contains(q) == true
-                    || $0.title?.lowercased().contains(q) == true
-                    || $0.hashtags.contains { $0.contains(q) }
-            }.count
+            let q = AnalyticsCore.normalizedTerm(term)
+            let count = AnalyticsCore.videos(in: library, matchingTerm: term).count
             return .topic(term: term, isSaved: savedNiches.contains(q), videoCount: count)
         }
 

@@ -63,74 +63,51 @@ enum CohortOutlierDetector {
     /// (`value > Q3 + 1.5 * IQR`) plus a minimum median lift (`>= 1.8×`), evaluated
     /// independently for views, likes, like rate, shares, and comments.
     static func detect(in items: [OutlierMetricItem]) -> [String: PostOutlierSummary] {
-        var signalsByID: [String: [OutlierSignal]] = [:]
+        let metricPasses: [(metric: String, isRate: Bool, entries: [(String, Double)])] = [
+            ("Views", false, items.compactMap { item in item.views.map { (item.id, Double($0)) } }),
+            ("Likes", false, items.compactMap { item in item.likes.map { (item.id, Double($0)) } }),
+            ("Like rate", true, items.compactMap { item in item.likeRate.map { (item.id, $0) } }),
+            ("Shares", false, items.compactMap { item in item.shares.map { (item.id, Double($0)) } }),
+            ("Comments", false, items.compactMap { item in item.comments.map { (item.id, Double($0)) } }),
+        ]
 
-        evaluate(
-            metric: "Views",
-            isRate: false,
-            entries: items.compactMap { item in item.views.map { (item.id, Double($0)) } },
-            into: &signalsByID
-        )
-        evaluate(
-            metric: "Likes",
-            isRate: false,
-            entries: items.compactMap { item in item.likes.map { (item.id, Double($0)) } },
-            into: &signalsByID
-        )
-        evaluate(
-            metric: "Like rate",
-            isRate: true,
-            entries: items.compactMap { item in item.likeRate.map { (item.id, $0) } },
-            into: &signalsByID
-        )
-        evaluate(
-            metric: "Shares",
-            isRate: false,
-            entries: items.compactMap { item in item.shares.map { (item.id, Double($0)) } },
-            into: &signalsByID
-        )
-        evaluate(
-            metric: "Comments",
-            isRate: false,
-            entries: items.compactMap { item in item.comments.map { (item.id, Double($0)) } },
-            into: &signalsByID
-        )
+        let allSignals: [(id: String, signal: OutlierSignal)] = metricPasses.flatMap { pass in
+            evaluate(metric: pass.metric, isRate: pass.isRate, entries: pass.entries)
+        }
 
-        var summaries: [String: PostOutlierSummary] = [:]
-        for (id, list) in signalsByID {
-            let sorted = list.sorted { lhs, rhs in
+        let grouped = Dictionary(grouping: allSignals, by: \.id)
+        return grouped.mapValues { pairs in
+            let sorted = pairs.map(\.signal).sorted { lhs, rhs in
                 if lhs.multiplier != rhs.multiplier { return lhs.multiplier > rhs.multiplier }
                 return lhs.metric < rhs.metric
             }
-            summaries[id] = PostOutlierSummary(signals: sorted)
+            return PostOutlierSummary(signals: sorted)
         }
-        return summaries
     }
 
     private static func evaluate(
         metric: String,
         isRate: Bool,
-        entries: [(String, Double)],
-        into output: inout [String: [OutlierSignal]]
-    ) {
+        entries: [(String, Double)]
+    ) -> [(id: String, signal: OutlierSignal)] {
         let valid = entries.filter { $0.1 > 0 }
-        guard valid.count >= minimumCohortSize else { return }
+        guard valid.count >= minimumCohortSize else { return [] }
 
-        for (index, candidate) in valid.enumerated() {
-            var peers: [Double] = []
-            peers.reserveCapacity(valid.count - 1)
-            for (peerIndex, entry) in valid.enumerated() where peerIndex != index {
-                peers.append(entry.1)
-            }
-            peers.sort()
+        return valid.enumerated().compactMap { index, candidate in
+            let peers = valid.enumerated()
+                .filter { $0.offset != index }
+                .map(\.element.1)
+                .sorted()
             let median = quantile(sorted: peers, fraction: 0.5)
-            guard median > 0 else { continue }
+            guard median > 0 else { return nil }
             let q1 = quantile(sorted: peers, fraction: 0.25)
             let q3 = quantile(sorted: peers, fraction: 0.75)
             let fence = q3 + 1.5 * (q3 - q1)
             let multiplier = candidate.1 / median
-            if candidate.1 > fence && multiplier >= minimumMultiplier {
-                let signal = OutlierSignal(
+            guard candidate.1 > fence && multiplier >= minimumMultiplier else { return nil }
+            return (
+                id: candidate.0,
+                signal: OutlierSignal(
                     metric: metric,
                     value: candidate.1,
                     peerMedian: median,
@@ -138,8 +115,7 @@ enum CohortOutlierDetector {
                     peerCount: peers.count,
                     isRate: isRate
                 )
-                output[candidate.0, default: []].append(signal)
-            }
+            )
         }
     }
 

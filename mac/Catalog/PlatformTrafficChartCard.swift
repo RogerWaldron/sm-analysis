@@ -116,26 +116,6 @@ struct PlatformTrafficChartCard: View {
         return Array(sorted.prefix(limit))
     }
 
-    private func medianInt(_ values: [Int]) -> Double {
-        let sorted = values.sorted()
-        guard !sorted.isEmpty else { return 0 }
-        let mid = sorted.count / 2
-        if sorted.count.isMultiple(of: 2) {
-            return Double(sorted[mid - 1] + sorted[mid]) / 2.0
-        }
-        return Double(sorted[mid])
-    }
-
-    private func medianDouble(_ values: [Double]) -> Double {
-        let sorted = values.sorted()
-        guard !sorted.isEmpty else { return 0 }
-        let mid = sorted.count / 2
-        if sorted.count.isMultiple(of: 2) {
-            return (sorted[mid - 1] + sorted[mid]) / 2.0
-        }
-        return sorted[mid]
-    }
-
     private var seriesSummaries: [TrafficSeriesSummary] {
         let limit = matchedSampleLimit
         return activeSeriesBuckets.map { bucket in
@@ -154,11 +134,11 @@ struct PlatformTrafficChartCard: View {
                 tint: bucket.tint,
                 totalCount: bucket.videos.count,
                 sampledCount: views.count,
-                medianViews: medianInt(views),
+                medianViews: AnalyticsCore.median(views) ?? 0,
                 totalViews: Double(views.reduce(0, +)),
                 organicViews: Double(organicViews),
                 sponsoredViews: Double(sponsoredViews),
-                medianVelocity: medianDouble(velocities),
+                medianVelocity: AnalyticsCore.median(velocities) ?? 0,
                 maxViews: Double(views.max() ?? 0),
                 outlierCount: outliers.count
             )

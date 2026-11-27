@@ -90,20 +90,11 @@ struct SearchTermDashboardView: View {
     @State private var errorMessage: String?
 
     private var normalizedTerm: String {
-        term.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    }
-
-    private func matchesTerm(_ video: Video) -> Bool {
-        let q = normalizedTerm
-        guard !q.isEmpty else { return false }
-        let inTopic = video.topic?.lowercased().contains(q) == true
-        let inTitle = video.title?.lowercased().contains(q) == true
-        let inTags = video.hashtags.contains { $0.contains(q) }
-        return inTopic || inTitle || inTags
+        AnalyticsCore.normalizedTerm(term)
     }
 
     private var allTermVideos: [Video] {
-        library.videos.filter(matchesTerm)
+        AnalyticsCore.videos(in: library, matchingTerm: term)
     }
 
     private var platformVideos: [Video] {
@@ -128,12 +119,9 @@ struct SearchTermDashboardView: View {
     }
 
     private var scopedVideos: [Video] {
-        let base = formatScopedVideos
-        guard let maxAge = recencyFilter.maxAgeSeconds else { return base }
-        let cutoff = Date().timeIntervalSince1970 - maxAge
-        return base.filter { video in
-            guard let published = video.publishedAt else { return false }
-            return published >= cutoff
+        let now = Date()
+        return formatScopedVideos.filter {
+            AnalyticsCore.isWithinRecency($0.publishedAt, maxAgeSeconds: recencyFilter.maxAgeSeconds, now: now)
         }
     }
 
@@ -160,20 +148,12 @@ struct SearchTermDashboardView: View {
         })
     }
 
-    private func effectiveViewsPerDay(for video: Video) -> Double? {
-        if let vpd = video.viewsPerDay, vpd > 0 { return vpd }
-        guard let views = video.views, views > 0, let published = video.publishedAt else { return nil }
-        let ageDays = max(1.0, (Date().timeIntervalSince1970 - published) / 86_400.0)
-        return Double(views) / ageDays
+    private func effectiveViewsPerDay(for video: Video, now: Date = Date()) -> Double? {
+        AnalyticsCore.effectiveViewsPerDay(for: video, now: now)
     }
 
-    private func compactAgeText(for video: Video) -> String? {
-        guard let published = video.publishedAt else { return nil }
-        let days = max(0, Int((Date().timeIntervalSince1970 - published) / 86_400.0))
-        if days < 1 { return "0d" }
-        if days < 30 { return "\(days)d" }
-        if days < 365 { return "\(days / 30)mo" }
-        return "\(days / 365)y"
+    private func compactAgeText(for video: Video, now: Date = Date()) -> String? {
+        AnalyticsCore.compactAgeText(for: video.publishedAt, now: now)
     }
 
     private var sortAvailabilityNote: String? {
@@ -727,11 +707,10 @@ struct SearchTermDashboardView: View {
     }
 
     private var kpiRow: some View {
-        let views = scopedVideos.compactMap(\.views).sorted()
-        let medianViews = views.isEmpty ? nil : views[views.count / 2]
-        let topViews = views.last
-        let rates = organicVideos.compactMap(\.likeRate).sorted()
-        let medianRate = rates.isEmpty ? nil : rates[rates.count / 2]
+        let views = scopedVideos.compactMap(\.views)
+        let medianViews = AnalyticsCore.median(views)
+        let topViews = views.max()
+        let medianRate = AnalyticsCore.median(organicVideos.compactMap(\.likeRate))
         let creatorTotal = Set(scopedVideos.map { $0.handle.lowercased() }).count
 
         return SwissKPIStrip(items: [
@@ -1068,7 +1047,7 @@ struct SearchTermDashboardView: View {
                             .foregroundStyle(ad.viewsPerDay != nil ? SwissColor.positive : SwissColor.inkTertiary)
                             .frame(width: 72, alignment: .trailing)
 
-                        Text((ad.daysActive ?? 0) > 0 ? "\(ad.daysActive!)d" : "—")
+                        Text(ad.daysActive.flatMap { $0 > 0 ? "\($0)d" : nil } ?? "—")
                             .font(SwissFont.microTabular)
                             .foregroundStyle(SwissColor.inkSecondary)
                             .frame(width: 56, alignment: .trailing)
@@ -1313,13 +1292,7 @@ struct ArchivedDashboardsView: View {
     @State private var termPendingDelete: String?
 
     private func counts(for term: String) -> (tiktok: Int, youtube: Int) {
-        let q = term.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let matching = library.videos.filter { video in
-            let inTopic = video.topic?.lowercased().contains(q) == true
-            let inTitle = video.title?.lowercased().contains(q) == true
-            let inTags = video.hashtags.contains { $0.contains(q) }
-            return inTopic || inTitle || inTags
-        }
+        let matching = AnalyticsCore.videos(in: library, matchingTerm: term)
         return (
             matching.filter { $0.platform == "tiktok" }.count,
             matching.filter { $0.platform == "youtube" }.count

@@ -599,7 +599,14 @@ fn delete_topic(db: &mut Connection, raw_term: &str) -> Result<usize> {
     Ok(posts.len())
 }
 
-fn record_batch(db: &mut Connection, file: &Path) -> Result<usize> {
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchRecordReport {
+    saved: usize,
+    errors: Vec<String>,
+}
+
+fn record_batch(db: &mut Connection, file: &Path) -> Result<BatchRecordReport> {
     let file = fs::canonicalize(file).context("opening batch creator checks")?;
     let checks: Vec<Check> = crate::read(&file)?;
     let base = file.parent().context("check batch must be a file")?;
@@ -607,7 +614,7 @@ fn record_batch(db: &mut Connection, file: &Path) -> Result<usize> {
         std::collections::BTreeSet::new();
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut saved = 0usize;
-    let mut last_err: Option<anyhow::Error> = None;
+    let mut errors: Vec<String> = Vec::new();
     for check in checks {
         let plat = check.platform.as_str().to_owned();
         let check_topics: Vec<String> = check
@@ -626,7 +633,7 @@ fn record_batch(db: &mut Connection, file: &Path) -> Result<usize> {
                 }
             }
             Err(e) => {
-                last_err = Some(e);
+                errors.push(e.to_string());
             }
         }
     }
@@ -639,11 +646,11 @@ fn record_batch(db: &mut Connection, file: &Path) -> Result<usize> {
         }
     }
     if saved == 0
-        && let Some(err) = last_err
+        && let Some(first) = errors.first()
     {
-        return Err(err);
+        bail!("{first}");
     }
-    Ok(saved)
+    Ok(BatchRecordReport { saved, errors })
 }
 
 #[derive(Deserialize)]
@@ -708,7 +715,14 @@ fn record(db: &mut Connection, file: &Path) -> Result<()> {
     Ok(())
 }
 
-fn store_check(tx: &rusqlite::Transaction, mut check: Check, base: &Path) -> Result<()> {
+struct NormalizedCheck {
+    check: Check,
+    digest: String,
+    scope: String,
+}
+
+/// Pure validation and normalization pipeline — zero database or filesystem side effects.
+fn normalize_check(mut check: Check, base: &Path) -> Result<NormalizedCheck> {
     check.creator = handle(&check.creator)?;
     let platform = check.platform;
     let platform_str = platform.as_str();
@@ -795,6 +809,21 @@ fn store_check(tx: &rusqlite::Transaction, mut check: Check, base: &Path) -> Res
     } else {
         check.playlist_url.clone().unwrap_or_default()
     };
+    Ok(NormalizedCheck {
+        check,
+        digest,
+        scope,
+    })
+}
+
+fn store_check(tx: &rusqlite::Transaction, check: Check, base: &Path) -> Result<()> {
+    let NormalizedCheck {
+        check,
+        digest,
+        scope,
+    } = normalize_check(check, base)?;
+    let platform = check.platform;
+    let platform_str = platform.as_str();
     let existing: Option<String> = tx
         .query_row(
             "SELECT digest FROM account_check WHERE platform=?1 AND handle=?2 AND checked=?3 AND scope=?4",
@@ -1155,8 +1184,8 @@ pub fn run(args: CatalogArgs) -> Result<()> {
         }
         CatalogCommand::RecordCheck { file } => record(&mut db, &file)?,
         CatalogCommand::RecordChecks { file } => {
-            let count = record_batch(&mut db, &file)?;
-            println!("{count}");
+            let report = record_batch(&mut db, &file)?;
+            println!("{}", serde_json::to_string(&report)?);
         }
         CatalogCommand::SetFollowersBatch { file } => {
             let count = set_followers_batch(&mut db, &file)?;

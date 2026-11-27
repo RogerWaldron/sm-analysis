@@ -62,7 +62,7 @@ struct AdExplorerView: View {
     let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> Void
     let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
     let onSetTracking: (String, String, Bool, Bool) async throws -> Void
-    let onSetAdOverride: (Video, String) async throws -> Void
+    let onSetAdOverride: (Video, AdOverrideState) async throws -> Void
 
     @State private var sessionProfiles: [ResearchSessionProfile] = ResearchSessionStore.loadProfiles()
     @State private var activeSessionID: String? = ResearchSessionStore.activeProfileID(for: "tiktok")
@@ -642,7 +642,7 @@ private struct AdInspector: View {
     let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> Void
     let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
     let onSetTracking: (Bool, Bool) async throws -> Void
-    let onSetAdOverride: (String) async throws -> Void
+    let onSetAdOverride: (AdOverrideState) async throws -> Void
 
     @State private var brandDraft = ""
     @State private var formatDraft = ""
@@ -859,13 +859,13 @@ private struct AdInspector: View {
                         .buttonStyle(SwissOutlineButtonStyle(compact: true))
                     HStack(spacing: 6) {
                         Button(video.isLikelyAd ? "Mark Organic" : "Mark as Ad") {
-                            let target = video.isLikelyAd ? "organic" : "ad"
+                            let target: AdOverrideState = video.isLikelyAd ? .organic : .ad
                             localBusy = true
                             Task {
                                 defer { localBusy = false }
                                 do {
                                     try await onSetAdOverride(target)
-                                    inspectorMessage = target == "ad" ? "Marked as ad." : "Marked as organic."
+                                    inspectorMessage = target == .ad ? "Marked as ad." : "Marked as organic."
                                 } catch {
                                     inspectorError = error.localizedDescription
                                 }
@@ -878,7 +878,12 @@ private struct AdInspector: View {
                                 localBusy = true
                                 Task {
                                     defer { localBusy = false }
-                                    try? await onSetAdOverride("auto")
+                                    do {
+                                        try await onSetAdOverride(.auto)
+                                        inspectorMessage = "Reset to automatic detection."
+                                    } catch {
+                                        inspectorError = error.localizedDescription
+                                    }
                                 }
                             }
                             .buttonStyle(SwissOutlineButtonStyle(compact: true))
