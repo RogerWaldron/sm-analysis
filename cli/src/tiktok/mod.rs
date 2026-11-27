@@ -1,0 +1,1171 @@
+mod library;
+mod media;
+mod playlist;
+mod transfer;
+
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Args, Subcommand, ValueEnum};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+const CREATOR_DB_APP_ID: i64 = 1397576780;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Platform {
+    #[default]
+    Tiktok,
+    Youtube,
+}
+
+impl Platform {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Tiktok => "tiktok",
+            Self::Youtube => "youtube",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum SessionMode {
+    #[default]
+    Anonymous,
+    Authenticated,
+}
+
+impl SessionMode {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Anonymous => "anonymous",
+            Self::Authenticated => "authenticated",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum OutreachStatus {
+    #[default]
+    Prospect,
+    Contacted,
+    Negotiating,
+    Active,
+    Passed,
+}
+
+impl OutreachStatus {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Prospect => "prospect",
+            Self::Contacted => "contacted",
+            Self::Negotiating => "negotiating",
+            Self::Active => "active",
+            Self::Passed => "passed",
+        }
+    }
+}
+
+#[derive(Args)]
+pub struct CatalogArgs {
+    /// Defaults to the SM Analysis creator catalog in the current user's Application Support.
+    #[arg(long, global = true)]
+    database: Option<PathBuf>,
+    #[command(subcommand)]
+    command: CatalogCommand,
+}
+
+#[derive(Subcommand)]
+enum CatalogCommand {
+    /// Import a public TikTok creator playlist in its current order, fetching metadata only.
+    ImportPlaylist { url: String },
+    /// Download one selected post from an imported TikTok playlist.
+    Download {
+        playlist_id: String,
+        post_id: String,
+    },
+    /// Download a TikTok video directly from its post URL using rtkd.
+    DownloadUrl {
+        /// TikTok post URL (e.g. https://www.tiktok.com/@creator/video/1234567890).
+        url: String,
+        /// TikTok session cookie string.
+        #[arg(long, conflicts_with = "cookie_file")]
+        cookie: Option<String>,
+        /// Path to a file containing the TikTok session cookie string.
+        #[arg(long, conflicts_with = "cookie")]
+        cookie_file: Option<PathBuf>,
+        /// Search term / topic folder name (creates <search_term>/<creator>/<platform>/{Content,Ads}).
+        #[arg(long)]
+        topic: Option<String>,
+        /// Save into <search_term>/<creator>/<platform>/Ads instead of auto-detecting.
+        #[arg(long, conflicts_with = "content")]
+        ad: bool,
+        /// Save into <search_term>/<creator>/<platform>/Content instead of auto-detecting.
+        #[arg(long, conflicts_with = "ad")]
+        content: bool,
+    },
+    /// Use an existing folder for local source movies and downloads.
+    MediaFolder { folder: PathBuf },
+    /// Migrate existing saved media into <search_term>/<creator>/<platform>/{Content,Ads} and refresh hashtags.json files.
+    OrganizeMedia,
+    /// Follow a creator account on a platform before its first check.
+    Track {
+        handle: String,
+        #[arg(long, value_enum, default_value_t = Platform::Tiktok)]
+        platform: Platform,
+        /// Optional creator ID to group accounts across platforms.
+        #[arg(long)]
+        creator: Option<String>,
+        /// Optional creator display name.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Start, update, or stop tracking a creator for organic content and/or ads.
+    SetTracking {
+        handle: String,
+        #[arg(long, value_enum, default_value_t = Platform::Tiktok)]
+        platform: Platform,
+        #[arg(long, action = clap::ArgAction::Set)]
+        content: bool,
+        #[arg(long, action = clap::ArgAction::Set)]
+        ads: bool,
+    },
+    /// Record a creator's follower/subscriber count for Views-to-Followers breakout scoring.
+    SetFollowers {
+        handle: String,
+        #[arg(long, value_enum, default_value_t = Platform::Tiktok)]
+        platform: Platform,
+        #[arg(long)]
+        followers: i64,
+    },
+    /// Record a completed manual check of a creator's account now.
+    MarkChecked {
+        handle: String,
+        #[arg(long, value_enum, default_value_t = Platform::Tiktok)]
+        platform: Platform,
+    },
+    /// Import a timestamped creator or playlist check from JSON.
+    RecordCheck { file: PathBuf },
+    /// Save scraped niche search suggestions and top creators into the catalog.
+    NicheSave { file: PathBuf },
+    /// Link a saved movie to its catalog card.
+    AttachMovie {
+        post_id: String,
+        file: PathBuf,
+        #[arg(long, value_enum, default_value_t = Platform::Tiktok)]
+        platform: Platform,
+    },
+    /// Show tracked creators, current video cards, playlists and per-platform outlier topics as JSON.
+    Library,
+    /// Show the sequence of original counts for one post as JSON.
+    History {
+        post_id: String,
+        #[arg(long, value_enum, default_value_t = Platform::Tiktok)]
+        platform: Platform,
+    },
+    /// Link an additional platform handle to an existing creator.
+    LinkAccount {
+        creator_id: String,
+        handle: String,
+        #[arg(long, value_enum)]
+        platform: Platform,
+    },
+    /// Update a creator's UGC outreach CRM status and notes.
+    SetOutreach {
+        creator_id: String,
+        #[arg(long, value_enum)]
+        status: OutreachStatus,
+        #[arg(long)]
+        notes: Option<String>,
+    },
+    /// Save marketing metadata (brand, format, hook, CTA, deconstruction JSON) for a video or ad.
+    TagVideo {
+        post_id: String,
+        #[arg(long, value_enum, default_value_t = Platform::Tiktok)]
+        platform: Platform,
+        #[arg(long)]
+        brand: Option<String>,
+        #[arg(long)]
+        format: Option<String>,
+        #[arg(long)]
+        hook: Option<String>,
+        #[arg(long)]
+        cta: Option<String>,
+        #[arg(long)]
+        deconstruction_file: Option<PathBuf>,
+    },
+    /// Save scraped comments for a video or ad into SQLite for VoC analysis.
+    SaveComments { file: PathBuf },
+    /// Permanently delete a search term / topic from SQLite and remove its saved local media.
+    DeleteTopic { term: String },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Check {
+    #[serde(default)]
+    platform: Platform,
+    #[serde(alias = "channel")]
+    creator: String,
+    checked_at: i64,
+    playlist_url: Option<String>,
+    #[serde(default)]
+    single_post: bool,
+    status: Status,
+    reason: Option<String>,
+    source: String,
+    #[serde(default)]
+    session_mode: SessionMode,
+    #[serde(default)]
+    session_label: Option<String>,
+    #[serde(default)]
+    videos: Vec<Observation>,
+}
+
+#[derive(Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Status {
+    Complete,
+    Partial,
+    Failed,
+}
+
+impl Status {
+    fn text(&self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::Partial => "partial",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Observation {
+    post_id: String,
+    published_at: Option<i64>,
+    title: Option<String>,
+    topic: Option<String>,
+    #[serde(default)]
+    creative_format: Option<String>,
+    thumbnail_path: Option<PathBuf>,
+    thumbnail_url: Option<String>,
+    movie_path: Option<PathBuf>,
+    hashtags: Option<Vec<String>>,
+    likes: Option<i64>,
+    comments: Option<i64>,
+    shares: Option<i64>,
+    views: Option<i64>,
+}
+
+fn handle(raw: &str) -> Result<String> {
+    let name = raw.trim().trim_start_matches('@').to_ascii_lowercase();
+    ensure!(
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-')),
+        "expected a creator handle"
+    );
+    Ok(name)
+}
+
+fn ensure_creator_account(
+    tx: &rusqlite::Transaction,
+    platform: Platform,
+    raw_handle: &str,
+    creator_id: Option<&str>,
+    display_name: Option<&str>,
+    mark_tracked: bool,
+) -> Result<(String, String)> {
+    let h = handle(raw_handle)?;
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT creator_id FROM creator_account WHERE platform=?1 AND handle=?2",
+            params![platform.as_str(), &h],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(cid) = existing {
+        if mark_tracked {
+            tx.execute(
+                "UPDATE creator SET tracked = 1, track_content = CASE WHEN tracked = 0 THEN 1 ELSE track_content END, track_ads = CASE WHEN tracked = 0 THEN 1 ELSE track_ads END WHERE id = ?1",
+                [&cid],
+            )?;
+        }
+        return Ok((cid, h));
+    }
+    let cid = match creator_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom) => playlist::sanitize_creator_slug(custom),
+        None => playlist::sanitize_creator_slug(&h),
+    };
+    let label = display_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("@{h}"));
+    let flag = if mark_tracked { 1 } else { 0 };
+    tx.execute(
+        "INSERT OR IGNORE INTO creator(id, display_name, tracked, track_content, track_ads) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![&cid, &label, flag, flag, flag],
+    )?;
+    if mark_tracked {
+        tx.execute(
+            "UPDATE creator SET tracked = 1, track_content = CASE WHEN tracked = 0 THEN 1 ELSE track_content END, track_ads = CASE WHEN tracked = 0 THEN 1 ELSE track_ads END WHERE id = ?1",
+            [&cid],
+        )?;
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO creator_account(platform, handle, creator_id) VALUES (?1, ?2, ?3)",
+        params![platform.as_str(), &h, &cid],
+    )?;
+    Ok((cid, h))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NicheSaveInput {
+    #[serde(default)]
+    platform: Platform,
+    query: String,
+    #[serde(default)]
+    session_mode: SessionMode,
+    #[serde(default)]
+    session_label: Option<String>,
+    #[serde(default)]
+    suggestions: Option<Vec<String>>,
+    #[serde(default, alias = "users")]
+    creators: Option<Vec<NicheCreatorInput>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NicheCreatorInput {
+    handle: String,
+    display_name: Option<String>,
+    followers: Option<String>,
+    bio: Option<String>,
+}
+
+fn save_niche(db: &mut Connection, file: &Path) -> Result<()> {
+    let file = fs::canonicalize(file).context("opening niche scrape file")?;
+    let input: NicheSaveInput = crate::read(&file)?;
+    let query = input.query.trim().to_lowercase();
+    ensure!(!query.is_empty(), "niche query cannot be blank");
+    let platform = input.platform.as_str();
+    let session_mode = input.session_mode.as_str();
+    let session_label = input
+        .session_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now: i64 = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
+    if let Some(suggestions) = input.suggestions {
+        tx.execute(
+            "DELETE FROM niche_suggestion WHERE platform=?1 AND query=?2 AND session_mode=?3",
+            params![platform, &query, session_mode],
+        )?;
+        let mut seen = std::collections::HashSet::new();
+        let mut position: i64 = 0;
+        for raw in suggestions {
+            let text = raw.trim();
+            if text.is_empty() || !seen.insert(text.to_lowercase()) {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO niche_suggestion(platform,query,session_mode,session_label,suggestion,position,scraped_at) VALUES (?,?,?,?,?,?,?)",
+                params![platform, &query, session_mode, &session_label, text, position, now],
+            )?;
+            position += 1;
+        }
+    }
+    if let Some(creators) = input.creators {
+        tx.execute(
+            "DELETE FROM niche_creator WHERE platform=?1 AND query=?2 AND session_mode=?3",
+            params![platform, &query, session_mode],
+        )?;
+        let mut seen = std::collections::HashSet::new();
+        let mut position: i64 = 0;
+        for u in creators {
+            let Ok(h) = handle(&u.handle) else {
+                continue;
+            };
+            if !seen.insert(h.clone()) {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO niche_creator(platform,query,session_mode,session_label,handle,display_name,followers,bio,position,scraped_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                params![platform, &query, session_mode, &session_label, &h, u.display_name, u.followers, u.bio, position, now],
+            )?;
+            position += 1;
+            if position >= 10 {
+                break;
+            }
+        }
+    }
+    tx.commit()?;
+    if let Some(root) = media::configured(db)?
+        && root.is_dir()
+    {
+        playlist::write_all_hashtag_metrics_for_topic(db, &root, &query, platform)?;
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SaveCommentsInput {
+    #[serde(default)]
+    platform: Platform,
+    post_id: String,
+    comments: Vec<CommentInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CommentInput {
+    comment_id: Option<String>,
+    author: Option<String>,
+    text: String,
+    likes: Option<i64>,
+}
+
+fn save_comments(db: &mut Connection, file: &Path) -> Result<usize> {
+    let file = fs::canonicalize(file).context("opening comments file")?;
+    let input: SaveCommentsInput = crate::read(&file)?;
+    let platform = input.platform.as_str();
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM video WHERE platform=?1 AND post=?2)",
+        params![platform, &input.post_id],
+        |r| r.get(0),
+    )?;
+    ensure!(exists, "unknown post {} on {platform}", input.post_id);
+    let now: i64 = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
+    let mut saved = 0usize;
+    for item in input.comments {
+        let text = item.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let cid = item
+            .comment_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                let hash = Sha256::digest(format!("{}:{text}", item.author.as_deref().unwrap_or("")));
+                format!("{:x}", hash)[..16].to_owned()
+            });
+        let likes = item.likes.filter(|&n| n >= 0);
+        tx.execute(
+            "INSERT INTO video_comment(platform,post,comment_id,author,text,likes,scraped_at) VALUES (?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(platform,post,comment_id) DO UPDATE SET author=COALESCE(excluded.author,author), text=excluded.text, likes=COALESCE(excluded.likes,likes), scraped_at=excluded.scraped_at",
+            params![platform, &input.post_id, cid, item.author, text, likes, now],
+        )?;
+        saved += 1;
+    }
+    tx.commit()?;
+    Ok(saved)
+}
+
+fn delete_topic(db: &mut Connection, raw_term: &str) -> Result<usize> {
+    let term = raw_term.trim().to_lowercase();
+    ensure!(!term.is_empty(), "topic term cannot be blank");
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+    let posts: Vec<(String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT DISTINCT platform, post FROM observation WHERE LOWER(TRIM(COALESCE(topic, ''))) = ?1",
+        )?;
+        stmt.query_map([&term], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    let mut media_paths: Vec<PathBuf> = Vec::new();
+    for (platform, post) in &posts {
+        let mut stmt = tx.prepare(
+            "SELECT movie, thumbnail FROM observation WHERE platform = ?1 AND post = ?2",
+        )?;
+        for row in stmt.query_map(params![platform, post], |r| {
+            Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+        })? {
+            let (movie, thumb) = row?;
+            if let Some(p) = movie { media_paths.push(PathBuf::from(p)); }
+            if let Some(p) = thumb { media_paths.push(PathBuf::from(p)); }
+        }
+        let attached: Option<String> = tx
+            .query_row(
+                "SELECT attached_movie FROM video WHERE platform = ?1 AND post = ?2",
+                params![platform, post],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(p) = attached {
+            media_paths.push(PathBuf::from(p));
+        }
+    }
+
+    tx.execute("DELETE FROM niche_suggestion WHERE LOWER(TRIM(query)) = ?1", [&term])?;
+    tx.execute("DELETE FROM niche_creator WHERE LOWER(TRIM(query)) = ?1", [&term])?;
+
+    for (platform, post) in &posts {
+        tx.execute("DELETE FROM video_comment WHERE platform = ?1 AND post = ?2", params![platform, post])?;
+        tx.execute("DELETE FROM playlist_entry WHERE platform = ?1 AND post = ?2", params![platform, post])?;
+        tx.execute("DELETE FROM hashtag WHERE platform = ?1 AND post = ?2", params![platform, post])?;
+        tx.execute("DELETE FROM observation WHERE platform = ?1 AND post = ?2", params![platform, post])?;
+        tx.execute("DELETE FROM video WHERE platform = ?1 AND post = ?2", params![platform, post])?;
+    }
+
+    tx.execute(
+        "DELETE FROM account_check WHERE scope LIKE 'post:%' AND NOT EXISTS (SELECT 1 FROM observation o WHERE o.check_id = account_check.id)",
+        [],
+    )?;
+    tx.execute(
+        "DELETE FROM creator_account WHERE creator_id IN (SELECT id FROM creator WHERE tracked = 0)
+         AND NOT EXISTS (SELECT 1 FROM video v WHERE v.platform = creator_account.platform AND v.handle = creator_account.handle)
+         AND NOT EXISTS (SELECT 1 FROM account_check c WHERE c.platform = creator_account.platform AND c.handle = creator_account.handle)
+         AND NOT EXISTS (SELECT 1 FROM playlist p WHERE p.platform = creator_account.platform AND p.handle = creator_account.handle)",
+        [],
+    )?;
+    tx.execute(
+        "DELETE FROM creator WHERE tracked = 0 AND NOT EXISTS (SELECT 1 FROM creator_account a WHERE a.creator_id = creator.id)",
+        [],
+    )?;
+    tx.commit()?;
+
+    if let Some(root) = media::configured(db)?
+        && root.is_dir()
+        && let Ok(canonical_root) = fs::canonicalize(&root)
+    {
+        let slug = playlist::sanitize_search_term(&term);
+        let topic_dir = canonical_root.join(&slug);
+        if topic_dir.is_dir()
+            && let Ok(canonical_dir) = fs::canonicalize(&topic_dir)
+            && canonical_dir.starts_with(&canonical_root)
+            && canonical_dir != canonical_root
+        {
+            let _ = fs::remove_dir_all(&canonical_dir);
+        }
+        for path in media_paths {
+            if let Ok(canonical_file) = fs::canonicalize(&path)
+                && canonical_file.starts_with(&canonical_root)
+                && canonical_file != canonical_root
+            {
+                if canonical_file.is_file() {
+                    let _ = fs::remove_file(&canonical_file);
+                }
+                if let Some(parent) = canonical_file.parent()
+                    && parent.starts_with(&canonical_root)
+                    && parent != canonical_root
+                {
+                    let _ = fs::remove_dir(parent);
+                }
+            }
+        }
+    }
+
+    Ok(posts.len())
+}
+
+fn record(db: &mut Connection, file: &Path) -> Result<()> {
+    let file = fs::canonicalize(file).context("opening creator check")?;
+    let check: Check = crate::read(&file)?;
+    let platform_str = check.platform.as_str();
+    let topics: std::collections::BTreeSet<String> = check
+        .videos
+        .iter()
+        .filter_map(|v| v.topic.as_deref())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    store_check(&tx, check, file.parent().context("check must be a file")?)?;
+    tx.commit()?;
+    if let Some(root) = media::configured(db)?
+        && root.is_dir()
+    {
+        for topic in topics {
+            playlist::write_all_hashtag_metrics_for_topic(db, &root, &topic, platform_str)?;
+        }
+    }
+    Ok(())
+}
+
+fn store_check(tx: &rusqlite::Transaction, mut check: Check, base: &Path) -> Result<()> {
+    check.creator = handle(&check.creator)?;
+    let platform = check.platform;
+    let platform_str = platform.as_str();
+    ensure!(
+        check.checked_at > 0 && check.checked_at <= 253402300799,
+        "checkedAt must be UTC Unix seconds"
+    );
+    ensure!(
+        !check.source.trim().is_empty(),
+        "include the source of this check"
+    );
+    if let Some(url) = &check.playlist_url {
+        ensure!(!url.trim().is_empty(), "playlistUrl cannot be blank");
+    }
+    ensure!(
+        check.status == Status::Complete
+            || check.reason.as_ref().is_some_and(|r| !r.trim().is_empty()),
+        "include a reason for a partial or failed check"
+    );
+    ensure!(
+        check.status != Status::Failed || check.videos.is_empty(),
+        "use partial for a check with recovered observations"
+    );
+    check.videos.sort_by(|a, b| a.post_id.cmp(&b.post_id));
+    ensure!(
+        !check
+            .videos
+            .windows(2)
+            .any(|pair| pair[0].post_id == pair[1].post_id),
+        "duplicate post in one check"
+    );
+    for video in &mut check.videos {
+        ensure!(
+            !video.post_id.is_empty()
+                && if platform == Platform::Tiktok {
+                    video.post_id.bytes().all(|c| c.is_ascii_digit())
+                } else {
+                    video
+                        .post_id
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+                },
+            "invalid postId for {platform_str}"
+        );
+        ensure!(
+            video
+                .published_at
+                .is_none_or(|t| t > 0 && t <= check.checked_at),
+            "publishedAt must precede or equal checkedAt"
+        );
+        ensure!(
+            [video.likes, video.comments, video.shares, video.views]
+                .into_iter()
+                .flatten()
+                .all(|n| n >= 0),
+            "counts must be nonnegative or null"
+        );
+        if let Some(tags) = &mut video.hashtags {
+            for tag in tags.iter_mut() {
+                *tag = tag.trim().trim_start_matches('#').to_lowercase();
+                ensure!(
+                    !tag.is_empty() && !tag.contains(char::is_whitespace) && !tag.contains('#'),
+                    "invalid hashtag"
+                );
+            }
+            tags.sort();
+            tags.dedup();
+        }
+        for path in [&mut video.thumbnail_path, &mut video.movie_path]
+            .into_iter()
+            .flatten()
+        {
+            ensure!(!path.as_os_str().is_empty(), "empty media path");
+            *path = base.join(&*path);
+        }
+    }
+    let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&check)?));
+    let scope = if check.single_post {
+        ensure!(
+            check.playlist_url.is_none() && check.videos.len() == 1,
+            "singlePost requires exactly one video and no playlistUrl"
+        );
+        format!("post:{}", check.videos[0].post_id)
+    } else {
+        check.playlist_url.clone().unwrap_or_default()
+    };
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT digest FROM account_check WHERE platform=?1 AND handle=?2 AND checked=?3 AND scope=?4",
+            params![platform_str, &check.creator, check.checked_at, &scope],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(old) = existing {
+        ensure!(
+            old == digest,
+            "different data already exists for this creator, scope and check time"
+        );
+        return Ok(());
+    }
+    ensure_creator_account(tx, platform, &check.creator, None, None, !check.single_post)?;
+    let session_label = check
+        .session_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    tx.execute(
+        "INSERT INTO account_check(platform,handle,checked,scope,status,reason,source,digest,session_mode,session_label) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        params![
+            platform_str,
+            &check.creator,
+            check.checked_at,
+            &scope,
+            check.status.text(),
+            check.reason,
+            check.source,
+            digest,
+            check.session_mode.as_str(),
+            session_label
+        ],
+    )?;
+    let id = tx.last_insert_rowid();
+    for v in check.videos {
+        tx.execute(
+            "INSERT OR IGNORE INTO video(platform,post,handle) VALUES (?,?,?)",
+            params![platform_str, &v.post_id, &check.creator],
+        )?;
+        let owner: String = tx.query_row(
+            "SELECT handle FROM video WHERE platform=?1 AND post=?2",
+            params![platform_str, &v.post_id],
+            |r| r.get(0),
+        )?;
+        if owner != check.creator {
+            let is_placeholder = matches!(
+                owner.as_str(),
+                "youtube_creator" | "youtube_shorts" | "unknown"
+            );
+            let new_is_placeholder = matches!(
+                check.creator.as_str(),
+                "youtube_creator" | "youtube_shorts" | "unknown"
+            );
+            if is_placeholder && !new_is_placeholder {
+                tx.execute(
+                    "UPDATE video SET handle=?1 WHERE platform=?2 AND post=?3",
+                    params![&check.creator, platform_str, &v.post_id],
+                )?;
+            } else if new_is_placeholder && !is_placeholder {
+                // Keep the real creator already recorded for this post.
+            } else {
+                ensure!(
+                    owner == check.creator,
+                    "post {} on {platform_str} already belongs to @{owner}",
+                    v.post_id
+                );
+            }
+        }
+        if let Some(format) = v.creative_format.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            tx.execute(
+                "UPDATE video SET creative_format = COALESCE(creative_format, ?1) WHERE platform=?2 AND post=?3",
+                params![format, platform_str, &v.post_id],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO observation(check_id,platform,post,published,title,topic,thumbnail,cover_url,movie,tags_known,likes,comments,shares,views) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            params![
+                id,
+                platform_str,
+                &v.post_id,
+                v.published_at,
+                v.title,
+                v.topic,
+                v.thumbnail_path.as_deref().map(Path::to_string_lossy),
+                v.thumbnail_url,
+                v.movie_path.as_deref().map(Path::to_string_lossy),
+                v.hashtags.is_some(),
+                v.likes,
+                v.comments,
+                v.shares,
+                v.views
+            ],
+        )?;
+        for tag in v.hashtags.unwrap_or_default() {
+            tx.execute(
+                "INSERT INTO hashtag VALUES (?,?,?,?)",
+                params![id, platform_str, &v.post_id, tag],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn connect(path: &Path) -> Result<Connection> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let mut db = Connection::open(path)?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let app: i64 = tx.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+    let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if app == 0 && version == 0 {
+        let empty: bool = tx.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE name NOT LIKE 'sqlite_%')",
+            [],
+            |r| r.get(0),
+        )?;
+        ensure!(empty, "selected database already contains other tables");
+        tx.execute_batch(include_str!("schema.sql"))?;
+    } else if app == CREATOR_DB_APP_ID && (1..=6).contains(&version) {
+        if version < 2 {
+            tx.execute_batch(
+                "ALTER TABLE account_check ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated'));
+                 ALTER TABLE account_check ADD COLUMN session_label TEXT;
+                 DROP VIEW IF EXISTS observed_video;
+                 CREATE VIEW observed_video AS
+                 SELECT o.*, c.checked, c.session_mode, c.session_label FROM observation o JOIN account_check c ON c.id = o.check_id;
+                 CREATE TABLE niche_suggestion_v2 (
+                     platform TEXT NOT NULL DEFAULT 'tiktok',
+                     query TEXT NOT NULL,
+                     session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated')),
+                     session_label TEXT,
+                     suggestion TEXT NOT NULL,
+                     position INTEGER NOT NULL,
+                     scraped_at INTEGER NOT NULL,
+                     PRIMARY KEY(platform, query, session_mode, suggestion)
+                 );
+                 INSERT INTO niche_suggestion_v2(platform,query,session_mode,session_label,suggestion,position,scraped_at)
+                 SELECT platform,query,'anonymous',NULL,suggestion,position,scraped_at FROM niche_suggestion;
+                 DROP TABLE niche_suggestion;
+                 ALTER TABLE niche_suggestion_v2 RENAME TO niche_suggestion;
+                 CREATE TABLE niche_creator_v2 (
+                     platform TEXT NOT NULL DEFAULT 'tiktok',
+                     query TEXT NOT NULL,
+                     session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated')),
+                     session_label TEXT,
+                     handle TEXT NOT NULL,
+                     display_name TEXT,
+                     followers TEXT,
+                     bio TEXT,
+                     position INTEGER NOT NULL,
+                     scraped_at INTEGER NOT NULL,
+                     PRIMARY KEY(platform, query, session_mode, handle)
+                 );
+                 INSERT INTO niche_creator_v2(platform,query,session_mode,session_label,handle,display_name,followers,bio,position,scraped_at)
+                 SELECT platform,query,'anonymous',NULL,handle,display_name,followers,bio,position,scraped_at FROM niche_creator;
+                 DROP TABLE niche_creator;
+                 ALTER TABLE niche_creator_v2 RENAME TO niche_creator;
+                 PRAGMA user_version = 2;",
+            )?;
+        }
+        if version < 3 {
+            tx.execute_batch(
+                "ALTER TABLE creator ADD COLUMN outreach_status TEXT NOT NULL DEFAULT 'prospect' CHECK(outreach_status IN ('prospect','contacted','negotiating','active','passed'));
+                 ALTER TABLE creator ADD COLUMN outreach_notes TEXT;
+                 ALTER TABLE video ADD COLUMN brand TEXT;
+                 ALTER TABLE video ADD COLUMN creative_format TEXT;
+                 ALTER TABLE video ADD COLUMN hook_type TEXT;
+                 ALTER TABLE video ADD COLUMN cta_text TEXT;
+                 ALTER TABLE video ADD COLUMN deconstruction_json TEXT;
+                 CREATE TABLE IF NOT EXISTS video_comment (
+                     platform TEXT NOT NULL,
+                     post TEXT NOT NULL,
+                     comment_id TEXT NOT NULL,
+                     author TEXT,
+                     text TEXT NOT NULL,
+                     likes INTEGER CHECK(likes >= 0),
+                     scraped_at INTEGER NOT NULL,
+                     PRIMARY KEY(platform, post, comment_id),
+                     FOREIGN KEY(platform, post) REFERENCES video(platform, post)
+                 );
+                 CREATE INDEX IF NOT EXISTS video_comment_by_post ON video_comment(platform, post, likes DESC);
+                 PRAGMA user_version = 3;",
+            )?;
+        }
+        if version < 4 {
+            tx.execute_batch(
+                "ALTER TABLE creator ADD COLUMN tracked INTEGER NOT NULL DEFAULT 1 CHECK(tracked IN (0, 1));
+                 UPDATE creator SET tracked = 0
+                 WHERE outreach_status = 'prospect'
+                   AND outreach_notes IS NULL
+                   AND EXISTS (
+                       SELECT 1 FROM creator_account a
+                       JOIN account_check c ON c.platform = a.platform AND c.handle = a.handle
+                       WHERE a.creator_id = creator.id
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM creator_account a
+                       JOIN account_check c ON c.platform = a.platform AND c.handle = a.handle
+                       WHERE a.creator_id = creator.id AND c.scope NOT LIKE 'post:%'
+                   );
+                 PRAGMA user_version = 4;",
+            )?;
+        }
+        if version < 5 {
+            tx.execute_batch(
+                "ALTER TABLE creator ADD COLUMN track_content INTEGER NOT NULL DEFAULT 0 CHECK(track_content IN (0, 1));
+                 ALTER TABLE creator ADD COLUMN track_ads INTEGER NOT NULL DEFAULT 0 CHECK(track_ads IN (0, 1));
+                 UPDATE creator SET track_content = tracked, track_ads = tracked;
+                 PRAGMA user_version = 5;",
+            )?;
+        }
+        if version < 6 {
+            tx.execute_batch(
+                "ALTER TABLE creator_account ADD COLUMN follower_count INTEGER CHECK(follower_count >= 0);
+                 PRAGMA user_version = 6;",
+            )?;
+        }
+    } else {
+        bail!(
+            "unsupported catalog database (app_id={app}, schema version={version}); use a fresh creators.sqlite3 database"
+        );
+    }
+    tx.commit()?;
+    Ok(db)
+}
+
+pub fn run(args: CatalogArgs) -> Result<()> {
+    let path = match args.database {
+        Some(path) => path,
+        None => PathBuf::from(std::env::var_os("HOME").context("specify --database")?)
+            .join("Library/Application Support/SMAnalysis/creators.sqlite3"),
+    };
+    let mut db = connect(&path)?;
+    match args.command {
+        CatalogCommand::MediaFolder { folder } => media::configure(&mut db, &path, &folder)?,
+        CatalogCommand::ImportPlaylist { url } => {
+            let id = playlist::import(&mut db, &path, &url)?;
+            println!("{}", serde_json::to_string(&id)?);
+        }
+        CatalogCommand::Download {
+            playlist_id,
+            post_id,
+        } => {
+            playlist::download(&mut db, &path, &playlist_id, &post_id)?;
+        }
+        CatalogCommand::DownloadUrl {
+            url,
+            cookie,
+            cookie_file,
+            topic,
+            ad,
+            content,
+        } => {
+            let cookie = match (cookie, cookie_file) {
+                (Some(value), None) => value,
+                (None, Some(file)) => fs::read_to_string(&file)
+                    .with_context(|| format!("opening {}", file.display()))?,
+                (None, None) => bail!("provide --cookie or --cookie-file"),
+                (Some(_), Some(_)) => bail!("pass either --cookie or --cookie-file, not both"),
+            };
+            let ad_override = if ad {
+                Some(true)
+            } else if content {
+                Some(false)
+            } else {
+                None
+            };
+            let saved = playlist::download_url(
+                &mut db,
+                &path,
+                &url,
+                &cookie,
+                topic.as_deref(),
+                ad_override,
+            )?;
+            println!("{}", saved.display());
+        }
+        CatalogCommand::OrganizeMedia => {
+            let moved = playlist::organize_media(&mut db, &path)?;
+            println!(
+                "Migrated {moved} video(s) into <search_term>/<creator>/<platform>/{{Content,Ads}} and refreshed hashtags.json files."
+            );
+        }
+        CatalogCommand::Track {
+            handle: raw,
+            platform,
+            creator,
+            name,
+        } => {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            ensure_creator_account(&tx, platform, &raw, creator.as_deref(), name.as_deref(), true)?;
+            tx.commit()?;
+        }
+        CatalogCommand::SetTracking {
+            handle: raw,
+            platform,
+            content,
+            ads,
+        } => {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let tracked = content || ads;
+            let (cid, _) = ensure_creator_account(&tx, platform, &raw, None, None, tracked)?;
+            tx.execute(
+                "UPDATE creator SET tracked = ?1, track_content = ?2, track_ads = ?3 WHERE id = ?4",
+                params![
+                    if tracked { 1 } else { 0 },
+                    if content { 1 } else { 0 },
+                    if ads { 1 } else { 0 },
+                    &cid
+                ],
+            )?;
+            tx.commit()?;
+        }
+        CatalogCommand::SetFollowers {
+            handle: raw,
+            platform,
+            followers,
+        } => {
+            ensure!(followers >= 0, "followers must be nonnegative");
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let (_, h) = ensure_creator_account(&tx, platform, &raw, None, None, false)?;
+            tx.execute(
+                "UPDATE creator_account SET follower_count = ?1 WHERE platform = ?2 AND handle = ?3",
+                params![followers, platform.as_str(), &h],
+            )?;
+            tx.commit()?;
+        }
+        CatalogCommand::MarkChecked {
+            handle: raw,
+            platform,
+        } => {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let (_, h) = ensure_creator_account(&tx, platform, &raw, None, None, true)?;
+            tx.execute(
+                "INSERT INTO account_check(platform,handle,checked,scope,status,source,digest)
+                 VALUES (?1,?2,unixepoch(),'','complete','manual','manual')",
+                params![platform.as_str(), &h],
+            )
+            .context("recording the creator check (only one full check per account per second)")?;
+            tx.commit()?;
+        }
+        CatalogCommand::RecordCheck { file } => record(&mut db, &file)?,
+        CatalogCommand::NicheSave { file } => save_niche(&mut db, &file)?,
+        CatalogCommand::AttachMovie {
+            post_id,
+            file,
+            platform,
+        } => {
+            let movie = fs::canonicalize(file).context("opening local movie")?;
+            ensure!(movie.is_file(), "select a movie file");
+            ensure!(
+                db.execute(
+                    "UPDATE video SET attached_movie=?1 WHERE platform=?2 AND post=?3",
+                    params![movie.to_string_lossy(), platform.as_str(), post_id]
+                )? == 1,
+                "unknown post ID"
+            );
+        }
+        CatalogCommand::Library => {
+            let tx = db.transaction()?;
+            println!("{}", serde_json::to_string(&library::read(&tx)?)?);
+            tx.commit()?;
+        }
+        CatalogCommand::History { post_id, platform } => {
+            let mut statement = db.prepare(
+                "SELECT c.checked,c.source,o.likes,o.comments,o.shares,o.views
+                 FROM observation o
+                 JOIN account_check c ON c.id=o.check_id
+                 WHERE o.platform=?1 AND o.post=?2
+                 ORDER BY c.checked,c.id",
+            )?;
+            let rows = statement
+                .query_map(params![platform.as_str(), post_id], |r| {
+                    Ok(serde_json::json!({
+                        "checkedAt": r.get::<_,i64>(0)?, "source": r.get::<_,String>(1)?,
+                        "likes": r.get::<_,Option<i64>>(2)?, "comments": r.get::<_,Option<i64>>(3)?,
+                        "shares": r.get::<_,Option<i64>>(4)?, "views": r.get::<_,Option<i64>>(5)?
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            println!("{}", serde_json::to_string(&rows)?);
+        }
+        CatalogCommand::LinkAccount {
+            creator_id,
+            handle: raw_handle,
+            platform,
+        } => {
+            let h = handle(&raw_handle)?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let creator_exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM creator WHERE id=?1)",
+                [&creator_id],
+                |r| r.get(0),
+            )?;
+            ensure!(creator_exists, "unknown creator ID: {creator_id}");
+            tx.execute(
+                "INSERT INTO creator_account(platform, handle, creator_id) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(platform, handle) DO UPDATE SET creator_id=excluded.creator_id",
+                params![platform.as_str(), &h, &creator_id],
+            )?;
+            tx.commit()?;
+        }
+        CatalogCommand::SetOutreach {
+            creator_id,
+            status,
+            notes,
+        } => {
+            let clean_notes = notes
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let updated = db.execute(
+                "UPDATE creator SET outreach_status=?1, outreach_notes=COALESCE(?2, outreach_notes) WHERE id=?3",
+                params![status.as_str(), clean_notes, &creator_id],
+            )?;
+            ensure!(updated == 1, "unknown creator ID: {creator_id}");
+        }
+        CatalogCommand::TagVideo {
+            post_id,
+            platform,
+            brand,
+            format,
+            hook,
+            cta,
+            deconstruction_file,
+        } => {
+            let deconstruction = match deconstruction_file {
+                Some(path) => Some(
+                    fs::read_to_string(&path)
+                        .with_context(|| format!("opening {}", path.display()))?,
+                ),
+                None => None,
+            };
+            let clean = |v: Option<String>| {
+                v.as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            };
+            let updated = db.execute(
+                "UPDATE video
+                 SET brand = COALESCE(?1, brand),
+                     creative_format = COALESCE(?2, creative_format),
+                     hook_type = COALESCE(?3, hook_type),
+                     cta_text = COALESCE(?4, cta_text),
+                     deconstruction_json = COALESCE(?5, deconstruction_json)
+                 WHERE platform=?6 AND post=?7",
+                params![
+                    clean(brand),
+                    clean(format),
+                    clean(hook),
+                    clean(cta),
+                    deconstruction,
+                    platform.as_str(),
+                    &post_id,
+                ],
+            )?;
+            ensure!(updated == 1, "unknown post ID {post_id} on {}", platform.as_str());
+        }
+        CatalogCommand::SaveComments { file } => {
+            let count = save_comments(&mut db, &file)?;
+            println!("{count}");
+        }
+        CatalogCommand::DeleteTopic { term } => {
+            let removed = delete_topic(&mut db, &term)?;
+            println!("{removed}");
+        }
+    }
+    Ok(())
+}

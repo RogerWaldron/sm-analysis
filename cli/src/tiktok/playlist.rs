@@ -1,0 +1,1231 @@
+use super::{Check, Observation, Platform, SessionMode, Status, store_check};
+use anyhow::{Context, Result, ensure};
+use reqwest::Url;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+use tempfile::{NamedTempFile, tempdir_in};
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Entry {
+    post: Observation,
+    cursor: String,
+    save_available: bool,
+}
+
+#[derive(Deserialize)]
+struct Listing {
+    id: String,
+    channel: String,
+    name: String,
+    url: String,
+    entries: Vec<Entry>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PreparedDownload {
+    #[serde(rename = "downloadURL")]
+    download_url: Option<String>,
+    subtitle_tracks: Vec<Value>,
+    timed_subtitles: Vec<Value>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Member {
+    post_id: String,
+    save_available: bool,
+}
+#[derive(Serialize)]
+pub(super) struct Playlist {
+    id: String,
+    channel: String,
+    name: String,
+    url: String,
+    entries: Vec<Member>,
+}
+
+fn members(db: &Connection, id: &str) -> Result<Vec<Member>> {
+    let mut stmt = db.prepare(
+        "SELECT post,save_available FROM playlist_entry WHERE platform='tiktok' AND playlist=? ORDER BY position",
+    )?;
+    Ok(stmt
+        .query_map([id], |row| {
+            Ok(Member {
+                post_id: row.get(0)?,
+                save_available: row.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+pub(super) fn all(db: &Connection) -> Result<Vec<Playlist>> {
+    let mut stmt = db.prepare(
+        "SELECT id,handle,name,url FROM playlist WHERE platform='tiktok' ORDER BY handle,name,id",
+    )?;
+    let mut playlists = stmt
+        .query_map([], |r| {
+            Ok(Playlist {
+                id: r.get(0)?,
+                channel: r.get(1)?,
+                name: r.get(2)?,
+                url: r.get(3)?,
+                entries: vec![],
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for playlist in &mut playlists {
+        playlist.entries = members(db, &playlist.id)?;
+    }
+    Ok(playlists)
+}
+
+fn helper<T: DeserializeOwned>(args: &[&str], destination: Option<&Path>) -> Result<T> {
+    let helper = std::env::current_exe()?.with_file_name("sm-analysis-playlist");
+    let mut cmd = Command::new(helper);
+    cmd.args(args);
+    if let Some(folder) = destination {
+        cmd.arg(folder);
+    }
+    let output = cmd
+        .output()
+        .context("starting the playlist client (build with make catalog-app or make build)")?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+fn folder(db: &Connection, database: &Path, id: &str) -> Result<PathBuf> {
+    ensure!(
+        !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()),
+        "invalid numeric ID"
+    );
+    if let Some(root) = super::media::configured(db)? {
+        ensure!(
+            root.is_dir(),
+            "media folder is unavailable: {}",
+            root.display()
+        );
+        let dir = root.join(id);
+        ensure!(
+            !dir.is_symlink(),
+            "playlist directory is a symbolic link: {}",
+            dir.display()
+        );
+        return Ok(dir);
+    }
+    let database = fs::canonicalize(database)?;
+    // Adjacent catalogs (including test catalogs) must have independent movie libraries.
+    let mut name = database
+        .file_name()
+        .context("invalid database path")?
+        .to_os_string();
+    name.push(".playlists");
+    Ok(database.with_file_name(name).join(id))
+}
+
+fn write_json(path: &Path, value: &Value) -> Result<()> {
+    let mut staged = NamedTempFile::new_in(path.parent().context("missing parent")?)?;
+    serde_json::to_writer_pretty(staged.as_file_mut(), value)?;
+    staged.persist(path)?;
+    Ok(())
+}
+
+fn index(db: &mut Connection, database: &Path, id: &str) -> Result<()> {
+    // All index writers read the latest committed membership under the same lock.
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    write_index(&tx, database, id)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(super) fn write_index(db: &Connection, database: &Path, id: &str) -> Result<()> {
+    let dir = folder(db, database, id)?;
+    let (url, creator, name): (String, String, String) = db.query_row(
+        "SELECT url,handle,name FROM playlist WHERE platform='tiktok' AND id=?",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let entries = members(db,id)?.into_iter().map(|m| {
+        let saved = dir.join(&m.post_id).join("source.mp4").is_file();
+        json!({"postId":m.post_id,"path":m.post_id,"outcome":if saved {"downloaded"} else if m.save_available {"available"} else {"saveUnavailable"}})
+    }).collect::<Vec<_>>();
+    fs::create_dir_all(&dir)?;
+    let index_file = dir.join("index.json");
+    if index_file.exists() {
+        let existing: Value = crate::read(&index_file)?;
+        ensure!(
+            existing["playlistId"] == id,
+            "existing index belongs to another playlist"
+        );
+    }
+    write_json(
+        &index_file,
+        &json!({"playlistId":id,"url":url,"creator":creator,"name":name,"entries":entries}),
+    )
+}
+
+pub(super) fn import(db: &mut Connection, database: &Path, url: &str) -> Result<String> {
+    let checked_at: i64 = db.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
+    let listing: Listing = helper(&["list", url], None)?;
+    save_listing(db, database, checked_at, listing)
+}
+
+fn save_listing(
+    db: &mut Connection,
+    database: &Path,
+    checked_at: i64,
+    listing: Listing,
+) -> Result<String> {
+    let dir = folder(db, database, &listing.id)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let previous: Option<i64> = tx
+        .query_row(
+            "SELECT checked FROM playlist WHERE platform='tiktok' AND id=?",
+            [&listing.id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    ensure!(
+        previous.is_none_or(|t| t <= checked_at),
+        "a newer playlist check already finished"
+    );
+    let mut positions = Vec::new();
+    let mut videos = Vec::new();
+    for item in listing.entries {
+        positions.push((item.post.post_id.clone(), item.cursor, item.save_available));
+        videos.push(item.post);
+    }
+    store_check(
+        &tx,
+        Check {
+            platform: Platform::Tiktok,
+            creator: listing.channel.clone(),
+            checked_at,
+            playlist_url: Some(listing.url.clone()),
+            single_post: false,
+            status: Status::Complete,
+            reason: None,
+            source: "TikTok public playlist".into(),
+            session_mode: SessionMode::Anonymous,
+            session_label: None,
+            videos,
+        },
+        &dir,
+    )?;
+    tx.execute("INSERT INTO playlist(platform,id,handle,name,url,checked) VALUES ('tiktok',?,?,?,?,?) ON CONFLICT(platform,id) DO UPDATE SET handle=excluded.handle,name=excluded.name,url=excluded.url,checked=excluded.checked",
+        params![listing.id,listing.channel,listing.name,listing.url,checked_at])?;
+    tx.execute("DELETE FROM playlist_entry WHERE platform='tiktok' AND playlist=?", [&listing.id])?;
+    for (i, (post, cursor, available)) in positions.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO playlist_entry(platform,playlist,position,post,cursor,save_available) VALUES ('tiktok',?,?,?,?,?)",
+            params![listing.id, i as i64, post, cursor, available],
+        )?;
+    }
+    tx.commit()?;
+    index(db, database, &listing.id).context("playlist stored; writing its offline index")?;
+    Ok(listing.id)
+}
+
+pub(super) fn download(db: &mut Connection, database: &Path, id: &str, post: &str) -> Result<()> {
+    ensure!(
+        !post.is_empty() && post.bytes().all(|c| c.is_ascii_digit()),
+        "invalid post ID"
+    );
+    let dir = folder(db, database, id)?;
+    let catalog_version: i64 = db.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+    let lookup = "SELECT p.url,p.handle,e.cursor,e.save_available FROM playlist_entry e JOIN playlist p ON p.platform=e.platform AND p.id=e.playlist WHERE p.platform='tiktok' AND p.id=? AND e.post=?";
+    let (url, creator, cursor, previously_offered): (String, String, String, bool) = db
+        .query_row(lookup, params![id, post], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .context("post is not in this imported playlist")?;
+    let lesson = dir.join(post);
+    let movie = lesson.join("source.mp4");
+    let mut pending = None;
+    if !movie.is_file() {
+        fs::create_dir_all(&dir)?;
+        let staging = tempdir_in(&dir)?;
+        let prepared: PreparedDownload =
+            helper(&["prepare", &url, post, &cursor], Some(staging.path()))?;
+        let offered = prepared.download_url.is_some();
+        if offered != previously_offered {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // Avoid overwriting a concurrent refresh with an older network response.
+            let current_version: i64 = tx.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+            ensure!(
+                current_version == catalog_version,
+                "catalog changed while checking download availability; retry"
+            );
+            tx.execute(
+                "UPDATE playlist_entry SET save_available=? WHERE platform='tiktok' AND playlist=? AND post=?",
+                params![offered, id, post],
+            )?;
+            tx.commit()?;
+            index(db, database, id)?;
+        }
+        let offered_url = prepared
+            .download_url
+            .context("TikTok does not offer Save video for this post")?;
+        let staged_movie = staging.path().join("source.mp4");
+        super::transfer::download(&offered_url, &url, &staged_movie)?;
+        helper::<()>(&["verify"], Some(&staged_movie)).context("checking the downloaded movie")?;
+        let data = json!({"postId":post,"creator":creator,"postUrl":format!("https://www.tiktok.com/@{creator}/video/{post}"),
+            "recordingId":format!("tiktok:{post}"),"movie":"source.mp4","lessonLabels":[],"demonstrationIntervals":[],
+            "subtitleTracks":prepared.subtitle_tracks, "timedSubtitles":prepared.timed_subtitles});
+        write_json(&staging.path().join("lesson.json"), &data)?;
+        pending = Some(staging);
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure!(
+        folder(&tx, database, id)? == dir,
+        "media folder changed during download; retry"
+    );
+    let current: bool = tx
+        .query_row(
+            "SELECT save_available FROM playlist_entry WHERE platform='tiktok' AND playlist=? AND post=?",
+            params![id, post],
+            |r| r.get(0),
+        )
+        .context("playlist membership changed during download")?;
+    if lesson.exists() {
+        let existing: Value = crate::read(&lesson.join("lesson.json"))
+            .context("checking existing lesson identity")?;
+        ensure!(
+            !lesson.is_symlink()
+                && !movie.is_symlink()
+                && existing["postId"] == post
+                && existing["creator"] == creator
+                && existing["recordingId"] == format!("tiktok:{post}"),
+            "the existing lesson folder belongs to a different recording"
+        );
+    }
+    if !movie.is_file() {
+        ensure!(current, "post is no longer downloadable");
+        let staging = pending.context("movie disappeared during download; retry")?;
+        if lesson.exists() {
+            // Restore a missing movie without replacing the author's lesson annotations.
+            fs::rename(staging.path().join("source.mp4"), &movie)?;
+        } else {
+            fs::rename(staging.path(), &lesson)?;
+        }
+    }
+    tx.execute(
+        "UPDATE video SET attached_movie=? WHERE platform='tiktok' AND post=?",
+        params![movie.to_string_lossy(), post],
+    )?;
+    tx.commit()?;
+    index(db, database, id).context("movie saved; updating its offline index")?;
+    Ok(())
+}
+
+struct PostLink {
+    url: String,
+    channel: String,
+    post_id: String,
+}
+
+fn parse_post_url(raw: &str) -> Result<PostLink> {
+    let parsed = Url::parse(raw.trim()).context("invalid TikTok post URL")?;
+    ensure!(
+        parsed.scheme() == "https"
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.port().is_none(),
+        "expected an https:// TikTok post URL"
+    );
+    let host = parsed
+        .host_str()
+        .map(str::to_ascii_lowercase)
+        .context("missing host in TikTok post URL")?;
+    ensure!(
+        matches!(
+            host.as_str(),
+            "www.tiktok.com" | "tiktok.com" | "m.tiktok.com"
+        ),
+        "expected a tiktok.com post URL"
+    );
+    let segments: Vec<&str> = parsed
+        .path_segments()
+        .context("invalid TikTok post URL path")?
+        .filter(|s| !s.is_empty())
+        .collect();
+    ensure!(
+        segments.len() == 3 && segments[0].starts_with('@') && segments[1] == "video",
+        "expected a TikTok post URL like https://www.tiktok.com/@creator/video/1234567890"
+    );
+    let channel = super::handle(segments[0])?;
+    let post_id = segments[2];
+    ensure!(
+        !post_id.is_empty() && post_id.bytes().all(|b| b.is_ascii_digit()),
+        "invalid numeric post ID in TikTok URL"
+    );
+    let url = format!("https://www.tiktok.com/@{channel}/video/{post_id}");
+    Ok(PostLink {
+        url,
+        channel,
+        post_id: post_id.to_owned(),
+    })
+}
+
+fn direct_root(db: &Connection, database: &Path) -> Result<PathBuf> {
+    if let Some(root) = super::media::configured(db)? {
+        ensure!(
+            root.is_dir(),
+            "media folder is unavailable: {}",
+            root.display()
+        );
+        return Ok(root);
+    }
+    let database = fs::canonicalize(database)?;
+    // Adjacent catalogs (including test catalogs) must have independent movie libraries.
+    let mut name = database
+        .file_name()
+        .context("invalid database path")?
+        .to_os_string();
+    name.push(".videos");
+    Ok(database.with_file_name(name))
+}
+
+pub(super) fn sanitize_search_term(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_sep = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_sep = false;
+        } else if !prev_sep && !out.is_empty() {
+            out.push('_');
+            prev_sep = true;
+        }
+    }
+    let cleaned = out.trim_end_matches('_');
+    if cleaned.is_empty() {
+        "Uncategorized".to_owned()
+    } else {
+        cleaned.to_owned()
+    }
+}
+
+pub(super) fn sanitize_creator_slug(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_sep = false;
+    for ch in raw.trim().trim_start_matches('@').chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if !prev_sep && !out.is_empty() {
+            out.push('-');
+            prev_sep = true;
+        }
+    }
+    let cleaned = out.trim_end_matches('-');
+    if cleaned.is_empty() {
+        "unknown".to_owned()
+    } else {
+        cleaned.to_owned()
+    }
+}
+
+fn resolve_creator_slug(db: &Connection, platform: &str, handle: &str) -> Result<String> {
+    let creator_id: Option<String> = db
+        .query_row(
+            "SELECT creator_id FROM creator_account WHERE platform=?1 AND handle=?2",
+            params![platform, handle],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(sanitize_creator_slug(creator_id.as_deref().unwrap_or(handle)))
+}
+
+/// Ensure `<root>/<search_term>/<platform>` exists for niche-level metadata.
+pub(super) fn ensure_niche_platform_folder(
+    root: &Path,
+    search_term: &str,
+    platform: &str,
+) -> Result<PathBuf> {
+    let term_dir = root.join(sanitize_search_term(search_term));
+    let platform_dir = term_dir.join(platform);
+    ensure!(
+        !term_dir.is_symlink() && !platform_dir.is_symlink(),
+        "niche media directory is a symbolic link: {}",
+        platform_dir.display()
+    );
+    fs::create_dir_all(&platform_dir)?;
+    Ok(platform_dir)
+}
+
+/// Ensure `<root>/<search_term>/<creator_slug>/<platform>/{Content,Ads}` exist.
+pub(super) fn ensure_creator_platform_folders(
+    root: &Path,
+    search_term: &str,
+    creator_slug: &str,
+    platform: &str,
+) -> Result<(PathBuf, PathBuf, PathBuf)> {
+    let term_dir = root.join(sanitize_search_term(search_term));
+    let creator_dir = term_dir.join(sanitize_creator_slug(creator_slug));
+    let platform_dir = creator_dir.join(platform);
+    let content_dir = platform_dir.join("Content");
+    let ads_dir = platform_dir.join("Ads");
+    ensure!(
+        !term_dir.is_symlink()
+            && !creator_dir.is_symlink()
+            && !platform_dir.is_symlink()
+            && !content_dir.is_symlink()
+            && !ads_dir.is_symlink(),
+        "creator media directory is a symbolic link: {}",
+        platform_dir.display()
+    );
+    fs::create_dir_all(&content_dir)?;
+    fs::create_dir_all(&ads_dir)?;
+    Ok((platform_dir, content_dir, ads_dir))
+}
+
+fn saved_topic(db: &Connection, platform: &str, post_id: &str) -> Result<Option<String>> {
+    let topic: Option<String> = db
+        .query_row(
+            "SELECT topic FROM observed_video WHERE platform=?1 AND post=?2 AND topic IS NOT NULL ORDER BY checked DESC, check_id DESC LIMIT 1",
+            params![platform, post_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(topic.filter(|t| !t.trim().is_empty()))
+}
+
+fn detect_is_ad(
+    db: &Connection,
+    platform: &str,
+    post_id: &str,
+    ad_override: Option<bool>,
+) -> Result<bool> {
+    if let Some(explicit) = ad_override {
+        return Ok(explicit);
+    }
+    let row: Option<(Option<String>, Option<i64>, Option<i64>)> = db
+        .query_row(
+            "SELECT
+                (SELECT title FROM observed_video WHERE platform=?1 AND post=?2 AND title IS NOT NULL ORDER BY checked DESC, check_id DESC LIMIT 1),
+                likes,
+                views
+             FROM observed_video
+             WHERE platform=?1 AND post=?2
+             ORDER BY checked DESC, check_id DESC
+             LIMIT 1",
+            params![platform, post_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    if let Some((title, likes, views)) = row {
+        if let Some(title) = title {
+            let lower = title.to_lowercase();
+            let markers = [
+                "#ad",
+                "#sponsored",
+                "#partner",
+                "paid partnership",
+                "sponsored by",
+                "tiktok shop",
+                "gifted",
+            ];
+            if markers.iter().any(|m| lower.contains(m)) {
+                return Ok(true);
+            }
+        }
+        if let (Some(v), Some(l)) = (views, likes)
+            && v >= 100_000
+            && (l as f64 / v as f64) < 0.005
+        {
+            return Ok(true);
+        }
+    }
+    let mut stmt = db.prepare(
+        "SELECT tag FROM hashtag WHERE platform=?1 AND post=?2 AND check_id=(
+            SELECT check_id FROM observed_video WHERE platform=?1 AND post=?2 AND tags_known ORDER BY checked DESC, check_id DESC LIMIT 1
+         )",
+    )?;
+    let tags = stmt
+        .query_map(params![platform, post_id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let ad_tags = [
+        "ad",
+        "ads",
+        "sponsored",
+        "partner",
+        "paidpartnership",
+        "tiktokshop",
+        "tiktokmademebuyit",
+        "gifted",
+        "promo",
+        "affiliate",
+    ];
+    Ok(tags.iter().any(|t| ad_tags.contains(&t.as_str())))
+}
+
+pub(super) fn download_url(
+    db: &mut Connection,
+    database: &Path,
+    raw_url: &str,
+    cookie: &str,
+    topic: Option<&str>,
+    ad_override: Option<bool>,
+) -> Result<PathBuf> {
+    let link = parse_post_url(raw_url)?;
+    let cookie = cookie.trim();
+    ensure!(!cookie.is_empty(), "TikTok cookie cannot be empty");
+    let root = direct_root(db, database)?;
+    let resolved_topic = topic
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or(saved_topic(db, "tiktok", &link.post_id)?)
+        .unwrap_or_else(|| "Uncategorized".to_owned());
+    let is_ad = detect_is_ad(db, "tiktok", &link.post_id, ad_override)?;
+    let creator_slug = resolve_creator_slug(db, "tiktok", &link.channel)?;
+    let (_platform_dir, content_dir, ads_dir) =
+        ensure_creator_platform_folders(&root, &resolved_topic, &creator_slug, "tiktok")?;
+    let bucket_dir = if is_ad { &ads_dir } else { &content_dir };
+    let category = if is_ad { "Ads" } else { "Content" };
+    let lesson = bucket_dir.join(&link.post_id);
+    let movie = lesson.join("source.mp4");
+    ensure!(
+        !lesson.is_symlink() && !movie.is_symlink(),
+        "lesson directory or movie is a symbolic link: {}",
+        lesson.display()
+    );
+    let mut pending = None;
+    if !movie.is_file() {
+        let staging = tempdir_in(bucket_dir)?;
+        let staged_movie = staging.path().join("source.mp4");
+        super::transfer::download_post_url(&link.url, cookie, &staged_movie)?;
+        helper::<()>(&["verify"], Some(&staged_movie)).context("checking the downloaded movie")?;
+        let data = json!({
+            "platform": "tiktok",
+            "postId": link.post_id,
+            "creatorId": creator_slug,
+            "creator": link.channel,
+            "postUrl": link.url,
+            "recordingId": format!("tiktok:{}", link.post_id),
+            "topic": resolved_topic,
+            "category": category,
+            "movie": "source.mp4",
+            "lessonLabels": [],
+            "demonstrationIntervals": [],
+            "subtitleTracks": [],
+            "timedSubtitles": [],
+        });
+        write_json(&staging.path().join("lesson.json"), &data)?;
+        pending = Some(staging);
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure!(
+        direct_root(&tx, database)? == root,
+        "media folder changed during download; retry"
+    );
+    if lesson.exists() {
+        let metadata_path = lesson.join("lesson.json");
+        if metadata_path.is_file() {
+            let existing: Value =
+                crate::read(&metadata_path).context("checking existing lesson identity")?;
+            ensure!(
+                existing["postId"] == link.post_id
+                    && existing["creator"] == link.channel
+                    && existing["recordingId"] == format!("tiktok:{}", link.post_id),
+                "the existing lesson folder belongs to a different recording"
+            );
+        }
+    }
+    let existing_owner: Option<String> = tx
+        .query_row(
+            "SELECT handle FROM video WHERE platform='tiktok' AND post=?",
+            [&link.post_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(owner) = &existing_owner {
+        ensure!(
+            owner == &link.channel,
+            "post {} already belongs to @{owner}",
+            link.post_id
+        );
+    }
+    if !movie.is_file() {
+        let staging = pending.context("movie disappeared during download; retry")?;
+        if lesson.exists() {
+            // Restore a missing movie without replacing existing lesson annotations.
+            fs::rename(staging.path().join("source.mp4"), &movie)?;
+        } else {
+            fs::rename(staging.path(), &lesson)?;
+        }
+    }
+    let has_observation: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM observation WHERE platform='tiktok' AND post=?)",
+        [&link.post_id],
+        |r| r.get(0),
+    )?;
+    if !has_observation {
+        let checked_at: i64 = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
+        store_check(
+            &tx,
+            Check {
+                platform: Platform::Tiktok,
+                creator: link.channel.clone(),
+                checked_at,
+                playlist_url: None,
+                single_post: true,
+                status: Status::Complete,
+                reason: None,
+                source: "rtkd direct download".into(),
+                session_mode: SessionMode::Authenticated,
+                session_label: None,
+                videos: vec![Observation {
+                    post_id: link.post_id.clone(),
+                    published_at: None,
+                    title: None,
+                    topic: topic
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    creative_format: None,
+                    thumbnail_path: None,
+                    thumbnail_url: None,
+                    movie_path: Some(movie.clone()),
+                    hashtags: None,
+                    likes: None,
+                    comments: None,
+                    shares: None,
+                    views: None,
+                }],
+            },
+            &root,
+        )?;
+    }
+    tx.execute(
+        "UPDATE video SET attached_movie=? WHERE platform='tiktok' AND post=?",
+        params![movie.to_string_lossy(), link.post_id],
+    )?;
+    tx.commit()?;
+    write_all_hashtag_metrics_for_topic(db, &root, &resolved_topic, "tiktok")?;
+    Ok(movie)
+}
+
+/// Discover `<post_id>/{lesson.json,source.mp4}` folders on disk that aren't yet
+/// registered in `creators.sqlite3` (e.g. after switching to a fresh creator DB)
+/// and register them so `organize-media` can migrate them cleanly.
+fn import_disk_lessons(db: &mut Connection, root: &Path) -> Result<()> {
+    let mut pending = vec![root.to_path_buf()];
+    let mut discovered = Vec::new();
+    while let Some(dir) = pending.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        if dir != root && dir.join("index.json").is_file() {
+            continue;
+        }
+        let lesson_file = dir.join("lesson.json");
+        let movie_file = dir.join("source.mp4");
+        if lesson_file.is_file() && movie_file.is_file() {
+            discovered.push((lesson_file, movie_file));
+            continue;
+        }
+        for entry in entries.flatten() {
+            if entry.file_name().as_encoded_bytes().starts_with(b".") {
+                continue;
+            }
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                pending.push(entry.path());
+            }
+        }
+    }
+
+    for (lesson_file, movie_file) in discovered {
+        let Ok(meta) = crate::read::<Value>(&lesson_file) else {
+            continue;
+        };
+        let Some(post_id) = meta["postId"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(creator) = meta["creator"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let platform = match meta["platform"].as_str() {
+            Some("youtube") => Platform::Youtube,
+            _ => Platform::Tiktok,
+        };
+        let platform_str = platform.as_str();
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM video WHERE platform=?1 AND post=?2)",
+            params![platform_str, post_id],
+            |r| r.get(0),
+        )?;
+        if exists {
+            continue;
+        }
+        let topic = meta["topic"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("uncategorized"))
+            .map(str::to_owned);
+        let checked_at: i64 = db.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let _ = store_check(
+            &tx,
+            Check {
+                platform,
+                creator: creator.to_owned(),
+                checked_at,
+                playlist_url: None,
+                single_post: true,
+                status: Status::Complete,
+                reason: None,
+                source: "disk lesson import".into(),
+                session_mode: SessionMode::Anonymous,
+                session_label: None,
+                videos: vec![Observation {
+                    post_id: post_id.to_owned(),
+                    published_at: None,
+                    title: None,
+                    topic,
+                    creative_format: None,
+                    thumbnail_path: None,
+                    thumbnail_url: None,
+                    movie_path: Some(movie_file.clone()),
+                    hashtags: None,
+                    likes: None,
+                    comments: None,
+                    shares: None,
+                    views: None,
+                }],
+            },
+            root,
+        );
+        let _ = tx.execute(
+            "UPDATE video SET attached_movie=?1 WHERE platform=?2 AND post=?3",
+            params![movie_file.to_string_lossy(), platform_str, post_id],
+        );
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+/// Migrate existing saved movies under `<media-folder>` into
+/// `<search_term>/<creator_id>/<platform>/{Content,Ads}/<post_id>/source.mp4`
+/// and refresh both niche-wide and creator-level `hashtags.json` files.
+pub(super) fn organize_media(db: &mut Connection, database: &Path) -> Result<usize> {
+    let root = direct_root(db, database)?;
+    ensure!(root.is_dir(), "media folder is unavailable: {}", root.display());
+    import_disk_lessons(db, &root)?;
+    let mut stmt = db.prepare(
+        "SELECT v.platform, v.post, a.creator_id, v.handle, v.attached_movie
+         FROM video v
+         JOIN creator_account a ON a.platform = v.platform AND a.handle = v.handle",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+
+    // Also discover local movies in `<media-folder>` that aren't yet explicitly attached.
+    let unattached_ids: std::collections::HashSet<&str> = rows
+        .iter()
+        .filter(|(_, _, _, _, attached)| {
+            attached
+                .as_deref()
+                .is_none_or(|p| !Path::new(p).is_file())
+        })
+        .map(|(_, post_id, _, _, _)| post_id.as_str())
+        .collect();
+    let mut discovered = if unattached_ids.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        super::media::sources(&root, &unattached_ids)?
+    };
+
+    let mut moved = 0usize;
+    let mut touched_pairs: std::collections::BTreeSet<(String, String)> =
+        std::collections::BTreeSet::new();
+
+    for (platform, post_id, creator_id, _handle, attached) in rows {
+        let current_movie = match attached.map(PathBuf::from).filter(|p| p.is_file()) {
+            Some(path) => path,
+            None => match discovered.remove(&post_id).flatten() {
+                Some(path) if path.is_file() => path,
+                _ => continue,
+            },
+        };
+        if !current_movie.starts_with(&root) {
+            continue;
+        }
+        let rel = match current_movie.strip_prefix(&root) {
+            Ok(rel) => rel,
+            Err(_) => continue,
+        };
+        let parts: Vec<_> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        // Leave imported numeric playlist folders intact so playlist index.json stays valid.
+        if parts.len() == 3
+            && parts[0].bytes().all(|b| b.is_ascii_digit())
+            && root.join(&parts[0]).join("index.json").is_file()
+        {
+            continue;
+        }
+
+        let term = saved_topic(db, &platform, &post_id)?
+            .unwrap_or_else(|| "Uncategorized".to_owned());
+        let is_ad = detect_is_ad(db, &platform, &post_id, None)?;
+        let creator_slug = sanitize_creator_slug(&creator_id);
+        let (_platform_dir, content_dir, ads_dir) =
+            ensure_creator_platform_folders(&root, &term, &creator_slug, &platform)?;
+        let target_bucket = if is_ad { ads_dir } else { content_dir };
+        let target_lesson = target_bucket.join(&post_id);
+        let target_movie = target_lesson.join("source.mp4");
+        touched_pairs.insert((term.clone(), platform.clone()));
+
+        if current_movie == target_movie {
+            continue;
+        }
+
+        let Some(current_lesson) = current_movie.parent() else {
+            continue;
+        };
+        let old_bucket = current_lesson.parent().map(Path::to_path_buf);
+        if current_lesson.file_name().and_then(|n| n.to_str()) == Some(post_id.as_str())
+            && !target_lesson.exists()
+        {
+            fs::rename(current_lesson, &target_lesson)?;
+        } else {
+            fs::create_dir_all(&target_lesson)?;
+            fs::rename(&current_movie, &target_movie)?;
+        }
+
+        // Remove legacy empty `<search_term>/{Content,Ads}` folders after migration.
+        if let Some(bucket) = old_bucket
+            && bucket != target_bucket
+            && matches!(
+                bucket.file_name().and_then(|n| n.to_str()),
+                Some("Content" | "Ads")
+            )
+        {
+            let _ = fs::remove_dir(&bucket);
+        }
+
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE video SET attached_movie=?1 WHERE platform=?2 AND post=?3",
+            params![target_movie.to_string_lossy(), &platform, &post_id],
+        )?;
+        tx.commit()?;
+        moved += 1;
+    }
+
+    let mut topic_stmt = db.prepare(
+        "SELECT DISTINCT TRIM(topic), platform FROM observation WHERE topic IS NOT NULL AND TRIM(topic) != ''",
+    )?;
+    let topics = topic_stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(topic_stmt);
+    for pair in topics {
+        touched_pairs.insert(pair);
+    }
+
+    for (topic, platform) in touched_pairs {
+        write_all_hashtag_metrics_for_topic(db, &root, &topic, &platform)?;
+        // Remove legacy top-level `<search_term>/hashtags.json` if superseded by `<search_term>/<platform>/hashtags.json`.
+        let legacy_tags = root
+            .join(sanitize_search_term(&topic))
+            .join("hashtags.json");
+        if legacy_tags.is_file() {
+            let _ = fs::remove_file(&legacy_tags);
+        }
+    }
+    Ok(moved)
+}
+
+fn median_i64(values: &mut [i64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_unstable();
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        Some(values[mid] as f64)
+    } else {
+        Some((values[mid - 1] as f64 + values[mid] as f64) / 2.0)
+    }
+}
+
+struct PostMetricRow {
+    platform: String,
+    post_id: String,
+    likes: Option<i64>,
+    comments: Option<i64>,
+    shares: Option<i64>,
+    views: Option<i64>,
+}
+
+fn aggregate_hashtags(
+    db: &Connection,
+    posts: &[PostMetricRow],
+) -> Result<(usize, usize, Vec<Value>)> {
+    let mut tag_stmt = db.prepare(
+        "SELECT tag FROM hashtag WHERE platform=?1 AND post=?2 AND check_id=(
+            SELECT check_id FROM observed_video WHERE platform=?1 AND post=?2 AND tags_known ORDER BY checked DESC, check_id DESC LIMIT 1
+         )",
+    )?;
+
+    #[derive(Default)]
+    struct TagAgg {
+        posts: Vec<String>,
+        organic_posts: usize,
+        sponsored_posts: usize,
+        views: Vec<i64>,
+        likes: Vec<i64>,
+        total_views: i64,
+        total_likes: i64,
+        total_comments: i64,
+        total_shares: i64,
+    }
+
+    let mut by_tag: std::collections::BTreeMap<String, TagAgg> = std::collections::BTreeMap::new();
+    let mut organic_total = 0usize;
+    let mut sponsored_total = 0usize;
+
+    for row in posts {
+        let is_ad = detect_is_ad(db, &row.platform, &row.post_id, None)?;
+        if is_ad {
+            sponsored_total += 1;
+        } else {
+            organic_total += 1;
+        }
+        let tags = tag_stmt
+            .query_map(params![&row.platform, &row.post_id], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for tag in tags {
+            let entry = by_tag.entry(tag).or_default();
+            entry.posts.push(row.post_id.clone());
+            if is_ad {
+                entry.sponsored_posts += 1;
+            } else {
+                entry.organic_posts += 1;
+            }
+            if let Some(v) = row.views {
+                entry.views.push(v);
+                entry.total_views += v;
+            }
+            if let Some(l) = row.likes {
+                entry.likes.push(l);
+                entry.total_likes += l;
+            }
+            if let Some(c) = row.comments {
+                entry.total_comments += c;
+            }
+            if let Some(s) = row.shares {
+                entry.total_shares += s;
+            }
+        }
+    }
+
+    let mut rows: Vec<(String, TagAgg)> = by_tag.into_iter().collect();
+    rows.sort_by(|a, b| {
+        b.1.organic_posts
+            .cmp(&a.1.organic_posts)
+            .then_with(|| b.1.posts.len().cmp(&a.1.posts.len()))
+            .then_with(|| b.1.total_views.cmp(&a.1.total_views))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let hashtag_json: Vec<Value> = rows
+        .into_iter()
+        .map(|(tag, mut agg)| {
+            agg.posts.sort();
+            json!({
+                "tag": tag,
+                "postCount": agg.posts.len(),
+                "organicPostCount": agg.organic_posts,
+                "sponsoredPostCount": agg.sponsored_posts,
+                "totalViews": agg.total_views,
+                "totalLikes": agg.total_likes,
+                "totalComments": agg.total_comments,
+                "totalShares": agg.total_shares,
+                "medianViews": median_i64(&mut agg.views),
+                "medianLikes": median_i64(&mut agg.likes),
+                "posts": agg.posts,
+            })
+        })
+        .collect();
+
+    Ok((organic_total, sponsored_total, hashtag_json))
+}
+
+/// Write niche-wide hashtag metrics into `<root>/<search_term>/<platform>/hashtags.json`.
+pub(super) fn write_niche_hashtag_metrics(
+    db: &Connection,
+    root: &Path,
+    search_term: &str,
+    platform: &str,
+) -> Result<PathBuf> {
+    let trimmed = search_term.trim();
+    let platform_dir = ensure_niche_platform_folder(root, trimmed, platform)?;
+
+    let mut post_stmt = db.prepare(
+        "SELECT v.platform, v.post, o.likes, o.comments, o.shares, o.views
+         FROM video v
+         JOIN observed_video o ON o.platform = v.platform AND o.post = v.post
+           AND o.check_id = (SELECT check_id FROM observed_video WHERE platform = v.platform AND post = v.post ORDER BY checked DESC, check_id DESC LIMIT 1)
+         WHERE v.platform = ?1
+           AND LOWER(TRIM(COALESCE(
+             (SELECT topic FROM observed_video WHERE platform = v.platform AND post = v.post AND topic IS NOT NULL ORDER BY checked DESC, check_id DESC LIMIT 1),
+             'Uncategorized'
+         ))) = LOWER(TRIM(?2))",
+    )?;
+    let posts = post_stmt
+        .query_map(params![platform, trimmed], |r| {
+            Ok(PostMetricRow {
+                platform: r.get(0)?,
+                post_id: r.get(1)?,
+                likes: r.get(2)?,
+                comments: r.get(3)?,
+                shares: r.get(4)?,
+                views: r.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(post_stmt);
+
+    let (organic_total, sponsored_total, hashtag_json) = aggregate_hashtags(db, &posts)?;
+    let updated_at: i64 = db.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
+    let path = platform_dir.join("hashtags.json");
+    write_json(
+        &path,
+        &json!({
+            "scope": "niche",
+            "platform": platform,
+            "searchTerm": trimmed,
+            "folder": sanitize_search_term(trimmed),
+            "updatedAt": updated_at,
+            "totalPosts": posts.len(),
+            "organicPosts": organic_total,
+            "sponsoredPosts": sponsored_total,
+            "hashtags": hashtag_json,
+        }),
+    )?;
+    Ok(path)
+}
+
+/// Write creator-level hashtag metrics into `<root>/<search_term>/<creator_id>/<platform>/hashtags.json`.
+pub(super) fn write_creator_hashtag_metrics(
+    db: &Connection,
+    root: &Path,
+    search_term: &str,
+    creator_id: &str,
+    platform: &str,
+) -> Result<PathBuf> {
+    let trimmed = search_term.trim();
+    let creator_slug = sanitize_creator_slug(creator_id);
+    let (platform_dir, _content_dir, _ads_dir) =
+        ensure_creator_platform_folders(root, trimmed, &creator_slug, platform)?;
+
+    let mut post_stmt = db.prepare(
+        "SELECT v.platform, v.post, o.likes, o.comments, o.shares, o.views
+         FROM video v
+         JOIN creator_account a ON a.platform = v.platform AND a.handle = v.handle
+         JOIN observed_video o ON o.platform = v.platform AND o.post = v.post
+           AND o.check_id = (SELECT check_id FROM observed_video WHERE platform = v.platform AND post = v.post ORDER BY checked DESC, check_id DESC LIMIT 1)
+         WHERE v.platform = ?1
+           AND a.creator_id = ?2
+           AND LOWER(TRIM(COALESCE(
+             (SELECT topic FROM observed_video WHERE platform = v.platform AND post = v.post AND topic IS NOT NULL ORDER BY checked DESC, check_id DESC LIMIT 1),
+             'Uncategorized'
+         ))) = LOWER(TRIM(?3))",
+    )?;
+    let posts = post_stmt
+        .query_map(params![platform, creator_id, trimmed], |r| {
+            Ok(PostMetricRow {
+                platform: r.get(0)?,
+                post_id: r.get(1)?,
+                likes: r.get(2)?,
+                comments: r.get(3)?,
+                shares: r.get(4)?,
+                views: r.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(post_stmt);
+
+    let (organic_total, sponsored_total, hashtag_json) = aggregate_hashtags(db, &posts)?;
+    let updated_at: i64 = db.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
+    let path = platform_dir.join("hashtags.json");
+    write_json(
+        &path,
+        &json!({
+            "scope": "creator",
+            "platform": platform,
+            "creatorId": creator_id,
+            "creatorFolder": creator_slug,
+            "searchTerm": trimmed,
+            "folder": sanitize_search_term(trimmed),
+            "updatedAt": updated_at,
+            "totalPosts": posts.len(),
+            "organicPosts": organic_total,
+            "sponsoredPosts": sponsored_total,
+            "hashtags": hashtag_json,
+        }),
+    )?;
+    Ok(path)
+}
+
+/// Write niche-wide `<search_term>/<platform>/hashtags.json` and every creator's
+/// `<search_term>/<creator_id>/<platform>/hashtags.json` for a search term and platform.
+pub(super) fn write_all_hashtag_metrics_for_topic(
+    db: &Connection,
+    root: &Path,
+    search_term: &str,
+    platform: &str,
+) -> Result<()> {
+    let trimmed = search_term.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    write_niche_hashtag_metrics(db, root, trimmed, platform)?;
+    let mut creator_stmt = db.prepare(
+        "SELECT DISTINCT a.creator_id
+         FROM video v
+         JOIN creator_account a ON a.platform = v.platform AND a.handle = v.handle
+         WHERE v.platform = ?1
+           AND LOWER(TRIM(COALESCE(
+             (SELECT topic FROM observed_video WHERE platform = v.platform AND post = v.post AND topic IS NOT NULL ORDER BY checked DESC, check_id DESC LIMIT 1),
+             'Uncategorized'
+         ))) = LOWER(TRIM(?2))",
+    )?;
+    let creators = creator_stmt
+        .query_map(params![platform, trimmed], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(creator_stmt);
+    for creator_id in creators {
+        write_creator_hashtag_metrics(db, root, trimmed, &creator_id, platform)?;
+    }
+    Ok(())
+}

@@ -1,0 +1,461 @@
+use anyhow::Result;
+use rusqlite::Connection;
+use serde::Serialize;
+use std::{collections::BTreeMap, path::Path};
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CreatorAccount {
+    platform: String,
+    handle: String,
+    follower_count: Option<i64>,
+    last_attempt: Option<i64>,
+    last_status: Option<String>,
+    last_scope: Option<String>,
+    last_reason: Option<String>,
+    last_account_check: Option<i64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Creator {
+    id: String,
+    display_name: String,
+    tracked: bool,
+    track_content: bool,
+    track_ads: bool,
+    outreach_status: String,
+    outreach_notes: Option<String>,
+    accounts: Vec<CreatorAccount>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SavedComment {
+    comment_id: String,
+    author: Option<String>,
+    text: String,
+    likes: Option<i64>,
+    scraped_at: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Video {
+    platform: String,
+    post_id: String,
+    creator_id: String,
+    handle: String,
+    checked_at: i64,
+    first_observed_at: i64,
+    days_active: i64,
+    observation_count: i64,
+    views_per_day: Option<f64>,
+    session_mode: String,
+    session_label: Option<String>,
+    published_at: Option<i64>,
+    title: Option<String>,
+    topic: Option<String>,
+    brand: Option<String>,
+    creative_format: Option<String>,
+    hook_type: Option<String>,
+    cta_text: Option<String>,
+    deconstruction_json: Option<String>,
+    thumbnail_path: Option<String>,
+    thumbnail_url: Option<String>,
+    movie_path: Option<String>,
+    downloaded: bool,
+    hashtags: Vec<String>,
+    likes: Option<i64>,
+    comments: Option<i64>,
+    shares: Option<i64>,
+    views: Option<i64>,
+    saved_comments: Vec<SavedComment>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Outlier {
+    platform: String,
+    creator_id: String,
+    handle: String,
+    topic: String,
+    kind: &'static str,
+    metric: &'static str,
+    age: &'static str,
+    median: f64,
+    peer_median: f64,
+    peer_count: usize,
+    posts: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct NicheSuggestion {
+    platform: String,
+    query: String,
+    session_mode: String,
+    session_label: Option<String>,
+    suggestion: String,
+    position: i64,
+    scraped_at: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct NicheCreator {
+    platform: String,
+    query: String,
+    session_mode: String,
+    session_label: Option<String>,
+    handle: String,
+    display_name: Option<String>,
+    followers: Option<String>,
+    bio: Option<String>,
+    position: i64,
+    scraped_at: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Library {
+    media_folder: Option<std::path::PathBuf>,
+    playlists: Vec<super::playlist::Playlist>,
+    creators: Vec<Creator>,
+    videos: Vec<Video>,
+    outliers: Vec<Outlier>,
+    niche_suggestions: Vec<NicheSuggestion>,
+    niche_creators: Vec<NicheCreator>,
+}
+
+pub(super) fn read(db: &Connection) -> Result<Library> {
+    let mut creator_stmt = db.prepare(
+        "SELECT id, display_name, tracked, track_content, track_ads, outreach_status, outreach_notes FROM creator ORDER BY display_name, id",
+    )?;
+    let mut creators = creator_stmt
+        .query_map([], |r| {
+            Ok(Creator {
+                id: r.get(0)?,
+                display_name: r.get(1)?,
+                tracked: r.get::<_, i64>(2)? != 0,
+                track_content: r.get::<_, i64>(3)? != 0,
+                track_ads: r.get::<_, i64>(4)? != 0,
+                outreach_status: r.get(5)?,
+                outreach_notes: r.get(6)?,
+                accounts: Vec::new(),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut account_stmt = db.prepare(
+        "SELECT a.creator_id, a.platform, a.handle, a.follower_count, c.checked, c.status, c.scope, c.reason,
+            (SELECT MAX(checked) FROM account_check WHERE platform=a.platform AND handle=a.handle AND scope='' AND status='complete')
+         FROM creator_account a
+         LEFT JOIN account_check c ON c.id=(
+             SELECT id FROM account_check
+             WHERE platform=a.platform AND handle=a.handle
+             ORDER BY checked DESC, id DESC LIMIT 1
+         )
+         ORDER BY a.platform, a.handle",
+    )?;
+    let accounts_by_creator = account_stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                CreatorAccount {
+                    platform: r.get(1)?,
+                    handle: r.get(2)?,
+                    follower_count: r.get(3)?,
+                    last_attempt: r.get(4)?,
+                    last_status: r.get(5)?,
+                    last_scope: r.get(6)?,
+                    last_reason: r.get(7)?,
+                    last_account_check: r.get(8)?,
+                },
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut account_map: BTreeMap<String, Vec<CreatorAccount>> = BTreeMap::new();
+    for (creator_id, account) in accounts_by_creator {
+        account_map.entry(creator_id).or_default().push(account);
+    }
+    for creator in &mut creators {
+        if let Some(list) = account_map.remove(&creator.id) {
+            creator.accounts = list;
+        }
+    }
+
+    // Missing optional metadata leaves the last known value in place. Counts always
+    // come from one observation, and every lookup is scoped by (platform, post).
+    let latest = |column: &str| {
+        format!(
+            "(SELECT {column} FROM observed_video WHERE platform=v.platform AND post=v.post AND {column} IS NOT NULL ORDER BY checked DESC,check_id DESC LIMIT 1)"
+        )
+    };
+    let query = format!(
+        "SELECT v.platform,v.post,a.creator_id,v.handle,o.checked,{},{},{},{},COALESCE(v.attached_movie,{}),
+            (SELECT json_group_array(tag ORDER BY tag) FROM hashtag WHERE platform=v.platform AND post=v.post AND check_id=(
+                SELECT check_id FROM observed_video WHERE platform=v.platform AND post=v.post AND tags_known ORDER BY checked DESC,check_id DESC LIMIT 1)),
+            o.likes,o.comments,o.shares,o.views,{},o.session_mode,o.session_label,
+            v.brand,v.creative_format,v.hook_type,v.cta_text,v.deconstruction_json,
+            (SELECT MIN(checked) FROM observed_video WHERE platform=v.platform AND post=v.post),
+            (SELECT COUNT(*) FROM observed_video WHERE platform=v.platform AND post=v.post),
+            (SELECT views FROM observed_video WHERE platform=v.platform AND post=v.post AND views IS NOT NULL ORDER BY checked ASC, check_id ASC LIMIT 1),
+            (SELECT checked FROM observed_video WHERE platform=v.platform AND post=v.post AND views IS NOT NULL ORDER BY checked ASC, check_id ASC LIMIT 1)
+         FROM video v
+         JOIN creator_account a ON a.platform=v.platform AND a.handle=v.handle
+         JOIN observed_video o ON o.platform=v.platform AND o.post=v.post
+           AND o.check_id=(SELECT check_id FROM observed_video WHERE platform=v.platform AND post=v.post ORDER BY checked DESC,check_id DESC LIMIT 1)
+         ORDER BY o.checked DESC,v.platform,v.post",
+        latest("published"),
+        latest("title"),
+        latest("topic"),
+        latest("thumbnail"),
+        latest("movie"),
+        latest("cover_url")
+    );
+    let mut list = db.prepare(&query)?;
+    let mut videos = list
+        .query_map([], |r| {
+            let checked_at: i64 = r.get(4)?;
+            let published_at: Option<i64> = r.get(5)?;
+            let movie_path: Option<String> = r.get(9)?;
+            let tags: String = r.get(10)?;
+            let views: Option<i64> = r.get(14)?;
+            let first_observed_at: i64 = r.get::<_, Option<i64>>(23)?.unwrap_or(checked_at);
+            let observation_count: i64 = r.get::<_, Option<i64>>(24)?.unwrap_or(1);
+            let first_views: Option<i64> = r.get(25)?;
+            let first_views_at: Option<i64> = r.get(26)?;
+            let days_active = ((checked_at - first_observed_at).max(0)) / 86400;
+            let views_per_day = match (views, first_views, first_views_at) {
+                (Some(latest_v), Some(first_v), Some(first_t)) if checked_at - first_t >= 3600 => {
+                    let elapsed_days = (checked_at - first_t) as f64 / 86400.0;
+                    Some(((latest_v - first_v).max(0) as f64) / elapsed_days)
+                }
+                (Some(latest_v), _, _) => published_at
+                    .filter(|&pub_t| checked_at - pub_t >= 3600)
+                    .map(|pub_t| (latest_v as f64) / ((checked_at - pub_t) as f64 / 86400.0)),
+                _ => None,
+            };
+            let hashtags = serde_json::from_str(&tags).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    10,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+            Ok(Video {
+                platform: r.get(0)?,
+                post_id: r.get(1)?,
+                creator_id: r.get(2)?,
+                handle: r.get(3)?,
+                checked_at,
+                first_observed_at,
+                days_active,
+                observation_count,
+                views_per_day,
+                session_mode: r.get(16)?,
+                session_label: r.get(17)?,
+                published_at,
+                title: r.get(6)?,
+                topic: r.get(7)?,
+                brand: r.get(18)?,
+                creative_format: r.get(19)?,
+                hook_type: r.get(20)?,
+                cta_text: r.get(21)?,
+                deconstruction_json: r.get(22)?,
+                thumbnail_path: r.get(8)?,
+                thumbnail_url: r.get(15)?,
+                downloaded: movie_path
+                    .as_deref()
+                    .is_some_and(|p| Path::new(p).is_file()),
+                movie_path,
+                hashtags,
+                likes: r.get(11)?,
+                comments: r.get(12)?,
+                shares: r.get(13)?,
+                views,
+                saved_comments: Vec::new(),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut comment_stmt = db.prepare(
+        "SELECT platform,post,comment_id,author,text,likes,scraped_at FROM video_comment ORDER BY likes DESC, scraped_at DESC",
+    )?;
+    let mut comments_by_video: BTreeMap<(String, String), Vec<SavedComment>> = BTreeMap::new();
+    for row in comment_stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            SavedComment {
+                comment_id: r.get(2)?,
+                author: r.get(3)?,
+                text: r.get(4)?,
+                likes: r.get(5)?,
+                scraped_at: r.get(6)?,
+            },
+        ))
+    })? {
+        let (plat, post, comment) = row?;
+        let bucket = comments_by_video.entry((plat, post)).or_default();
+        if bucket.len() < 30 {
+            bucket.push(comment);
+        }
+    }
+    for v in &mut videos {
+        if let Some(list) = comments_by_video.remove(&(v.platform.clone(), v.post_id.clone())) {
+            v.saved_comments = list;
+        }
+    }
+
+    let media_folder = super::media::configured(db)?;
+    if let Some(folder) = &media_folder {
+        let ids = videos.iter().map(|v| v.post_id.as_str()).collect();
+        let mut sources = super::media::sources(folder, &ids)?;
+        for v in videos.iter_mut().filter(|v| !v.downloaded) {
+            if let Some(Some(path)) = sources.remove(&v.post_id) {
+                v.movie_path = Some(path.to_string_lossy().into_owned());
+                v.downloaded = true;
+            }
+        }
+    }
+
+    let outliers = outliers(&videos);
+    let mut sug_stmt = db.prepare(
+        "SELECT platform,query,session_mode,session_label,suggestion,position,scraped_at FROM niche_suggestion ORDER BY platform,query,session_mode,position",
+    )?;
+    let niche_suggestions = sug_stmt
+        .query_map([], |r| {
+            Ok(NicheSuggestion {
+                platform: r.get(0)?,
+                query: r.get(1)?,
+                session_mode: r.get(2)?,
+                session_label: r.get(3)?,
+                suggestion: r.get(4)?,
+                position: r.get(5)?,
+                scraped_at: r.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut creator_niche_stmt = db.prepare(
+        "SELECT platform,query,session_mode,session_label,handle,display_name,followers,bio,position,scraped_at FROM niche_creator ORDER BY platform,query,session_mode,position",
+    )?;
+    let niche_creators = creator_niche_stmt
+        .query_map([], |r| {
+            Ok(NicheCreator {
+                platform: r.get(0)?,
+                query: r.get(1)?,
+                session_mode: r.get(2)?,
+                session_label: r.get(3)?,
+                handle: r.get(4)?,
+                display_name: r.get(5)?,
+                followers: r.get(6)?,
+                bio: r.get(7)?,
+                position: r.get(8)?,
+                scraped_at: r.get(9)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    Ok(Library {
+        media_folder,
+        playlists: super::playlist::all(db)?,
+        creators,
+        videos,
+        outliers,
+        niche_suggestions,
+        niche_creators,
+    })
+}
+
+fn quantile(sorted: &[i64], fraction: f64) -> f64 {
+    let index = (sorted.len() - 1) as f64 * fraction;
+    let lower = sorted[index.floor() as usize] as f64;
+    lower + (sorted[index.ceil() as usize] as f64 - lower) * index.fract()
+}
+
+fn outliers(videos: &[Video]) -> Vec<Outlier> {
+    // Cohorts are strictly separated by (platform, creator, age, metric) because
+    // engagement scales differently across platforms like TikTok and YouTube.
+    let mut cohorts = BTreeMap::new();
+    for video in videos {
+        let Some(published) = video.published_at else {
+            continue;
+        };
+        let age = match (video.checked_at - published) / 86400 {
+            0 => "under 1 day",
+            1..=6 => "1–6 days",
+            7..=29 => "7–29 days",
+            _ => "30+ days",
+        };
+        let mut labels: Vec<_> = video
+            .hashtags
+            .iter()
+            .map(|tag| ("hashtag", tag.clone()))
+            .collect();
+        if let Some(topic) = video
+            .topic
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            labels.push(("topic", topic.to_lowercase()));
+        }
+        for (metric, count) in [
+            ("likes", video.likes),
+            ("comments", video.comments),
+            ("shares", video.shares),
+            ("views", video.views),
+        ] {
+            if let Some(count) = count {
+                cohorts
+                    .entry((&video.platform, &video.creator_id, &video.handle, age, metric))
+                    .or_insert_with(Vec::new)
+                    .push((labels.clone(), &video.post_id, count));
+            }
+        }
+    }
+    let mut results = Vec::new();
+    for ((platform, creator_id, handle, age, metric), mut entries) in cohorts {
+        entries.sort_by_key(|entry| entry.2);
+        let mut groups = BTreeMap::new();
+        for (labels, id, count) in &entries {
+            for label in labels {
+                groups
+                    .entry(label)
+                    .or_insert_with(Vec::new)
+                    .push((*id, *count));
+            }
+        }
+        for (label, group) in groups {
+            let peers: Vec<_> = entries
+                .iter()
+                .filter(|(labels, _, _)| !labels.contains(label))
+                .map(|row| row.2)
+                .collect();
+            if peers.len() < 5 {
+                continue;
+            }
+            let counts: Vec<_> = group.iter().map(|row| row.1).collect();
+            let median = quantile(&counts, 0.5);
+            let q3 = quantile(&peers, 0.75);
+            if median > q3 + 1.5 * (q3 - quantile(&peers, 0.25)) {
+                results.push(Outlier {
+                    platform: platform.clone(),
+                    creator_id: creator_id.clone(),
+                    handle: handle.clone(),
+                    topic: label.1.clone(),
+                    kind: label.0,
+                    metric,
+                    age,
+                    median,
+                    peer_median: quantile(&peers, 0.5),
+                    peer_count: peers.len(),
+                    posts: group.into_iter().map(|row| row.0.clone()).collect(),
+                });
+            }
+        }
+    }
+    results
+}

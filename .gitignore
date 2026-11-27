@@ -1,0 +1,7 @@
+/target/
+/.local/
+.local/*
+.DS_Store
+xcuserdata/
+cookies.txt
+tiktok_debug*
