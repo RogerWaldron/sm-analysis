@@ -42,7 +42,7 @@ struct HookBankView: View {
             if let selectedHookType, hType?.caseInsensitiveCompare(selectedHookType) != .orderedSame { return false }
             if q.isEmpty { return true }
             let haystack = [
-                v.name, v.handle, v.brand ?? "", hType ?? "", v.ctaText ?? "",
+                v.name, v.handle.rawValue, v.brand ?? "", hType ?? "", v.ctaText ?? "",
                 v.parsedDeconstruction?.hookSummary ?? "",
                 v.parsedDeconstruction?.marketingAngle ?? "",
                 v.parsedDeconstruction?.onScreenHookText.joined(separator: " ") ?? "",
@@ -58,7 +58,7 @@ struct HookBankView: View {
         for video in library.videos {
             if let selectedTopic, video.topic?.caseInsensitiveCompare(selectedTopic) != .orderedSame { continue }
             for comment in video.savedComments ?? [] {
-                if !q.isEmpty && !comment.text.lowercased().contains(q) && !video.handle.lowercased().contains(q) {
+                if !q.isEmpty && !comment.text.lowercased().contains(q) && !video.handle.canonical.contains(q) {
                     continue
                 }
                 results.append((video: video, comment: comment))

@@ -3,11 +3,6 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 extension Video {
-    var likeRate: Double? {
-        guard let views, views > 0, let likes else { return nil }
-        return Double(likes) / Double(views)
-    }
-
     var isConfirmedAd: Bool {
         if let moviePath, moviePath.contains("/Ads/") {
             return true
@@ -55,17 +50,17 @@ enum AdSort: String, CaseIterable, Identifiable {
 
 struct AdExplorerView: View {
     let library: Library
-    @Binding var platformFilter: NichePlatformFilter
+    @Binding var platformFilter: Platform
     @Binding var selectedTopic: String?
     let onDownloadAd: (String, String?, String) async throws -> String
     let onAttachMovie: (String, URL) -> Void
     let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> Void
     let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
-    let onSetTracking: (String, String, Bool, Bool) async throws -> Void
+    let onSetTracking: (CreatorHandle, Platform, Bool, Bool) async throws -> Void
     let onSetAdOverride: (Video, AdOverrideState) async throws -> Void
 
     @State private var sessionProfiles: [ResearchSessionProfile] = ResearchSessionStore.loadProfiles()
-    @State private var activeSessionID: String? = ResearchSessionStore.activeProfileID(for: "tiktok")
+    @State private var activeSessionID: String? = ResearchSessionStore.activeProfileID(for: .tiktok)
     @State private var lensFilter: SessionLensFilter = .all
     @State private var showSessionSheet = false
     @State private var selectedBrand: String?
@@ -74,8 +69,8 @@ struct AdExplorerView: View {
     @State private var downloadFilter: DownloadFilter = .all
     @State private var outliersOnly = false
     @State private var sort: AdSort = .views
-    @State private var selectedID: String?
-    @State private var chosen = Set<String>()
+    @State private var selectedID: PostKey?
+    @State private var chosen = Set<PostKey>()
     @State private var cookieFilePath: String = UserDefaults.standard.string(forKey: "SMAnalysis.tiktokAuthFile") ?? ""
     @State private var busy = false
     @State private var activity: String?
@@ -86,7 +81,7 @@ struct AdExplorerView: View {
     @State private var directTopic = ""
 
     private var platformProfiles: [ResearchSessionProfile] {
-        sessionProfiles.filter { $0.platform == platformFilter.platformKey }
+        sessionProfiles.filter { $0.platform == platformFilter }
     }
 
     private var activeSessionProfile: ResearchSessionProfile? {
@@ -99,9 +94,7 @@ struct AdExplorerView: View {
     }
 
     private var platformAds: [Video] {
-        let byPlatform = allAds.filter { $0.platform == platformFilter.platformKey }
-        guard let mode = lensFilter.modeKey else { return byPlatform }
-        return byPlatform.filter { $0.effectiveSessionMode == mode }
+        allAds.filter { $0.platform == platformFilter && lensFilter.matches($0.session) }
     }
 
     private var topics: [String] {
@@ -124,9 +117,9 @@ struct AdExplorerView: View {
         }
     }
 
-    private var adOutliers: [String: PostOutlierSummary] {
+    private var adOutliers: [PostKey: PostOutlierSummary] {
         CohortOutlierDetector.detect(in: topicScopedAds.map {
-            OutlierMetricItem(id: $0.id, views: $0.views, likes: $0.likes, comments: $0.comments, shares: $0.shares)
+            OutlierMetricItem(id: $0.postKey, metrics: $0.metrics)
         })
     }
 
@@ -209,7 +202,7 @@ struct AdExplorerView: View {
             }
         }
         .onChange(of: platformFilter) { _, newPlatform in
-            activeSessionID = ResearchSessionStore.activeProfileID(for: newPlatform.platformKey)
+            activeSessionID = ResearchSessionStore.activeProfileID(for: newPlatform)
             if let topic = selectedTopic, !topics.contains(where: { $0.caseInsensitiveCompare(topic) == .orderedSame }) {
                 selectedTopic = nil
             }
@@ -236,8 +229,8 @@ struct AdExplorerView: View {
     }
 
     private var headerBar: some View {
-        let tiktokCount = allAds.filter { $0.platform == "tiktok" }.count
-        let youtubeCount = allAds.filter { $0.platform == "youtube" }.count
+        let tiktokCount = allAds.filter { $0.platform == .tiktok }.count
+        let youtubeCount = allAds.filter { $0.platform == .youtube }.count
         return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .bottom, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -279,8 +272,8 @@ struct AdExplorerView: View {
             HStack(alignment: .bottom, spacing: 16) {
                 SwissUnderlineTabs(
                     items: [
-                        SwissUnderlineTabItem(NichePlatformFilter.tiktok, label: "TikTok", count: tiktokCount),
-                        SwissUnderlineTabItem(NichePlatformFilter.youtube, label: "YouTube", count: youtubeCount),
+                        SwissUnderlineTabItem(Platform.tiktok, label: "TikTok", count: tiktokCount),
+                        SwissUnderlineTabItem(Platform.youtube, label: "YouTube", count: youtubeCount),
                     ],
                     selection: $platformFilter
                 )
@@ -390,8 +383,8 @@ struct AdExplorerView: View {
             ContentUnavailableView {
                 Label(
                     platformAds.isEmpty
-                        ? "No \(platformFilter.rawValue) ads in catalog yet"
-                        : (outliersOnly ? "No \(platformFilter.rawValue) ad outliers detected" : "No matching \(platformFilter.rawValue) ads"),
+                        ? "No \(platformFilter.displayName) ads in catalog yet"
+                        : (outliersOnly ? "No \(platformFilter.displayName) ad outliers detected" : "No matching \(platformFilter.displayName) ads"),
                     systemImage: outliersOnly && !platformAds.isEmpty ? "flame" : "megaphone"
                 )
             } description: {
@@ -400,11 +393,11 @@ struct AdExplorerView: View {
                         ? "No YouTube ads are saved yet. Switch to TikTok above or add YouTube ad observations to your catalog."
                         : "Import sponsored posts from Niche Explorer or click Add ad URL to download a TikTok ad directly into <search_term>/<creator>/tiktok/Ads.")
                     : (outliersOnly
-                        ? "Outlier detection requires at least \(CohortOutlierDetector.minimumCohortSize) \(platformFilter.rawValue) ads with engagement metrics and a breakout ≥1.8× above the peer median."
+                        ? "Outlier detection requires at least \(CohortOutlierDetector.minimumCohortSize) \(platformFilter.displayName) ads with engagement metrics and a breakout ≥1.8× above the peer median."
                         : "Try another search term or download status filter."))
             } actions: {
                 if outliersOnly && !platformAds.isEmpty {
-                    Button("Show all \(platformFilter.rawValue) ads") { outliersOnly = false }
+                    Button("Show all \(platformFilter.displayName) ads") { outliersOnly = false }
                         .buttonStyle(.borderedProminent)
                 } else {
                     Button("Add ad URL") {
@@ -603,13 +596,11 @@ struct AdExplorerView: View {
         errorMessage = nil
         let outliers = adOutliers
         let refs = sourceAds.map { ad in
-            let url = ad.platform == "youtube"
-                ? (ad.isYouTubeShort ? "https://www.youtube.com/shorts/\(ad.postId)" : "https://www.youtube.com/watch?v=\(ad.postId)")
-                : "https://www.tiktok.com/@\(ad.handle)/video/\(ad.postId)"
+            let url = AnalyticsCore.postURL(for: ad)?.absoluteString ?? "https://www.tiktok.com/@\(ad.handle)/video/\(ad.postId)"
             return BriefReferenceItem(
-                id: ad.id,
+                id: ad.postKey.description,
                 platformLabel: ad.platformLabel,
-                handle: ad.handle,
+                handle: ad.handle.rawValue,
                 title: ad.name,
                 url: url,
                 views: ad.views,
@@ -624,7 +615,7 @@ struct AdExplorerView: View {
         let topic = selectedTopic ?? selectedBrand ?? sourceAds.first?.topic ?? "Mobile App Ad"
         generatedBrief = CreativeBriefGenerator.instantBrief(
             topic: topic,
-            platform: platformFilter.rawValue,
+            platform: platformFilter.displayName,
             items: refs
         )
     }
@@ -847,10 +838,7 @@ private struct AdInspector: View {
                         }
                         .buttonStyle(SwissOutlineButtonStyle(compact: true))
                     }
-                    let postURLString = video.platform == "youtube"
-                        ? "https://www.youtube.com/watch?v=\(video.postId)"
-                        : "https://www.tiktok.com/@\(video.handle)/video/\(video.postId)"
-                    if let url = URL(string: postURLString) {
+                    if let url = AnalyticsCore.postURL(for: video) {
                         Link("Open on \(video.platformLabel) ↗", destination: url)
                             .font(SwissFont.microStrong)
                             .foregroundStyle(SwissColor.ink)

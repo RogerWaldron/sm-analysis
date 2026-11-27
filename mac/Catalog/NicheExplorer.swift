@@ -4,11 +4,10 @@ import SwiftUI
 
 struct NichePost: Identifiable, Sendable {
     let rank: Int
-    let platform: String
+    let platform: Platform
     let postId: String
-    let handle: String
-    let sessionMode: String
-    let sessionLabel: String?
+    let handle: CreatorHandle
+    let session: SessionContext
     let caption: String
     let postUrl: String
     let thumbnailUrl: String?
@@ -20,32 +19,23 @@ struct NichePost: Identifiable, Sendable {
     let shares: Int?
     var adOverride: Bool? = nil
 
-    var id: String { "\(platform):\(postId)" }
-    var platformLabel: String {
-        switch platform {
-        case "youtube": "YouTube"
-        default: "TikTok"
-        }
-    }
+    var postKey: PostKey { PostKey(platform: platform, postId: postId) }
+    var accountKey: AccountKey { AccountKey(platform: platform, handle: handle) }
+    var id: PostKey { postKey }
+    var platformLabel: String { platform.displayName }
+    var metrics: EngagementMetrics { EngagementMetrics(views: views, likes: likes, comments: comments, shares: shares) }
 
     var isYouTubeShort: Bool {
-        guard platform.lowercased() == "youtube" else { return false }
+        guard platform == .youtube else { return false }
         if postUrl.lowercased().contains("/shorts/") { return true }
-        if handle.lowercased() == "youtube_shorts" { return true }
+        if handle.canonical == "youtube_shorts" { return true }
         if hashtags.contains("shorts") || hashtags.contains("short") { return true }
         if caption.lowercased().contains("#shorts") { return true }
         return false
     }
 
-    var likeRate: Double? {
-        guard let views, views > 0, let likes else { return nil }
-        return Double(likes) / Double(views)
-    }
-
-    var shareRate: Double? {
-        guard let views, views > 0, let shares else { return nil }
-        return Double(shares) / Double(views)
-    }
+    var likeRate: Double? { metrics.likeRate }
+    var shareRate: Double? { metrics.shareRate }
 
     var isConfirmedAd: Bool {
         let lower = caption.lowercased()
@@ -137,19 +127,6 @@ enum NicheSort: String, CaseIterable, Identifiable {
         case .views: "Most viewed"
         case .likes: "Most liked"
         case .newest: "Newest"
-        }
-    }
-}
-
-enum NichePlatformFilter: String, CaseIterable, Identifiable {
-    case tiktok = "TikTok"
-    case youtube = "YouTube"
-
-    var id: String { rawValue }
-    var platformKey: String {
-        switch self {
-        case .tiktok: "tiktok"
-        case .youtube: "youtube"
         }
     }
 }
@@ -512,11 +489,10 @@ enum FirecrawlAlexandriaClient {
 
         return NichePost(
             rank: rank,
-            platform: "tiktok",
+            platform: .tiktok,
             postId: postId,
-            handle: safeHandle,
-            sessionMode: "anonymous",
-            sessionLabel: nil,
+            handle: CreatorHandle(safeHandle),
+            session: .anonymous,
             caption: caption,
             postUrl: postUrl,
             thumbnailUrl: thumbnailUrl,
@@ -653,7 +629,7 @@ enum NicheAnalyzer {
         let sample = targetPosts.prefix(15).map { post in
             SynthesisPostInput(
                 rank: post.rank,
-                creator: "@" + post.handle,
+                creator: post.handle.display,
                 views: post.views,
                 likes: post.likes,
                 likeRatePercent: post.likeRate.map { ($0 * 1000).rounded() / 10 },
@@ -738,12 +714,12 @@ enum NicheAnalyzer {
         let organicTags = response.organicRelatedHashtags
         let topTags = organicTags.prefix(5).map { "#\($0.tag) (\($0.count))" }
 
-        var creatorCounts: [String: Int] = [:]
+        var creatorCounts: [CreatorHandle: Int] = [:]
         for post in active { creatorCounts[post.handle, default: 0] += 1 }
         let repeatCreators = creatorCounts.filter { $0.value > 1 }
             .sorted { $0.value > $1.value }
             .prefix(3)
-            .map { "@\($0.key) (\($0.value) posts)" }
+            .map { "\($0.key.display) (\($0.value) posts)" }
 
         let indexedText = response.totalIndexed.map { " out of \($0.formatted()) indexed posts" } ?? ""
         let overview = "Found \(response.posts.count) posts for \"\(response.query)\"\(indexedText): \(organic.count) organic and \(ads.count) sponsored/likely ads (showing \(scope.rawValue.lowercased()))."
@@ -807,8 +783,8 @@ enum TopCreatorsMode: String, CaseIterable, Identifiable {
 }
 
 struct DerivedTopicCreator: Identifiable, Sendable {
-    let platform: String
-    let handle: String
+    let platform: Platform
+    let handle: CreatorHandle
     let videoCount: Int
     let sponsoredCount: Int
     let totalViews: Int
@@ -817,7 +793,7 @@ struct DerivedTopicCreator: Identifiable, Sendable {
     let bestVideoOutlier: PostOutlierSummary?
     let creatorOutlier: PostOutlierSummary?
 
-    var id: String { "\(platform):\(handle)" }
+    var id: AccountKey { AccountKey(platform: platform, handle: handle) }
     var bestOutlierSignal: OutlierSignal? {
         bestVideoOutlier?.best ?? creatorOutlier?.best
     }
@@ -834,20 +810,20 @@ struct DerivedTopicCreator: Identifiable, Sendable {
 struct NicheExplorerView: View {
     let library: Library
     @Binding var query: String
-    @Binding var platformFilter: NichePlatformFilter
-    let onImport: ([NichePost], String, String, String, String?) async throws -> Int
-    let onSaveNiche: (String, String, String, String?, [String]?, [ScrapedNicheUser]?) async throws -> Void
-    let onSetTracking: (String, String, Bool, Bool) async throws -> Void
+    @Binding var platformFilter: Platform
+    let onImport: ([NichePost], String, String, SessionContext) async throws -> Int
+    let onSaveNiche: (String, Platform, SessionContext, [String]?, [ScrapedNicheUser]?) async throws -> Void
+    let onSetTracking: (CreatorHandle, Platform, Bool, Bool) async throws -> Void
 
     @State private var sourceMode: NicheSourceMode = .ownDB
     @State private var apiSort: NicheSort = .views
     @State private var sessionProfiles: [ResearchSessionProfile] = ResearchSessionStore.loadProfiles()
-    @State private var activeSessionID: String? = ResearchSessionStore.activeProfileID(for: "tiktok")
+    @State private var activeSessionID: String? = ResearchSessionStore.activeProfileID(for: .tiktok)
     @State private var lensFilter: SessionLensFilter = .all
     @State private var showSessionSheet = false
     @State private var contentFilter: NicheContentFilter = .all
     @State private var topCreatorsMode: TopCreatorsMode = .fromWinningVideos
-    @State private var activeCreatorFilter: String?
+    @State private var activeCreatorFilter: CreatorHandle?
     @State private var outliersOnly = false
     @State private var activeHashtag: String?
     @State private var localSort: NicheLocalSort = .apiOrder
@@ -896,7 +872,7 @@ struct NicheExplorerView: View {
 
     @State private var response: NicheSearchResponse?
     @State private var analysisState: AnalysisState = .idle
-    @State private var selectedIDs = Set<String>()
+    @State private var selectedIDs = Set<PostKey>()
     @State private var status: ExplorerStatus = .idle
     @State private var generatedBrief: CreativeBrief?
     @State private var showKeySheet = false
@@ -905,9 +881,9 @@ struct NicheExplorerView: View {
     @State private var apiKeyInput = FirecrawlKeyStore.load() ?? ""
     @State private var hasStoredKey = FirecrawlKeyStore.load() != nil
 
-    private var existingPostIDs: Set<String> { Set(library.videos.map { "\($0.platform):\($0.postId)" }) }
-    private var trackedHandles: Set<String> {
-        Set(library.creators.filter(\.isTracked).flatMap { $0.accounts.map { "\($0.platform):\($0.handle)" } })
+    private var existingPostIDs: Set<PostKey> { Set(library.videos.map(\.postKey)) }
+    private var trackedHandles: Set<AccountKey> {
+        Set(library.creators.filter(\.isTracked).flatMap { $0.accounts.map(\.accountKey) })
     }
     private var normalizedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
 
@@ -919,7 +895,7 @@ struct NicheExplorerView: View {
     }
 
     private var platformProfiles: [ResearchSessionProfile] {
-        sessionProfiles.filter { $0.platform == platformFilter.platformKey }
+        sessionProfiles.filter { $0.platform == platformFilter }
     }
 
     private var activeSessionProfile: ResearchSessionProfile? {
@@ -927,22 +903,16 @@ struct NicheExplorerView: View {
         return platformProfiles.first { $0.id == id }
     }
 
-    private var activeSessionMode: String {
-        activeSessionProfile == nil ? "anonymous" : "authenticated"
-    }
-
-    private var activeSessionLabel: String? {
-        activeSessionProfile?.name
+    private var activeSession: SessionContext {
+        activeSessionProfile.map { .authenticated(label: $0.name) } ?? .anonymous
     }
 
     private var ownDBSuggestions: [String] {
         let q = normalizedQuery
         guard !q.isEmpty else { return [] }
-        let byPlatform = library.nicheSuggestions.filter { $0.platform == platformFilter.platformKey }
-        let byLens = lensFilter.modeKey.map { mode in
-            byPlatform.filter { $0.effectiveSessionMode == mode }
-        } ?? byPlatform
-        let rows = byLens.filter { $0.query == q }
+        let rows = library.nicheSuggestions.filter {
+            $0.platform == platformFilter && lensFilter.matches($0.session) && $0.query == q
+        }
         let unique = Array(NSOrderedSet(array: rows.map(\.suggestion))).compactMap { $0 as? String }
         return unique.filter { SwissLanguageFilter.isEnglishSuggestion($0) }
     }
@@ -950,11 +920,9 @@ struct NicheExplorerView: View {
     private var ownDBUsers: [SavedNicheCreator] {
         let q = normalizedQuery
         guard !q.isEmpty else { return [] }
-        let byPlatform = library.nicheCreators.filter { $0.platform == platformFilter.platformKey }
-        let byLens = lensFilter.modeKey.map { mode in
-            byPlatform.filter { $0.effectiveSessionMode == mode }
-        } ?? byPlatform
-        return byLens.filter { $0.query == q }
+        return library.nicheCreators.filter {
+            $0.platform == platformFilter && lensFilter.matches($0.session) && $0.query == q
+        }
     }
 
     private var ownDBResponse: NicheSearchResponse? {
@@ -963,16 +931,13 @@ struct NicheExplorerView: View {
         let matching = AnalyticsCore.videos(in: library, matchingTerm: q, includeHandle: true)
         let sorted = matching.sorted { $0.checkedAt != $1.checkedAt ? $0.checkedAt > $1.checkedAt : $0.postId > $1.postId }
         let posts = sorted.enumerated().map { idx, v in
-            let url = v.platform == "youtube"
-                ? (v.isYouTubeShort ? "https://www.youtube.com/shorts/\(v.postId)" : "https://www.youtube.com/watch?v=\(v.postId)")
-                : "https://www.tiktok.com/@\(v.handle)/video/\(v.postId)"
+            let url = AnalyticsCore.postURL(for: v)?.absoluteString ?? "https://www.tiktok.com/@\(v.handle)/video/\(v.postId)"
             return NichePost(
                 rank: idx + 1,
                 platform: v.platform,
                 postId: v.postId,
                 handle: v.handle,
-                sessionMode: v.effectiveSessionMode,
-                sessionLabel: v.sessionLabel,
+                session: v.session,
                 caption: v.title ?? v.topic ?? "Post \(v.postId)",
                 postUrl: url,
                 thumbnailUrl: v.thumbnailUrl,
@@ -999,11 +964,10 @@ struct NicheExplorerView: View {
 
     private var activeResponse: NicheSearchResponse? {
         guard let base = baseResponse else { return nil }
-        let key = platformFilter.platformKey
         let filtered = base.posts.filter { post in
-            guard post.platform == key else { return false }
-            if sourceMode == .ownDB, let mode = lensFilter.modeKey {
-                return post.sessionMode == mode
+            guard post.platform == platformFilter else { return false }
+            if sourceMode == .ownDB {
+                return lensFilter.matches(post.session)
             }
             return true
         }.enumerated().map { idx, post in
@@ -1012,8 +976,7 @@ struct NicheExplorerView: View {
                 platform: post.platform,
                 postId: post.postId,
                 handle: post.handle,
-                sessionMode: post.sessionMode,
-                sessionLabel: post.sessionLabel,
+                session: post.session,
                 caption: post.caption,
                 postUrl: post.postUrl,
                 thumbnailUrl: post.thumbnailUrl,
@@ -1027,8 +990,8 @@ struct NicheExplorerView: View {
             )
         }
         let indexed: Int? = sourceMode == .ownDB
-            ? library.videos.filter { $0.platform == key }.count
-            : (key == "tiktok" ? base.totalIndexed : Optional(0))
+            ? library.videos.filter { $0.platform == platformFilter }.count
+            : (platformFilter == .tiktok ? base.totalIndexed : Optional(0))
         return NicheSearchResponse(
             query: base.query,
             posts: filtered,
@@ -1046,9 +1009,9 @@ struct NicheExplorerView: View {
         }
     }
 
-    private var cohortOutliers: [String: PostOutlierSummary] {
+    private var cohortOutliers: [PostKey: PostOutlierSummary] {
         CohortOutlierDetector.detect(in: cohortPosts.map {
-            OutlierMetricItem(id: $0.id, views: $0.views, likes: $0.likes, comments: $0.comments, shares: $0.shares)
+            OutlierMetricItem(id: $0.postKey, metrics: $0.metrics)
         })
     }
 
@@ -1056,15 +1019,15 @@ struct NicheExplorerView: View {
         let posts = cohortPosts
         guard !posts.isEmpty else { return [] }
         let postOutliers = cohortOutliers
-        let grouped = Dictionary(grouping: posts) { $0.handle.lowercased() }
+        let grouped = Dictionary(grouping: posts, by: \.handle)
 
-        let creatorCohortItems: [OutlierMetricItem] = grouped.map { key, group in
+        let creatorCohortItems: [OutlierMetricItem<CreatorHandle>] = grouped.map { handle, group in
             let views = group.compactMap(\.views)
             let likes = group.compactMap(\.likes)
             let comments = group.compactMap(\.comments)
             let shares = group.compactMap(\.shares)
             return OutlierMetricItem(
-                id: key,
+                id: handle,
                 views: views.isEmpty ? nil : views.reduce(0, +),
                 likes: likes.isEmpty ? nil : likes.reduce(0, +),
                 comments: comments.isEmpty ? nil : comments.reduce(0, +),
@@ -1073,13 +1036,13 @@ struct NicheExplorerView: View {
         }
         let creatorOutliers = CohortOutlierDetector.detect(in: creatorCohortItems)
 
-        let derived: [DerivedTopicCreator] = grouped.map { key, group in
-            let displayHandle = group.first?.handle ?? key
-            let platform = group.first?.platform ?? platformFilter.platformKey
+        let derived: [DerivedTopicCreator] = grouped.map { handle, group in
+            let displayHandle = group.first?.handle ?? handle
+            let platform = group.first?.platform ?? platformFilter
             let viewsList = group.compactMap(\.views)
             let totalViews = viewsList.reduce(0, +)
             let bestViews = viewsList.max()
-            let matchingOutliers = group.compactMap { postOutliers[$0.id] }
+            let matchingOutliers = group.compactMap { postOutliers[$0.postKey] }
             let bestVideoOutlier = matchingOutliers.max { $0.maxMultiplier < $1.maxMultiplier }
             return DerivedTopicCreator(
                 platform: platform,
@@ -1090,7 +1053,7 @@ struct NicheExplorerView: View {
                 bestViews: bestViews,
                 outlierVideoCount: matchingOutliers.count,
                 bestVideoOutlier: bestVideoOutlier,
-                creatorOutlier: creatorOutliers[key]
+                creatorOutlier: creatorOutliers[handle]
             )
         }
 
@@ -1110,7 +1073,7 @@ struct NicheExplorerView: View {
 
     private var visiblePosts: [NichePost] {
         let byCreator = activeCreatorFilter.map { handle in
-            cohortPosts.filter { $0.handle.caseInsensitiveCompare(handle) == .orderedSame }
+            cohortPosts.filter { $0.handle == handle }
         } ?? cohortPosts
         let byTag = activeHashtag.map { tag in
             byCreator.filter { $0.hashtags.contains(tag) }
@@ -1180,7 +1143,7 @@ struct NicheExplorerView: View {
             CreativeBriefSheet(brief: brief)
         }
         .onChange(of: platformFilter) { _, newPlatform in
-            activeSessionID = ResearchSessionStore.activeProfileID(for: newPlatform.platformKey)
+            activeSessionID = ResearchSessionStore.activeProfileID(for: newPlatform)
             activeHashtag = nil
             activeCreatorFilter = nil
             selectedIDs.removeAll()
@@ -1201,10 +1164,10 @@ struct NicheExplorerView: View {
             selectedIDs.removeAll()
             analysisState = .idle
             if sourceMode == .ownDB, !normalizedQuery.isEmpty, let base = ownDBResponse {
-                let currentCount = base.posts.filter { $0.platform == platformFilter.platformKey }.count
+                let currentCount = base.posts.filter { $0.platform == platformFilter }.count
                 if currentCount == 0 {
-                    let ytCount = base.posts.filter { $0.platform == "youtube" }.count
-                    let ttCount = base.posts.filter { $0.platform == "tiktok" }.count
+                    let ytCount = base.posts.filter { $0.platform == .youtube }.count
+                    let ttCount = base.posts.filter { $0.platform == .tiktok }.count
                     if ytCount > 0 && ttCount == 0 {
                         platformFilter = .youtube
                     } else if ttCount > 0 && ytCount == 0 {
@@ -1222,8 +1185,8 @@ struct NicheExplorerView: View {
     }
 
     private var searchHeader: some View {
-        let tiktokCount = baseResponse?.posts.filter { $0.platform == "tiktok" }.count ?? 0
-        let youtubeCount = baseResponse?.posts.filter { $0.platform == "youtube" }.count ?? 0
+        let tiktokCount = baseResponse?.posts.filter { $0.platform == .tiktok }.count ?? 0
+        let youtubeCount = baseResponse?.posts.filter { $0.platform == .youtube }.count ?? 0
 
         return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .bottom, spacing: 12) {
@@ -1294,7 +1257,7 @@ struct NicheExplorerView: View {
                     .buttonStyle(SwissPrimaryButtonStyle())
                     .disabled(status.isBusy || query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 } else {
-                    Button(status.isScraping ? "Scraping…" : "Scrape \(platformFilter.rawValue)") {
+                    Button(status.isScraping ? "Scraping…" : "Scrape \(platformFilter.displayName)") {
                         scrapeAllForTopic()
                     }
                     .buttonStyle(SwissPrimaryButtonStyle())
@@ -1348,8 +1311,8 @@ struct NicheExplorerView: View {
                 HStack(alignment: .bottom, spacing: 16) {
                     SwissUnderlineTabs(
                         items: [
-                            SwissUnderlineTabItem(NichePlatformFilter.tiktok, label: "TikTok", count: baseResponse == nil ? nil : tiktokCount),
-                            SwissUnderlineTabItem(NichePlatformFilter.youtube, label: "YouTube", count: baseResponse == nil ? nil : youtubeCount),
+                            SwissUnderlineTabItem(Platform.tiktok, label: "TikTok", count: baseResponse == nil ? nil : tiktokCount),
+                            SwissUnderlineTabItem(Platform.youtube, label: "YouTube", count: baseResponse == nil ? nil : youtubeCount),
                         ],
                         selection: $platformFilter
                     )
@@ -1494,7 +1457,7 @@ struct NicheExplorerView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let current = activeResponse {
             if current.posts.isEmpty && (sourceMode == .alexandria || (ownDBSuggestions.isEmpty && ownDBUsers.isEmpty)) {
-                let platformName = platformFilter.rawValue
+                let platformName = platformFilter.displayName
                 ContentUnavailableView(
                     sourceMode == .ownDB
                         ? (normalizedQuery.isEmpty ? "No saved \(platformName) videos yet" : "No saved \(platformName) data for \"\(query)\" yet")
@@ -1542,9 +1505,9 @@ struct NicheExplorerView: View {
             }
         } else if sourceMode == .ownDB {
             ContentUnavailableView {
-                Label("Explore a \(platformFilter.rawValue) Niche", systemImage: "sparkles.rectangle.stack")
+                Label("Explore a \(platformFilter.displayName) Niche", systemImage: "sparkles.rectangle.stack")
             } description: {
-                Text("Enter a keyword above and click Scrape \(platformFilter.rawValue), or select a saved search term from the left sidebar.")
+                Text("Enter a keyword above and click Scrape \(platformFilter.displayName), or select a saved search term from the left sidebar.")
             } actions: {
                 if !savedQueries.isEmpty {
                     HStack(spacing: 8) {
@@ -1603,7 +1566,7 @@ struct NicheExplorerView: View {
             }
             return topCreatorsMode
         }()
-        let derivedByHandle = Dictionary(uniqueKeysWithValues: derivedCreators.map { ($0.handle.lowercased(), $0) })
+        let derivedByHandle = Dictionary(uniqueKeysWithValues: derivedCreators.map { ($0.handle, $0) })
 
         return VStack(alignment: .leading, spacing: 10) {
             SwissSectionHeader(
@@ -1624,7 +1587,7 @@ struct NicheExplorerView: View {
                 VStack(spacing: 0) {
                     ForEach(Array(derivedCreators.enumerated()), id: \.element.id) { idx, creator in
                         let tracking = library.trackingState(platform: creator.platform, handle: creator.handle)
-                        let isSelected = activeCreatorFilter?.caseInsensitiveCompare(creator.handle) == .orderedSame
+                        let isSelected = activeCreatorFilter == creator.handle
                         HStack(spacing: 12) {
                             Text(String(format: "%02d", idx + 1))
                                 .font(SwissFont.microTabular)
@@ -1678,8 +1641,7 @@ struct NicheExplorerView: View {
                                 updateCreatorTracking(handle: creator.handle, platform: creator.platform, content: content, ads: ads)
                             }
 
-                            let profileBase = creator.platform == "youtube" ? "https://www.youtube.com/@" : "https://www.tiktok.com/@"
-                            if let url = URL(string: "\(profileBase)\(creator.handle)") {
+                            if let url = creator.platform.profileURL(handle: creator.handle) {
                                 Link("↗", destination: url)
                                     .font(.system(size: 12, weight: .semibold))
                                     .foregroundStyle(SwissColor.inkSecondary)
@@ -1695,8 +1657,8 @@ struct NicheExplorerView: View {
                 VStack(spacing: 0) {
                     ForEach(Array(platformUsers.prefix(10).enumerated()), id: \.element.id) { idx, user in
                         let tracking = library.trackingState(platform: user.platform, handle: user.handle)
-                        let matched = derivedByHandle[user.handle.lowercased()]
-                        let isSelected = activeCreatorFilter?.caseInsensitiveCompare(user.handle) == .orderedSame
+                        let matched = derivedByHandle[user.handle]
+                        let isSelected = activeCreatorFilter == user.handle
                         HStack(spacing: 12) {
                             Text(String(format: "%02d", idx + 1))
                                 .font(SwissFont.microTabular)
@@ -1745,8 +1707,7 @@ struct NicheExplorerView: View {
                                 updateCreatorTracking(handle: user.handle, platform: user.platform, content: content, ads: ads)
                             }
 
-                            let profileBase = user.platform == "youtube" ? "https://www.youtube.com/@" : "https://www.tiktok.com/@"
-                            if let url = URL(string: "\(profileBase)\(user.handle)") {
+                            if let url = user.platform.profileURL(handle: user.handle) {
                                 Link("↗", destination: url)
                                     .font(.system(size: 12, weight: .semibold))
                                     .foregroundStyle(SwissColor.inkSecondary)
@@ -1954,8 +1915,8 @@ struct NicheExplorerView: View {
                             if inCatalog {
                                 SwissTag("SAVED")
                             }
-                            if sourceMode == .ownDB && lensFilter == .all && post.sessionMode == "authenticated" {
-                                SwissTag(post.sessionLabel ?? "AUTH")
+                            if sourceMode == .ownDB && lensFilter == .all && post.session.isAuthenticated {
+                                SwissTag(post.session.label ?? "AUTH")
                             }
                             if let date = post.publishedAt {
                                 Text(date.formatted(date: .abbreviated, time: .omitted))
@@ -2107,7 +2068,7 @@ struct NicheExplorerView: View {
         .frame(width: 470)
     }
 
-    private func updateCreatorTracking(handle: String, platform: String, content: Bool, ads: Bool) {
+    private func updateCreatorTracking(handle: CreatorHandle, platform: Platform, content: Bool, ads: Bool) {
         status = .idle
         Task {
             do {
@@ -2118,11 +2079,10 @@ struct NicheExplorerView: View {
                 case (false, true): "Ads"
                 case (false, false): ""
                 }
-                let platformName = platform == "youtube" ? "YouTube" : "TikTok"
                 status = .succeeded(
                     label.isEmpty
-                        ? "Stopped tracking @\(handle) (\(platformName))."
-                        : "Now tracking @\(handle) (\(platformName)) for \(label)."
+                        ? "Stopped tracking @\(handle) (\(platform.displayName))."
+                        : "Now tracking @\(handle) (\(platform.displayName)) for \(label)."
                 )
             } catch {
                 status = .failed(message: error.localizedDescription)
@@ -2178,14 +2138,14 @@ struct NicheExplorerView: View {
         if case .failed = status { status = .idle }
         let outliers = cohortOutliers
         let items = chosen.map { post in
-            let matchingVideo = library.videos.first { $0.id == post.id }
+            let matchingVideo = library.videos.first { $0.postKey == post.postKey }
             let formatTag: String? = matchingVideo?.creativeFormat ?? (
-                post.platform == "youtube" ? (post.isYouTubeShort ? "YouTube Short" : "YouTube Long-Form") : nil
+                post.platform == .youtube ? (post.isYouTubeShort ? "YouTube Short" : "YouTube Long-Form") : nil
             )
             return BriefReferenceItem(
-                id: post.id,
+                id: post.postKey.description,
                 platformLabel: post.platformLabel,
-                handle: post.handle,
+                handle: post.handle.rawValue,
                 title: post.displayTitle,
                 url: post.postUrl,
                 views: post.views,
@@ -2193,14 +2153,14 @@ struct NicheExplorerView: View {
                 hookType: matchingVideo?.hookType,
                 creativeFormat: formatTag,
                 cta: matchingVideo?.ctaText,
-                outlierNote: outliers[post.id]?.best?.badgeText,
+                outlierNote: outliers[post.postKey]?.best?.badgeText,
                 sampleComments: matchingVideo?.savedComments?.map(\.text) ?? []
             )
         }
         let topicName = activeResponse?.query ?? query
         generatedBrief = CreativeBriefGenerator.instantBrief(
             topic: topicName,
-            platform: platformFilter.rawValue,
+            platform: platformFilter.displayName,
             format: effectiveFormat,
             items: items
         )
@@ -2209,19 +2169,18 @@ struct NicheExplorerView: View {
     private func scrapeSuggestionsOnly() {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty, !status.isBusy else { return }
-        status = .scraping("Scraping \(platformFilter.rawValue) suggested searches…")
+        status = .scraping("Scraping \(platformFilter.displayName) suggested searches…")
         let base = localURLInput
         let platform = platformFilter
-        let mode = activeSessionMode
-        let label = activeSessionLabel
+        let session = activeSession
         let authHeader = activeSessionProfile?.loadHeaderValue()
         Task {
             do {
                 let suggestions = platform == .youtube
                     ? try await YouTubeLocalScraper.scrapeSuggestedSearches(keyword: q, localBaseURL: base, authHeader: authHeader)
                     : try await FirecrawlLocalScraper.scrapeSuggestedSearches(keyword: q, localBaseURL: base, authHeader: authHeader)
-                try await onSaveNiche(q, platform.platformKey, mode, label, suggestions, nil)
-                status = .succeeded("Saved \(suggestions.count) \(platform.rawValue) suggested search(es) (\(mode)) for \"\(q)\" into SQLite.")
+                try await onSaveNiche(q, platform, session, suggestions, nil)
+                status = .succeeded("Saved \(suggestions.count) \(platform.displayName) suggested search(es) (\(session.modeKey)) for \"\(q)\" into SQLite.")
             } catch {
                 status = .failed(message: error.localizedDescription)
             }
@@ -2231,19 +2190,18 @@ struct NicheExplorerView: View {
     private func scrapeTopUsersOnly() {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty, !status.isBusy else { return }
-        status = .scraping("Scraping top 10 \(platformFilter.rawValue) creators…")
+        status = .scraping("Scraping top 10 \(platformFilter.displayName) creators…")
         let base = localURLInput
         let platform = platformFilter
-        let mode = activeSessionMode
-        let label = activeSessionLabel
+        let session = activeSession
         let authHeader = activeSessionProfile?.loadHeaderValue()
         Task {
             do {
                 let users = platform == .youtube
                     ? try await YouTubeLocalScraper.scrapeTopCreators(topic: q, localBaseURL: base, authHeader: authHeader)
                     : try await FirecrawlLocalScraper.scrapeTopUsers(topic: q, localBaseURL: base, authHeader: authHeader)
-                try await onSaveNiche(q, platform.platformKey, mode, label, nil, users)
-                status = .succeeded("Saved \(users.count) top \(platform.rawValue) creator(s) (\(mode)) for \"\(q)\" into SQLite.")
+                try await onSaveNiche(q, platform, session, nil, users)
+                status = .succeeded("Saved \(users.count) top \(platform.displayName) creator(s) (\(session.modeKey)) for \"\(q)\" into SQLite.")
             } catch {
                 status = .failed(message: error.localizedDescription)
             }
@@ -2253,11 +2211,10 @@ struct NicheExplorerView: View {
     private func scrapeVideosOnly() {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty, !status.isBusy else { return }
-        status = .scraping("Scraping \(platformFilter.rawValue) videos & tags…")
+        status = .scraping("Scraping \(platformFilter.displayName) videos & tags…")
         let base = localURLInput
         let platform = platformFilter
-        let mode = activeSessionMode
-        let label = activeSessionLabel
+        let session = activeSession
         let authHeader = activeSessionProfile?.loadHeaderValue()
         Task {
             do {
@@ -2265,8 +2222,8 @@ struct NicheExplorerView: View {
                     ? try await YouTubeLocalScraper.scrapeTopicVideos(topic: q, localBaseURL: base, authHeader: authHeader)
                     : try await FirecrawlLocalScraper.scrapeTopicVideos(topic: q, localBaseURL: base, authHeader: authHeader)
                 let withViews = posts.filter { $0.views != nil }.count
-                let saved = try await onImport(posts, q, "Firecrawl Local \(platform.rawValue) search", mode, label)
-                status = .succeeded("Saved \(saved) \(platform.rawValue) video(s) (\(withViews) with views) (\(mode)) for \"\(q)\" into SQLite.")
+                let saved = try await onImport(posts, q, "Firecrawl Local \(platform.displayName) search", session)
+                status = .succeeded("Saved \(saved) \(platform.displayName) video(s) (\(withViews) with views) (\(session.modeKey)) for \"\(q)\" into SQLite.")
             } catch {
                 status = .failed(message: error.localizedDescription)
             }
@@ -2292,10 +2249,9 @@ struct NicheExplorerView: View {
         guard !q.isEmpty, !status.isBusy else { return }
         let base = localURLInput
         let platform = platformFilter
-        let mode = activeSessionMode
-        let label = activeSessionLabel
+        let session = activeSession
         let authHeader = activeSessionProfile?.loadHeaderValue()
-        status = .scraping("1/3 Scraping \(platform.rawValue) suggested searches…")
+        status = .scraping("1/3 Scraping \(platform.displayName) suggested searches…")
         Task {
             var notes: [String] = []
             var failures: [String] = []
@@ -2303,31 +2259,31 @@ struct NicheExplorerView: View {
                 let suggestions = platform == .youtube
                     ? try await YouTubeLocalScraper.scrapeSuggestedSearches(keyword: q, localBaseURL: base, authHeader: authHeader)
                     : try await FirecrawlLocalScraper.scrapeSuggestedSearches(keyword: q, localBaseURL: base, authHeader: authHeader)
-                try await onSaveNiche(q, platform.platformKey, mode, label, suggestions, nil)
+                try await onSaveNiche(q, platform, session, suggestions, nil)
                 notes.append("\(suggestions.count) suggestions")
             } catch { failures.append("Suggestions: \(error.localizedDescription)") }
 
-            status = .scraping("2/3 Scraping top 10 \(platform.rawValue) creators…")
+            status = .scraping("2/3 Scraping top 10 \(platform.displayName) creators…")
             do {
                 let users = platform == .youtube
                     ? try await YouTubeLocalScraper.scrapeTopCreators(topic: q, localBaseURL: base, authHeader: authHeader)
                     : try await FirecrawlLocalScraper.scrapeTopUsers(topic: q, localBaseURL: base, authHeader: authHeader)
-                try await onSaveNiche(q, platform.platformKey, mode, label, nil, users)
+                try await onSaveNiche(q, platform, session, nil, users)
                 notes.append("\(users.count) creators")
             } catch { failures.append("Creators: \(error.localizedDescription)") }
 
-            status = .scraping("3/3 Scraping \(platform.rawValue) videos & tags…")
+            status = .scraping("3/3 Scraping \(platform.displayName) videos & tags…")
             do {
                 let posts = platform == .youtube
                     ? try await YouTubeLocalScraper.scrapeTopicVideos(topic: q, localBaseURL: base, authHeader: authHeader)
                     : try await FirecrawlLocalScraper.scrapeTopicVideos(topic: q, localBaseURL: base, authHeader: authHeader)
                 let withViews = posts.filter { $0.views != nil }.count
-                let saved = try await onImport(posts, q, "Firecrawl Local \(platform.rawValue) search", mode, label)
+                let saved = try await onImport(posts, q, "Firecrawl Local \(platform.displayName) search", session)
                 notes.append("\(saved) videos (\(withViews) with views)")
             } catch { failures.append("Videos: \(error.localizedDescription)") }
 
             finishMultiStepScrape(
-                successPrefix: "Saved to SQLite (\(platform.rawValue) · \(mode)) for \"\(q)\": ",
+                successPrefix: "Saved to SQLite (\(platform.displayName) · \(session.modeKey)) for \"\(q)\": ",
                 notes: notes,
                 failures: failures
             )
@@ -2338,10 +2294,9 @@ struct NicheExplorerView: View {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty, !status.isBusy else { return }
         let base = localURLInput
-        let mode = activeSessionMode
-        let label = activeSessionLabel
-        let ttAuth = sessionProfiles.first { $0.platform == "tiktok" && $0.id == ResearchSessionStore.activeProfileID(for: "tiktok") }?.loadHeaderValue()
-        let ytAuth = sessionProfiles.first { $0.platform == "youtube" && $0.id == ResearchSessionStore.activeProfileID(for: "youtube") }?.loadHeaderValue()
+        let session = activeSession
+        let ttAuth = sessionProfiles.first { $0.platform == .tiktok && $0.id == ResearchSessionStore.activeProfileID(for: .tiktok) }?.loadHeaderValue()
+        let ytAuth = sessionProfiles.first { $0.platform == .youtube && $0.id == ResearchSessionStore.activeProfileID(for: .youtube) }?.loadHeaderValue()
 
         status = .scraping("Scraping TikTok + YouTube for \"\(q)\"…")
         Task {
@@ -2352,7 +2307,7 @@ struct NicheExplorerView: View {
                 let ttSug = try await FirecrawlLocalScraper.scrapeSuggestedSearches(keyword: q, localBaseURL: base, authHeader: ttAuth)
                 let ttUsers = try? await FirecrawlLocalScraper.scrapeTopUsers(topic: q, localBaseURL: base, authHeader: ttAuth)
                 if !ttSug.isEmpty || (ttUsers?.isEmpty == false) {
-                    try await onSaveNiche(q, "tiktok", mode, label, ttSug.isEmpty ? nil : ttSug, ttUsers)
+                    try await onSaveNiche(q, .tiktok, session, ttSug.isEmpty ? nil : ttSug, ttUsers)
                 }
             } catch {
                 failures.append("TikTok metadata: \(error.localizedDescription)")
@@ -2362,7 +2317,7 @@ struct NicheExplorerView: View {
                 let ytSug = try await YouTubeLocalScraper.scrapeSuggestedSearches(keyword: q, localBaseURL: base, authHeader: ytAuth)
                 let ytUsers = try? await YouTubeLocalScraper.scrapeTopCreators(topic: q, localBaseURL: base, authHeader: ytAuth)
                 if !ytSug.isEmpty || (ytUsers?.isEmpty == false) {
-                    try await onSaveNiche(q, "youtube", mode, label, ytSug.isEmpty ? nil : ytSug, ytUsers)
+                    try await onSaveNiche(q, .youtube, session, ytSug.isEmpty ? nil : ytSug, ytUsers)
                 }
             } catch {
                 failures.append("YouTube metadata: \(error.localizedDescription)")
@@ -2371,7 +2326,7 @@ struct NicheExplorerView: View {
             status = .scraping("Scraping TikTok + YouTube videos for \"\(q)\"…")
             do {
                 let ttPosts = try await FirecrawlLocalScraper.scrapeTopicVideos(topic: q, localBaseURL: base, authHeader: ttAuth)
-                let savedTT = try await onImport(ttPosts, q, "Firecrawl Local TikTok search", mode, label)
+                let savedTT = try await onImport(ttPosts, q, "Firecrawl Local TikTok search", session)
                 notes.append("TikTok: \(savedTT) videos")
             } catch {
                 failures.append("TikTok: \(error.localizedDescription)")
@@ -2379,7 +2334,7 @@ struct NicheExplorerView: View {
 
             do {
                 let ytPosts = try await YouTubeLocalScraper.scrapeTopicVideos(topic: q, localBaseURL: base, authHeader: ytAuth)
-                let savedYT = try await onImport(ytPosts, q, "Firecrawl Local YouTube search", mode, label)
+                let savedYT = try await onImport(ytPosts, q, "Firecrawl Local YouTube search", session)
                 notes.append("YouTube: \(savedYT) videos")
             } catch {
                 failures.append("YouTube: \(error.localizedDescription)")
@@ -2451,7 +2406,7 @@ struct NicheExplorerView: View {
         status = .importing
         Task {
             do {
-                let imported = try await onImport(chosen, response.query, "Firecrawl Alexandria (Oriane)", "anonymous", nil)
+                let imported = try await onImport(chosen, response.query, "Firecrawl Alexandria (Oriane)", .anonymous)
                 selectedIDs.removeAll()
                 status = .succeeded("Imported \(imported) post(s) into the local catalog.")
             } catch {
@@ -2727,11 +2682,10 @@ enum FirecrawlLocalScraper {
 
             posts.append(NichePost(
                 rank: posts.count + 1,
-                platform: "tiktok",
+                platform: .tiktok,
                 postId: postId,
-                handle: handle,
-                sessionMode: "anonymous",
-                sessionLabel: nil,
+                handle: CreatorHandle(handle),
+                session: .anonymous,
                 caption: caption,
                 postUrl: "https://www.tiktok.com/@\(handle)/video/\(postId)",
                 thumbnailUrl: thumbnailUrl,

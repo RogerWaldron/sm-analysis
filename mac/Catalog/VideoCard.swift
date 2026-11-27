@@ -66,7 +66,7 @@ struct VideoCard: View {
                             .foregroundStyle(SwissColor.inkSecondary)
                             .lineLimit(1)
                         Spacer()
-                        Text(video.platform == "youtube" ? (video.isYouTubeShort ? "YT SH" : "YT") : "TT")
+                        Text(video.platform == .youtube ? (video.isYouTubeShort ? "YT SH" : "YT") : video.platform.shortBadge)
                             .font(SwissFont.kicker)
                             .foregroundStyle(SwissColor.inkTertiary)
                     }

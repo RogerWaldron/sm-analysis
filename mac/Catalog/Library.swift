@@ -11,12 +11,10 @@ struct Library: Decodable, Sendable {
     var savedNiches: [String]?
     var archivedTopics: [String]?
 
-    func trackingState(platform: String, handle: String) -> (content: Bool, ads: Bool) {
-        let normalized = handle.trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "@"))
-            .lowercased()
+    func trackingState(platform: Platform, handle: CreatorHandle) -> (content: Bool, ads: Bool) {
+        let key = AccountKey(platform: platform, handle: handle)
         guard let creator = creators.first(where: {
-            $0.accounts.contains { $0.platform == platform && $0.handle.lowercased() == normalized }
+            $0.accounts.contains { $0.accountKey == key }
         }) else {
             return (false, false)
         }
@@ -25,30 +23,24 @@ struct Library: Decodable, Sendable {
 
     static let punchAboveWeightThreshold: Double = 5.0
 
-    func followerCount(platform: String, handle: String) -> Int? {
-        let normalized = handle.trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "@"))
-            .lowercased()
-        guard !normalized.isEmpty,
-              normalized != "youtube_shorts",
-              normalized != "youtube_creator",
-              normalized != "unknown" else { return nil }
+    func followerCount(platform: Platform, handle: CreatorHandle) -> Int? {
+        guard !handle.isPlaceholder else { return nil }
+        let key = AccountKey(platform: platform, handle: handle)
         for creator in creators {
-            if let account = creator.accounts.first(where: {
-                $0.platform == platform && $0.handle.lowercased() == normalized
-            }), let count = account.followerCount, count > 0 {
+            if let account = creator.accounts.first(where: { $0.accountKey == key }),
+               let count = account.followerCount, count > 0 {
                 return count
             }
         }
         if let niche = nicheCreators.first(where: {
-            $0.platform == platform && $0.handle.lowercased() == normalized && $0.followers != nil
+            $0.accountKey == key && $0.followers != nil
         }), let raw = niche.followers, let parsed = Self.parseCompactFollowerCount(raw), parsed > 0 {
             return parsed
         }
         return nil
     }
 
-    func punchAboveWeight(views: Int?, platform: String, handle: String) -> (ratio: Double, followers: Int)? {
+    func punchAboveWeight(views: Int?, platform: Platform, handle: CreatorHandle) -> (ratio: Double, followers: Int)? {
         guard let views, views > 0,
               let followers = followerCount(platform: platform, handle: handle),
               followers > 0 else { return nil }
@@ -71,26 +63,30 @@ struct Library: Decodable, Sendable {
 }
 
 struct SavedNicheSuggestion: Decodable, Identifiable, Sendable {
-    let platform, query, suggestion: String
+    let platform: Platform
+    let query, suggestion: String
     let sessionMode, sessionLabel: String?
     let position: Int
     let scrapedAt: Double
-    var effectiveSessionMode: String { sessionMode ?? "anonymous" }
-    var id: String { "\(platform):\(query):\(effectiveSessionMode):\(suggestion)" }
+    var session: SessionContext { SessionContext(mode: sessionMode, label: sessionLabel) }
+    var id: String { "\(platform.rawValue):\(query):\(session.modeKey):\(suggestion)" }
 }
 
 struct SavedNicheCreator: Decodable, Identifiable, Sendable {
-    let platform, query, handle: String
+    let platform: Platform
+    let query: String
+    let handle: CreatorHandle
     let sessionMode, sessionLabel: String?
     let displayName, followers, bio: String?
     let position: Int
     let scrapedAt: Double
-    var effectiveSessionMode: String { sessionMode ?? "anonymous" }
-    var id: String { "\(platform):\(query):\(effectiveSessionMode):\(handle)" }
+    var session: SessionContext { SessionContext(mode: sessionMode, label: sessionLabel) }
+    var accountKey: AccountKey { AccountKey(platform: platform, handle: handle) }
+    var id: String { "\(platform.rawValue):\(query):\(session.modeKey):\(handle.canonical)" }
 }
 
-struct CatalogPlaylist: Decodable, Identifiable {
-    struct Member: Decodable {
+struct CatalogPlaylist: Decodable, Identifiable, Sendable {
+    struct Member: Decodable, Sendable {
         let postId: String
         let saveAvailable: Bool
     }
@@ -99,17 +95,14 @@ struct CatalogPlaylist: Decodable, Identifiable {
 }
 
 struct CreatorAccount: Decodable, Identifiable, Sendable {
-    let platform, handle: String
+    let platform: Platform
+    let handle: CreatorHandle
     let followerCount: Int?
     let lastAttempt, lastAccountCheck: Double?
     let lastStatus, lastScope, lastReason: String?
-    var id: String { "\(platform):\(handle)" }
-    var platformLabel: String {
-        switch platform.lowercased() {
-        case "youtube": "YouTube"
-        default: "TikTok"
-        }
-    }
+    var accountKey: AccountKey { AccountKey(platform: platform, handle: handle) }
+    var id: AccountKey { accountKey }
+    var platformLabel: String { platform.displayName }
 }
 
 enum CreatorOutreachStatus: String, CaseIterable, Identifiable, Sendable {
@@ -171,8 +164,10 @@ struct Creator: Decodable, Identifiable, Sendable {
     }
 }
 
-struct Video: Decodable, Identifiable {
-    let platform, postId, creatorId, handle: String
+struct Video: Decodable, Identifiable, Sendable {
+    let platform: Platform
+    let postId, creatorId: String
+    let handle: CreatorHandle
     let sessionMode, sessionLabel: String?
     let title, topic, thumbnailPath, thumbnailUrl, moviePath: String?
     let brand, creativeFormat, hookType, ctaText, deconstructionJson: String?
@@ -191,41 +186,37 @@ struct Video: Decodable, Identifiable {
     let downloaded: Bool
     let likes, comments, shares, views: Int?
     let savedComments: [SavedComment]?
-    var id: String { "\(platform):\(postId)" }
+    var postKey: PostKey { PostKey(platform: platform, postId: postId) }
+    var accountKey: AccountKey { AccountKey(platform: platform, handle: handle) }
+    var id: PostKey { postKey }
     var name: String { title ?? topic ?? "Post \(postId)" }
-    var effectiveSessionMode: String { sessionMode ?? "anonymous" }
-    var sessionBadgeLabel: String {
-        if effectiveSessionMode == "authenticated" {
-            return sessionLabel.map { "Logged in: \($0)" } ?? "Logged in"
-        }
-        return "Anonymous"
-    }
+    var session: SessionContext { SessionContext(mode: sessionMode, label: sessionLabel) }
+    var sessionBadgeLabel: String { session.badgeLabel }
+    var metrics: EngagementMetrics { EngagementMetrics(views: views, likes: likes, comments: comments, shares: shares) }
+    var likeRate: Double? { metrics.likeRate }
     var parsedDeconstruction: CreativeDeconstruction? {
         guard let raw = deconstructionJson, let data = raw.data(using: .utf8) else { return nil }
         return try? JSONDecoder().decode(CreativeDeconstruction.self, from: data)
     }
-    var platformLabel: String {
-        switch platform.lowercased() {
-        case "youtube": "YouTube"
-        default: "TikTok"
-        }
-    }
+    var platformLabel: String { platform.displayName }
     var isYouTubeShort: Bool {
-        guard platform.lowercased() == "youtube" else { return false }
+        guard platform == .youtube else { return false }
         if let fmt = creativeFormat?.lowercased(), fmt.contains("short") { return true }
-        if handle.lowercased() == "youtube_shorts" { return true }
+        if handle.canonical == "youtube_shorts" { return true }
         if hashtags.contains("shorts") || hashtags.contains("short") { return true }
         if let title = title?.lowercased(), title.contains("#shorts") { return true }
         return false
     }
 }
 
-struct Outlier: Decodable, Identifiable {
-    let platform, creatorId, handle, topic, kind, metric, age: String
+struct Outlier: Decodable, Identifiable, Sendable {
+    let platform: Platform
+    let creatorId, topic, kind, metric, age: String
+    let handle: CreatorHandle
     let median, peerMedian: Double
     let peerCount: Int
     let posts: [String]
-    var id: [String] { [platform, creatorId, kind, topic, metric, age] }
+    var id: [String] { [platform.rawValue, creatorId, kind, topic, metric, age] }
 }
 
 enum DownloadFilter: String, CaseIterable {
@@ -235,7 +226,7 @@ enum DownloadFilter: String, CaseIterable {
 struct GalleryFilter {
     var playlistID: String?
     var creatorID: String?
-    var platform: String?
+    var platform: Platform?
     var searchTerm: String?
     var hashtag: String?
     var downloads = DownloadFilter.all
@@ -243,7 +234,7 @@ struct GalleryFilter {
 
     func scope(_ library: Library) -> [Video] {
         if let playlistID {
-            let byPostID = Dictionary(uniqueKeysWithValues: library.videos.filter { $0.platform == "tiktok" }.map { ($0.postId, $0) })
+            let byPostID = Dictionary(uniqueKeysWithValues: library.videos.filter { $0.platform == .tiktok }.map { ($0.postId, $0) })
             return library.playlists.first { $0.id == playlistID }?.entries.compactMap { byPostID[$0.postId] } ?? []
         }
         return library.videos.filter { video in
@@ -266,7 +257,7 @@ struct GalleryFilter {
 
     func apply(to library: Library) -> [Video] {
         let flagged = Set(library.outliers.flatMap { outlier in
-            outlier.posts.map { "\(outlier.platform):\($0)" }
+            outlier.posts.map { PostKey(platform: outlier.platform, postId: $0) }
         })
         return scope(library).filter { video in
             let termMatches = searchTerm.map { term in
@@ -276,7 +267,7 @@ struct GalleryFilter {
             return termMatches
                 && (hashtag.map(video.hashtags.contains) ?? true)
                 && (downloads == .all || video.downloaded == (downloads == .saved))
-                && (!outliersOnly || flagged.contains(video.id))
+                && (!outliersOnly || flagged.contains(video.postKey))
         }
     }
 }

@@ -28,7 +28,7 @@ private enum TrafficFormatScope: String, CaseIterable, Identifiable {
 private struct TrafficSeriesSummary: Identifiable {
     let id: String
     let label: String
-    let platform: NichePlatformFilter
+    let platform: Platform
     let tint: Color
     let totalCount: Int
     let sampledCount: Int
@@ -52,7 +52,7 @@ private struct PlatformMetricBar: Identifiable {
 private struct DistributionPoint: Identifiable {
     let id: String
     let series: String
-    let handle: String
+    let handle: CreatorHandle
     let title: String
     let views: Int
     let logViews: Double
@@ -70,20 +70,20 @@ private struct TrendPoint: Identifiable {
 struct PlatformTrafficChartCard: View {
     let term: String
     let allTermVideos: [Video]
-    @Binding var selectedPlatform: NichePlatformFilter
+    @Binding var selectedPlatform: Platform
     @Binding var selectedYouTubeTab: YouTubeFormatTab
-    let onScrapePlatform: (NichePlatformFilter) -> Void
+    let onScrapePlatform: (Platform) -> Void
 
     @State private var viewMode: TrafficChartViewMode = .compare
     @State private var compareMetric: TrafficCompareMetric = .median
     @State private var formatScope: TrafficFormatScope = .allThree
     @State private var matchTopN = true
 
-    private var tiktokVideos: [Video] { allTermVideos.filter { $0.platform == "tiktok" } }
-    private var youtubeShortVideos: [Video] { allTermVideos.filter { $0.platform == "youtube" && $0.isYouTubeShort } }
-    private var youtubeLongVideos: [Video] { allTermVideos.filter { $0.platform == "youtube" && !$0.isYouTubeShort } }
+    private var tiktokVideos: [Video] { allTermVideos.filter { $0.platform == .tiktok } }
+    private var youtubeShortVideos: [Video] { allTermVideos.filter { $0.platform == .youtube && $0.isYouTubeShort } }
+    private var youtubeLongVideos: [Video] { allTermVideos.filter { $0.platform == .youtube && !$0.isYouTubeShort } }
 
-    private var activeSeriesBuckets: [(label: String, platform: NichePlatformFilter, tint: Color, videos: [Video])] {
+    private var activeSeriesBuckets: [(label: String, platform: Platform, tint: Color, videos: [Video])] {
         switch formatScope {
         case .shortFormOnly:
             return [
@@ -296,7 +296,7 @@ struct PlatformTrafficChartCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func isSeriesSelected(_ label: String, platform: NichePlatformFilter) -> Bool {
+    private func isSeriesSelected(_ label: String, platform: Platform) -> Bool {
         guard selectedPlatform == platform else { return false }
         if platform == .youtube {
             switch selectedYouTubeTab {
@@ -308,7 +308,7 @@ struct PlatformTrafficChartCard: View {
         return true
     }
 
-    private func selectSeries(_ label: String, platform: NichePlatformFilter) {
+    private func selectSeries(_ label: String, platform: Platform) {
         selectedPlatform = platform
         if label == "YouTube Shorts" {
             selectedYouTubeTab = .shorts

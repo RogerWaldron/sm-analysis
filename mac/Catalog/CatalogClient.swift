@@ -91,16 +91,14 @@ enum CatalogClient {
         posts: [NichePost],
         topic: String,
         source: String,
-        sessionMode: String,
-        sessionLabel: String?,
+        session: SessionContext,
         now: Date = Date()
     ) async throws -> BatchRecordReport {
         guard !posts.isEmpty else { return BatchRecordReport(saved: 0, errors: []) }
         let tsNow = Int64(now.timeIntervalSince1970)
-        let cleanLabel = sessionLabel.flatMap { $0.isEmpty ? nil : $0 }
 
         let checks: [AccountCheckPayload] = posts.map { post in
-            let format: String? = post.platform == "youtube"
+            let format: String? = post.platform == .youtube
                 ? (post.isYouTubeShort ? "YouTube Short" : "YouTube Long-Form")
                 : nil
             let pubTs: Int64? = post.publishedAt.flatMap { date in
@@ -122,14 +120,14 @@ enum CatalogClient {
                 views: post.views.flatMap { $0 >= 0 ? $0 : nil }
             )
             return AccountCheckPayload(
-                platform: post.platform,
-                creator: post.handle,
+                platform: post.platform.rawValue,
+                creator: post.handle.rawValue,
                 checkedAt: tsNow,
                 singlePost: true,
                 status: "complete",
                 source: source,
-                sessionMode: sessionMode,
-                sessionLabel: cleanLabel,
+                sessionMode: session.modeKey,
+                sessionLabel: session.label,
                 videos: [video]
             )
         }
@@ -146,17 +144,16 @@ enum CatalogClient {
 
     static func saveNicheMetadata(
         query: String,
-        platform: String,
-        sessionMode: String,
-        sessionLabel: String?,
+        platform: Platform,
+        session: SessionContext,
         suggestions: [String]?,
         users: [ScrapedNicheUser]?
     ) async throws {
         let payload = NicheSavePayload(
-            platform: platform,
+            platform: platform.rawValue,
             query: query,
-            sessionMode: sessionMode,
-            sessionLabel: sessionLabel.flatMap { $0.isEmpty ? nil : $0 },
+            sessionMode: session.modeKey,
+            sessionLabel: session.label,
             suggestions: suggestions,
             creators: users?.map {
                 NicheCreatorPayload(handle: $0.handle, displayName: $0.displayName, followers: $0.followers, bio: $0.bio)
@@ -167,11 +164,11 @@ enum CatalogClient {
         }
     }
 
-    static func setFollowersBatch(platform: String, counts: [String: Int]) async throws -> Int {
+    static func setFollowersBatch(platform: Platform, counts: [CreatorHandle: Int]) async throws -> Int {
         guard !counts.isEmpty else { return 0 }
         let payload = FollowersBatchPayload(
-            platform: platform,
-            entries: counts.map { FollowerEntryPayload(handle: $0.key, followers: $0.value) }
+            platform: platform.rawValue,
+            entries: counts.map { FollowerEntryPayload(handle: $0.key.canonical, followers: $0.value) }
         )
         return try await withTempJSONFile(payload) { file in
             let out = try await CatalogTool.run(["set-followers-batch", file.path])
@@ -181,7 +178,7 @@ enum CatalogClient {
 
     static func saveComments(video: Video, comments: [ScrapedCommentItem]) async throws -> Int {
         let payload = SaveCommentsPayload(
-            platform: video.platform,
+            platform: video.platform.rawValue,
             postId: video.postId,
             comments: comments.map { CommentItemPayload(author: $0.author, text: $0.text, likes: $0.likes) }
         )
@@ -199,7 +196,7 @@ enum CatalogClient {
         cta: String?,
         deconstruction: CreativeDeconstruction?
     ) async throws {
-        var args = ["tag-video", video.postId, "--platform", video.platform]
+        var args = ["tag-video", video.postId, "--platform", video.platform.rawValue]
         if let brand = brand?.trimmingCharacters(in: .whitespacesAndNewlines), !brand.isEmpty { args += ["--brand", brand] }
         if let format = format?.trimmingCharacters(in: .whitespacesAndNewlines), !format.isEmpty { args += ["--format", format] }
         if let hook = hook?.trimmingCharacters(in: .whitespacesAndNewlines), !hook.isEmpty { args += ["--hook", hook] }
@@ -213,10 +210,10 @@ enum CatalogClient {
         }
     }
 
-    static func setTracking(handle: String, platform: String, content: Bool, ads: Bool) async throws {
+    static func setTracking(handle: CreatorHandle, platform: Platform, content: Bool, ads: Bool) async throws {
         _ = try await CatalogTool.run([
-            "set-tracking", handle,
-            "--platform", platform,
+            "set-tracking", handle.rawValue,
+            "--platform", platform.rawValue,
             "--content", content ? "true" : "false",
             "--ads", ads ? "true" : "false",
         ])
@@ -225,7 +222,7 @@ enum CatalogClient {
     static func setAdOverride(video: Video, state: AdOverrideState) async throws {
         _ = try await CatalogTool.run([
             "set-ad-override", video.postId,
-            "--platform", video.platform,
+            "--platform", video.platform.rawValue,
             "--state", state.rawValue,
         ])
     }

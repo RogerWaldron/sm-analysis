@@ -4,7 +4,7 @@ struct CreatorPipelineView: View {
     let library: Library
     let onOpenCreator: (String) -> Void
     let onUpdateOutreach: (String, CreatorOutreachStatus, String?) -> Void
-    let onSetTracking: (String, String, Bool, Bool) async throws -> Void
+    let onSetTracking: (CreatorHandle, Platform, Bool, Bool) async throws -> Void
 
     @State private var statusFilter: CreatorOutreachStatus? = nil
     @State private var searchText = ""
@@ -42,7 +42,7 @@ struct CreatorPipelineView: View {
             if let statusFilter, creator.effectiveOutreach != statusFilter { return false }
             if q.isEmpty { return true }
             let inName = creator.displayName.lowercased().contains(q)
-            let inHandle = creator.accounts.contains { $0.handle.lowercased().contains(q) }
+            let inHandle = creator.accounts.contains { $0.handle.canonical.contains(q) }
             let inNotes = creator.outreachNotes?.lowercased().contains(q) == true
             return inName || inHandle || inNotes
         }

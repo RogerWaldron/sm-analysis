@@ -15,13 +15,14 @@ struct BatchRefreshLogItem: Identifiable {
 }
 
 struct MomentumDeltaItem: Identifiable {
-    let id: String
-    let platformLabel: String
-    let handle: String
+    let id: PostKey
+    let platform: Platform
+    let handle: CreatorHandle
     let title: String
     let previousViews: Int
     let latestViews: Int
 
+    var platformLabel: String { platform.displayName }
     var deltaViews: Int { latestViews - previousViews }
     var deltaPercent: Double {
         guard previousViews > 0 else { return 0 }
@@ -162,8 +163,8 @@ struct BatchRefreshSheet: View {
     let allActiveTerms: [String]
     let trackedCreators: [Creator]
     let librarySnapshot: Library
-    let onImportPosts: ([NichePost], String, String, String, String?) async throws -> Int
-    let onFetchFollowers: (String, [String]) async throws -> Int
+    let onImportPosts: ([NichePost], String, String, SessionContext) async throws -> Int
+    let onFetchFollowers: (Platform, [CreatorHandle]) async throws -> Int
     let latestLibrary: () -> Library
 
     @Environment(\.dismiss) private var dismiss
@@ -186,8 +187,8 @@ struct BatchRefreshSheet: View {
         let perTopic = (includeTikTok ? 1 : 0) + (includeYouTube ? 1 : 0)
         var count = targetTerms.count * perTopic
         if includeTrackedCreators && !trackedCreators.isEmpty {
-            let hasTT = trackedCreators.contains { $0.accounts.contains { $0.platform == "tiktok" } }
-            let hasYT = trackedCreators.contains { $0.accounts.contains { $0.platform == "youtube" } }
+            let hasTT = trackedCreators.contains { $0.accounts.contains { $0.platform == .tiktok } }
+            let hasYT = trackedCreators.contains { $0.accounts.contains { $0.platform == .youtube } }
             if hasTT { count += 1 }
             if hasYT { count += 1 }
         }
@@ -380,9 +381,9 @@ struct BatchRefreshSheet: View {
         guard !state.isRunning else { return }
         let terms = targetTerms
         let localURL = FirecrawlKeyStore.loadLocalURL()
-        let beforeViews: [String: Int] = Dictionary(
+        let beforeViews: [PostKey: Int] = Dictionary(
             uniqueKeysWithValues: librarySnapshot.videos.compactMap { v in
-                v.views.map { (v.id, $0) }
+                v.views.map { (v.postKey, $0) }
             }
         )
 
@@ -406,8 +407,7 @@ struct BatchRefreshSheet: View {
                             posts,
                             term,
                             "Batch refresh (TikTok)",
-                            "anonymous",
-                            nil
+                            .anonymous
                         )
                         totalVideosSaved += saved
                         let withViews = posts.filter { $0.views != nil }.count
@@ -438,8 +438,7 @@ struct BatchRefreshSheet: View {
                             posts,
                             term,
                             "Batch refresh (YouTube)",
-                            "anonymous",
-                            nil
+                            .anonymous
                         )
                         totalVideosSaved += saved
                         let withViews = posts.filter { $0.views != nil }.count
@@ -460,11 +459,11 @@ struct BatchRefreshSheet: View {
             }
 
             if !state.isCancelling && includeTrackedCreators && !trackedCreators.isEmpty {
-                let ttHandles = trackedCreators.flatMap { $0.accounts.filter { $0.platform == "tiktok" }.map(\.handle) }
+                let ttHandles = trackedCreators.flatMap { $0.accounts.filter { $0.platform == .tiktok }.map(\.handle) }
                 if !ttHandles.isEmpty {
                     state.setStepLabel("Refreshing follower counts for \(ttHandles.count) tracked TikTok creator(s)…")
                     do {
-                        let updated = try await onFetchFollowers("tiktok", ttHandles)
+                        let updated = try await onFetchFollowers(.tiktok, ttHandles)
                         totalCreatorsUpdated += updated
                         state.recordStep(BatchRefreshLogItem(
                             label: "Tracked TikTok creators",
@@ -482,11 +481,11 @@ struct BatchRefreshSheet: View {
                 }
 
                 if !state.isCancelling {
-                    let ytHandles = trackedCreators.flatMap { $0.accounts.filter { $0.platform == "youtube" }.map(\.handle) }
+                    let ytHandles = trackedCreators.flatMap { $0.accounts.filter { $0.platform == .youtube }.map(\.handle) }
                     if !ytHandles.isEmpty {
                         state.setStepLabel("Refreshing subscriber counts for \(ytHandles.count) tracked YouTube creator(s)…")
                         do {
-                            let updated = try await onFetchFollowers("youtube", ytHandles)
+                            let updated = try await onFetchFollowers(.youtube, ytHandles)
                             totalCreatorsUpdated += updated
                             state.recordStep(BatchRefreshLogItem(
                                 label: "Tracked YouTube creators",
@@ -507,10 +506,10 @@ struct BatchRefreshSheet: View {
 
             let afterLibrary = latestLibrary()
             let computedDeltas = afterLibrary.videos.compactMap { v -> MomentumDeltaItem? in
-                guard let prev = beforeViews[v.id], let now = v.views, now > prev else { return nil }
+                guard let prev = beforeViews[v.postKey], let now = v.views, now > prev else { return nil }
                 return MomentumDeltaItem(
-                    id: v.id,
-                    platformLabel: v.platformLabel,
+                    id: v.postKey,
+                    platform: v.platform,
                     handle: v.handle,
                     title: v.name,
                     previousViews: prev,

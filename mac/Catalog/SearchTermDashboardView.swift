@@ -70,13 +70,13 @@ struct SearchTermDashboardView: View {
     let onArchive: () -> Void
     let onRestore: () -> Void
     let onDelete: () -> Void
-    let onOpenNicheExplorer: (String, NichePlatformFilter) -> Void
-    let onOpenAdExplorer: (String, NichePlatformFilter) -> Void
-    let onSetTracking: (String, String, Bool, Bool) async throws -> Void
+    let onOpenNicheExplorer: (String, Platform) -> Void
+    let onOpenAdExplorer: (String, Platform) -> Void
+    let onSetTracking: (CreatorHandle, Platform, Bool, Bool) async throws -> Void
     let onResolveYouTubeCreators: ([Video], String) async throws -> Int
-    let onFetchFollowers: (String, [String]) async throws -> Int
+    let onFetchFollowers: (Platform, [CreatorHandle]) async throws -> Int
 
-    @State private var platformFilter: NichePlatformFilter = .tiktok
+    @State private var platformFilter: Platform = .tiktok
     @State private var youtubeFormatTab: YouTubeFormatTab = .longForm
     @State private var recencyFilter: DashboardRecencyFilter = .allTime
     @State private var videoSort: DashboardVideoSort = .outlier
@@ -98,7 +98,7 @@ struct SearchTermDashboardView: View {
     }
 
     private var platformVideos: [Video] {
-        allTermVideos.filter { $0.platform == platformFilter.platformKey }
+        allTermVideos.filter { $0.platform == platformFilter }
     }
 
     private var youtubeShortVideos: [Video] {
@@ -142,9 +142,9 @@ struct SearchTermDashboardView: View {
         scopedVideos.filter(\.isLikelyAd)
     }
 
-    private var outliers: [String: PostOutlierSummary] {
+    private var outliers: [PostKey: PostOutlierSummary] {
         CohortOutlierDetector.detect(in: scopedVideos.map {
-            OutlierMetricItem(id: $0.id, views: $0.views, likes: $0.likes, comments: $0.comments, shares: $0.shares)
+            OutlierMetricItem(id: $0.postKey, metrics: $0.metrics)
         })
     }
 
@@ -233,15 +233,15 @@ struct SearchTermDashboardView: View {
         let videos = scopedVideos
         guard !videos.isEmpty else { return [] }
         let postOutliers = outliers
-        let grouped = Dictionary(grouping: videos) { $0.handle.lowercased() }
+        let grouped = Dictionary(grouping: videos, by: \.handle)
 
-        let cohortItems: [OutlierMetricItem] = grouped.map { key, group in
+        let cohortItems: [OutlierMetricItem<CreatorHandle>] = grouped.map { handle, group in
             let views = group.compactMap(\.views)
             let likes = group.compactMap(\.likes)
             let comments = group.compactMap(\.comments)
             let shares = group.compactMap(\.shares)
             return OutlierMetricItem(
-                id: key,
+                id: handle,
                 views: views.isEmpty ? nil : views.reduce(0, +),
                 likes: likes.isEmpty ? nil : likes.reduce(0, +),
                 comments: comments.isEmpty ? nil : comments.reduce(0, +),
@@ -250,20 +250,19 @@ struct SearchTermDashboardView: View {
         }
         let creatorOutliers = CohortOutlierDetector.detect(in: cohortItems)
 
-        let derived: [DerivedTopicCreator] = grouped.map { key, group in
-            let handle = group.first?.handle ?? key
+        let derived: [DerivedTopicCreator] = grouped.map { handle, group in
             let viewsList = group.compactMap(\.views)
-            let matchingOutliers = group.compactMap { postOutliers[$0.id] }
+            let matchingOutliers = group.compactMap { postOutliers[$0.postKey] }
             return DerivedTopicCreator(
-                platform: platformFilter.platformKey,
-                handle: handle,
+                platform: platformFilter,
+                handle: group.first?.handle ?? handle,
                 videoCount: group.count,
                 sponsoredCount: group.filter(\.isLikelyAd).count,
                 totalViews: viewsList.reduce(0, +),
                 bestViews: viewsList.max(),
                 outlierVideoCount: matchingOutliers.count,
                 bestVideoOutlier: matchingOutliers.max { $0.maxMultiplier < $1.maxMultiplier },
-                creatorOutlier: creatorOutliers[key]
+                creatorOutlier: creatorOutliers[handle]
             )
         }
 
@@ -312,13 +311,13 @@ struct SearchTermDashboardView: View {
 
     private var savedSuggestions: [String] {
         let rows = library.nicheSuggestions.filter {
-            $0.platform == platformFilter.platformKey && $0.query.caseInsensitiveCompare(term) == .orderedSame
+            $0.platform == platformFilter && $0.query.caseInsensitiveCompare(term) == .orderedSame
         }
         let unique = Array(NSOrderedSet(array: rows.map(\.suggestion))).compactMap { $0 as? String }
         return unique.filter { SwissLanguageFilter.isEnglishSuggestion($0) }
     }
 
-    private var savedComments: [(handle: String, text: String, likes: Int?)] {
+    private var savedComments: [(handle: CreatorHandle, text: String, likes: Int?)] {
         scopedVideos.flatMap { video in
             (video.savedComments ?? []).map { (handle: video.handle, text: $0.text, likes: $0.likes) }
         }
@@ -326,9 +325,9 @@ struct SearchTermDashboardView: View {
     }
 
     private var trackedCreatorCount: Int {
-        let handles = Set(scopedVideos.map { $0.handle.lowercased() })
+        let handles = Set(scopedVideos.map(\.handle))
         return handles.filter {
-            let state = library.trackingState(platform: platformFilter.platformKey, handle: $0)
+            let state = library.trackingState(platform: platformFilter, handle: $0)
             return state.content || state.ads
         }.count
     }
@@ -459,8 +458,8 @@ struct SearchTermDashboardView: View {
     }
 
     private var headerBar: some View {
-        let ttCount = allTermVideos.filter { $0.platform == "tiktok" }.count
-        let ytCount = allTermVideos.filter { $0.platform == "youtube" }.count
+        let ttCount = allTermVideos.filter { $0.platform == .tiktok }.count
+        let ytCount = allTermVideos.filter { $0.platform == .youtube }.count
         let kickerText = isArchived ? "Archived Dashboard" : (isSavedNiche ? "Niche Dashboard" : "Research Dashboard")
 
         return VStack(alignment: .leading, spacing: 14) {
@@ -508,7 +507,7 @@ struct SearchTermDashboardView: View {
                         Button("Export Report (.md)…") {
                             let md = ResearchExporter.nicheReportMarkdown(
                                 term: term,
-                                platform: platformFilter.rawValue,
+                                platform: platformFilter,
                                 sliceLabel: activeSliceLabel,
                                 scopedVideos: scopedVideos,
                                 topVideos: topBreakoutVideos,
@@ -543,8 +542,8 @@ struct SearchTermDashboardView: View {
             HStack(alignment: .bottom, spacing: 16) {
                 SwissUnderlineTabs(
                     items: [
-                        SwissUnderlineTabItem(NichePlatformFilter.tiktok, label: "TikTok", count: ttCount),
-                        SwissUnderlineTabItem(NichePlatformFilter.youtube, label: "YouTube", count: ytCount),
+                        SwissUnderlineTabItem(Platform.tiktok, label: "TikTok", count: ttCount),
+                        SwissUnderlineTabItem(Platform.youtube, label: "YouTube", count: ytCount),
                     ],
                     selection: $platformFilter
                 )
@@ -610,18 +609,13 @@ struct SearchTermDashboardView: View {
     }
 
     private var unresolvedYouTubeVideos: [Video] {
-        platformVideos.filter {
-            let h = $0.handle.lowercased()
-            return h == "youtube_shorts" || h == "youtube_creator"
-        }
+        platformVideos.filter { $0.handle.isPlaceholder }
     }
 
-    private var handlesMissingFollowers: [String] {
-        let key = platformFilter.platformKey
-        let uniqueHandles = Set(scopedVideos.map { $0.handle.lowercased() })
+    private var handlesMissingFollowers: [CreatorHandle] {
+        let uniqueHandles = Set(scopedVideos.map(\.handle))
         return uniqueHandles.filter {
-            $0 != "youtube_shorts" && $0 != "youtube_creator" && $0 != "unknown"
-                && library.followerCount(platform: key, handle: $0) == nil
+            !$0.isPlaceholder && library.followerCount(platform: platformFilter, handle: $0) == nil
         }.sorted()
     }
 
@@ -711,7 +705,7 @@ struct SearchTermDashboardView: View {
         let medianViews = AnalyticsCore.median(views)
         let topViews = views.max()
         let medianRate = AnalyticsCore.median(organicVideos.compactMap(\.likeRate))
-        let creatorTotal = Set(scopedVideos.map { $0.handle.lowercased() }).count
+        let creatorTotal = Set(scopedVideos.map(\.handle)).count
 
         return SwissKPIStrip(items: [
             SwissKPIItem(
@@ -811,7 +805,7 @@ struct SearchTermDashboardView: View {
                                     SwissTag("+\(SwissNumber.compact(delta))\(pct)", tone: .positive)
                                 }
                                 if let paw, paw.ratio < Library.punchAboveWeightThreshold {
-                                    Text("\(SwissNumber.compact(paw.followers)) \(video.platform == "youtube" ? "subs" : "fol")")
+                                    Text("\(SwissNumber.compact(paw.followers)) \(video.platform.followerUnitShort)")
                                         .font(SwissFont.microTabular)
                                         .foregroundStyle(SwissColor.inkTertiary)
                                 }
@@ -871,10 +865,7 @@ struct SearchTermDashboardView: View {
                             CreatorTrackingMenu(tracksContent: tracking.content, tracksAds: tracking.ads) { content, ads in
                                 updateTracking(handle: video.handle, platform: video.platform, content: content, ads: ads)
                             }
-                            let urlStr = video.platform == "youtube"
-                                ? (video.isYouTubeShort ? "https://www.youtube.com/shorts/\(video.postId)" : "https://www.youtube.com/watch?v=\(video.postId)")
-                                : "https://www.tiktok.com/@\(video.handle)/video/\(video.postId)"
-                            if let url = URL(string: urlStr) {
+                            if let url = AnalyticsCore.postURL(for: video) {
                                 Link("↗", destination: url)
                                     .font(.system(size: 12, weight: .semibold))
                                     .foregroundStyle(SwissColor.inkSecondary)
@@ -976,8 +967,7 @@ struct SearchTermDashboardView: View {
                             CreatorTrackingMenu(tracksContent: tracking.content, tracksAds: tracking.ads) { content, ads in
                                 updateTracking(handle: creator.handle, platform: creator.platform, content: content, ads: ads)
                             }
-                            let profileBase = creator.platform == "youtube" ? "https://www.youtube.com/@" : "https://www.tiktok.com/@"
-                            if let url = URL(string: "\(profileBase)\(creator.handle)") {
+                            if let url = creator.platform.profileURL(handle: creator.handle) {
                                 Link("↗", destination: url)
                                     .font(.system(size: 12, weight: .semibold))
                                     .foregroundStyle(SwissColor.inkSecondary)
@@ -1144,10 +1134,10 @@ struct SearchTermDashboardView: View {
     }
 
     private func selectBestPlatform() {
-        let ttCount = allTermVideos.filter { $0.platform == "tiktok" }.count
-            + library.nicheSuggestions.filter { $0.platform == "tiktok" && $0.query.caseInsensitiveCompare(term) == .orderedSame }.count
-        let ytCount = allTermVideos.filter { $0.platform == "youtube" }.count
-            + library.nicheSuggestions.filter { $0.platform == "youtube" && $0.query.caseInsensitiveCompare(term) == .orderedSame }.count
+        let ttCount = allTermVideos.filter { $0.platform == .tiktok }.count
+            + library.nicheSuggestions.filter { $0.platform == .tiktok && $0.query.caseInsensitiveCompare(term) == .orderedSame }.count
+        let ytCount = allTermVideos.filter { $0.platform == .youtube }.count
+            + library.nicheSuggestions.filter { $0.platform == .youtube && $0.query.caseInsensitiveCompare(term) == .orderedSame }.count
         if ytCount > 0 && ttCount == 0 {
             platformFilter = .youtube
         } else if ttCount > 0 && ytCount == 0 {
@@ -1155,16 +1145,16 @@ struct SearchTermDashboardView: View {
         }
     }
 
-    private func fetchFollowers(_ handles: [String]) {
+    private func fetchFollowers(_ handles: [CreatorHandle]) {
         guard !handles.isEmpty, !fetchingFollowers else { return }
         fetchingFollowers = true
         statusMessage = nil
         errorMessage = nil
-        let platformKey = platformFilter.platformKey
+        let targetPlatform = platformFilter
         Task {
             defer { fetchingFollowers = false }
             do {
-                let saved = try await onFetchFollowers(platformKey, handles)
+                let saved = try await onFetchFollowers(targetPlatform, handles)
                 if saved > 0 {
                     statusMessage = "Saved follower counts for \(saved) creator(s)."
                 } else {
@@ -1196,7 +1186,7 @@ struct SearchTermDashboardView: View {
         }
     }
 
-    private func updateTracking(handle: String, platform: String, content: Bool, ads: Bool) {
+    private func updateTracking(handle: CreatorHandle, platform: Platform, content: Bool, ads: Bool) {
         statusMessage = nil
         errorMessage = nil
         Task {
@@ -1215,10 +1205,10 @@ struct SearchTermDashboardView: View {
         }
     }
 
-    private func rankedVideos(_ videos: [Video], outliers map: [String: PostOutlierSummary]) -> [Video] {
+    private func rankedVideos(_ videos: [Video], outliers map: [PostKey: PostOutlierSummary]) -> [Video] {
         videos.sorted { lhs, rhs in
-            let lMult = map[lhs.id]?.maxMultiplier ?? 0
-            let rMult = map[rhs.id]?.maxMultiplier ?? 0
+            let lMult = map[lhs.postKey]?.maxMultiplier ?? 0
+            let rMult = map[rhs.postKey]?.maxMultiplier ?? 0
             if lMult != rMult { return lMult > rMult }
             return (lhs.views ?? -1) > (rhs.views ?? -1)
         }
@@ -1252,16 +1242,14 @@ struct SearchTermDashboardView: View {
         }
         errorMessage = nil
         let refs = source.map { video in
-            let url = video.platform == "youtube"
-                ? (video.isYouTubeShort ? "https://www.youtube.com/shorts/\(video.postId)" : "https://www.youtube.com/watch?v=\(video.postId)")
-                : "https://www.tiktok.com/@\(video.handle)/video/\(video.postId)"
+            let url = AnalyticsCore.postURL(for: video)?.absoluteString ?? "https://www.tiktok.com/@\(video.handle)/video/\(video.postId)"
             let formatTag: String? = video.creativeFormat ?? video.parsedDeconstruction?.creativeFormat ?? (
-                video.platform == "youtube" ? (video.isYouTubeShort ? "YouTube Short" : "YouTube Long-Form") : nil
+                video.platform == .youtube ? (video.isYouTubeShort ? "YouTube Short" : "YouTube Long-Form") : nil
             )
             return BriefReferenceItem(
-                id: video.id,
+                id: video.postKey.description,
                 platformLabel: video.platformLabel,
-                handle: video.handle,
+                handle: video.handle.rawValue,
                 title: video.name,
                 url: url,
                 views: video.views,
@@ -1269,13 +1257,13 @@ struct SearchTermDashboardView: View {
                 hookType: video.hookType ?? video.parsedDeconstruction?.hookType,
                 creativeFormat: formatTag,
                 cta: video.ctaText ?? video.parsedDeconstruction?.cta,
-                outlierNote: map[video.id]?.best?.badgeText,
+                outlierNote: map[video.postKey]?.best?.badgeText,
                 sampleComments: (video.savedComments ?? []).map(\.text)
             )
         }
         generatedBrief = CreativeBriefGenerator.instantBrief(
             topic: term,
-            platform: platformFilter.rawValue,
+            platform: platformFilter.displayName,
             format: effectiveFormat,
             items: refs
         )
@@ -1294,8 +1282,8 @@ struct ArchivedDashboardsView: View {
     private func counts(for term: String) -> (tiktok: Int, youtube: Int) {
         let matching = AnalyticsCore.videos(in: library, matchingTerm: term)
         return (
-            matching.filter { $0.platform == "tiktok" }.count,
-            matching.filter { $0.platform == "youtube" }.count
+            matching.filter { $0.platform == .tiktok }.count,
+            matching.filter { $0.platform == .youtube }.count
         )
     }
 

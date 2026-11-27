@@ -40,17 +40,25 @@ struct PostOutlierSummary: Sendable {
     var maxMultiplier: Double { signals.first?.multiplier ?? 0 }
 }
 
-struct OutlierMetricItem: Sendable {
-    let id: String
-    let views: Int?
-    let likes: Int?
-    let comments: Int?
-    let shares: Int?
+struct OutlierMetricItem<ID: Hashable & Sendable>: Sendable {
+    let id: ID
+    let metrics: EngagementMetrics
 
-    var likeRate: Double? {
-        guard let views, views > 0, let likes else { return nil }
-        return Double(likes) / Double(views)
+    init(id: ID, metrics: EngagementMetrics) {
+        self.id = id
+        self.metrics = metrics
     }
+
+    init(id: ID, views: Int?, likes: Int?, comments: Int?, shares: Int?) {
+        self.id = id
+        self.metrics = EngagementMetrics(views: views, likes: likes, comments: comments, shares: shares)
+    }
+
+    var views: Int? { metrics.views }
+    var likes: Int? { metrics.likes }
+    var comments: Int? { metrics.comments }
+    var shares: Int? { metrics.shares }
+    var likeRate: Double? { metrics.likeRate }
 }
 
 enum CohortOutlierDetector {
@@ -62,8 +70,8 @@ enum CohortOutlierDetector {
     /// Detect breakout outliers within a single-platform cohort using Tukey's upper fence
     /// (`value > Q3 + 1.5 * IQR`) plus a minimum median lift (`>= 1.8×`), evaluated
     /// independently for views, likes, like rate, shares, and comments.
-    static func detect(in items: [OutlierMetricItem]) -> [String: PostOutlierSummary] {
-        let metricPasses: [(metric: String, isRate: Bool, entries: [(String, Double)])] = [
+    static func detect<ID: Hashable & Sendable>(in items: [OutlierMetricItem<ID>]) -> [ID: PostOutlierSummary] {
+        let metricPasses: [(metric: String, isRate: Bool, entries: [(ID, Double)])] = [
             ("Views", false, items.compactMap { item in item.views.map { (item.id, Double($0)) } }),
             ("Likes", false, items.compactMap { item in item.likes.map { (item.id, Double($0)) } }),
             ("Like rate", true, items.compactMap { item in item.likeRate.map { (item.id, $0) } }),
@@ -71,7 +79,7 @@ enum CohortOutlierDetector {
             ("Comments", false, items.compactMap { item in item.comments.map { (item.id, Double($0)) } }),
         ]
 
-        let allSignals: [(id: String, signal: OutlierSignal)] = metricPasses.flatMap { pass in
+        let allSignals: [(id: ID, signal: OutlierSignal)] = metricPasses.flatMap { pass in
             evaluate(metric: pass.metric, isRate: pass.isRate, entries: pass.entries)
         }
 
@@ -85,11 +93,11 @@ enum CohortOutlierDetector {
         }
     }
 
-    private static func evaluate(
+    private static func evaluate<ID: Hashable & Sendable>(
         metric: String,
         isRate: Bool,
-        entries: [(String, Double)]
-    ) -> [(id: String, signal: OutlierSignal)] {
+        entries: [(ID, Double)]
+    ) -> [(id: ID, signal: OutlierSignal)] {
         let valid = entries.filter { $0.1 > 0 }
         guard valid.count >= minimumCohortSize else { return [] }
 

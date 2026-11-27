@@ -30,9 +30,7 @@ enum CommentMiner {
         localBaseURL: String,
         authHeader: String? = nil
     ) async throws -> [ScrapedCommentItem] {
-        let targetURL = video.platform == "youtube"
-            ? "https://www.youtube.com/watch?v=\(video.postId)"
-            : "https://www.tiktok.com/@\(video.handle)/video/\(video.postId)"
+        guard let targetURL = AnalyticsCore.postURL(for: video)?.absoluteString else { return [] }
         let page = try await FirecrawlLocalScraper.scrapePage(
             url: targetURL,
             localBaseURL: localBaseURL,
@@ -41,7 +39,7 @@ enum CommentMiner {
         return parseComments(from: page, platform: video.platform)
     }
 
-    private static func parseComments(from page: FirecrawlLocalScraper.PageResult, platform: String) -> [ScrapedCommentItem] {
+    private static func parseComments(from page: FirecrawlLocalScraper.PageResult, platform: Platform) -> [ScrapedCommentItem] {
         var items: [ScrapedCommentItem] = []
         var seen = Set<String>()
 
@@ -55,12 +53,13 @@ enum CommentMiner {
             items.append(ScrapedCommentItem(author: author, text: clean, likes: likes))
         }
 
-        if platform == "tiktok" {
+        switch platform {
+        case .tiktok:
             for match in page.html.matches(of: /"text"\s*:\s*"([^"\\]{8,240})"/) {
                 add(text: String(match.1))
                 if items.count >= 30 { break }
             }
-        } else {
+        case .youtube:
             for match in page.html.matches(of: /"contentText"\s*:\s*\{"runs"\s*:\s*\[\{"text"\s*:\s*"([^"\\]{8,240})"/) {
                 add(text: String(match.1))
                 if items.count >= 30 { break }

@@ -19,10 +19,10 @@ struct ObservationForm: View {
     @State private var error: String?
     let save: (Data) async throws -> Void
     private let existing: Bool
-    private let platform: String
+    private let platform: Platform
 
     init(creatorHandle: String, video: Video?, save: @escaping (Data) async throws -> Void) {
-        _creatorHandle = State(initialValue: video?.handle ?? creatorHandle)
+        _creatorHandle = State(initialValue: video?.handle.rawValue ?? creatorHandle)
         _post = State(initialValue: video?.postId ?? "")
         _title = State(initialValue: video?.title ?? "")
         _topic = State(initialValue: video?.topic ?? "")
@@ -30,7 +30,7 @@ struct ObservationForm: View {
         _hasDate = State(initialValue: video?.publishedAt != nil)
         _published = State(initialValue: video?.publishedAt.map(Date.init(timeIntervalSince1970:)) ?? Date())
         existing = video != nil
-        platform = video?.platform ?? "tiktok"
+        platform = video?.platform ?? .tiktok
         self.save = save
     }
 
@@ -83,8 +83,8 @@ struct ObservationForm: View {
         if let cover { video["thumbnailPath"] = cover.path }
         if hasDate { video["publishedAt"] = Int(published.timeIntervalSince1970) }
         let check: [String: Any] = [
-            "platform": platform,
-            "creator": creatorHandle,
+            "platform": platform.rawValue,
+            "creator": CreatorHandle(creatorHandle).rawValue,
             "singlePost": true,
             "source": "manual",
             "checkedAt": Int(Date().timeIntervalSince1970),

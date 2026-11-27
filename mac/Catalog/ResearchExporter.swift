@@ -30,13 +30,13 @@ enum ResearchExporter {
 
     static func nicheReportMarkdown(
         term: String,
-        platform: String,
+        platform: Platform,
         sliceLabel: String,
         scopedVideos: [Video],
         topVideos: [Video],
-        outliers: [String: PostOutlierSummary],
+        outliers: [PostKey: PostOutlierSummary],
         hashtags: [(tag: String, count: Int)],
-        comments: [(handle: String, text: String, likes: Int?)]
+        comments: [(handle: CreatorHandle, text: String, likes: Int?)]
     ) -> String {
         let views = scopedVideos.compactMap(\.views).sorted()
         let medViews = views.isEmpty ? "—" : SwissNumber.compact(views[views.count / 2])
@@ -47,7 +47,7 @@ enum ResearchExporter {
         var lines: [String] = []
         lines.append("# \(term) — \(sliceLabel) Research Report")
         lines.append("")
-        lines.append("- **Platform**: \(platform)")
+        lines.append("- **Platform**: \(platform.displayName)")
         lines.append("- **Videos Analyzed**: \(scopedVideos.count) (\(orgCount) organic, \(adCount) ads)")
         lines.append("- **Breakout Outliers**: \(outliers.count)")
         lines.append("- **Top / Median Views**: \(topViews) / \(medViews)")

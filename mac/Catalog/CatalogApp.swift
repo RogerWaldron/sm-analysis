@@ -24,7 +24,7 @@ struct CatalogView: View {
             case .importPlaylist: "importPlaylist"
             case .trackCreator: "trackCreator"
             case .linkAccount(let creator): "linkAccount-\(creator.id)"
-            case .observation(let video): "observation-\(video?.id ?? "new")"
+            case .observation(let video): "observation-\(video?.postKey.description ?? "new")"
             case .commandPalette: "commandPalette"
             case .batchRefresh: "batchRefresh"
             }
@@ -68,22 +68,22 @@ struct CatalogView: View {
     @State private var library = Library()
     @State private var route: WorkspaceRoute = .allVideos
     @State private var filter = GalleryFilter()
-    @State private var selected: String?
+    @State private var selected: PostKey?
     @State private var activeSheet: ActiveSheet?
     @State private var pendingSheet: ActiveSheet?
     @State private var handle = ""
     @State private var playlistLink = ""
-    @State private var chosen = Set<String>()
+    @State private var chosen = Set<PostKey>()
     @State private var loadState: CatalogLoadState = .uninitialized
     @State private var error: String?
 
     @State private var localFirecrawlOnline: Bool? = nil
     @State private var nicheQuery = ""
-    @State private var nichePlatform: NichePlatformFilter = .tiktok
-    @State private var adPlatform: NichePlatformFilter = .tiktok
+    @State private var nichePlatform: Platform = .tiktok
+    @State private var adPlatform: Platform = .tiktok
     @State private var adTopic: String?
     @State private var linkHandle = ""
-    @State private var linkPlatform: NichePlatformFilter = .youtube
+    @State private var linkPlatform: Platform = .youtube
     @State private var outreachNotesDraft = ""
 
     /// Single source of truth derived directly from SQLite (`library.savedNiches` / `library.archivedTopics`).
@@ -291,7 +291,7 @@ struct CatalogView: View {
                 if let primary = creator?.primaryAccount {
                     Divider()
                     Button("Mark @\(primary.handle) Checked", systemImage: "checkmark.circle") {
-                        run(["mark-checked", primary.handle, "--platform", primary.platform])
+                        run(["mark-checked", primary.handle.rawValue, "--platform", primary.platform.rawValue])
                     }
                 }
             } label: {
@@ -353,7 +353,7 @@ struct CatalogView: View {
             VStack(alignment: .leading, spacing: 14) {
                 Text("Link Platform Account to \(targetCreator.displayName)").font(.title3.bold())
                 Picker("Platform", selection: $linkPlatform) {
-                    ForEach(NichePlatformFilter.allCases) { Text($0.rawValue).tag($0) }
+                    ForEach(Platform.allCases) { Text($0.displayName).tag($0) }
                 }
                 .pickerStyle(.segmented)
                 TextField("Handle (e.g. @asl_for_teens)", text: $linkHandle)
@@ -363,7 +363,7 @@ struct CatalogView: View {
                     Button("Cancel", role: .cancel) { activeSheet = nil }
                     Button("Link account") {
                         activeSheet = nil
-                        run(["link-account", targetCreator.id, linkHandle, "--platform", linkPlatform.platformKey])
+                        run(["link-account", targetCreator.id, linkHandle, "--platform", linkPlatform.rawValue])
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(linkHandle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -374,7 +374,7 @@ struct CatalogView: View {
 
         case .observation(let video):
             ObservationForm(
-                creatorHandle: video?.handle ?? creator?.primaryAccount?.handle ?? "",
+                creatorHandle: video?.handle.rawValue ?? creator?.primaryAccount?.handle.rawValue ?? "",
                 video: video
             ) { data in
                 try await record(data)
@@ -407,8 +407,8 @@ struct CatalogView: View {
                 allActiveTerms: keptNiches + researchSearchTerms,
                 trackedCreators: library.creators.filter(\.isTracked),
                 librarySnapshot: library,
-                onImportPosts: { posts, topic, source, sessionMode, sessionLabel in
-                    try await importNichePosts(posts, topic: topic, source: source, sessionMode: sessionMode, sessionLabel: sessionLabel)
+                onImportPosts: { posts, topic, source, session in
+                    try await importNichePosts(posts, topic: topic, source: source, session: session)
                 },
                 onFetchFollowers: { platform, handles in
                     try await fetchAndSaveFollowers(platform: platform, handles: handles)
@@ -444,7 +444,7 @@ struct CatalogView: View {
                 library: library,
                 onOpenVideo: { video in
                     if video.isLikelyAd {
-                        adPlatform = video.platform == "youtube" ? .youtube : .tiktok
+                        adPlatform = video.platform
                         adTopic = video.topic
                         navigate(to: .adExplorer)
                     } else {
@@ -509,11 +509,11 @@ struct CatalogView: View {
                 library: library,
                 query: $nicheQuery,
                 platformFilter: $nichePlatform,
-                onImport: { posts, topic, source, sessionMode, sessionLabel in
-                    try await importNichePosts(posts, topic: topic, source: source, sessionMode: sessionMode, sessionLabel: sessionLabel)
+                onImport: { posts, topic, source, session in
+                    try await importNichePosts(posts, topic: topic, source: source, session: session)
                 },
-                onSaveNiche: { query, platform, sessionMode, sessionLabel, suggestions, users in
-                    try await saveNicheMetadata(query: query, platform: platform, sessionMode: sessionMode, sessionLabel: sessionLabel, suggestions: suggestions, users: users)
+                onSaveNiche: { query, platform, session, suggestions, users in
+                    try await saveNicheMetadata(query: query, platform: platform, session: session, suggestions: suggestions, users: users)
                 },
                 onSetTracking: { handle, platform, content, ads in
                     try await setTrackingAsync(handle: handle, platform: platform, content: content, ads: ads)
@@ -611,14 +611,14 @@ struct CatalogView: View {
                         },
                         onLinkPlatform: {
                             linkHandle = ""
-                            linkPlatform = creator.accounts.contains { $0.platform == "tiktok" } ? .youtube : .tiktok
+                            linkPlatform = creator.accounts.contains { $0.platform == .tiktok } ? .youtube : .tiktok
                             activeSheet = .linkAccount(creator)
                         },
                         onSetTracking: { content, ads in
                             if let primary = creator.primaryAccount {
                                 run([
-                                    "set-tracking", primary.handle,
-                                    "--platform", primary.platform,
+                                    "set-tracking", primary.handle.rawValue,
+                                    "--platform", primary.platform.rawValue,
                                     "--content", content ? "true" : "false",
                                     "--ads", ads ? "true" : "false",
                                 ])
@@ -666,7 +666,7 @@ struct CatalogView: View {
                           evidence: library.outliers.filter { $0.platform == video.platform && $0.posts.contains(video.postId) },
                           selectTag: { filter.hashtag = $0 },
                           record: { activeSheet = .observation(video) },
-                          attach: { chooseFile(types: [.movie], startingIn: library.mediaFolder) { run(["attach-movie", video.postId, $0.path, "--platform", video.platform]) } },
+                          attach: { chooseFile(types: [.movie], startingIn: library.mediaFolder) { run(["attach-movie", video.postId, $0.path, "--platform", video.platform.rawValue]) } },
                           toggleAd: { state in
                               Task {
                                   do {
@@ -799,13 +799,12 @@ struct CatalogView: View {
         return path
     }
 
-    private func importNichePosts(_ posts: [NichePost], topic: String, source: String, sessionMode: String, sessionLabel: String?) async throws -> Int {
+    private func importNichePosts(_ posts: [NichePost], topic: String, source: String, session: SessionContext) async throws -> Int {
         let report = try await CatalogClient.recordChecks(
             posts: posts,
             topic: topic,
             source: source,
-            sessionMode: sessionMode,
-            sessionLabel: sessionLabel
+            session: session
         )
         try await reload()
         return report.saved
@@ -819,11 +818,10 @@ struct CatalogView: View {
             let url = AnalyticsCore.postURL(for: video)?.absoluteString ?? "https://www.youtube.com/watch?v=\(video.postId)"
             return NichePost(
                 rank: idx + 1,
-                platform: "youtube",
+                platform: .youtube,
                 postId: video.postId,
                 handle: realHandle,
-                sessionMode: video.effectiveSessionMode,
-                sessionLabel: video.sessionLabel,
+                session: video.session,
                 caption: video.title ?? video.name,
                 postUrl: url,
                 thumbnailUrl: video.thumbnailUrl,
@@ -840,12 +838,11 @@ struct CatalogView: View {
             posts,
             topic: topic,
             source: "YouTube oEmbed creator lookup",
-            sessionMode: "anonymous",
-            sessionLabel: nil
+            session: .anonymous
         )
     }
 
-    private func fetchAndSaveFollowers(platform: String, handles: [String]) async throws -> Int {
+    private func fetchAndSaveFollowers(platform: Platform, handles: [CreatorHandle]) async throws -> Int {
         let counts = await YouTubeLocalScraper.fetchCreatorFollowers(
             platform: platform,
             handles: handles,
@@ -861,19 +858,18 @@ struct CatalogView: View {
         try await reload()
     }
 
-    private func saveNicheMetadata(query: String, platform: String, sessionMode: String, sessionLabel: String?, suggestions: [String]?, users: [ScrapedNicheUser]?) async throws {
+    private func saveNicheMetadata(query: String, platform: Platform, session: SessionContext, suggestions: [String]?, users: [ScrapedNicheUser]?) async throws {
         try await CatalogClient.saveNicheMetadata(
             query: query,
             platform: platform,
-            sessionMode: sessionMode,
-            sessionLabel: sessionLabel,
+            session: session,
             suggestions: suggestions,
             users: users
         )
         try await reload()
     }
 
-    private func setTrackingAsync(handle: String, platform: String, content: Bool, ads: Bool) async throws {
+    private func setTrackingAsync(handle: CreatorHandle, platform: Platform, content: Bool, ads: Bool) async throws {
         try await CatalogClient.setTracking(handle: handle, platform: platform, content: content, ads: ads)
         try await reload()
     }
@@ -1006,7 +1002,7 @@ struct CatalogView: View {
             do {
                 let ttPosts = try await FirecrawlLocalScraper.scrapeTopicVideos(topic: term, localBaseURL: baseURL)
                 if !ttPosts.isEmpty {
-                    _ = try await importNichePosts(ttPosts, topic: term, source: "Auto refresh TikTok", sessionMode: "anonymous", sessionLabel: nil)
+                    _ = try await importNichePosts(ttPosts, topic: term, source: "Auto refresh TikTok", session: .anonymous)
                 }
             } catch {
                 failures.append("TikTok (\(term)): \(error.localizedDescription)")
@@ -1014,7 +1010,7 @@ struct CatalogView: View {
             do {
                 let ytPosts = try await YouTubeLocalScraper.scrapeTopicVideos(topic: term, localBaseURL: baseURL)
                 if !ytPosts.isEmpty {
-                    _ = try await importNichePosts(ytPosts, topic: term, source: "Auto refresh YouTube", sessionMode: "anonymous", sessionLabel: nil)
+                    _ = try await importNichePosts(ytPosts, topic: term, source: "Auto refresh YouTube", session: .anonymous)
                 }
             } catch {
                 failures.append("YouTube (\(term)): \(error.localizedDescription)")

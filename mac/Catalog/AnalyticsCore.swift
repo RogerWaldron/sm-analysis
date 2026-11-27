@@ -60,7 +60,7 @@ enum AnalyticsCore {
         let inTopic = video.topic?.lowercased().contains(q) == true
         let inTitle = video.title?.lowercased().contains(q) == true
         let inTags = video.hashtags.contains { $0.contains(q) }
-        let inHandle = includeHandle && video.handle.lowercased().contains(q)
+        let inHandle = includeHandle && video.handle.canonical.contains(q)
         return inTopic || inTitle || inTags || inHandle
     }
 
@@ -91,16 +91,10 @@ enum AnalyticsCore {
     }
 
     static func postURL(for video: Video) -> URL? {
-        let raw = video.platform == "youtube"
-            ? (video.isYouTubeShort
-                ? "https://www.youtube.com/shorts/\(video.postId)"
-                : "https://www.youtube.com/watch?v=\(video.postId)")
-            : "https://www.tiktok.com/@\(video.handle)/video/\(video.postId)"
-        return URL(string: raw)
+        video.platform.postURL(postId: video.postId, handle: video.handle, isShort: video.isYouTubeShort)
     }
 
-    static func profileURL(platform: String, handle: String) -> URL? {
-        let base = platform == "youtube" ? "https://www.youtube.com/@" : "https://www.tiktok.com/@"
-        return URL(string: "\(base)\(handle)")
+    static func profileURL(platform: Platform, handle: CreatorHandle) -> URL? {
+        platform.profileURL(handle: handle)
     }
 }

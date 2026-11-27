@@ -115,9 +115,9 @@ struct NicheScorecardView: View {
 
         let withViews = videos.filter { ($0.views ?? 0) > 0 }
         let totalViews = withViews.compactMap(\.views).reduce(0, +)
-        let byCreator = Dictionary(grouping: withViews) { $0.handle.lowercased() }
+        let byCreator = Dictionary(grouping: withViews, by: \.handle)
         let topCreator = byCreator
-            .map { handle, group in (handle: group.first?.handle ?? handle, views: group.compactMap(\.views).reduce(0, +)) }
+            .map { handle, group in (handle: handle.rawValue, views: group.compactMap(\.views).reduce(0, +)) }
             .max { $0.views < $1.views }
         let topShare: Double? = (totalViews > 0)
             ? topCreator.map { Double($0.views) / Double(totalViews) }
@@ -139,7 +139,7 @@ struct NicheScorecardView: View {
             adPercent: adPercent,
             topCreatorHandle: topCreator?.handle,
             topCreatorShare: topShare,
-            uniqueCreators: Set(videos.map { $0.handle.lowercased() }).count,
+            uniqueCreators: Set(videos.map(\.handle)).count,
             medianViews: med,
             maxViews: videos.compactMap(\.views).max(),
             opportunityScore: score
@@ -149,18 +149,18 @@ struct NicheScorecardView: View {
     private func buildRow(for term: String) -> NicheScorecardRow {
         let q = AnalyticsCore.normalizedTerm(term)
         let videos = AnalyticsCore.videos(in: library, matchingTerm: term)
-        let tiktok = videos.filter { $0.platform == "tiktok" }
-        let ytShorts = videos.filter { $0.platform == "youtube" && $0.isYouTubeShort }
-        let ytLong = videos.filter { $0.platform == "youtube" && !$0.isYouTubeShort }
+        let tiktok = videos.filter { $0.platform == .tiktok }
+        let ytShorts = videos.filter { $0.platform == .youtube && $0.isYouTubeShort }
+        let ytLong = videos.filter { $0.platform == .youtube && !$0.isYouTubeShort }
 
         let ttOutliers = CohortOutlierDetector.detect(in: tiktok.map {
-            OutlierMetricItem(id: $0.id, views: $0.views, likes: $0.likes, comments: $0.comments, shares: $0.shares)
+            OutlierMetricItem(id: $0.postKey, metrics: $0.metrics)
         }).count
         let ytShortOutliers = CohortOutlierDetector.detect(in: ytShorts.map {
-            OutlierMetricItem(id: $0.id, views: $0.views, likes: $0.likes, comments: $0.comments, shares: $0.shares)
+            OutlierMetricItem(id: $0.postKey, metrics: $0.metrics)
         }).count
         let ytLongOutliers = CohortOutlierDetector.detect(in: ytLong.map {
-            OutlierMetricItem(id: $0.id, views: $0.views, likes: $0.likes, comments: $0.comments, shares: $0.shares)
+            OutlierMetricItem(id: $0.postKey, metrics: $0.metrics)
         }).count
 
         let ttSlice = computeSlice(videos: tiktok, outlierCount: ttOutliers)

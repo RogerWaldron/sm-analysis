@@ -8,11 +8,11 @@ enum SessionLensFilter: String, CaseIterable, Identifiable {
     case authenticated = "Logged in"
 
     var id: String { rawValue }
-    var modeKey: String? {
+    func matches(_ session: SessionContext) -> Bool {
         switch self {
-        case .all: nil
-        case .anonymous: "anonymous"
-        case .authenticated: "authenticated"
+        case .all: true
+        case .anonymous: !session.isAuthenticated
+        case .authenticated: session.isAuthenticated
         }
     }
 }
@@ -20,7 +20,7 @@ enum SessionLensFilter: String, CaseIterable, Identifiable {
 struct ResearchSessionProfile: Codable, Identifiable, Hashable, Sendable {
     var id: String
     var name: String
-    var platform: String
+    var platform: Platform
     var authFilePath: String
     var notes: String
 
@@ -57,28 +57,28 @@ enum ResearchSessionStore {
     }
 
     /// Returns the active profile ID for a platform, or nil when Anonymous (logged-out) is active.
-    static func activeProfileID(for platform: String) -> String? {
-        let saved = UserDefaults.standard.string(forKey: activePrefix + platform)
+    static func activeProfileID(for platform: Platform) -> String? {
+        let saved = UserDefaults.standard.string(forKey: activePrefix + platform.rawValue)
         return (saved?.isEmpty == false) ? saved : nil
     }
 
-    static func setActiveProfileID(_ id: String?, for platform: String) {
+    static func setActiveProfileID(_ id: String?, for platform: Platform) {
         if let id, !id.isEmpty {
-            UserDefaults.standard.set(id, forKey: activePrefix + platform)
+            UserDefaults.standard.set(id, forKey: activePrefix + platform.rawValue)
         } else {
-            UserDefaults.standard.removeObject(forKey: activePrefix + platform)
+            UserDefaults.standard.removeObject(forKey: activePrefix + platform.rawValue)
         }
     }
 }
 
 struct ResearchSessionMenu: View {
-    let platform: NichePlatformFilter
+    let platform: Platform
     let profiles: [ResearchSessionProfile]
     @Binding var activeProfileID: String?
     let onManage: () -> Void
 
     private var platformProfiles: [ResearchSessionProfile] {
-        profiles.filter { $0.platform == platform.platformKey }
+        profiles.filter { $0.platform == platform }
     }
 
     private var activeProfile: ResearchSessionProfile? {
@@ -91,7 +91,7 @@ struct ResearchSessionMenu: View {
         Menu {
             Button {
                 activeProfileID = nil
-                ResearchSessionStore.setActiveProfileID(nil, for: platform.platformKey)
+                ResearchSessionStore.setActiveProfileID(nil, for: platform)
             } label: {
                 if isAnon {
                     Label("Anonymous (logged-out)", systemImage: "checkmark")
@@ -104,7 +104,7 @@ struct ResearchSessionMenu: View {
                 ForEach(platformProfiles) { profile in
                     Button {
                         activeProfileID = profile.id
-                        ResearchSessionStore.setActiveProfileID(profile.id, for: platform.platformKey)
+                        ResearchSessionStore.setActiveProfileID(profile.id, for: platform)
                     } label: {
                         if activeProfileID == profile.id {
                             Label("Logged in: \(profile.name)", systemImage: "checkmark")
@@ -115,7 +115,7 @@ struct ResearchSessionMenu: View {
                 }
             }
             Divider()
-            Button("Manage \(platform.rawValue) sessions…", action: onManage)
+            Button("Manage \(platform.displayName) sessions…", action: onManage)
         } label: {
             HStack(spacing: 5) {
                 Rectangle()
@@ -137,7 +137,7 @@ struct ResearchSessionMenu: View {
 }
 
 struct ResearchSessionManagerSheet: View {
-    let platform: NichePlatformFilter
+    let platform: Platform
     @Binding var profiles: [ResearchSessionProfile]
     @Binding var activeProfileID: String?
     @Environment(\.dismiss) private var dismiss
@@ -147,19 +147,19 @@ struct ResearchSessionManagerSheet: View {
     @State private var notes = ""
 
     private var platformProfiles: [ResearchSessionProfile] {
-        profiles.filter { $0.platform == platform.platformKey }
+        profiles.filter { $0.platform == platform }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("\(platform.rawValue) Research Sessions").font(.title2.bold())
+            Text("\(platform.displayName) Research Sessions").font(.title2.bold())
             Text("Keep an Anonymous (logged-out) baseline for unbiased discovery, or add named account profiles pointing to local session files to study personalized feeds and ads.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
 
             if !platformProfiles.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Saved \(platform.rawValue) profiles").font(.headline)
+                    Text("Saved \(platform.displayName) profiles").font(.headline)
                     ForEach(platformProfiles) { profile in
                         HStack(spacing: 10) {
                             VStack(alignment: .leading, spacing: 2) {
@@ -192,7 +192,7 @@ struct ResearchSessionManagerSheet: View {
                             } else {
                                 Button("Use") {
                                     activeProfileID = profile.id
-                                    ResearchSessionStore.setActiveProfileID(profile.id, for: platform.platformKey)
+                                    ResearchSessionStore.setActiveProfileID(profile.id, for: platform)
                                 }
                                 .controlSize(.small)
                             }
@@ -201,7 +201,7 @@ struct ResearchSessionManagerSheet: View {
                                 ResearchSessionStore.saveProfiles(profiles)
                                 if activeProfileID == profile.id {
                                     activeProfileID = nil
-                                    ResearchSessionStore.setActiveProfileID(nil, for: platform.platformKey)
+                                    ResearchSessionStore.setActiveProfileID(nil, for: platform)
                                 }
                             } label: {
                                 Image(systemName: "trash")
@@ -215,7 +215,7 @@ struct ResearchSessionManagerSheet: View {
             }
 
             Divider()
-            Text("Add \(platform.rawValue) account profile").font(.headline)
+            Text("Add \(platform.displayName) account profile").font(.headline)
             TextField("Profile name (e.g. ASL Persona, App Ads Burner)", text: $name)
                 .textFieldStyle(.roundedBorder)
             HStack {
@@ -229,7 +229,7 @@ struct ResearchSessionManagerSheet: View {
             HStack {
                 Button("Switch to Anonymous") {
                     activeProfileID = nil
-                    ResearchSessionStore.setActiveProfileID(nil, for: platform.platformKey)
+                    ResearchSessionStore.setActiveProfileID(nil, for: platform)
                 }
                 .disabled(activeProfileID == nil)
                 Spacer()
@@ -241,14 +241,14 @@ struct ResearchSessionManagerSheet: View {
                     let profile = ResearchSessionProfile(
                         id: UUID().uuidString,
                         name: trimmedName,
-                        platform: platform.platformKey,
+                        platform: platform,
                         authFilePath: trimmedPath,
                         notes: notes.trimmingCharacters(in: .whitespacesAndNewlines)
                     )
                     profiles.append(profile)
                     ResearchSessionStore.saveProfiles(profiles)
                     activeProfileID = profile.id
-                    ResearchSessionStore.setActiveProfileID(profile.id, for: platform.platformKey)
+                    ResearchSessionStore.setActiveProfileID(profile.id, for: platform)
                     name = ""
                     authFilePath = ""
                     notes = ""
@@ -264,7 +264,7 @@ struct ResearchSessionManagerSheet: View {
 
     private func pickFile() {
         let panel = NSOpenPanel()
-        panel.title = "Select \(platform.rawValue) Session File"
+        panel.title = "Select \(platform.displayName) Session File"
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let url = panel.url {

@@ -92,7 +92,7 @@ enum YouTubeLocalScraper {
         let page = try await FirecrawlLocalScraper.scrapePage(url: url, localBaseURL: localBaseURL, authHeader: authHeader)
         let parsed = parseVideos(from: page)
         let placeholderIds = parsed
-            .filter { $0.handle == "youtube_shorts" || $0.handle == "youtube_creator" }
+            .filter { $0.handle.isPlaceholder }
             .map(\.postId)
         guard !placeholderIds.isEmpty else { return parsed }
         let resolved = await resolveCreatorHandles(for: placeholderIds)
@@ -104,8 +104,7 @@ enum YouTubeLocalScraper {
                 platform: post.platform,
                 postId: post.postId,
                 handle: realHandle,
-                sessionMode: post.sessionMode,
-                sessionLabel: post.sessionLabel,
+                session: post.session,
                 caption: post.caption,
                 postUrl: post.postUrl,
                 thumbnailUrl: post.thumbnailUrl,
@@ -121,15 +120,15 @@ enum YouTubeLocalScraper {
 
     /// Resolves real YouTube channel handles for Shorts/videos whose search shelf omitted the author.
     /// Uses YouTube's public oEmbed endpoint in parallel batches (no API key or browser needed).
-    static func resolveCreatorHandles(for videoIds: [String]) async -> [String: String] {
+    static func resolveCreatorHandles(for videoIds: [String]) async -> [String: CreatorHandle] {
         let uniqueIds = Array(NSOrderedSet(array: videoIds)).compactMap { $0 as? String }
         guard !uniqueIds.isEmpty else { return [:] }
-        var resolved: [String: String] = [:]
+        var resolved: [String: CreatorHandle] = [:]
         let batchSize = 8
         var idx = 0
         while idx < uniqueIds.count {
             let batch = Array(uniqueIds[idx..<min(idx + batchSize, uniqueIds.count)])
-            await withTaskGroup(of: (String, String?).self) { group in
+            await withTaskGroup(of: (String, CreatorHandle?).self) { group in
                 for videoId in batch {
                     group.addTask {
                         let handle = await fetchOEmbedHandle(videoId: videoId)
@@ -137,7 +136,7 @@ enum YouTubeLocalScraper {
                     }
                 }
                 for await (videoId, handle) in group {
-                    if let handle, !handle.isEmpty {
+                    if let handle, !handle.isPlaceholder {
                         resolved[videoId] = handle
                     }
                 }
@@ -147,7 +146,7 @@ enum YouTubeLocalScraper {
         return resolved
     }
 
-    private static func fetchOEmbedHandle(videoId: String) async -> String? {
+    private static func fetchOEmbedHandle(videoId: String) async -> CreatorHandle? {
         var components = URLComponents()
         components.scheme = "https"
         components.host = "www.youtube.com"
@@ -167,8 +166,8 @@ enum YouTubeLocalScraper {
         }
         if let authorURL = json["author_url"] as? String,
            let match = authorURL.firstMatch(of: /youtube\.com\/@([A-Za-z0-9._-]{2,50})/) {
-            let clean = String(match.1).lowercased()
-            if !clean.isEmpty { return clean }
+            let handle = CreatorHandle(String(match.1))
+            if !handle.isPlaceholder { return handle }
         }
         if let authorName = json["author_name"] as? String {
             let slug = authorName
@@ -176,8 +175,9 @@ enum YouTubeLocalScraper {
                 .lowercased()
                 .replacingOccurrences(of: " ", with: "")
                 .filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "." || $0 == "-") }
-            if !slug.isEmpty && slug != "youtube_shorts" && slug != "youtube_creator" {
-                return String(slug)
+            let handle = CreatorHandle(String(slug))
+            if !handle.isPlaceholder {
+                return handle
             }
         }
         return nil
@@ -185,32 +185,27 @@ enum YouTubeLocalScraper {
 
     /// Fetches follower/subscriber counts for a batch of creator handles on YouTube or TikTok.
     static func fetchCreatorFollowers(
-        platform: String,
-        handles: [String],
+        platform: Platform,
+        handles: [CreatorHandle],
         localBaseURL: String
-    ) async -> [String: Int] {
-        let cleaned = Array(NSOrderedSet(array: handles.map {
-            $0.trimmingCharacters(in: .whitespacesAndNewlines)
-                .trimmingCharacters(in: CharacterSet(charactersIn: "@"))
-                .lowercased()
-        }.filter {
-            !$0.isEmpty && $0 != "youtube_shorts" && $0 != "youtube_creator" && $0 != "unknown"
-        })).compactMap { $0 as? String }
+    ) async -> [CreatorHandle: Int] {
+        var seen = Set<CreatorHandle>()
+        let cleaned = handles.filter { !$0.isPlaceholder && seen.insert($0).inserted }
         guard !cleaned.isEmpty else { return [:] }
 
-        var results: [String: Int] = [:]
+        var results: [CreatorHandle: Int] = [:]
         let batchSize = 6
         var idx = 0
         while idx < cleaned.count {
             let batch = Array(cleaned[idx..<min(idx + batchSize, cleaned.count)])
-            await withTaskGroup(of: (String, Int?).self) { group in
+            await withTaskGroup(of: (CreatorHandle, Int?).self) { group in
                 for handle in batch {
                     group.addTask {
-                        let count: Int?
-                        if platform == "youtube" {
-                            count = await fetchYouTubeSubscriberCount(handle: handle)
-                        } else {
-                            count = await fetchTikTokFollowerCount(handle: handle, localBaseURL: localBaseURL)
+                        let count: Int? = switch platform {
+                        case .youtube:
+                            await fetchYouTubeSubscriberCount(handle: handle)
+                        case .tiktok:
+                            await fetchTikTokFollowerCount(handle: handle, localBaseURL: localBaseURL)
                         }
                         return (handle, count)
                     }
@@ -226,8 +221,8 @@ enum YouTubeLocalScraper {
         return results
     }
 
-    private static func fetchYouTubeSubscriberCount(handle: String) async -> Int? {
-        guard let url = URL(string: "https://www.youtube.com/@\(handle)") else { return nil }
+    private static func fetchYouTubeSubscriberCount(handle: CreatorHandle) async -> Int? {
+        guard let url = Platform.youtube.profileURL(handle: handle) else { return nil }
         var request = URLRequest(url: url)
         request.timeoutInterval = 7
         request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
@@ -248,8 +243,8 @@ enum YouTubeLocalScraper {
         return nil
     }
 
-    private static func fetchTikTokFollowerCount(handle: String, localBaseURL: String) async -> Int? {
-        let profileURL = "https://www.tiktok.com/@\(handle)"
+    private static func fetchTikTokFollowerCount(handle: CreatorHandle, localBaseURL: String) async -> Int? {
+        let profileURL = "\(Platform.tiktok.profileBaseURL)\(handle.rawValue)"
         if let url = URL(string: profileURL) {
             var request = URLRequest(url: url)
             request.timeoutInterval = 7
@@ -354,11 +349,10 @@ enum YouTubeLocalScraper {
 
             posts.append(NichePost(
                 rank: posts.count + 1,
-                platform: "youtube",
+                platform: .youtube,
                 postId: videoId,
-                handle: safeHandle,
-                sessionMode: "anonymous",
-                sessionLabel: nil,
+                handle: CreatorHandle(safeHandle),
+                session: .anonymous,
                 caption: title,
                 postUrl: postUrl,
                 thumbnailUrl: thumbnailUrl ?? "https://i.ytimg.com/vi/\(videoId)/hqdefault.jpg",

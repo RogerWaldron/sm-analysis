@@ -10,7 +10,7 @@ struct CreatorCRMHeader: View {
 
     @State private var selectedStatus: CreatorOutreachStatus = .prospect
 
-    private func platformStats(for platform: String) -> (count: Int, medianViews: Int?, medianLikeRate: Double?) {
+    private func platformStats(for platform: Platform) -> (count: Int, medianViews: Int?, medianLikeRate: Double?) {
         let slice = videos.filter { $0.platform == platform }
         let views = slice.compactMap(\.views).sorted()
         let rates = slice.compactMap(\.likeRate).sorted()
