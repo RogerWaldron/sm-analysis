@@ -18,6 +18,7 @@ struct NichePost: Identifiable, Sendable {
     let likes: Int?
     let comments: Int?
     let shares: Int?
+    var adOverride: Bool? = nil
 
     var id: String { "\(platform):\(postId)" }
     var platformLabel: String {
@@ -46,17 +47,19 @@ struct NichePost: Identifiable, Sendable {
         return Double(shares) / Double(views)
     }
 
-    var isLikelyAd: Bool {
+    var isConfirmedAd: Bool {
         let lower = caption.lowercased()
         let adMarkers = ["#ad", "#sponsored", "#partner", "paid partnership", "sponsored by", "tiktok shop", "gifted"]
         if adMarkers.contains(where: { lower.contains($0) }) { return true }
         if hashtags.contains(where: { Self.adHashtags.contains($0) }) {
             return true
         }
-        if let views, views >= 100_000, let rate = likeRate, rate < 0.005 {
-            return true
-        }
         return false
+    }
+
+    var isLikelyAd: Bool {
+        if let adOverride { return adOverride }
+        return isConfirmedAd
     }
 
     var isOrganicHit: Bool {
@@ -949,7 +952,8 @@ struct NicheExplorerView: View {
                 views: v.views,
                 likes: v.likes,
                 comments: v.comments,
-                shares: v.shares
+                shares: v.shares,
+                adOverride: v.adOverride
             )
         }
         return NicheSearchResponse(
@@ -989,7 +993,8 @@ struct NicheExplorerView: View {
                 views: post.views,
                 likes: post.likes,
                 comments: post.comments,
-                shares: post.shares
+                shares: post.shares,
+                adOverride: post.adOverride
             )
         }
         let indexed: Int? = sourceMode == .ownDB
@@ -1265,6 +1270,13 @@ struct NicheExplorerView: View {
                     }
                     .buttonStyle(SwissPrimaryButtonStyle())
                     .disabled(scrapingStatus != nil || normalizedQuery.isEmpty)
+
+                    Button("Scrape Both") {
+                        scrapeBothPlatforms()
+                    }
+                    .buttonStyle(SwissOutlineButtonStyle())
+                    .disabled(scrapingStatus != nil || normalizedQuery.isEmpty)
+                    .help("Scrape TikTok and YouTube concurrently for this keyword")
 
                     Menu {
                         Button("Scrape Suggestions") { scrapeSuggestionsOnly() }
@@ -2280,6 +2292,66 @@ struct NicheExplorerView: View {
 
             if !notes.isEmpty {
                 statusMessage = "Saved to SQLite (\(platform.rawValue) · \(mode)) for \"\(q)\": " + notes.joined(separator: ", ") + "."
+            }
+            if !failures.isEmpty {
+                errorMessage = failures.joined(separator: " · ")
+            }
+        }
+    }
+
+    private func scrapeBothPlatforms() {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return }
+        errorMessage = nil
+        statusMessage = nil
+        let base = localURLInput
+        let mode = activeSessionMode
+        let label = activeSessionLabel
+        let ttAuth = sessionProfiles.first { $0.platform == "tiktok" && $0.id == ResearchSessionStore.activeProfileID(for: "tiktok") }?.loadHeaderValue()
+        let ytAuth = sessionProfiles.first { $0.platform == "youtube" && $0.id == ResearchSessionStore.activeProfileID(for: "youtube") }?.loadHeaderValue()
+
+        Task {
+            defer { scrapingStatus = nil }
+            scrapingStatus = "Scraping TikTok + YouTube for \"\(q)\"…"
+            var notes: [String] = []
+            var failures: [String] = []
+
+            async let ttSugTask = try? FirecrawlLocalScraper.scrapeSuggestedSearches(keyword: q, localBaseURL: base, authHeader: ttAuth)
+            async let ytSugTask = try? YouTubeLocalScraper.scrapeSuggestedSearches(keyword: q, localBaseURL: base, authHeader: ytAuth)
+            async let ttUserTask = try? FirecrawlLocalScraper.scrapeTopUsers(topic: q, localBaseURL: base, authHeader: ttAuth)
+            async let ytUserTask = try? YouTubeLocalScraper.scrapeTopCreators(topic: q, localBaseURL: base, authHeader: ytAuth)
+
+            let (ttSug, ytSug, ttUsers, ytUsers) = await (ttSugTask, ytSugTask, ttUserTask, ytUserTask)
+            if let ttSug, !ttSug.isEmpty {
+                try? await onSaveNiche(q, "tiktok", mode, label, ttSug, ttUsers)
+            } else if let ttUsers, !ttUsers.isEmpty {
+                try? await onSaveNiche(q, "tiktok", mode, label, nil, ttUsers)
+            }
+            if let ytSug, !ytSug.isEmpty {
+                try? await onSaveNiche(q, "youtube", mode, label, ytSug, ytUsers)
+            } else if let ytUsers, !ytUsers.isEmpty {
+                try? await onSaveNiche(q, "youtube", mode, label, nil, ytUsers)
+            }
+
+            scrapingStatus = "Scraping TikTok + YouTube videos for \"\(q)\"…"
+            do {
+                let ttPosts = try await FirecrawlLocalScraper.scrapeTopicVideos(topic: q, localBaseURL: base, authHeader: ttAuth)
+                let savedTT = try await onImport(ttPosts, q, "Firecrawl Local TikTok search", mode, label)
+                notes.append("TikTok: \(savedTT) videos")
+            } catch {
+                failures.append("TikTok: \(error.localizedDescription)")
+            }
+
+            do {
+                let ytPosts = try await YouTubeLocalScraper.scrapeTopicVideos(topic: q, localBaseURL: base, authHeader: ytAuth)
+                let savedYT = try await onImport(ytPosts, q, "Firecrawl Local YouTube search", mode, label)
+                notes.append("YouTube: \(savedYT) videos")
+            } catch {
+                failures.append("YouTube: \(error.localizedDescription)")
+            }
+
+            if !notes.isEmpty {
+                statusMessage = "Cross-platform scrape saved for \"\(q)\" — " + notes.joined(separator: " · ") + "."
             }
             if !failures.isEmpty {
                 errorMessage = failures.joined(separator: " · ")

@@ -51,6 +51,11 @@ pub(super) struct Video {
     days_active: i64,
     observation_count: i64,
     views_per_day: Option<f64>,
+    previous_views: Option<i64>,
+    previous_views_at: Option<i64>,
+    views_delta: Option<i64>,
+    views_delta_percent: Option<f64>,
+    ad_override: Option<bool>,
     session_mode: String,
     session_label: Option<String>,
     published_at: Option<i64>,
@@ -126,6 +131,8 @@ pub(super) struct Library {
     outliers: Vec<Outlier>,
     niche_suggestions: Vec<NicheSuggestion>,
     niche_creators: Vec<NicheCreator>,
+    saved_niches: Vec<String>,
+    archived_topics: Vec<String>,
 }
 
 pub(super) fn read(db: &Connection) -> Result<Library> {
@@ -201,7 +208,10 @@ pub(super) fn read(db: &Connection) -> Result<Library> {
             (SELECT MIN(checked) FROM observed_video WHERE platform=v.platform AND post=v.post),
             (SELECT COUNT(*) FROM observed_video WHERE platform=v.platform AND post=v.post),
             (SELECT views FROM observed_video WHERE platform=v.platform AND post=v.post AND views IS NOT NULL ORDER BY checked ASC, check_id ASC LIMIT 1),
-            (SELECT checked FROM observed_video WHERE platform=v.platform AND post=v.post AND views IS NOT NULL ORDER BY checked ASC, check_id ASC LIMIT 1)
+            (SELECT checked FROM observed_video WHERE platform=v.platform AND post=v.post AND views IS NOT NULL ORDER BY checked ASC, check_id ASC LIMIT 1),
+            (SELECT views FROM observed_video WHERE platform=v.platform AND post=v.post AND views IS NOT NULL ORDER BY checked DESC, check_id DESC LIMIT 1 OFFSET 1),
+            (SELECT checked FROM observed_video WHERE platform=v.platform AND post=v.post AND views IS NOT NULL ORDER BY checked DESC, check_id DESC LIMIT 1 OFFSET 1),
+            v.ad_override
          FROM video v
          JOIN creator_account a ON a.platform=v.platform AND a.handle=v.handle
          JOIN observed_video o ON o.platform=v.platform AND o.post=v.post
@@ -226,7 +236,18 @@ pub(super) fn read(db: &Connection) -> Result<Library> {
             let observation_count: i64 = r.get::<_, Option<i64>>(24)?.unwrap_or(1);
             let first_views: Option<i64> = r.get(25)?;
             let first_views_at: Option<i64> = r.get(26)?;
+            let previous_views: Option<i64> = r.get(27)?;
+            let previous_views_at: Option<i64> = r.get(28)?;
+            let ad_override: Option<bool> = r.get::<_, Option<i64>>(29)?.map(|n| n != 0);
             let days_active = ((checked_at - first_observed_at).max(0)) / 86400;
+            let views_delta = match (views, previous_views) {
+                (Some(latest_v), Some(prev_v)) => Some(latest_v - prev_v),
+                _ => None,
+            };
+            let views_delta_percent = match (views_delta, previous_views) {
+                (Some(delta), Some(prev_v)) if prev_v > 0 => Some(delta as f64 / prev_v as f64),
+                _ => None,
+            };
             let views_per_day = match (views, first_views, first_views_at) {
                 (Some(latest_v), Some(first_v), Some(first_t)) if checked_at - first_t >= 3600 => {
                     let elapsed_days = (checked_at - first_t) as f64 / 86400.0;
@@ -254,6 +275,11 @@ pub(super) fn read(db: &Connection) -> Result<Library> {
                 days_active,
                 observation_count,
                 views_per_day,
+                previous_views,
+                previous_views_at,
+                views_delta,
+                views_delta_percent,
+                ad_override,
                 session_mode: r.get(16)?,
                 session_label: r.get(17)?,
                 published_at,
@@ -358,6 +384,22 @@ pub(super) fn read(db: &Connection) -> Result<Library> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
+    let mut topic_state_stmt = db.prepare(
+        "SELECT term, status FROM topic_state ORDER BY term",
+    )?;
+    let mut saved_niches = Vec::new();
+    let mut archived_topics = Vec::new();
+    for row in topic_state_stmt.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let (term, status) = row?;
+        if status == "saved" {
+            saved_niches.push(term);
+        } else if status == "archived" {
+            archived_topics.push(term);
+        }
+    }
+
     Ok(Library {
         media_folder,
         playlists: super::playlist::all(db)?,
@@ -366,6 +408,8 @@ pub(super) fn read(db: &Connection) -> Result<Library> {
         outliers,
         niche_suggestions,
         niche_creators,
+        saved_niches,
+        archived_topics,
     })
 }
 

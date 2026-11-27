@@ -8,7 +8,7 @@ extension Video {
         return Double(likes) / Double(views)
     }
 
-    var isLikelyAd: Bool {
+    var isConfirmedAd: Bool {
         if let moviePath, moviePath.contains("/Ads/") {
             return true
         }
@@ -23,10 +23,20 @@ extension Video {
         if hashtags.contains(where: { NichePost.adHashtags.contains($0) }) {
             return true
         }
+        return false
+    }
+
+    var isSuspectLowEngagement: Bool {
+        guard !isConfirmedAd, adOverride == nil else { return false }
         if let views, views >= 100_000, let rate = likeRate, rate < 0.005 {
             return true
         }
         return false
+    }
+
+    var isLikelyAd: Bool {
+        if let adOverride { return adOverride }
+        return isConfirmedAd
     }
 }
 
@@ -52,6 +62,7 @@ struct AdExplorerView: View {
     let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> Void
     let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
     let onSetTracking: (String, String, Bool, Bool) async throws -> Void
+    let onSetAdOverride: (Video, String) async throws -> Void
 
     @State private var sessionProfiles: [ResearchSessionProfile] = ResearchSessionStore.loadProfiles()
     @State private var activeSessionID: String? = ResearchSessionStore.activeProfileID(for: "tiktok")
@@ -189,6 +200,9 @@ struct AdExplorerView: View {
                     onSaveComments: onSaveComments,
                     onSetTracking: { content, ads in
                         try await onSetTracking(ad.handle, ad.platform, content, ads)
+                    },
+                    onSetAdOverride: { state in
+                        try await onSetAdOverride(ad, state)
                     }
                 )
                 .inspectorColumnWidth(min: 260, ideal: 310, max: 380)
@@ -628,6 +642,7 @@ private struct AdInspector: View {
     let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> Void
     let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
     let onSetTracking: (Bool, Bool) async throws -> Void
+    let onSetAdOverride: (String) async throws -> Void
 
     @State private var brandDraft = ""
     @State private var formatDraft = ""
@@ -675,6 +690,10 @@ private struct AdInspector: View {
                 }
 
                 SwissHairline(strong: true)
+
+                if video.downloaded, let path = video.moviePath {
+                    InlineVideoPreview(moviePath: path)
+                }
 
                 VStack(alignment: .leading, spacing: 6) {
                     if let topic = video.topic { adRow("Topic", topic) }
@@ -838,6 +857,34 @@ private struct AdInspector: View {
                     }
                     Button("Link Local Movie", action: attach)
                         .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                    HStack(spacing: 6) {
+                        Button(video.isLikelyAd ? "Mark Organic" : "Mark as Ad") {
+                            let target = video.isLikelyAd ? "organic" : "ad"
+                            localBusy = true
+                            Task {
+                                defer { localBusy = false }
+                                do {
+                                    try await onSetAdOverride(target)
+                                    inspectorMessage = target == "ad" ? "Marked as ad." : "Marked as organic."
+                                } catch {
+                                    inspectorError = error.localizedDescription
+                                }
+                            }
+                        }
+                        .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                        .disabled(localBusy || busy)
+                        if video.adOverride != nil {
+                            Button("Auto") {
+                                localBusy = true
+                                Task {
+                                    defer { localBusy = false }
+                                    try? await onSetAdOverride("auto")
+                                }
+                            }
+                            .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                            .disabled(localBusy || busy)
+                        }
+                    }
                 }
             }
             .padding(18)

@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 enum SavedNicheStore {
     private static let key = "SMAnalysis.savedNiches"
@@ -51,6 +52,7 @@ enum DashboardRecencyFilter: String, CaseIterable, Identifiable {
 
 enum DashboardVideoSort: String, CaseIterable, Identifiable {
     case outlier = "Outlier"
+    case rising = "Rising (+Views)"
     case viewsPerDay = "Views / Day"
     case punchAboveWeight = "Views ÷ Followers"
     case newest = "Newest"
@@ -83,6 +85,7 @@ struct SearchTermDashboardView: View {
     @State private var resolvingCreators = false
     @State private var fetchingFollowers = false
     @State private var showDeleteConfirm = false
+    @State private var inspectingVideo: Video?
     @State private var statusMessage: String?
     @State private var errorMessage: String?
 
@@ -177,6 +180,11 @@ struct SearchTermDashboardView: View {
         switch videoSort {
         case .outlier:
             return outliers.isEmpty ? "Need ≥5 peers with metrics for outliers — showing Total Views." : nil
+        case .rising:
+            let count = scopedVideos.filter { ($0.viewsDelta ?? 0) > 0 }.count
+            return count == 0
+                ? "No multi-snapshot growth recorded yet — run Refresh All on another day to track +views momentum."
+                : "Momentum delta available for \(count)/\(scopedVideos.count) videos."
         case .viewsPerDay:
             let count = scopedVideos.filter { effectiveViewsPerDay(for: $0) != nil }.count
             return count == 0
@@ -204,6 +212,13 @@ struct SearchTermDashboardView: View {
                 let lMult = map[lhs.id]?.maxMultiplier ?? 0
                 let rMult = map[rhs.id]?.maxMultiplier ?? 0
                 if lMult != rMult { return lMult > rMult }
+                return (lhs.views ?? -1) > (rhs.views ?? -1)
+            }
+        case .rising:
+            sorted = scopedVideos.sorted { lhs, rhs in
+                let lDelta = lhs.viewsDelta ?? -1
+                let rDelta = rhs.viewsDelta ?? -1
+                if lDelta != rDelta { return lDelta > rDelta }
                 return (lhs.views ?? -1) > (rhs.views ?? -1)
             }
         case .viewsPerDay:
@@ -419,6 +434,40 @@ struct SearchTermDashboardView: View {
         .sheet(item: $generatedBrief) { brief in
             CreativeBriefSheet(brief: brief)
         }
+        .sheet(item: $inspectingVideo) { video in
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        SwissKicker("\(video.platformLabel) · @\(video.handle)")
+                        Text(video.name)
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundStyle(SwissColor.ink)
+                    }
+                    Spacer()
+                    Button("Close") { inspectingVideo = nil }
+                        .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                }
+                SwissHairline(strong: true)
+                if video.downloaded, let path = video.moviePath {
+                    InlineVideoPreview(moviePath: path)
+                }
+                SwissKPIStrip(items: [
+                    SwissKPIItem(label: "Views", value: video.views.map { SwissNumber.compact($0) } ?? "—", detail: video.viewsDelta.flatMap { $0 > 0 ? "+\(SwissNumber.compact($0)) delta" : nil } ?? "Total"),
+                    SwissKPIItem(label: "Likes", value: video.likes.map { SwissNumber.compact($0) } ?? "—", detail: video.likeRate.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))% rate" } ?? "—"),
+                    SwissKPIItem(label: "Comments", value: video.comments.map { SwissNumber.compact($0) } ?? "—", detail: "\(video.savedComments?.count ?? 0) mined"),
+                    SwissKPIItem(label: "Shares", value: video.shares.map { SwissNumber.compact($0) } ?? "—", detail: video.isLikelyAd ? "Ad / Sponsored" : "Organic"),
+                ])
+                if !video.hashtags.isEmpty {
+                    Text(video.hashtags.map { "#\($0)" }.joined(separator: " "))
+                        .font(SwissFont.micro)
+                        .foregroundStyle(SwissColor.inkSecondary)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(22)
+            .frame(minWidth: 460, idealWidth: 540, minHeight: 340, idealHeight: 460)
+            .background(SwissColor.surface)
+        }
         .alert("Delete \"\(term)\"?", isPresented: $showDeleteConfirm) {
             Button("Cancel", role: .cancel) {}
             Button("Delete Dashboard & Media", role: .destructive) {
@@ -475,6 +524,22 @@ struct SearchTermDashboardView: View {
                     Menu {
                         Button("Open in Ad Explorer (\(adVideos.count))") {
                             onOpenAdExplorer(term, platformFilter)
+                        }
+                        Button("Export Report (.md)…") {
+                            let md = ResearchExporter.nicheReportMarkdown(
+                                term: term,
+                                platform: platformFilter.rawValue,
+                                sliceLabel: activeSliceLabel,
+                                scopedVideos: scopedVideos,
+                                topVideos: topBreakoutVideos,
+                                outliers: outliers,
+                                hashtags: organicHashtags,
+                                comments: savedComments
+                            )
+                            let slug = term.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }.joined(separator: "-")
+                            if let name = ResearchExporter.saveText(md, defaultFilename: "\(slug.isEmpty ? "niche" : slug)-report.md", fileType: .plainText) {
+                                statusMessage = "Exported \(name)."
+                            }
                         }
                         if !isArchived {
                             Button("Archive Dashboard") { onArchive() }
@@ -743,10 +808,15 @@ struct SearchTermDashboardView: View {
                             .frame(width: 22, alignment: .leading)
 
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(video.name)
-                                .font(SwissFont.bodyStrong)
-                                .foregroundStyle(SwissColor.ink)
-                                .lineLimit(1)
+                            Button {
+                                inspectingVideo = video
+                            } label: {
+                                Text(video.name)
+                                    .font(SwissFont.bodyStrong)
+                                    .foregroundStyle(SwissColor.ink)
+                                    .lineLimit(1)
+                            }
+                            .buttonStyle(.plain)
                             HStack(spacing: 6) {
                                 Text("@\(video.handle)")
                                     .font(SwissFont.micro)
@@ -756,6 +826,10 @@ struct SearchTermDashboardView: View {
                                 }
                                 if video.isLikelyAd {
                                     SwissTag("AD", tone: .caution)
+                                }
+                                if let delta = video.viewsDelta, delta > 0 {
+                                    let pct = video.viewsDeltaPercent.map { " +\(($0 * 100).formatted(.number.precision(.fractionLength(0))))%" } ?? ""
+                                    SwissTag("+\(SwissNumber.compact(delta))\(pct)", tone: .positive)
                                 }
                                 if let paw, paw.ratio < Library.punchAboveWeightThreshold {
                                     Text("\(SwissNumber.compact(paw.followers)) \(video.platform == "youtube" ? "subs" : "fol")")

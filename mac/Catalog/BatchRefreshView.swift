@@ -29,8 +29,26 @@ struct MomentumDeltaItem: Identifiable {
     }
 }
 
+enum AutoRefreshSchedule: Int, CaseIterable, Identifiable {
+    case off = 0
+    case daily = 1
+    case everyThreeDays = 3
+    case weekly = 7
+
+    var id: Int { rawValue }
+    var label: String {
+        switch self {
+        case .off: "Off"
+        case .daily: "Daily"
+        case .everyThreeDays: "Every 3d"
+        case .weekly: "Weekly"
+        }
+    }
+}
+
 enum BatchRefreshStore {
     private static let lastRefreshKey = "SMAnalysis.lastBatchRefreshAt"
+    private static let scheduleDaysKey = "SMAnalysis.autoRefreshDays"
 
     static var lastRefreshDate: Date? {
         let ts = UserDefaults.standard.double(forKey: lastRefreshKey)
@@ -39,6 +57,23 @@ enum BatchRefreshStore {
 
     static func recordRefreshNow() {
         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: lastRefreshKey)
+    }
+
+    static var schedule: AutoRefreshSchedule {
+        get {
+            let days = UserDefaults.standard.integer(forKey: scheduleDaysKey)
+            return AutoRefreshSchedule(rawValue: days) ?? .off
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: scheduleDaysKey)
+        }
+    }
+
+    static var isDueForBackgroundRefresh: Bool {
+        let interval = schedule.rawValue
+        guard interval > 0 else { return false }
+        guard let last = lastRefreshDate else { return true }
+        return Date().timeIntervalSince(last) >= Double(interval) * 86_400.0
     }
 }
 
@@ -65,6 +100,7 @@ struct BatchRefreshSheet: View {
     @State private var deltas: [MomentumDeltaItem] = []
     @State private var finishedSummary: String?
     @State private var lastRefresh: Date? = BatchRefreshStore.lastRefreshDate
+    @State private var autoSchedule: AutoRefreshSchedule = BatchRefreshStore.schedule
 
     private var targetTerms: [String] {
         switch scope {
@@ -127,6 +163,19 @@ struct BatchRefreshSheet: View {
                         .disabled(running || trackedCreators.isEmpty)
                 }
                 .font(SwissFont.body)
+
+                HStack(spacing: 8) {
+                    SwissKicker("Auto-Refresh")
+                    ForEach(AutoRefreshSchedule.allCases) { option in
+                        Button(option.label) {
+                            autoSchedule = option
+                            BatchRefreshStore.schedule = option
+                        }
+                        .buttonStyle(SwissOutlineButtonStyle(active: autoSchedule == option, compact: true))
+                        .disabled(running)
+                    }
+                    Spacer()
+                }
             }
 
             if running || totalSteps > 0 {

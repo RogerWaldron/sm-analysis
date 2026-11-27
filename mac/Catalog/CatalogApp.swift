@@ -29,10 +29,14 @@ struct CatalogView: View {
     @State private var showNicheExplorer = false
     @State private var showAdExplorer = false
     @State private var showScorecard = false
+    @State private var showCreatorPipeline = false
+    @State private var showHookBank = false
+    @State private var showCommandPalette = false
     @State private var showBatchRefresh = false
     @State private var showArchive = false
     @State private var showHelp = false
     @State private var showAnalyticsHelp = false
+    @State private var localFirecrawlOnline: Bool? = nil
     @State private var selectedDashboardTerm: String?
     @State private var savedNiches: Set<String> = SavedNicheStore.load()
     @State private var archivedTopics: Set<String> = ArchivedTopicStore.load()
@@ -50,6 +54,8 @@ struct CatalogView: View {
         if showHelp { return "help" }
         if showAnalyticsHelp { return "help-analytics" }
         if showArchive { return "archive" }
+        if showCreatorPipeline { return "creator-pipeline" }
+        if showHookBank { return "hook-bank" }
         if showScorecard { return "niche-scorecard" }
         if let term = selectedDashboardTerm {
             return archivedTopics.contains(term.lowercased()) ? "archive" : "term:" + term
@@ -109,6 +115,8 @@ struct CatalogView: View {
                     Label("All Videos", systemImage: "square.grid.2x2").tag("")
                     Label("Niche Explorer", systemImage: "magnifyingglass").tag("niche-explorer")
                     Label("Ad Explorer", systemImage: "megaphone").tag("ad-explorer")
+                    Label("Creator Pipeline", systemImage: "person.2").tag("creator-pipeline")
+                    Label("Hook & VoC Bank", systemImage: "text.quote").tag("hook-bank")
                 } header: {
                     SwissKicker("Workspace")
                 }
@@ -190,24 +198,42 @@ struct CatalogView: View {
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: 0) {
                     SwissHairline()
-                    Button {
-                        handle = ""
-                        showTrack = true
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "plus")
-                                .font(.system(size: 11, weight: .semibold))
-                            Text("TRACK CREATOR")
-                                .font(SwissFont.kicker)
-                                .tracking(1.0)
+                    HStack(spacing: 8) {
+                        Button {
+                            handle = ""
+                            showTrack = true
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text("TRACK")
+                                    .font(SwissFont.kicker)
+                                    .tracking(1.0)
+                            }
+                            .foregroundStyle(SwissColor.ink)
+                            .contentShape(Rectangle())
                         }
-                        .foregroundStyle(SwissColor.ink)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 11)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+
+                        Spacer()
+
+                        Button {
+                            checkFirecrawlHealth()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Rectangle()
+                                    .fill(localFirecrawlOnline == true ? SwissColor.positive : (localFirecrawlOnline == false ? SwissColor.accent : SwissColor.inkTertiary))
+                                    .frame(width: 6, height: 6)
+                                Text(localFirecrawlOnline == true ? "LOCAL ON" : (localFirecrawlOnline == false ? "LOCAL OFF" : "LOCAL…"))
+                                    .font(SwissFont.kicker)
+                                    .foregroundStyle(SwissColor.inkSecondary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .help("Firecrawl Local status (\(FirecrawlKeyStore.loadLocalURL())). Click to re-check.")
                     }
-                    .buttonStyle(.plain)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
                 }
             }
         } detail: {
@@ -215,6 +241,38 @@ struct CatalogView: View {
                 HelpView(mediaFolder: library.mediaFolder)
             } else if showAnalyticsHelp {
                 AnalyticsHelpView()
+            } else if showCreatorPipeline {
+                CreatorPipelineView(
+                    library: library,
+                    onOpenCreator: { creatorID in
+                        selectSidebar("creator:" + creatorID)
+                    },
+                    onUpdateOutreach: { creatorID, status, notes in
+                        var args = ["set-outreach", creatorID, "--status", status.rawValue]
+                        if let notes, !notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            args += ["--notes", notes]
+                        }
+                        run(args)
+                    },
+                    onSetTracking: { handle, platform, content, ads in
+                        try await setTrackingAsync(handle: handle, platform: platform, content: content, ads: ads)
+                    }
+                )
+            } else if showHookBank {
+                HookBankView(
+                    library: library,
+                    onOpenVideo: { video in
+                        showHookBank = false
+                        if video.isLikelyAd {
+                            adPlatform = video.platform == "youtube" ? .youtube : .tiktok
+                            adTopic = video.topic
+                            showAdExplorer = true
+                        } else {
+                            filter = GalleryFilter(searchTerm: video.topic)
+                            selected = video.id
+                        }
+                    }
+                )
             } else if showScorecard {
                 NicheScorecardView(
                     allTerms: keptNiches + researchSearchTerms,
@@ -225,13 +283,7 @@ struct CatalogView: View {
                         selectedDashboardTerm = term
                     },
                     onToggleSavedNiche: { term in
-                        let key = term.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                        if savedNiches.contains(key) {
-                            savedNiches.remove(key)
-                        } else {
-                            savedNiches.insert(key)
-                        }
-                        SavedNicheStore.save(savedNiches)
+                        toggleSavedNiche(term)
                     },
                     onBatchRefresh: {
                         showBatchRefresh = true
@@ -260,12 +312,7 @@ struct CatalogView: View {
                     isArchived: archivedTopics.contains(normalized),
                     library: library,
                     onToggleSavedNiche: {
-                        if savedNiches.contains(normalized) {
-                            savedNiches.remove(normalized)
-                        } else {
-                            savedNiches.insert(normalized)
-                        }
-                        SavedNicheStore.save(savedNiches)
+                        toggleSavedNiche(term)
                     },
                     onArchive: {
                         archiveTopic(term)
@@ -336,135 +383,20 @@ struct CatalogView: View {
                     },
                     onSetTracking: { handle, platform, content, ads in
                         try await setTrackingAsync(handle: handle, platform: platform, content: content, ads: ads)
+                    },
+                    onSetAdOverride: { video, state in
+                        try await setAdOverrideAsync(video, state: state)
                     }
                 )
             } else {
-                VStack(alignment: .leading, spacing: 0) {
-                    VStack(alignment: .leading, spacing: 14) {
-                        HStack(alignment: .bottom) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                SwissKicker(playlist != nil ? "Playlist" : (creator != nil ? "Tracked Creator" : "Video Library"))
-                                Text(playlist?.name ?? creator?.displayName ?? filter.searchTerm ?? "All Videos")
-                                    .font(SwissFont.displayTitle)
-                                    .tracking(-0.5)
-                                    .foregroundStyle(SwissColor.ink)
-                            }
-                            Spacer()
-                            Text("\(visible.count) VIDEO\(visible.count == 1 ? "" : "S")")
-                                .font(SwissFont.kicker.monospacedDigit())
-                                .foregroundStyle(SwissColor.inkSecondary)
-                                .padding(.bottom, 4)
-                        }
-
-                        HStack(spacing: 10) {
-                            if !searchTerms.isEmpty {
-                                Picker("Search term", selection: $filter.searchTerm) {
-                                    Text("All search terms").tag(String?.none)
-                                    ForEach(searchTerms, id: \.self) { Text($0).tag(Optional($0)) }
-                                }
-                                .labelsHidden()
-                                .controlSize(.small)
-                                .frame(maxWidth: 185)
-                            }
-                            Picker("Hashtag", selection: $filter.hashtag) {
-                                Text("All hashtags").tag(String?.none)
-                                ForEach(tags, id: \.self) { Text("#\($0)").tag(Optional($0)) }
-                            }
-                            .labelsHidden()
-                            .controlSize(.small)
-                            .frame(maxWidth: 175)
-                            Picker("Status", selection: $filter.downloads) {
-                                ForEach(DownloadFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                            }
-                            .labelsHidden()
-                            .controlSize(.small)
-                            .frame(maxWidth: 150)
-
-                            Button("Outlier topics") {
-                                filter.outliersOnly.toggle()
-                            }
-                            .buttonStyle(SwissOutlineButtonStyle(active: filter.outliersOnly, compact: true))
-
-                            Spacer()
-                        }
-
-                        if let creator {
-                            CreatorCRMHeader(
-                                creator: creator,
-                                videos: library.videos.filter { $0.creatorId == creator.id },
-                                notesDraft: $outreachNotesDraft,
-                                onUpdateOutreach: { status, notes in
-                                    var args = ["set-outreach", creator.id, "--status", status.rawValue]
-                                    if !notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                        args += ["--notes", notes]
-                                    }
-                                    run(args)
-                                },
-                                onLinkPlatform: {
-                                    linkHandle = ""
-                                    linkPlatform = creator.accounts.contains { $0.platform == "tiktok" } ? .youtube : .tiktok
-                                    showLinkAccount = true
-                                },
-                                onSetTracking: { content, ads in
-                                    if let primary = creator.primaryAccount {
-                                        run([
-                                            "set-tracking", primary.handle,
-                                            "--platform", primary.platform,
-                                            "--content", content ? "true" : "false",
-                                            "--ads", ads ? "true" : "false",
-                                        ])
-                                    }
-                                }
-                            )
-                            .onAppear { outreachNotesDraft = creator.outreachNotes ?? "" }
-                            .onChange(of: creator.id) { _, _ in outreachNotesDraft = creator.outreachNotes ?? "" }
-                        }
-
-                        if let playlist {
-                            let available = playlist.entries.filter(\.saveAvailable).count
-                            HStack {
-                                Text("\(playlist.entries.count) videos · \(available) available to download")
-                                    .font(SwissFont.microTabular)
-                                    .foregroundStyle(SwissColor.inkSecondary)
-                                Spacer()
-                                Button(chosen.isEmpty ? "Download selected" : "Download (\(chosen.count))") {
-                                    downloadSelection(playlist)
-                                }
-                                .buttonStyle(SwissPrimaryButtonStyle(compact: true))
-                                .disabled(chosen.isEmpty)
-                            }
-                        }
-
-                        if let activity {
-                            HStack(spacing: 8) {
-                                ProgressView().controlSize(.mini)
-                                Text(activity).font(SwissFont.micro).foregroundStyle(SwissColor.inkSecondary)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 28)
-                    .padding(.vertical, 18)
-                    .background(SwissColor.surface)
-
-                    SwissHairline()
-                    gallery
-                }
-                .background(SwissColor.canvas)
-                .navigationTitle(playlist?.name ?? creator?.displayName ?? filter.searchTerm ?? "All Videos")
-                .inspector(isPresented: Binding(get: { selected != nil }, set: { if !$0 { selected = nil } })) {
-                    if let video = visible.first(where: { $0.id == selected }) {
-                        Inspector(video: video,
-                                  evidence: library.outliers.filter { $0.platform == video.platform && $0.posts.contains(video.postId) },
-                                  selectTag: { filter.hashtag = $0 },
-                                  record: { editingVideo = video; showObservation = true },
-                                  attach: { chooseFile(types: [.movie], startingIn: library.mediaFolder) { run(["attach-movie", video.postId, $0.path, "--platform", video.platform]) } })
-                            .inspectorColumnWidth(min: 240, ideal: 280, max: 340)
-                    }
-                }
+                galleryDetailView
             }
         }
         .frame(minWidth: 680, maxWidth: .infinity, minHeight: 460, maxHeight: .infinity)
         .toolbar {
+            Button("Jump (⌘K)", systemImage: "command") { showCommandPalette = true }
+                .keyboardShortcut("k", modifiers: .command)
+                .help("Open Command Palette (⌘K)")
             Button("Refresh All", systemImage: "arrow.trianglehead.2.clockwise.rotate.90") { showBatchRefresh = true }
                 .labelStyle(.titleAndIcon)
                 .help("Batch refresh saved niches and tracked creators")
@@ -489,7 +421,10 @@ struct CatalogView: View {
                 .keyboardShortcut("r")
         }
         .disabled(busy)
-        .task { if !loaded { run() } }
+        .task {
+            if !loaded { run() }
+            checkFirecrawlHealth()
+        }
         .onChange(of: visible.map(\.id)) { _, ids in
             chosen.formIntersection(ids)
             if let selected, !ids.contains(selected) { self.selected = nil }
@@ -550,6 +485,28 @@ struct CatalogView: View {
                 try await record(data)
             }
         }
+        .sheet(isPresented: $showCommandPalette) {
+            CommandPaletteSheet(
+                allTerms: keptNiches + researchSearchTerms,
+                savedNiches: savedNiches,
+                library: library
+            ) { action in
+                switch action {
+                case .workspace(let id, _, _):
+                    selectSidebar(id)
+                case .topic(let term, _, _):
+                    selectSidebar("term:" + term)
+                case .creator(let id, _, _):
+                    selectSidebar("creator:" + id)
+                case .scrapeQuery(let term):
+                    nicheQuery = term
+                    selectSidebar("niche-explorer")
+                    nicheQuery = term
+                case .batchRefresh:
+                    showBatchRefresh = true
+                }
+            }
+        }
         .sheet(isPresented: $showBatchRefresh) {
             BatchRefreshSheet(
                 keptNiches: keptNiches,
@@ -568,6 +525,133 @@ struct CatalogView: View {
         .alert("Catalog error", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
             Button("OK") {}
         } message: { Text(error ?? "") }
+    }
+
+    @ViewBuilder private var galleryDetailView: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .bottom) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        SwissKicker(playlist != nil ? "Playlist" : (creator != nil ? "Tracked Creator" : "Video Library"))
+                        Text(playlist?.name ?? creator?.displayName ?? filter.searchTerm ?? "All Videos")
+                            .font(SwissFont.displayTitle)
+                            .tracking(-0.5)
+                            .foregroundStyle(SwissColor.ink)
+                    }
+                    Spacer()
+                    Text("\(visible.count) VIDEO\(visible.count == 1 ? "" : "S")")
+                        .font(SwissFont.kicker.monospacedDigit())
+                        .foregroundStyle(SwissColor.inkSecondary)
+                        .padding(.bottom, 4)
+                }
+
+                SwissFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
+                    if !searchTerms.isEmpty {
+                        Picker("Search term", selection: $filter.searchTerm) {
+                            Text("All search terms").tag(String?.none)
+                            ForEach(searchTerms, id: \.self) { Text($0).tag(Optional($0)) }
+                        }
+                        .labelsHidden()
+                        .controlSize(.small)
+                        .frame(width: 175)
+                    }
+                    Picker("Hashtag", selection: $filter.hashtag) {
+                        Text("All hashtags").tag(String?.none)
+                        ForEach(tags, id: \.self) { Text("#\($0)").tag(Optional($0)) }
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(width: 165)
+                    Picker("Status", selection: $filter.downloads) {
+                        ForEach(DownloadFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(width: 145)
+
+                    Button("Outlier topics") {
+                        filter.outliersOnly.toggle()
+                    }
+                    .buttonStyle(SwissOutlineButtonStyle(active: filter.outliersOnly, compact: true))
+                }
+
+                if let creator {
+                    CreatorCRMHeader(
+                        creator: creator,
+                        videos: library.videos.filter { $0.creatorId == creator.id },
+                        notesDraft: $outreachNotesDraft,
+                        onUpdateOutreach: { status, notes in
+                            var args = ["set-outreach", creator.id, "--status", status.rawValue]
+                            let trimmed = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !trimmed.isEmpty {
+                                args += ["--notes", trimmed]
+                            }
+                            run(args)
+                        },
+                        onLinkPlatform: {
+                            linkHandle = ""
+                            linkPlatform = creator.accounts.contains { $0.platform == "tiktok" } ? .youtube : .tiktok
+                            showLinkAccount = true
+                        },
+                        onSetTracking: { content, ads in
+                            if let primary = creator.primaryAccount {
+                                run([
+                                    "set-tracking", primary.handle,
+                                    "--platform", primary.platform,
+                                    "--content", content ? "true" : "false",
+                                    "--ads", ads ? "true" : "false",
+                                ])
+                            }
+                        }
+                    )
+                    .onAppear { outreachNotesDraft = creator.outreachNotes ?? "" }
+                    .onChange(of: creator.id) { _, _ in outreachNotesDraft = creator.outreachNotes ?? "" }
+                }
+
+                if let playlist {
+                    let available = playlist.entries.filter(\.saveAvailable).count
+                    HStack {
+                        Text("\(playlist.entries.count) videos · \(available) available to download")
+                            .font(SwissFont.microTabular)
+                            .foregroundStyle(SwissColor.inkSecondary)
+                        Spacer()
+                        Button(chosen.isEmpty ? "Download selected" : "Download (\(chosen.count))") {
+                            downloadSelection(playlist)
+                        }
+                        .buttonStyle(SwissPrimaryButtonStyle(compact: true))
+                        .disabled(chosen.isEmpty)
+                    }
+                }
+
+                if let activity {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.mini)
+                        Text(activity).font(SwissFont.micro).foregroundStyle(SwissColor.inkSecondary)
+                    }
+                }
+            }
+            .padding(.horizontal, 28)
+            .padding(.vertical, 18)
+            .background(SwissColor.surface)
+
+            SwissHairline()
+            gallery
+        }
+        .background(SwissColor.canvas)
+        .navigationTitle(playlist?.name ?? creator?.displayName ?? filter.searchTerm ?? "All Videos")
+        .inspector(isPresented: Binding(get: { selected != nil }, set: { if !$0 { selected = nil } })) {
+            if let video = visible.first(where: { $0.id == selected }) {
+                Inspector(video: video,
+                          evidence: library.outliers.filter { $0.platform == video.platform && $0.posts.contains(video.postId) },
+                          selectTag: { filter.hashtag = $0 },
+                          record: { editingVideo = video; showObservation = true },
+                          attach: { chooseFile(types: [.movie], startingIn: library.mediaFolder) { run(["attach-movie", video.postId, $0.path, "--platform", video.platform]) } },
+                          toggleAd: { state in
+                              Task { try? await setAdOverrideAsync(video, state: state) }
+                          })
+                    .inspectorColumnWidth(min: 250, ideal: 295, max: 360)
+            }
+        }
     }
 
     @ViewBuilder private var gallery: some View {
@@ -616,7 +700,25 @@ struct CatalogView: View {
         showHelp = false
         showAnalyticsHelp = false
         showScorecard = false
+        showCreatorPipeline = false
+        showHookBank = false
         showArchive = false
+        if value == "creator-pipeline" {
+            showCreatorPipeline = true
+            selectedDashboardTerm = nil
+            showNicheExplorer = false
+            showAdExplorer = false
+            selected = nil
+            return
+        }
+        if value == "hook-bank" {
+            showHookBank = true
+            selectedDashboardTerm = nil
+            showNicheExplorer = false
+            showAdExplorer = false
+            selected = nil
+            return
+        }
         if value == "help" {
             showHelp = true
             selectedDashboardTerm = nil
@@ -692,6 +794,26 @@ struct CatalogView: View {
         if let tag = filter.hashtag, !tags.contains(tag) { filter.hashtag = nil }
     }
 
+    private func toggleSavedNiche(_ term: String) {
+        let key = term.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty else { return }
+        let nextState: String
+        if savedNiches.contains(key) {
+            savedNiches.remove(key)
+            nextState = "active"
+        } else {
+            savedNiches.insert(key)
+            archivedTopics.remove(key)
+            nextState = "saved"
+        }
+        SavedNicheStore.save(savedNiches)
+        ArchivedTopicStore.save(archivedTopics)
+        Task {
+            _ = try? await CatalogTool.run(["set-topic-state", key, "--state", nextState])
+            try? await reload()
+        }
+    }
+
     private func archiveTopic(_ term: String) {
         let key = term.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         savedNiches.remove(key)
@@ -702,6 +824,10 @@ struct CatalogView: View {
             selectedDashboardTerm = nil
             showArchive = true
         }
+        Task {
+            _ = try? await CatalogTool.run(["set-topic-state", key, "--state", "archived"])
+            try? await reload()
+        }
     }
 
     private func restoreTopic(_ term: String) {
@@ -710,6 +836,10 @@ struct CatalogView: View {
         ArchivedTopicStore.save(archivedTopics)
         showArchive = false
         selectedDashboardTerm = term
+        Task {
+            _ = try? await CatalogTool.run(["set-topic-state", key, "--state", "active"])
+            try? await reload()
+        }
     }
 
     private func deleteTopic(_ term: String) {
@@ -741,9 +871,10 @@ struct CatalogView: View {
     }
 
     private func importNichePosts(_ posts: [NichePost], topic: String, source: String, sessionMode: String, sessionLabel: String?) async throws -> Int {
+        guard !posts.isEmpty else { return 0 }
         let now = Int64(Date().timeIntervalSince1970)
-        var count = 0
-        var lastError: Error?
+        var checks: [[String: Any]] = []
+        checks.reserveCapacity(posts.count)
         for post in posts {
             var video: [String: Any] = [
                 "postId": post.postId,
@@ -783,21 +914,15 @@ struct CatalogView: View {
             if let sessionLabel, !sessionLabel.isEmpty {
                 check["sessionLabel"] = sessionLabel
             }
-            do {
-                let data = try JSONSerialization.data(withJSONObject: check)
-                let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString + ".json")
-                defer { try? FileManager.default.removeItem(at: file) }
-                try data.write(to: file)
-                _ = try await CatalogTool.run(["record-check", file.path])
-                count += 1
-            } catch {
-                lastError = error
-            }
+            checks.append(check)
         }
+        let data = try JSONSerialization.data(withJSONObject: checks)
+        let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString + ".json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try data.write(to: file)
+        let out = try await CatalogTool.run(["record-checks", file.path])
+        let count = Int(String(decoding: out, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)) ?? checks.count
         try await reload()
-        if count == 0, let lastError {
-            throw lastError
-        }
         return count
     }
 
@@ -847,23 +972,27 @@ struct CatalogView: View {
             localBaseURL: localURL
         )
         guard !counts.isEmpty else { return 0 }
-        var saved = 0
-        for (handle, count) in counts {
-            do {
-                _ = try await CatalogTool.run([
-                    "set-followers", handle,
-                    "--platform", platform,
-                    "--followers", String(count),
-                ])
-                saved += 1
-            } catch {
-                continue
-            }
-        }
+        let entries: [[String: Any]] = counts.map { ["handle": $0.key, "followers": $0.value] }
+        let payload: [String: Any] = ["platform": platform, "entries": entries]
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString + ".json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try data.write(to: file)
+        let out = try await CatalogTool.run(["set-followers-batch", file.path])
+        let saved = Int(String(decoding: out, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)) ?? counts.count
         if saved > 0 {
             try await reload()
         }
         return saved
+    }
+
+    private func setAdOverrideAsync(_ video: Video, state: String) async throws {
+        _ = try await CatalogTool.run([
+            "set-ad-override", video.postId,
+            "--platform", video.platform,
+            "--state", state,
+        ])
+        try await reload()
     }
 
     private func saveNicheMetadata(query: String, platform: String, sessionMode: String, sessionLabel: String?, suggestions: [String]?, users: [ScrapedNicheUser]?) async throws {
@@ -999,7 +1128,26 @@ struct CatalogView: View {
 
     private func reload() async throws {
         let data = try await CatalogTool.run(["library"])
-        library = try JSONDecoder().decode(Library.self, from: data)
+        let decoded = try JSONDecoder().decode(Library.self, from: data)
+        library = decoded
+
+        // Sync saved niches & archived topics with SQLite, migrating any legacy UserDefaults entries once.
+        let dbSaved = Set((decoded.savedNiches ?? []).map { $0.lowercased() })
+        let dbArchived = Set((decoded.archivedTopics ?? []).map { $0.lowercased() })
+        if !loaded && dbSaved.isEmpty && dbArchived.isEmpty && (!savedNiches.isEmpty || !archivedTopics.isEmpty) {
+            for term in savedNiches {
+                _ = try? await CatalogTool.run(["set-topic-state", term, "--state", "saved"])
+            }
+            for term in archivedTopics {
+                _ = try? await CatalogTool.run(["set-topic-state", term, "--state", "archived"])
+            }
+        } else if !dbSaved.isEmpty || !dbArchived.isEmpty || loaded {
+            savedNiches = dbSaved
+            archivedTopics = dbArchived
+            SavedNicheStore.save(savedNiches)
+            ArchivedTopicStore.save(archivedTopics)
+        }
+
         if let term = filter.searchTerm, !searchTerms.contains(where: { $0.caseInsensitiveCompare(term) == .orderedSame }) {
             filter.searchTerm = nil
         }
@@ -1013,6 +1161,35 @@ struct CatalogView: View {
         try data.write(to: file)
         _ = try await CatalogTool.run(["record-check", file.path])
         try await reload()
+    }
+
+    private func checkFirecrawlHealth() {
+        let baseURL = FirecrawlKeyStore.loadLocalURL()
+        Task {
+            let online = await FirecrawlHealthChecker.checkLocal(baseURL: baseURL)
+            localFirecrawlOnline = online
+            if online && BatchRefreshStore.isDueForBackgroundRefresh && !keptNiches.isEmpty {
+                await runQuietBackgroundRefresh(baseURL: baseURL)
+            }
+        }
+    }
+
+    private func runQuietBackgroundRefresh(baseURL: String) async {
+        let terms = keptNiches
+        guard !terms.isEmpty else { return }
+        activity = "Auto-refreshing \(terms.count) kept niche(s)…"
+        defer { activity = nil }
+        for term in terms {
+            if let ttPosts = try? await FirecrawlLocalScraper.scrapeTopicVideos(topic: term, localBaseURL: baseURL),
+               !ttPosts.isEmpty {
+                _ = try? await importNichePosts(ttPosts, topic: term, source: "Auto refresh TikTok", sessionMode: "anonymous", sessionLabel: nil)
+            }
+            if let ytPosts = try? await YouTubeLocalScraper.scrapeTopicVideos(topic: term, localBaseURL: baseURL),
+               !ytPosts.isEmpty {
+                _ = try? await importNichePosts(ytPosts, topic: term, source: "Auto refresh YouTube", sessionMode: "anonymous", sessionLabel: nil)
+            }
+        }
+        BatchRefreshStore.recordRefreshNow()
     }
 
     private func run(_ command: [String] = []) {
@@ -1034,6 +1211,7 @@ private struct Inspector: View {
     let selectTag: (String) -> Void
     let record: () -> Void
     let attach: () -> Void
+    let toggleAd: (String) -> Void
 
     var body: some View {
         ScrollView {
@@ -1049,6 +1227,10 @@ private struct Inspector: View {
                 }
 
                 SwissHairline(strong: true)
+
+                if video.downloaded, let path = video.moviePath {
+                    InlineVideoPreview(moviePath: path)
+                }
 
                 VStack(alignment: .leading, spacing: 7) {
                     if let topic = video.topic { row("Topic", topic) }
@@ -1123,6 +1305,16 @@ private struct Inspector: View {
                             .buttonStyle(SwissOutlineButtonStyle(compact: true))
                         Button("Record Counts", action: record)
                             .buttonStyle(SwissPrimaryButtonStyle(compact: true))
+                    }
+                    HStack(spacing: 6) {
+                        Button(video.isLikelyAd ? "Mark Organic" : "Mark as Ad") {
+                            toggleAd(video.isLikelyAd ? "organic" : "ad")
+                        }
+                        .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                        if video.adOverride != nil {
+                            Button("Auto") { toggleAd("auto") }
+                                .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                        }
                     }
                 }
             }

@@ -153,6 +153,24 @@ enum CatalogCommand {
     },
     /// Import a timestamped creator or playlist check from JSON.
     RecordCheck { file: PathBuf },
+    /// Import a batch of timestamped checks from a JSON array in a single SQLite transaction.
+    RecordChecks { file: PathBuf },
+    /// Update follower/subscriber counts for multiple creators in one transaction.
+    SetFollowersBatch { file: PathBuf },
+    /// Override automatic ad/organic classification for a single post (auto, ad, or organic).
+    SetAdOverride {
+        post_id: String,
+        #[arg(long, value_enum, default_value_t = Platform::Tiktok)]
+        platform: Platform,
+        #[arg(long)]
+        state: String,
+    },
+    /// Persist a topic's workspace state in SQLite (active, saved, or archived).
+    SetTopicState {
+        term: String,
+        #[arg(long)]
+        state: String,
+    },
     /// Save scraped niche search suggestions and top creators into the catalog.
     NicheSave { file: PathBuf },
     /// Link a saved movie to its catalog card.
@@ -520,6 +538,7 @@ fn delete_topic(db: &mut Connection, raw_term: &str) -> Result<usize> {
 
     tx.execute("DELETE FROM niche_suggestion WHERE LOWER(TRIM(query)) = ?1", [&term])?;
     tx.execute("DELETE FROM niche_creator WHERE LOWER(TRIM(query)) = ?1", [&term])?;
+    tx.execute("DELETE FROM topic_state WHERE LOWER(TRIM(term)) = ?1", [&term])?;
 
     for (platform, post) in &posts {
         tx.execute("DELETE FROM video_comment WHERE platform = ?1 AND post = ?2", params![platform, post])?;
@@ -578,6 +597,90 @@ fn delete_topic(db: &mut Connection, raw_term: &str) -> Result<usize> {
     }
 
     Ok(posts.len())
+}
+
+fn record_batch(db: &mut Connection, file: &Path) -> Result<usize> {
+    let file = fs::canonicalize(file).context("opening batch creator checks")?;
+    let checks: Vec<Check> = crate::read(&file)?;
+    let base = file.parent().context("check batch must be a file")?;
+    let mut topic_platforms: std::collections::BTreeSet<(String, String)> =
+        std::collections::BTreeSet::new();
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut saved = 0usize;
+    let mut last_err: Option<anyhow::Error> = None;
+    for check in checks {
+        let plat = check.platform.as_str().to_owned();
+        let check_topics: Vec<String> = check
+            .videos
+            .iter()
+            .filter_map(|v| v.topic.as_deref())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .collect();
+        match store_check(&tx, check, base) {
+            Ok(()) => {
+                saved += 1;
+                for t in check_topics {
+                    topic_platforms.insert((t, plat.clone()));
+                }
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+    tx.commit()?;
+    if let Some(root) = media::configured(db)?
+        && root.is_dir()
+    {
+        for (topic, plat) in topic_platforms {
+            playlist::write_all_hashtag_metrics_for_topic(db, &root, &topic, &plat)?;
+        }
+    }
+    if saved == 0
+        && let Some(err) = last_err
+    {
+        return Err(err);
+    }
+    Ok(saved)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FollowersBatchInput {
+    #[serde(default)]
+    platform: Platform,
+    entries: Vec<FollowerEntryInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FollowerEntryInput {
+    handle: String,
+    followers: i64,
+}
+
+fn set_followers_batch(db: &mut Connection, file: &Path) -> Result<usize> {
+    let file = fs::canonicalize(file).context("opening followers batch file")?;
+    let input: FollowersBatchInput = crate::read(&file)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut saved = 0usize;
+    for entry in input.entries {
+        if entry.followers < 0 {
+            continue;
+        }
+        let Ok((_, h)) = ensure_creator_account(&tx, input.platform, &entry.handle, None, None, false) else {
+            continue;
+        };
+        tx.execute(
+            "UPDATE creator_account SET follower_count = ?1 WHERE platform = ?2 AND handle = ?3",
+            params![entry.followers, input.platform.as_str(), &h],
+        )?;
+        saved += 1;
+    }
+    tx.commit()?;
+    Ok(saved)
 }
 
 fn record(db: &mut Connection, file: &Path) -> Result<()> {
@@ -816,7 +919,7 @@ fn connect(path: &Path) -> Result<Connection> {
         )?;
         ensure!(empty, "selected database already contains other tables");
         tx.execute_batch(include_str!("schema.sql"))?;
-    } else if app == CREATOR_DB_APP_ID && (1..=6).contains(&version) {
+    } else if app == CREATOR_DB_APP_ID && (1..=7).contains(&version) {
         if version < 2 {
             tx.execute_batch(
                 "ALTER TABLE account_check ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated'));
@@ -913,6 +1016,17 @@ fn connect(path: &Path) -> Result<Connection> {
             tx.execute_batch(
                 "ALTER TABLE creator_account ADD COLUMN follower_count INTEGER CHECK(follower_count >= 0);
                  PRAGMA user_version = 6;",
+            )?;
+        }
+        if version < 7 {
+            tx.execute_batch(
+                "ALTER TABLE video ADD COLUMN ad_override INTEGER CHECK(ad_override IN (0, 1));
+                 CREATE TABLE IF NOT EXISTS topic_state (
+                     term TEXT PRIMARY KEY,
+                     status TEXT NOT NULL CHECK(status IN ('saved', 'archived')),
+                     updated_at INTEGER NOT NULL
+                 );
+                 PRAGMA user_version = 7;",
             )?;
         }
     } else {
@@ -1040,6 +1154,51 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             tx.commit()?;
         }
         CatalogCommand::RecordCheck { file } => record(&mut db, &file)?,
+        CatalogCommand::RecordChecks { file } => {
+            let count = record_batch(&mut db, &file)?;
+            println!("{count}");
+        }
+        CatalogCommand::SetFollowersBatch { file } => {
+            let count = set_followers_batch(&mut db, &file)?;
+            println!("{count}");
+        }
+        CatalogCommand::SetAdOverride {
+            post_id,
+            platform,
+            state,
+        } => {
+            let value: Option<i64> = match state.trim().to_ascii_lowercase().as_str() {
+                "ad" | "true" | "1" => Some(1),
+                "organic" | "false" | "0" => Some(0),
+                "auto" | "clear" | "none" => None,
+                other => bail!("invalid ad override state '{other}' (expected auto, ad, or organic)"),
+            };
+            let updated = db.execute(
+                "UPDATE video SET ad_override = ?1 WHERE platform = ?2 AND post = ?3",
+                params![value, platform.as_str(), &post_id],
+            )?;
+            ensure!(updated == 1, "unknown post ID {post_id} on {}", platform.as_str());
+        }
+        CatalogCommand::SetTopicState { term, state } => {
+            let clean = term.trim().to_lowercase();
+            ensure!(!clean.is_empty(), "topic term cannot be blank");
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            match state.trim().to_ascii_lowercase().as_str() {
+                "saved" | "archived" => {
+                    let s = state.trim().to_ascii_lowercase();
+                    tx.execute(
+                        "INSERT INTO topic_state(term, status, updated_at) VALUES (?1, ?2, unixepoch())
+                         ON CONFLICT(term) DO UPDATE SET status=excluded.status, updated_at=excluded.updated_at",
+                        params![&clean, &s],
+                    )?;
+                }
+                "active" | "clear" | "none" => {
+                    tx.execute("DELETE FROM topic_state WHERE term = ?1", [&clean])?;
+                }
+                other => bail!("invalid topic state '{other}' (expected active, saved, or archived)"),
+            }
+            tx.commit()?;
+        }
         CatalogCommand::NicheSave { file } => save_niche(&mut db, &file)?,
         CatalogCommand::AttachMovie {
             post_id,

@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 private enum ScorecardScope: String, CaseIterable, Identifiable {
     case keptNiches = "Kept Niches"
@@ -310,6 +311,9 @@ struct NicheScorecardView: View {
                         .buttonStyle(SwissOutlineButtonStyle(active: scope == .keptNiches, compact: true))
                     Button("All Terms (\(allTerms.count))") { scope = .allTopics }
                         .buttonStyle(SwissOutlineButtonStyle(active: scope == .allTopics, compact: true))
+                    Button("Export CSV") { exportCSV() }
+                        .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                        .disabled(rows.isEmpty)
                     Button("Refresh All") { onBatchRefresh() }
                         .buttonStyle(SwissPrimaryButtonStyle(compact: true))
                         .help("Record fresh snapshots across saved niches and tracked creators")
@@ -522,5 +526,36 @@ struct NicheScorecardView: View {
         Text("Opportunity Score (0–100): median reach 45% · creator openness 25% · breakout rate 15% · ad signal 15%, computed within the selected format tab.")
             .font(SwissFont.micro)
             .foregroundStyle(SwissColor.inkSecondary)
+    }
+
+    @MainActor
+    private func exportCSV() {
+        let active = formatFilter
+        var lines = [
+            "Term,Kept Niche,Format,Opportunity Score,Videos,Unique Creators,TikTok Median,YT Shorts Median,YT Long Median,Breakouts,Ads %,Top Creator Share %"
+        ]
+        for row in rows {
+            let s = row.metrics(for: active)
+            let cols: [String] = [
+                ResearchExporter.csvEscape(row.term),
+                row.isKeptNiche ? "yes" : "no",
+                active.rawValue,
+                "\(s.opportunityScore)",
+                "\(s.videoCount)",
+                "\(s.uniqueCreators)",
+                row.tiktokSlice.medianViews.map { "\(Int($0.rounded()))" } ?? "",
+                row.ytShortsSlice.medianViews.map { "\(Int($0.rounded()))" } ?? "",
+                row.ytLongSlice.medianViews.map { "\(Int($0.rounded()))" } ?? "",
+                "\(s.outlierCount)",
+                "\((s.adPercent * 100).formatted(.number.precision(.fractionLength(1))))",
+                s.topCreatorShare.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))" } ?? "",
+            ]
+            lines.append(cols.joined(separator: ","))
+        }
+        _ = ResearchExporter.saveText(
+            lines.joined(separator: "\n"),
+            defaultFilename: "niche-scorecard-\(active.rawValue.lowercased().replacingOccurrences(of: " ", with: "-")).csv",
+            fileType: .commaSeparatedText
+        )
     }
 }

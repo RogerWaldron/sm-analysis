@@ -8,6 +8,8 @@ struct Library: Decodable, Sendable {
     var outliers: [Outlier] = []
     var nicheSuggestions: [SavedNicheSuggestion] = []
     var nicheCreators: [SavedNicheCreator] = []
+    var savedNiches: [String]?
+    var archivedTopics: [String]?
 
     func trackingState(platform: String, handle: String) -> (content: Bool, ads: Bool) {
         let normalized = handle.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -179,6 +181,11 @@ struct Video: Decodable, Identifiable {
     let daysActive: Int?
     let observationCount: Int?
     let viewsPerDay: Double?
+    let previousViews: Int?
+    let previousViewsAt: Double?
+    let viewsDelta: Int?
+    let viewsDeltaPercent: Double?
+    let adOverride: Bool?
     let publishedAt: Double?
     let hashtags: [String]
     let downloaded: Bool

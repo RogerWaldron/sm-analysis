@@ -43,6 +43,7 @@ CREATE TABLE video (
     hook_type TEXT,
     cta_text TEXT,
     deconstruction_json TEXT,
+    ad_override INTEGER CHECK(ad_override IN (0, 1)),
     PRIMARY KEY(platform, post),
     FOREIGN KEY(platform, handle) REFERENCES creator_account(platform, handle)
 );
@@ -146,5 +147,11 @@ CREATE TABLE video_comment (
 );
 CREATE INDEX video_comment_by_post ON video_comment(platform, post, likes DESC);
 
+CREATE TABLE topic_state (
+    term TEXT PRIMARY KEY,
+    status TEXT NOT NULL CHECK(status IN ('saved', 'archived')),
+    updated_at INTEGER NOT NULL
+);
+
 PRAGMA application_id = 1397576780;
-PRAGMA user_version = 6;
+PRAGMA user_version = 7;
