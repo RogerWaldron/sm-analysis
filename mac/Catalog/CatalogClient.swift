@@ -69,6 +69,12 @@ struct BatchRecordReport: Decodable, Sendable {
     let errors: [String]
 }
 
+enum MediaDownloadBucket: Sendable {
+    case auto
+    case ad
+    case content
+}
+
 /// Imperative shell boundary for all typed Rust CLI & temp-file JSON operations.
 enum CatalogClient {
     private static func withTempJSONFile<T: Encodable, R>(
@@ -261,18 +267,48 @@ enum CatalogClient {
         ])
     }
 
-    static func downloadAd(
+    static func downloadVideo(
         url: String,
         topic: String?,
-        cookieFile: String,
+        handle: CreatorHandle? = nil,
+        cookieFile: String? = nil,
+        bucket: MediaDownloadBucket = .auto,
         runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
     ) async throws -> String {
-        var args = ["download-url", url, "--cookie-file", cookieFile, "--ad"]
+        var args = ["download-url", url]
+        if let cookieFile = cookieFile?.trimmingCharacters(in: .whitespacesAndNewlines), !cookieFile.isEmpty {
+            args += ["--cookie-file", cookieFile]
+        }
+        if let handle, !handle.isPlaceholder {
+            args += ["--handle", handle.rawValue]
+        }
         if let topic = topic?.trimmingCharacters(in: .whitespacesAndNewlines), !topic.isEmpty {
             args += ["--topic", topic]
         }
+        switch bucket {
+        case .auto: break
+        case .ad: args.append("--ad")
+        case .content: args.append("--content")
+        }
         let data = try await runner(args)
         return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func downloadAd(
+        url: String,
+        topic: String?,
+        cookieFile: String?,
+        handle: CreatorHandle? = nil,
+        runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
+    ) async throws -> String {
+        try await downloadVideo(
+            url: url,
+            topic: topic,
+            handle: handle,
+            cookieFile: cookieFile,
+            bucket: .ad,
+            runner: runner
+        )
     }
 
     static func recordRawCheck(

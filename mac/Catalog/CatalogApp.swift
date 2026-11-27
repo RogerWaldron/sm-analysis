@@ -434,6 +434,15 @@ struct CatalogView: View {
                 },
                 onFetchFollowers: { platform, handles in
                     try await fetchAndSaveFollowers(platform: platform, handles: handles)
+                },
+                onDownloadVideo: { video in
+                    try await downloadCatalogVideo(video)
+                },
+                onTagVideo: { video, brand, format, hook, cta, deconstruction in
+                    try await tagVideo(video, brand: brand, format: format, hook: hook, cta: cta, deconstruction: deconstruction)
+                },
+                onSaveComments: { video, comments in
+                    try await saveVideoComments(video, comments: comments)
                 }
             )
         case .nicheExplorer:
@@ -456,8 +465,8 @@ struct CatalogView: View {
                 library: library,
                 platformFilter: $adPlatform,
                 selectedTopic: $adTopic,
-                onDownloadAd: { url, topic, cookiePath in
-                    try await downloadAd(url: url, topic: topic, cookieFile: cookiePath)
+                onDownloadAd: { url, topic, cookiePath, handle in
+                    try await downloadAd(url: url, topic: topic, cookieFile: cookiePath, handle: handle)
                 },
                 onAttachMovie: { postID, movieURL in
                     run(["attach-movie", postID, movieURL.path])
@@ -499,6 +508,35 @@ struct CatalogView: View {
                 }
 
                 SwissFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 11))
+                            .foregroundStyle(SwissColor.inkTertiary)
+                        TextField("Search title, @handle, #tag, brand…", text: $filter.searchText)
+                            .textFieldStyle(.plain)
+                            .font(SwissFont.micro)
+                        if !filter.searchText.isEmpty {
+                            Button {
+                                filter.searchText = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(SwissColor.inkTertiary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(SwissColor.canvas)
+                    .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
+                    .frame(width: 225)
+
+                    ForEach(ScorecardFormatFilter.allCases) { format in
+                        Button(format.rawValue) { filter.formatFilter = format }
+                            .buttonStyle(SwissOutlineButtonStyle(active: filter.formatFilter == format, compact: true))
+                    }
+
                     if !searchTerms.isEmpty {
                         Picker("Search term", selection: $filter.searchTerm) {
                             Text("All search terms").tag(String?.none)
@@ -607,8 +645,17 @@ struct CatalogView: View {
                                       store.error = error.localizedDescription
                                   }
                               }
+                          },
+                          onDownloadVideo: { v in
+                              try await downloadCatalogVideo(v)
+                          },
+                          onTagVideo: { v, brand, format, hook, cta, decon in
+                              try await tagVideo(v, brand: brand, format: format, hook: hook, cta: cta, deconstruction: decon)
+                          },
+                          onSaveComments: { v, comments in
+                              try await saveVideoComments(v, comments: comments)
                           })
-                    .inspectorColumnWidth(min: 250, ideal: 295, max: 360)
+                    .inspectorColumnWidth(min: 270, ideal: 315, max: 380)
             }
         }
     }
@@ -716,8 +763,30 @@ struct CatalogView: View {
         run(["delete-topic", term])
     }
 
-    private func downloadAd(url: String, topic: String?, cookieFile: String) async throws -> String {
-        try await store.downloadAd(url: url, topic: topic, cookieFile: cookieFile)
+    private func downloadAd(url: String, topic: String?, cookieFile: String?, handle: CreatorHandle? = nil) async throws -> String {
+        try await store.downloadAd(url: url, topic: topic, cookieFile: cookieFile, handle: handle)
+    }
+
+    private func downloadCatalogVideo(_ video: Video) async throws -> String {
+        guard let url = AnalyticsCore.postURL(for: video)?.absoluteString else {
+            throw NSError(domain: "SMAnalysis", code: 1, userInfo: [NSLocalizedDescriptionKey: "Cannot construct post URL for \(video.postId)."])
+        }
+        let cookiePath: String?
+        if video.platform == .youtube {
+            cookiePath = nil
+        } else {
+            guard let resolved = MediaDownloadAuthHelper.resolveCookiePathIfNeeded(for: url) else {
+                throw CancellationError()
+            }
+            cookiePath = resolved
+        }
+        return try await store.downloadVideo(
+            url: url,
+            topic: video.topic,
+            handle: video.handle,
+            cookieFile: cookiePath,
+            bucket: video.isLikelyAd ? .ad : .content
+        )
     }
 
     private func importNichePosts(_ posts: [NichePost], topic: String, source: String, session: SessionContext) async throws -> Int {
@@ -819,6 +888,9 @@ private struct Inspector: View {
     let record: () -> Void
     let attach: () -> Void
     let toggleAd: (AdOverrideState) -> Void
+    let onDownloadVideo: (Video) async throws -> String
+    let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> Void
+    let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
 
     var body: some View {
         ScrollView {
@@ -859,6 +931,19 @@ private struct Inspector: View {
                         row(label, count?.formatted() ?? "—")
                     }
                 }
+
+                SwissHairline()
+
+                VideoSnapshotTimelineCard(video: video)
+
+                SwissHairline()
+
+                VideoCreativeToolsSection(
+                    video: video,
+                    onDownloadVideo: onDownloadVideo,
+                    onTagVideo: onTagVideo,
+                    onSaveComments: onSaveComments
+                )
 
                 if !video.hashtags.isEmpty {
                     SwissHairline()

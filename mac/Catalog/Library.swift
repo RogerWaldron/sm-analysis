@@ -123,6 +123,17 @@ struct SavedComment: Decodable, Identifiable, Sendable {
     var id: String { commentId }
 }
 
+struct VideoSnapshot: Decodable, Equatable, Identifiable, Sendable {
+    let checkedAt: Double
+    let views: Int?
+    let likes: Int?
+    let comments: Int?
+    let shares: Int?
+
+    var id: Double { checkedAt }
+    var date: Date { Date(timeIntervalSince1970: checkedAt) }
+}
+
 struct Creator: Decodable, Identifiable, Sendable {
     let id, displayName: String
     let tracked: Bool?
@@ -176,6 +187,7 @@ struct Video: Decodable, Identifiable, Sendable {
     let downloaded: Bool
     let likes, comments, shares, views: Int?
     let savedComments: [SavedComment]?
+    let snapshots: [VideoSnapshot]?
     var postKey: PostKey { PostKey(platform: platform, postId: postId) }
     var accountKey: AccountKey { AccountKey(platform: platform, handle: handle) }
     var id: PostKey { postKey }
@@ -217,6 +229,8 @@ struct GalleryFilter {
     var playlistID: String?
     var creatorID: String?
     var platform: Platform?
+    var formatFilter: ScorecardFormatFilter = .all
+    var searchText = ""
     var searchTerm: String?
     var hashtag: String?
     var downloads = DownloadFilter.all
@@ -249,12 +263,33 @@ struct GalleryFilter {
         let flagged = Set(library.outliers.flatMap { outlier in
             outlier.posts.map { PostKey(platform: outlier.platform, postId: $0) }
         })
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return scope(library).filter { video in
+            let formatMatches: Bool = switch formatFilter {
+            case .all: true
+            case .tiktok: video.platform == .tiktok
+            case .ytShorts: video.platform == .youtube && video.isYouTubeShort
+            case .ytLong: video.platform == .youtube && !video.isYouTubeShort
+            }
             let termMatches = searchTerm.map { term in
                 video.topic?.trimmingCharacters(in: .whitespacesAndNewlines)
                     .caseInsensitiveCompare(term) == .orderedSame
             } ?? true
-            return termMatches
+            let queryMatches: Bool
+            if query.isEmpty {
+                queryMatches = true
+            } else {
+                let inName = video.name.lowercased().contains(query)
+                let inTopic = video.topic?.lowercased().contains(query) == true
+                let inHandle = video.handle.canonical.contains(query)
+                let inBrand = video.brand?.lowercased().contains(query) == true
+                let inHook = video.hookType?.lowercased().contains(query) == true
+                let inTags = video.hashtags.contains { $0.lowercased().contains(query) }
+                queryMatches = inName || inTopic || inHandle || inBrand || inHook || inTags
+            }
+            return formatMatches
+                && termMatches
+                && queryMatches
                 && (hashtag.map(video.hashtags.contains) ?? true)
                 && (downloads == .all || video.downloaded == (downloads == .saved))
                 && (!outliersOnly || flagged.contains(video.postKey))

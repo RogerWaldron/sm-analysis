@@ -75,6 +75,9 @@ struct SearchTermDashboardView: View {
     let onSetTracking: (CreatorHandle, Platform, Bool, Bool) async throws -> Void
     let onResolveYouTubeCreators: ([Video], String) async throws -> Int
     let onFetchFollowers: (Platform, [CreatorHandle]) async throws -> Int
+    let onDownloadVideo: (Video) async throws -> String
+    let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> Void
+    let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
 
     @State private var platformFilter: Platform = .tiktok
     @State private var youtubeFormatTab: YouTubeFormatTab = .longForm
@@ -385,38 +388,50 @@ struct SearchTermDashboardView: View {
         .sheet(item: $generatedBrief) { brief in
             CreativeBriefSheet(brief: brief)
         }
-        .sheet(item: $inspectingVideo) { video in
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(alignment: .top) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        SwissKicker("\(video.platformLabel) · @\(video.handle)")
-                        Text(video.name)
-                            .font(.system(size: 16, weight: .bold))
-                            .foregroundStyle(SwissColor.ink)
+        .sheet(item: $inspectingVideo) { initialVideo in
+            let video = library.videos.first(where: { $0.postKey == initialVideo.postKey }) ?? initialVideo
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(alignment: .top) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            SwissKicker("\(video.platformLabel) · @\(video.handle)")
+                            Text(video.name)
+                                .font(.system(size: 16, weight: .bold))
+                                .foregroundStyle(SwissColor.ink)
+                        }
+                        Spacer()
+                        Button("Close") { inspectingVideo = nil }
+                            .buttonStyle(SwissOutlineButtonStyle(compact: true))
                     }
-                    Spacer()
-                    Button("Close") { inspectingVideo = nil }
-                        .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                    SwissHairline(strong: true)
+                    if video.downloaded, let path = video.moviePath {
+                        InlineVideoPreview(moviePath: path)
+                    }
+                    SwissKPIStrip(items: [
+                        SwissKPIItem(label: "Views", value: video.views.map { SwissNumber.compact($0) } ?? "—", detail: video.viewsDelta.flatMap { $0 > 0 ? "+\(SwissNumber.compact($0)) delta" : nil } ?? "Total"),
+                        SwissKPIItem(label: "Likes", value: video.likes.map { SwissNumber.compact($0) } ?? "—", detail: video.likeRate.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))% rate" } ?? "—"),
+                        SwissKPIItem(label: "Comments", value: video.comments.map { SwissNumber.compact($0) } ?? "—", detail: "\(video.savedComments?.count ?? 0) mined"),
+                        SwissKPIItem(label: "Shares", value: video.shares.map { SwissNumber.compact($0) } ?? "—", detail: video.isLikelyAd ? "Ad / Sponsored" : "Organic"),
+                    ])
+                    SwissHairline()
+                    VideoSnapshotTimelineCard(video: video)
+                    SwissHairline()
+                    VideoCreativeToolsSection(
+                        video: video,
+                        onDownloadVideo: onDownloadVideo,
+                        onTagVideo: onTagVideo,
+                        onSaveComments: onSaveComments
+                    )
+                    if !video.hashtags.isEmpty {
+                        SwissHairline()
+                        Text(video.hashtags.map { "#\($0)" }.joined(separator: " "))
+                            .font(SwissFont.micro)
+                            .foregroundStyle(SwissColor.inkSecondary)
+                    }
                 }
-                SwissHairline(strong: true)
-                if video.downloaded, let path = video.moviePath {
-                    InlineVideoPreview(moviePath: path)
-                }
-                SwissKPIStrip(items: [
-                    SwissKPIItem(label: "Views", value: video.views.map { SwissNumber.compact($0) } ?? "—", detail: video.viewsDelta.flatMap { $0 > 0 ? "+\(SwissNumber.compact($0)) delta" : nil } ?? "Total"),
-                    SwissKPIItem(label: "Likes", value: video.likes.map { SwissNumber.compact($0) } ?? "—", detail: video.likeRate.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))% rate" } ?? "—"),
-                    SwissKPIItem(label: "Comments", value: video.comments.map { SwissNumber.compact($0) } ?? "—", detail: "\(video.savedComments?.count ?? 0) mined"),
-                    SwissKPIItem(label: "Shares", value: video.shares.map { SwissNumber.compact($0) } ?? "—", detail: video.isLikelyAd ? "Ad / Sponsored" : "Organic"),
-                ])
-                if !video.hashtags.isEmpty {
-                    Text(video.hashtags.map { "#\($0)" }.joined(separator: " "))
-                        .font(SwissFont.micro)
-                        .foregroundStyle(SwissColor.inkSecondary)
-                }
-                Spacer(minLength: 0)
+                .padding(22)
             }
-            .padding(22)
-            .frame(minWidth: 460, idealWidth: 540, minHeight: 340, idealHeight: 460)
+            .frame(minWidth: 500, idealWidth: 580, minHeight: 420, idealHeight: 580)
             .background(SwissColor.surface)
         }
         .alert("Delete \"\(term)\"?", isPresented: $showDeleteConfirm) {

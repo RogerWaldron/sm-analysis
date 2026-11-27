@@ -41,6 +41,16 @@ pub(super) struct SavedComment {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub(super) struct VideoSnapshot {
+    checked_at: i64,
+    views: Option<i64>,
+    likes: Option<i64>,
+    comments: Option<i64>,
+    shares: Option<i64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct Video {
     platform: String,
     post_id: String,
@@ -76,6 +86,7 @@ pub(super) struct Video {
     shares: Option<i64>,
     views: Option<i64>,
     saved_comments: Vec<SavedComment>,
+    snapshots: Vec<VideoSnapshot>,
 }
 
 #[derive(Serialize)]
@@ -302,9 +313,31 @@ pub(super) fn read(db: &Connection) -> Result<Library> {
                 shares: r.get(13)?,
                 views,
                 saved_comments: Vec::new(),
+                snapshots: Vec::new(),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut snap_stmt = db.prepare(
+        "SELECT platform,post,checked,views,likes,comments,shares FROM observed_video ORDER BY checked ASC, check_id ASC",
+    )?;
+    let mut snapshots_by_video: BTreeMap<(String, String), Vec<VideoSnapshot>> = BTreeMap::new();
+    for row in snap_stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            VideoSnapshot {
+                checked_at: r.get(2)?,
+                views: r.get(3)?,
+                likes: r.get(4)?,
+                comments: r.get(5)?,
+                shares: r.get(6)?,
+            },
+        ))
+    })? {
+        let (plat, post, snap) = row?;
+        snapshots_by_video.entry((plat, post)).or_default().push(snap);
+    }
 
     let mut comment_stmt = db.prepare(
         "SELECT platform,post,comment_id,author,text,likes,scraped_at FROM video_comment ORDER BY likes DESC, scraped_at DESC",
@@ -330,8 +363,16 @@ pub(super) fn read(db: &Connection) -> Result<Library> {
         }
     }
     for v in &mut videos {
-        if let Some(list) = comments_by_video.remove(&(v.platform.clone(), v.post_id.clone())) {
+        let key = (v.platform.clone(), v.post_id.clone());
+        if let Some(list) = comments_by_video.remove(&key) {
             v.saved_comments = list;
+        }
+        if let Some(mut history) = snapshots_by_video.remove(&key) {
+            if history.len() > 60 {
+                let start = history.len() - 60;
+                history = history.split_off(start);
+            }
+            v.snapshots = history;
         }
     }
 

@@ -308,10 +308,27 @@ final class CatalogStore {
         }
     }
 
-    func downloadAd(url: String, topic: String?, cookieFile: String) async throws -> String {
-        let path = try await CatalogClient.downloadAd(url: url, topic: topic, cookieFile: cookieFile, runner: cliRunner)
+    func downloadVideo(
+        url: String,
+        topic: String?,
+        handle: CreatorHandle? = nil,
+        cookieFile: String? = nil,
+        bucket: MediaDownloadBucket = .auto
+    ) async throws -> String {
+        let path = try await CatalogClient.downloadVideo(
+            url: url,
+            topic: topic,
+            handle: handle,
+            cookieFile: cookieFile,
+            bucket: bucket,
+            runner: cliRunner
+        )
         try await reload()
         return path
+    }
+
+    func downloadAd(url: String, topic: String?, cookieFile: String?, handle: CreatorHandle? = nil) async throws -> String {
+        try await downloadVideo(url: url, topic: topic, handle: handle, cookieFile: cookieFile, bucket: .ad)
     }
 
     func importNichePosts(_ posts: [NichePost], topic: String, source: String, session: SessionContext) async throws -> Int {

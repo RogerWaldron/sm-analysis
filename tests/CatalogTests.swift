@@ -143,6 +143,7 @@ struct CatalogTests {
             ("CatalogClient with stub CLICommandRunner", testCatalogClient),
             ("CatalogStore load state, legacy migration & background refresh", testCatalogStore),
             ("AdExplorerCoordinator status transitions & cancellation", testAdExplorerCoordinator),
+            ("GalleryFilter search, format pills, snapshots & download CLI args", testGalleryFilterSnapshotsAndDownload),
             ("BatchRefreshRunner happy path & momentum deltas", testBatchRefreshHappyPath),
             ("BatchRefreshRunner partial failure continues cleanly", testBatchRefreshPartialFailure),
             ("BatchRefreshRunner structured Task cancellation", testBatchRefreshCancellation),
@@ -789,5 +790,77 @@ struct CatalogTests {
         }
         await okTask?.value
         try expectEqual(coordinator.status, .succeeded("Saved 1 ad"))
+    }
+
+    private static func testGalleryFilterSnapshotsAndDownload() async throws {
+        // GalleryFilter free-text search + format filtering (All / TikTok / YT Shorts / YT Long-Form)
+        let tt = try decodeVideo(platform: "tiktok", postId: "tt1", handle: "SignCoach", title: "ASL Finger Spelling", views: 50_000)
+        let ytShort = try decodeVideo(platform: "youtube", postId: "yts1", handle: "youtube_shorts", title: "Quick ASL #shorts", views: 80_000)
+        let ytLong = try decodeVideo(platform: "youtube", postId: "ytl1", handle: "DeafAcademy", title: "Complete ASL Course", views: 20_000)
+        let lib = Library(videos: [tt, ytShort, ytLong])
+
+        var f = GalleryFilter()
+        try expectEqual(f.apply(to: lib).count, 3)
+
+        f.formatFilter = .tiktok
+        try expectEqual(f.apply(to: lib).map(\.postId), ["tt1"])
+
+        f.formatFilter = .ytShorts
+        try expectEqual(f.apply(to: lib).map(\.postId), ["yts1"])
+
+        f.formatFilter = .ytLong
+        try expectEqual(f.apply(to: lib).map(\.postId), ["ytl1"])
+
+        f.formatFilter = .all
+        f.searchText = "deafacademy"
+        try expectEqual(f.apply(to: lib).map(\.postId), ["ytl1"], "Search must match creator handle case-insensitively")
+
+        f.searchText = "finger"
+        try expectEqual(f.apply(to: lib).map(\.postId), ["tt1"], "Search must match video title")
+
+        // VideoSnapshot decoding on Video
+        let snapJSON: [String: Any] = [
+            "platform": "youtube",
+            "postId": "vid999",
+            "creatorId": "c1",
+            "handle": "DeafAcademy",
+            "checkedAt": 1_700_200_000.0,
+            "hashtags": ["asl"],
+            "downloaded": false,
+            "views": 15_000,
+            "snapshots": [
+                ["checkedAt": 1_700_000_000.0, "views": 5_000, "likes": 200],
+                ["checkedAt": 1_700_100_000.0, "views": 10_000, "likes": 450],
+                ["checkedAt": 1_700_200_000.0, "views": 15_000, "likes": 700],
+            ],
+        ]
+        let snapVideo = try JSONDecoder().decode(Video.self, from: JSONSerialization.data(withJSONObject: snapJSON))
+        try expectEqual(snapVideo.snapshots?.count, 3)
+        try expectEqual(snapVideo.snapshots?.first?.views, 5_000)
+        try expectEqual(snapVideo.snapshots?.last?.views, 15_000)
+
+        // MediaDownloadAuthHelper + CatalogClient.downloadVideo CLI arguments
+        try expect(MediaDownloadAuthHelper.isYouTubeURL("https://www.youtube.com/shorts/abc12345"), "Should detect YT Shorts URL")
+        try expect(MediaDownloadAuthHelper.isYouTubeURL("https://youtu.be/abc12345"), "Should detect youtu.be URL")
+        try expect(!MediaDownloadAuthHelper.isYouTubeURL("https://www.tiktok.com/@a/video/123"), "TikTok URL is not YouTube")
+
+        let recorded = RecordingBox<[String]>()
+        let ytOut = try await CatalogClient.downloadVideo(
+            url: "https://www.youtube.com/shorts/abc12345",
+            topic: "asl",
+            handle: CreatorHandle("DeafAcademy"),
+            cookieFile: nil,
+            bucket: .content,
+            runner: { args in
+                await recorded.append(args)
+                return Data("/tmp/source.mp4\n".utf8)
+            }
+        )
+        try expectEqual(ytOut, "/tmp/source.mp4")
+        let allArgs = await recorded.snapshot()
+        try expectEqual(
+            allArgs.first,
+            ["download-url", "https://www.youtube.com/shorts/abc12345", "--handle", "DeafAcademy", "--topic", "asl", "--content"]
+        )
     }
 }

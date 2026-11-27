@@ -91,16 +91,19 @@ enum CatalogCommand {
         playlist_id: String,
         post_id: String,
     },
-    /// Download a TikTok video directly from its post URL using rtkd.
+    /// Download a TikTok or YouTube video directly from its post URL.
     DownloadUrl {
-        /// TikTok post URL (e.g. https://www.tiktok.com/@creator/video/1234567890).
+        /// TikTok or YouTube post URL (e.g. https://www.tiktok.com/@creator/video/123 or https://www.youtube.com/shorts/abc).
         url: String,
-        /// TikTok session cookie string.
+        /// TikTok session cookie string (required for TikTok, optional for YouTube).
         #[arg(long, conflicts_with = "cookie_file")]
         cookie: Option<String>,
-        /// Path to a file containing the TikTok session cookie string.
+        /// Path to a file containing a session cookie string / cookies.txt.
         #[arg(long, conflicts_with = "cookie")]
         cookie_file: Option<PathBuf>,
+        /// Optional creator handle override (used for YouTube URLs that omit the handle).
+        #[arg(long)]
+        handle: Option<String>,
         /// Search term / topic folder name (creates <search_term>/<creator>/<platform>/{Content,Ads}).
         #[arg(long)]
         topic: Option<String>,
@@ -1090,17 +1093,11 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             url,
             cookie,
             cookie_file,
+            handle,
             topic,
             ad,
             content,
         } => {
-            let cookie = match (cookie, cookie_file) {
-                (Some(value), None) => value,
-                (None, Some(file)) => fs::read_to_string(&file)
-                    .with_context(|| format!("opening {}", file.display()))?,
-                (None, None) => bail!("provide --cookie or --cookie-file"),
-                (Some(_), Some(_)) => bail!("pass either --cookie or --cookie-file, not both"),
-            };
             let ad_override = if ad {
                 Some(true)
             } else if content {
@@ -1108,14 +1105,33 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             } else {
                 None
             };
-            let saved = playlist::download_url(
-                &mut db,
-                &path,
-                &url,
-                &cookie,
-                topic.as_deref(),
-                ad_override,
-            )?;
+            let saved = if playlist::is_youtube_url(&url) {
+                playlist::download_youtube_url(
+                    &mut db,
+                    &path,
+                    &url,
+                    cookie_file.as_deref(),
+                    topic.as_deref(),
+                    handle.as_deref(),
+                    ad_override,
+                )?
+            } else {
+                let cookie = match (cookie, cookie_file) {
+                    (Some(value), None) => value,
+                    (None, Some(file)) => fs::read_to_string(&file)
+                        .with_context(|| format!("opening {}", file.display()))?,
+                    (None, None) => bail!("provide --cookie or --cookie-file for TikTok downloads"),
+                    (Some(_), Some(_)) => bail!("pass either --cookie or --cookie-file, not both"),
+                };
+                playlist::download_url(
+                    &mut db,
+                    &path,
+                    &url,
+                    &cookie,
+                    topic.as_deref(),
+                    ad_override,
+                )?
+            };
             println!("{}", saved.display());
         }
         CatalogCommand::OrganizeMedia => {

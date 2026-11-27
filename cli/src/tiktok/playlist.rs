@@ -718,6 +718,296 @@ pub(super) fn download_url(
     Ok(movie)
 }
 
+pub(super) struct YouTubeLink {
+    pub(super) post_id: String,
+    pub(super) is_short: bool,
+    pub(super) url: String,
+}
+
+fn is_valid_youtube_id(id: &str) -> bool {
+    (6..=20).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+pub(super) fn parse_youtube_url(raw: &str) -> Option<YouTubeLink> {
+    let parsed = Url::parse(raw.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let is_yt = host == "youtu.be"
+        || host == "youtube.com"
+        || host.ends_with(".youtube.com");
+    if !is_yt {
+        return None;
+    }
+    let segments: Vec<&str> = parsed
+        .path_segments()
+        .map(|s| s.filter(|p| !p.is_empty()).collect())
+        .unwrap_or_default();
+
+    let (post_id, is_short) = if host == "youtu.be" {
+        (segments.first()?.to_string(), false)
+    } else if segments.first() == Some(&"shorts") {
+        (segments.get(1)?.to_string(), true)
+    } else if segments.first() == Some(&"watch") {
+        let v = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "v")
+            .map(|(_, v)| v.into_owned())?;
+        (v, false)
+    } else if segments.first() == Some(&"embed") {
+        (segments.get(1)?.to_string(), false)
+    } else {
+        return None;
+    };
+
+    if !is_valid_youtube_id(&post_id) {
+        return None;
+    }
+    let canonical_url = if is_short {
+        format!("https://www.youtube.com/shorts/{post_id}")
+    } else {
+        format!("https://www.youtube.com/watch?v={post_id}")
+    };
+    Some(YouTubeLink {
+        post_id,
+        is_short,
+        url: canonical_url,
+    })
+}
+
+pub(super) fn is_youtube_url(raw: &str) -> bool {
+    parse_youtube_url(raw).is_some()
+}
+
+fn find_yt_dlp() -> Result<PathBuf> {
+    let candidates = [
+        PathBuf::from("/opt/homebrew/bin/yt-dlp"),
+        PathBuf::from("/usr/local/bin/yt-dlp"),
+        PathBuf::from("yt-dlp"),
+    ];
+    for candidate in &candidates {
+        if candidate.is_absolute() && candidate.is_file() {
+            return Ok(candidate.clone());
+        }
+        if !candidate.is_absolute()
+            && Command::new(candidate)
+                .arg("--version")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        {
+            return Ok(candidate.clone());
+        }
+    }
+    anyhow::bail!("yt-dlp not found. Install it with: brew install yt-dlp");
+}
+
+fn sanitize_youtube_handle(raw: &str) -> Option<String> {
+    let clean = raw
+        .trim()
+        .trim_start_matches('@')
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.' || *c == '-')
+        .collect::<String>();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+pub(super) fn download_youtube_url(
+    db: &mut Connection,
+    database: &Path,
+    raw_url: &str,
+    cookie_file: Option<&Path>,
+    topic: Option<&str>,
+    handle_override: Option<&str>,
+    ad_override: Option<bool>,
+) -> Result<PathBuf> {
+    let link = parse_youtube_url(raw_url)
+        .context("invalid YouTube URL (expected youtube.com/watch?v=..., youtube.com/shorts/..., or youtu.be/...)")?;
+    let root = direct_root(db, database)?;
+    let resolved_topic = topic
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or(saved_topic(db, "youtube", &link.post_id)?)
+        .unwrap_or_else(|| "Uncategorized".to_owned());
+
+    let existing_owner: Option<String> = db
+        .query_row(
+            "SELECT handle FROM video WHERE platform='youtube' AND post=?",
+            [&link.post_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+
+    let ytdlp = find_yt_dlp()?;
+    let channel_handle = existing_owner
+        .clone()
+        .or_else(|| handle_override.and_then(sanitize_youtube_handle))
+        .or_else(|| {
+            let mut probe = Command::new(&ytdlp);
+            probe.args(["--no-playlist", "--skip-download", "--print", "%(uploader_id)s"]);
+            if let Some(cf) = cookie_file {
+                probe.arg("--cookies").arg(cf);
+            }
+            probe.arg(&link.url);
+            probe
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .and_then(|s| s.lines().next().and_then(sanitize_youtube_handle))
+        })
+        .unwrap_or_else(|| {
+            if link.is_short {
+                "youtube_shorts".to_owned()
+            } else {
+                "youtube_creator".to_owned()
+            }
+        });
+
+    let is_ad = detect_is_ad(db, "youtube", &link.post_id, ad_override)?;
+    let creator_slug = resolve_creator_slug(db, "youtube", &channel_handle)?;
+    let (_platform_dir, content_dir, ads_dir) =
+        ensure_creator_platform_folders(&root, &resolved_topic, &creator_slug, "youtube")?;
+    let bucket_dir = if is_ad { &ads_dir } else { &content_dir };
+    let category = if is_ad { "Ads" } else { "Content" };
+    let lesson = bucket_dir.join(&link.post_id);
+    let movie = lesson.join("source.mp4");
+    ensure!(
+        !lesson.is_symlink() && !movie.is_symlink(),
+        "lesson directory or movie is a symbolic link: {}",
+        lesson.display()
+    );
+
+    let mut pending = None;
+    if !movie.is_file() {
+        let staging = tempdir_in(bucket_dir)?;
+        let staged_movie = staging.path().join("source.mp4");
+        let mut cmd = Command::new(&ytdlp);
+        cmd.args([
+            "--no-playlist",
+            "--no-warnings",
+            "-f",
+            "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
+            "--merge-output-format",
+            "mp4",
+            "-o",
+        ])
+        .arg(&staged_movie);
+        if let Some(cf) = cookie_file {
+            cmd.arg("--cookies").arg(cf);
+        }
+        cmd.arg(&link.url);
+
+        let output = cmd.output().context("running yt-dlp")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            anyhow::bail!("yt-dlp download failed: {}", stderr.trim());
+        }
+        ensure!(
+            staged_movie.is_file() && fs::metadata(&staged_movie)?.len() > 0,
+            "yt-dlp completed without creating a valid MP4 file"
+        );
+        let data = json!({
+            "platform": "youtube",
+            "postId": link.post_id,
+            "creatorId": creator_slug,
+            "creator": channel_handle,
+            "postUrl": link.url,
+            "recordingId": format!("youtube:{}", link.post_id),
+            "topic": resolved_topic,
+            "category": category,
+            "movie": "source.mp4",
+            "lessonLabels": [],
+            "demonstrationIntervals": [],
+            "subtitleTracks": [],
+            "timedSubtitles": [],
+        });
+        write_json(&staging.path().join("lesson.json"), &data)?;
+        pending = Some(staging);
+    }
+
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure!(
+        direct_root(&tx, database)? == root,
+        "media folder changed during download; retry"
+    );
+    if !movie.is_file() {
+        let staging = pending.context("movie disappeared during download; retry")?;
+        if lesson.exists() {
+            fs::rename(staging.path().join("source.mp4"), &movie)?;
+        } else {
+            fs::rename(staging.path(), &lesson)?;
+        }
+    }
+    let has_observation: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM observation WHERE platform='youtube' AND post=?)",
+        [&link.post_id],
+        |r| r.get(0),
+    )?;
+    if !has_observation {
+        let checked_at: i64 = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
+        store_check(
+            &tx,
+            Check {
+                platform: Platform::Youtube,
+                creator: channel_handle.clone(),
+                checked_at,
+                playlist_url: None,
+                single_post: true,
+                status: Status::Complete,
+                reason: None,
+                source: "yt-dlp direct download".into(),
+                session_mode: if cookie_file.is_some() {
+                    SessionMode::Authenticated
+                } else {
+                    SessionMode::Anonymous
+                },
+                session_label: None,
+                videos: vec![Observation {
+                    post_id: link.post_id.clone(),
+                    published_at: None,
+                    title: None,
+                    topic: topic
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    creative_format: Some(
+                        if link.is_short {
+                            "YouTube Short"
+                        } else {
+                            "YouTube Long-Form"
+                        }
+                        .to_owned(),
+                    ),
+                    thumbnail_path: None,
+                    thumbnail_url: None,
+                    movie_path: Some(movie.clone()),
+                    hashtags: None,
+                    likes: None,
+                    comments: None,
+                    shares: None,
+                    views: None,
+                }],
+            },
+            &root,
+        )?;
+    }
+    tx.execute(
+        "UPDATE video SET attached_movie=? WHERE platform='youtube' AND post=?",
+        params![movie.to_string_lossy(), link.post_id],
+    )?;
+    tx.commit()?;
+    write_all_hashtag_metrics_for_topic(db, &root, &resolved_topic, "youtube")?;
+    Ok(movie)
+}
+
 /// Discover `<post_id>/{lesson.json,source.mp4}` folders on disk that aren't yet
 /// registered in `creators.sqlite3` (e.g. after switching to a fresh creator DB)
 /// and register them so `organize-media` can migrate them cleanly.
@@ -1228,4 +1518,37 @@ pub(super) fn write_all_hashtag_metrics_for_topic(
         write_creator_hashtag_metrics(db, root, trimmed, &creator_id, platform)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn youtube_url_parsing_supports_watch_shorts_and_short_links() {
+        let watch = parse_youtube_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=12s").unwrap();
+        assert_eq!(watch.post_id, "dQw4w9WgXcQ");
+        assert!(!watch.is_short);
+        assert_eq!(watch.url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+
+        let short = parse_youtube_url("https://youtube.com/shorts/AbCdEf12345?feature=share").unwrap();
+        assert_eq!(short.post_id, "AbCdEf12345");
+        assert!(short.is_short);
+        assert_eq!(short.url, "https://www.youtube.com/shorts/AbCdEf12345");
+
+        let youtu_be = parse_youtube_url("https://youtu.be/9bZkp7q19f0?si=xyz").unwrap();
+        assert_eq!(youtu_be.post_id, "9bZkp7q19f0");
+        assert!(!youtu_be.is_short);
+
+        assert!(is_youtube_url("https://m.youtube.com/watch?v=dQw4w9WgXcQ"));
+        assert!(!is_youtube_url("https://www.tiktok.com/@creator/video/123456"));
+        assert!(parse_youtube_url("https://www.tiktok.com/@creator/video/123456").is_none());
+    }
+
+    #[test]
+    fn sanitize_youtube_handle_normalizes_handles_and_channel_names() {
+        assert_eq!(sanitize_youtube_handle("@ASL_Teacher!").as_deref(), Some("asl_teacher"));
+        assert_eq!(sanitize_youtube_handle("Sign Language 101").as_deref(), Some("signlanguage101"));
+        assert_eq!(sanitize_youtube_handle("   "), None);
+    }
 }

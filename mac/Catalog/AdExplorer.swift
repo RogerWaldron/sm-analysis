@@ -103,7 +103,7 @@ struct AdExplorerView: View {
     let library: Library
     @Binding var platformFilter: Platform
     @Binding var selectedTopic: String?
-    let onDownloadAd: (String, String?, String) async throws -> String
+    let onDownloadAd: (String, String?, String?, CreatorHandle?) async throws -> String
     let onAttachMovie: (String, URL) -> Void
     let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> Void
     let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
@@ -512,11 +512,11 @@ struct AdExplorerView: View {
 
     private var directURLSheet: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Download TikTok Ad").font(.title2.bold())
-            Text("Downloads the video into <media-folder>/<search_term>/<creator>/tiktok/Ads/<post_id>/source.mp4 and registers it in your catalog.")
+            Text("Download Video / Ad (TikTok or YouTube)").font(.title2.bold())
+            Text("Downloads TikTok or YouTube (Shorts & Long-Form) into <media-folder>/<search_term>/<creator>/<platform>/Ads/<post_id>/source.mp4 and registers it in your catalog.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
-            TextField("TikTok post URL", text: $directURL, prompt: Text("https://www.tiktok.com/@creator/video/1234567890"))
+            TextField("TikTok or YouTube URL", text: $directURL, prompt: Text("https://www.tiktok.com/@creator/video/... or https://www.youtube.com/shorts/..."))
                 .textFieldStyle(.roundedBorder)
             TextField("Search term / topic folder", text: $directTopic, prompt: Text("e.g. asl alphabet"))
                 .textFieldStyle(.roundedBorder)
@@ -566,12 +566,19 @@ struct AdExplorerView: View {
     }
 
     private func downloadSingle(_ ad: Video) {
-        guard !busy, let cookiePath = ensureCookieFile() else { return }
+        guard !busy else { return }
         let url = AnalyticsCore.postURL(for: ad)?.absoluteString ?? "https://www.tiktok.com/@\(ad.handle)/video/\(ad.postId)"
+        let cookiePath: String?
+        if ad.platform == .youtube {
+            cookiePath = activeSessionProfile?.isReadable == true ? activeSessionProfile?.authFilePath : nil
+        } else {
+            guard let ensured = ensureCookieFile() else { return }
+            cookiePath = ensured
+        }
         let topic = ad.topic ?? selectedTopic
         coordinator.runOperation(activity: "Downloading @\(ad.handle)…") {
             do {
-                let savedPath = try await onDownloadAd(url, topic, cookiePath)
+                let savedPath = try await onDownloadAd(url, topic, cookiePath, ad.handle)
                 chosen.remove(ad.id)
                 return .succeeded("Saved to \(savedPath)")
             } catch {
@@ -582,7 +589,14 @@ struct AdExplorerView: View {
 
     private func downloadSelection() {
         let posts = visibleAds.filter { chosen.contains($0.id) }
-        guard !posts.isEmpty, !busy, let cookiePath = ensureCookieFile() else { return }
+        guard !posts.isEmpty, !busy else { return }
+        let needsTikTokCookie = posts.contains { $0.platform == .tiktok }
+        var tiktokCookiePath: String?
+        if needsTikTokCookie {
+            guard let ensured = ensureCookieFile() else { return }
+            tiktokCookiePath = ensured
+        }
+        let ytCookiePath = activeSessionProfile?.isReadable == true ? activeSessionProfile?.authFilePath : nil
         coordinator.runOperation(activity: "Starting ad downloads…") {
             var errors: [String] = []
             var savedCount = 0
@@ -591,8 +605,9 @@ struct AdExplorerView: View {
                 coordinator.updateActivity("Downloading ad \(idx + 1) of \(posts.count) · @\(ad.handle)")
                 let url = AnalyticsCore.postURL(for: ad)?.absoluteString ?? "https://www.tiktok.com/@\(ad.handle)/video/\(ad.postId)"
                 let topic = ad.topic ?? selectedTopic
+                let cookiePath = ad.platform == .youtube ? ytCookiePath : tiktokCookiePath
                 do {
-                    _ = try await onDownloadAd(url, topic, cookiePath)
+                    _ = try await onDownloadAd(url, topic, cookiePath, ad.handle)
                     chosen.remove(ad.id)
                     savedCount += 1
                 } catch {
@@ -612,11 +627,18 @@ struct AdExplorerView: View {
 
     private func downloadDirectURL() {
         let url = directURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !url.isEmpty, !busy, let cookiePath = ensureCookieFile() else { return }
+        guard !url.isEmpty, !busy else { return }
+        let cookiePath: String?
+        if MediaDownloadAuthHelper.isYouTubeURL(url) {
+            cookiePath = activeSessionProfile?.isReadable == true ? activeSessionProfile?.authFilePath : nil
+        } else {
+            guard let ensured = ensureCookieFile() else { return }
+            cookiePath = ensured
+        }
         let topic = directTopic.trimmingCharacters(in: .whitespacesAndNewlines)
         coordinator.runOperation(activity: "Downloading ad…") {
             do {
-                let savedPath = try await onDownloadAd(url, topic.isEmpty ? nil : topic, cookiePath)
+                let savedPath = try await onDownloadAd(url, topic.isEmpty ? nil : topic, cookiePath, nil)
                 return .succeeded("Saved ad to \(savedPath)")
             } catch {
                 return .failed(error.localizedDescription)
@@ -770,6 +792,10 @@ private struct AdInspector: View {
                         adRow("Like rate", "\((rate * 100).formatted(.number.precision(.fractionLength(2))))%")
                     }
                 }
+
+                SwissHairline()
+
+                VideoSnapshotTimelineCard(video: video)
 
                 SwissHairline()
 

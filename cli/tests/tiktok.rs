@@ -684,4 +684,13 @@ fn marketing_crm_tagging_comments_and_ad_velocity_work_end_to_end() {
     assert_eq!(video["viewsPerDay"], 10000.0);
     assert_eq!(video["savedComments"].as_array().unwrap().len(), 2);
     assert_eq!(video["savedComments"][0]["text"], "Is this app free for beginners?");
+
+    let snapshots = video["snapshots"].as_array().unwrap();
+    assert_eq!(snapshots.len(), 2);
+    assert_eq!(snapshots[0]["checkedAt"], 100_000);
+    assert_eq!(snapshots[0]["views"], 10000);
+    assert_eq!(snapshots[0]["likes"], 300);
+    assert_eq!(snapshots[1]["checkedAt"], 100_000 + 2 * 86400);
+    assert_eq!(snapshots[1]["views"], 30000);
+    assert_eq!(snapshots[1]["likes"], 900);
 }
