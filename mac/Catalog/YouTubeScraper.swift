@@ -17,6 +17,8 @@ enum YouTubeLocalScraper {
         components.queryItems = [
             URLQueryItem(name: "client", value: "firefox"),
             URLQueryItem(name: "ds", value: "yt"),
+            URLQueryItem(name: "hl", value: "en"),
+            URLQueryItem(name: "gl", value: "us"),
             URLQueryItem(name: "q", value: trimmed),
         ]
         var suggestions: [String] = []
@@ -46,7 +48,7 @@ enum YouTubeLocalScraper {
                 }
             }
         }
-        return dedupe(suggestions, excluding: trimmed, limit: 15)
+        return dedupe(suggestions.filter { SwissLanguageFilter.isEnglishSuggestion($0) }, excluding: trimmed, limit: 15)
     }
 
     static func scrapeTopCreators(

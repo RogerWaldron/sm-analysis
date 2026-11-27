@@ -15,12 +15,12 @@ enum HookTitlePattern: String, CaseIterable, Identifiable, Sendable {
 
     var tint: Color {
         switch self {
-        case .mistakeMyth: .orange
-        case .listicle: .blue
-        case .howToTutorial: .teal
-        case .povStory: .purple
-        case .songChallenge: .pink
-        case .demoOther: .gray
+        case .mistakeMyth: SwissColor.accent
+        case .listicle: SwissColor.seriesPrimary
+        case .howToTutorial: SwissColor.seriesSecondary
+        case .povStory: SwissColor.seriesSecondary
+        case .songChallenge: SwissColor.seriesTertiary
+        case .demoOther: SwissColor.seriesTertiary
         }
     }
 }
@@ -59,7 +59,6 @@ enum HookPatternClassifier {
             .joined(separator: " ")
             .lowercased()
 
-        // 1. Mistake / Myth-Bust / Comparison
         let mistakeKeywords = [
             "mistake", "stop ", "don't ", "dont ", "never ", "wrong", "myth",
             "avoid", "ruining", "truth about", "why your", " vs ", " vs.", "versus",
@@ -69,7 +68,6 @@ enum HookPatternClassifier {
             return .mistakeMyth
         }
 
-        // 2. Song / Rhythm / Quiz / Challenge
         let songChallengeKeywords = [
             "song", "music", "sing", "rhythm", "dance", "challenge", "quiz",
             "guess", "test your", "lyrics", "rap", "bruno", "karaoke", "game",
@@ -78,14 +76,12 @@ enum HookPatternClassifier {
             return .songChallenge
         }
 
-        // 3. Listicle / Numbered
         if text.firstMatch(of: /\b([2-9]|[1-9]\d)\s+(?:signs|ways|tips|words|phrases|steps|things|verbs|nouns|mistakes|apps|hacks|lessons|reasons|facts|basics|rules)\b/) != nil
             || text.contains("top 10") || text.contains("top 5") || text.contains("top 3")
             || text.contains("a-z") || text.contains("a to z") || text.contains("alphabet") {
             return .listicle
         }
 
-        // 4. POV / Relatable / Story / Q&A
         let povKeywords = [
             "pov", "when you", "storytime", "i tried", "i tested", "day in the life",
             "relatable", "funny", "comedy", "skit", "reaction", "is sign language",
@@ -95,7 +91,6 @@ enum HookPatternClassifier {
             return .povStory
         }
 
-        // 5. How-To / Tutorial
         let tutorialKeywords = [
             "how to", "learn", "lesson", "tutorial", "guide", "beginner",
             "explained", "step by step", "step-by-step", "basics", "course",
@@ -232,9 +227,16 @@ struct HookPatternBreakdownCard: View {
         guard baseline.medianViews > 0 else { return nil }
         let ratio = best.medianViews / baseline.medianViews
         if ratio >= 1.25 {
-            return "\(best.pattern.rawValue) averages \(ratio.formatted(.number.precision(.fractionLength(1))))× higher median views (\(formatCompact(best.medianViews))) than \(baseline.pattern.rawValue) (\(formatCompact(baseline.medianViews))) in \(sliceLabel)."
+            return "\(best.pattern.rawValue) averages \(ratio.formatted(.number.precision(.fractionLength(1))))× higher median views (\(SwissNumber.compact(best.medianViews))) than \(baseline.pattern.rawValue) (\(SwissNumber.compact(baseline.medianViews))) in \(sliceLabel)."
         }
-        return "\(best.pattern.rawValue) leads \(sliceLabel) with \(formatCompact(best.medianViews)) median views across \(best.videos.count) video(s)."
+        return "\(best.pattern.rawValue) leads \(sliceLabel) with \(SwissNumber.compact(best.medianViews)) median views across \(best.videos.count) video(s)."
+    }
+
+    private func barColor(for bucket: HookPatternBucket, index: Int) -> Color {
+        if let mult = bucket.multiplierVsSlice, mult >= 1.5 {
+            return SwissColor.accent
+        }
+        return index == 0 ? SwissColor.ink : SwissColor.seriesSecondary
     }
 
     var body: some View {
@@ -243,11 +245,12 @@ struct HookPatternBreakdownCard: View {
         let maxMed = chartBuckets.map(\.medianViews).max() ?? 0
 
         if !activeBuckets.isEmpty {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 10) {
-                    Label("Hook & Title Pattern Breakdown · \(sliceLabel)", systemImage: "text.magnifyingglass")
-                        .font(.headline)
-                    Spacer()
+            VStack(alignment: .leading, spacing: 14) {
+                SwissSectionHeader(
+                    index: "03",
+                    title: "Hook & Title Patterns",
+                    subtitle: sliceLabel
+                ) {
                     Button {
                         runAIRefine()
                     } label: {
@@ -257,127 +260,159 @@ struct HookPatternBreakdownCard: View {
                                 Text("Refining…")
                             }
                         } else {
-                            Label(aiAssignments.isEmpty ? "Refine with AI" : "AI Refined", systemImage: "sparkles")
+                            Text(aiAssignments.isEmpty ? "Refine with AI" : "AI Refined")
                         }
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(SwissOutlineButtonStyle(active: !aiAssignments.isEmpty, compact: true))
                     .disabled(refining)
                     .help("Use on-device Apple Intelligence to refine hook/title bucket assignments for the top 20 videos")
                 }
 
                 if let takeaway = autoTakeaway {
-                    Text(takeaway)
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(.primary)
+                    HStack(alignment: .top, spacing: 10) {
+                        Rectangle()
+                            .fill(SwissColor.accent)
+                            .frame(width: 2)
+                        Text(takeaway)
+                            .font(SwissFont.bodyStrong)
+                            .foregroundStyle(SwissColor.ink)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
                 }
 
                 if !chartBuckets.isEmpty && maxMed > 0 {
-                    Chart(chartBuckets) { bucket in
+                    Chart(Array(chartBuckets.enumerated()), id: \.element.id) { idx, bucket in
                         BarMark(
                             x: .value("Median Views", bucket.medianViews),
                             y: .value("Pattern", bucket.pattern.rawValue),
-                            height: .fixed(20)
+                            height: .fixed(14)
                         )
-                        .foregroundStyle(bucket.pattern.tint)
-                        .cornerRadius(5)
+                        .foregroundStyle(barColor(for: bucket, index: idx))
+                        .cornerRadius(0)
                         .annotation(position: .trailing, alignment: .leading, spacing: 8) {
-                            let multText = bucket.multiplierVsSlice.map { " · \($0.formatted(.number.precision(.fractionLength(1))))× med" } ?? ""
-                            Text("\(formatCompact(bucket.medianViews)) (n=\(bucket.withViewsCount)\(multText))")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
+                            HStack(spacing: 5) {
+                                Text(SwissNumber.compact(bucket.medianViews))
+                                    .font(SwissFont.microTabular)
+                                    .foregroundStyle(SwissColor.ink)
+                                if let mult = bucket.multiplierVsSlice {
+                                    Text("\(mult.formatted(.number.precision(.fractionLength(1))))×")
+                                        .font(SwissFont.kicker.monospacedDigit())
+                                        .foregroundStyle(mult >= 1.5 ? SwissColor.accent : SwissColor.inkSecondary)
+                                }
+                                Text("n=\(bucket.withViewsCount)")
+                                    .font(SwissFont.kicker.monospacedDigit())
+                                    .foregroundStyle(SwissColor.inkTertiary)
+                            }
                         }
                     }
-                    .chartXScale(domain: 0...(maxMed * 1.28))
+                    .chartXScale(domain: 0...(maxMed * 1.32))
                     .chartYAxis {
                         AxisMarks(preset: .aligned, position: .leading) { value in
                             AxisValueLabel {
                                 if let label = value.as(String.self) {
                                     Text(label)
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(.primary)
-                                        .padding(.trailing, 6)
+                                        .font(SwissFont.microStrong)
+                                        .foregroundStyle(SwissColor.ink)
+                                        .padding(.trailing, 8)
                                 }
                             }
                         }
                     }
                     .chartXAxis {
                         AxisMarks(values: .automatic(desiredCount: 4)) { value in
-                            AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
-                                .foregroundStyle(.secondary.opacity(0.35))
+                            AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                                .foregroundStyle(SwissColor.hairline)
                             AxisValueLabel {
                                 if let num = value.as(Double.self) {
-                                    Text(formatCompact(num))
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(.secondary)
+                                    Text(SwissNumber.compact(num))
+                                        .font(SwissFont.kicker.monospacedDigit())
+                                        .foregroundStyle(SwissColor.inkSecondary)
                                 }
                             }
                         }
                     }
-                    .frame(height: CGFloat(max(90, chartBuckets.count * 34 + 26)))
+                    .frame(height: CGFloat(max(80, chartBuckets.count * 28 + 20)))
                 }
 
-                // Compact expandable pattern examples
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(activeBuckets) { bucket in
+                // Hairline expandable rows
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(activeBuckets.enumerated()), id: \.element.id) { idx, bucket in
                         let isExpanded = expandedPattern == bucket.pattern
-                        VStack(alignment: .leading, spacing: 4) {
+                        let isOutperformer = (bucket.multiplierVsSlice ?? 0) >= 1.5
+                        VStack(alignment: .leading, spacing: 6) {
                             Button {
                                 expandedPattern = isExpanded ? nil : bucket.pattern
                             } label: {
-                                HStack(spacing: 8) {
-                                    Circle().fill(bucket.pattern.tint).frame(width: 8, height: 8)
+                                HStack(spacing: 10) {
+                                    Rectangle()
+                                        .fill(barColor(for: bucket, index: idx))
+                                        .frame(width: 6, height: 6)
                                     Text(bucket.pattern.rawValue)
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                    Text("\(bucket.videos.count) video\(bucket.videos.count == 1 ? "" : "s")")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
+                                        .font(SwissFont.bodyStrong)
+                                        .foregroundStyle(SwissColor.ink)
+                                        .frame(width: 150, alignment: .leading)
                                     if let top = bucket.topVideo {
-                                        Text("· e.g. \"\(top.name)\"")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
+                                        Text(top.name)
+                                            .font(SwissFont.micro)
+                                            .foregroundStyle(SwissColor.inkSecondary)
                                             .lineLimit(1)
                                     }
                                     Spacer()
-                                    if let mult = bucket.multiplierVsSlice, mult >= 1.5 {
-                                        Text("\(mult.formatted(.number.precision(.fractionLength(1))))× slice med")
-                                            .font(.caption2.monospacedDigit().weight(.semibold))
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(Color.green.opacity(0.16), in: Capsule())
-                                            .foregroundStyle(.green)
+                                    Text("\(bucket.videos.count) vid")
+                                        .font(SwissFont.microTabular)
+                                        .foregroundStyle(SwissColor.inkSecondary)
+                                        .frame(width: 48, alignment: .trailing)
+                                    if let mult = bucket.multiplierVsSlice {
+                                        Text("\(mult.formatted(.number.precision(.fractionLength(1))))×")
+                                            .font(SwissFont.tabularStrong)
+                                            .foregroundStyle(isOutperformer ? SwissColor.accent : SwissColor.inkSecondary)
+                                            .frame(width: 46, alignment: .trailing)
+                                    } else {
+                                        Text("—")
+                                            .font(SwissFont.tabular)
+                                            .foregroundStyle(SwissColor.inkTertiary)
+                                            .frame(width: 46, alignment: .trailing)
                                     }
-                                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
+                                    Image(systemName: isExpanded ? "minus" : "plus")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(SwissColor.inkSecondary)
+                                        .frame(width: 14)
                                 }
+                                .padding(.vertical, 8)
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
 
                             if isExpanded {
-                                ForEach(bucket.videos.prefix(4)) { video in
-                                    HStack(spacing: 8) {
-                                        Text("@\(video.handle)").font(.caption2.weight(.semibold))
-                                        Text(video.name).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                                        Spacer()
-                                        if let views = video.views {
-                                            Text("\(formatCompact(Double(views))) views")
-                                                .font(.caption2.monospacedDigit())
-                                                .foregroundStyle(.secondary)
+                                VStack(alignment: .leading, spacing: 5) {
+                                    ForEach(bucket.videos.prefix(4)) { video in
+                                        HStack(spacing: 10) {
+                                            Text("@\(video.handle)")
+                                                .font(SwissFont.microStrong)
+                                                .foregroundStyle(SwissColor.ink)
+                                                .frame(width: 130, alignment: .leading)
+                                                .lineLimit(1)
+                                            Text(video.name)
+                                                .font(SwissFont.micro)
+                                                .foregroundStyle(SwissColor.inkSecondary)
+                                                .lineLimit(1)
+                                            Spacer()
+                                            Text(video.views.map { SwissNumber.compact($0) } ?? "—")
+                                                .font(SwissFont.microTabular)
+                                                .foregroundStyle(SwissColor.ink)
+                                                .frame(width: 56, alignment: .trailing)
                                         }
                                     }
-                                    .padding(.leading, 16)
                                 }
+                                .padding(.leading, 16)
+                                .padding(.bottom, 10)
                             }
                         }
-                        .padding(.vertical, 2)
+                        SwissHairline()
                     }
                 }
             }
-            .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
             .onChange(of: sliceLabel) { _, _ in
                 aiAssignments = [:]
                 aiTakeaway = nil
@@ -398,15 +433,5 @@ struct HookPatternBreakdownCard: View {
                 aiTakeaway = result.takeaway
             }
         }
-    }
-
-    private func formatCompact(_ value: Double) -> String {
-        if value >= 1_000_000 {
-            return "\((value / 1_000_000).formatted(.number.precision(.fractionLength(1))))M"
-        }
-        if value >= 1_000 {
-            return "\((value / 1_000).formatted(.number.precision(.fractionLength(1))))K"
-        }
-        return "\(Int(value.rounded()))"
     }
 }

@@ -905,7 +905,8 @@ struct NicheExplorerView: View {
             byPlatform.filter { $0.effectiveSessionMode == mode }
         } ?? byPlatform
         let rows = byLens.filter { $0.query == q }
-        return Array(NSOrderedSet(array: rows.map(\.suggestion))).compactMap { $0 as? String }
+        let unique = Array(NSOrderedSet(array: rows.map(\.suggestion))).compactMap { $0 as? String }
+        return unique.filter { SwissLanguageFilter.isEnglishSuggestion($0) }
     }
 
     private var ownDBUsers: [SavedNicheCreator] {
@@ -1127,9 +1128,11 @@ struct NicheExplorerView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             searchHeader
-            Divider()
+            SwissHairline()
             contentArea
         }
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+        .background(SwissColor.canvas)
         .navigationTitle("Niche Explorer")
         .sheet(isPresented: $showKeySheet) { apiKeySheet }
         .sheet(isPresented: $showSessionSheet) {
@@ -1185,22 +1188,49 @@ struct NicheExplorerView: View {
     }
 
     private var searchHeader: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                Picker("Source", selection: $sourceMode) {
-                    ForEach(NicheSourceMode.allCases) { Text($0.rawValue).tag($0) }
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(width: 190)
+        let tiktokCount = baseResponse?.posts.filter { $0.platform == "tiktok" }.count ?? 0
+        let youtubeCount = baseResponse?.posts.filter { $0.platform == "youtube" }.count ?? 0
 
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .bottom, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    SwissKicker("DISCOVERY")
+                    Text("Niche Explorer")
+                        .font(SwissFont.displayTitle)
+                        .tracking(-0.5)
+                        .foregroundStyle(SwissColor.ink)
+                }
+
+                Spacer()
+
+                HStack(spacing: 6) {
+                    ForEach(NicheSourceMode.allCases) { mode in
+                        Button(mode.rawValue) { sourceMode = mode }
+                            .buttonStyle(SwissOutlineButtonStyle(active: sourceMode == mode, compact: true))
+                    }
+                    Button(backend == .local ? "Local" : "Cloud") {
+                        localURLInput = FirecrawlKeyStore.loadLocalURL()
+                        apiKeyInput = FirecrawlKeyStore.load() ?? ""
+                        showKeySheet = true
+                    }
+                    .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                    .help(backend == .local ? "Using Firecrawl Local (\(localURLInput))" : "Using Firecrawl Cloud")
+                }
+            }
+
+            HStack(spacing: 8) {
                 TextField(
                     sourceMode == .ownDB
-                        ? "Keyword or topic (e.g. asl, asl alphabet)"
-                        : "Explore a TikTok niche via Alexandria (e.g. sign language, meal prep)",
+                        ? "Enter keyword or topic (e.g. asl, asl alphabet)…"
+                        : "Search TikTok niche via Alexandria…",
                     text: $query
                 )
-                .textFieldStyle(.roundedBorder)
+                .textFieldStyle(.plain)
+                .font(.system(size: 13.5, weight: .medium))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(SwissColor.canvas)
+                .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
                 .onSubmit {
                     if sourceMode == .ownDB {
                         scrapeAllForTopic()
@@ -1212,191 +1242,200 @@ struct NicheExplorerView: View {
                 if sourceMode == .alexandria {
                     Picker("Fetch order", selection: $apiSort) {
                         ForEach(NicheSort.allCases) { Text($0.label).tag($0) }
-                    }.frame(maxWidth: 145)
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(maxWidth: 132)
                     Picker("Limit", selection: $resultLimit) {
                         Text("10").tag(10)
                         Text("20").tag(20)
                         Text("30").tag(30)
-                    }.frame(maxWidth: 75)
-                    Button(searching ? "Searching…" : "Explore", systemImage: "magnifyingglass") {
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(maxWidth: 64)
+                    Button(searching ? "Searching…" : "Explore") {
                         runSearch()
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(SwissPrimaryButtonStyle())
                     .disabled(searching || query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 } else {
-                    Button(scrapingStatus != nil ? "Scraping…" : "Scrape \(platformFilter.rawValue)", systemImage: "arrow.down.doc") {
+                    Button(scrapingStatus != nil ? "Scraping…" : "Scrape \(platformFilter.rawValue)") {
                         scrapeAllForTopic()
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(SwissPrimaryButtonStyle())
                     .disabled(scrapingStatus != nil || normalizedQuery.isEmpty)
-                }
 
-                Button(
-                    backend == .local ? "Local" : "Cloud",
-                    systemImage: backend == .local ? "desktopcomputer" : (hasStoredKey ? "key.fill" : "key")
-                ) {
-                    localURLInput = FirecrawlKeyStore.loadLocalURL()
-                    apiKeyInput = FirecrawlKeyStore.load() ?? ""
-                    showKeySheet = true
-                }
-                .help(backend == .local ? "Using Firecrawl Local (\(localURLInput))" : "Using Firecrawl Cloud")
-            }
-
-            if sourceMode == .ownDB {
-                HStack(spacing: 8) {
-                    Text("Firecrawl Local scrapers (\(platformFilter.rawValue)):").font(.caption).foregroundStyle(.secondary)
-                    Button("Suggestions", systemImage: "magnifyingglass") { scrapeSuggestionsOnly() }
-                        .buttonStyle(.bordered).controlSize(.small)
-                        .disabled(scrapingStatus != nil || normalizedQuery.isEmpty)
-                    Button(platformFilter == .youtube ? "Top 10 channels" : "Top 10 users", systemImage: "person.2") { scrapeTopUsersOnly() }
-                        .buttonStyle(.bordered).controlSize(.small)
-                        .disabled(scrapingStatus != nil || normalizedQuery.isEmpty)
-                    Button("Videos & tags", systemImage: "tag") { scrapeVideosOnly() }
-                        .buttonStyle(.bordered).controlSize(.small)
-                        .disabled(scrapingStatus != nil || normalizedQuery.isEmpty)
-                    if let scrapingStatus {
-                        ProgressView().controlSize(.small)
-                        Text(scrapingStatus).font(.caption).foregroundStyle(.secondary)
+                    Menu {
+                        Button("Scrape Suggestions") { scrapeSuggestionsOnly() }
+                            .disabled(scrapingStatus != nil || normalizedQuery.isEmpty)
+                        Button(platformFilter == .youtube ? "Scrape Top 10 Channels" : "Scrape Top 10 Users") { scrapeTopUsersOnly() }
+                            .disabled(scrapingStatus != nil || normalizedQuery.isEmpty)
+                        Button("Scrape Videos & Tags") { scrapeVideosOnly() }
+                            .disabled(scrapingStatus != nil || normalizedQuery.isEmpty)
+                    } label: {
+                        Text("Scrapers")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(SwissColor.ink)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
                     }
-                    Spacer()
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+
                     if !savedQueries.isEmpty {
-                        Menu("Saved topics (\(savedQueries.count))") {
+                        Menu {
                             ForEach(savedQueries, id: \.self) { saved in
                                 Button(saved) { query = saved }
                             }
+                        } label: {
+                            Text("Saved (\(savedQueries.count))")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(SwissColor.inkSecondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
                         }
-                        .controlSize(.small)
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
                     }
                 }
             }
 
             if sourceMode == .ownDB || !(baseResponse?.posts.isEmpty ?? true) {
-                let tiktokCount = baseResponse?.posts.filter { $0.platform == "tiktok" }.count ?? 0
-                let youtubeCount = baseResponse?.posts.filter { $0.platform == "youtube" }.count ?? 0
-                HStack(spacing: 10) {
-                    Text("Platform").font(.caption).foregroundStyle(.secondary)
-                    Picker("Platform", selection: $platformFilter) {
-                        Text(baseResponse == nil ? "TikTok" : "TikTok (\(tiktokCount))").tag(NichePlatformFilter.tiktok)
-                        Text(baseResponse == nil ? "YouTube" : "YouTube (\(youtubeCount))").tag(NichePlatformFilter.youtube)
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(maxWidth: 260)
-
-                    Divider().frame(height: 16)
-
-                    ResearchSessionMenu(
-                        platform: platformFilter,
-                        profiles: sessionProfiles,
-                        activeProfileID: $activeSessionID,
-                        onManage: { showSessionSheet = true }
+                HStack(alignment: .bottom, spacing: 16) {
+                    SwissUnderlineTabs(
+                        items: [
+                            SwissUnderlineTabItem(NichePlatformFilter.tiktok, label: "TikTok", count: baseResponse == nil ? nil : tiktokCount),
+                            SwissUnderlineTabItem(NichePlatformFilter.youtube, label: "YouTube", count: baseResponse == nil ? nil : youtubeCount),
+                        ],
+                        selection: $platformFilter
                     )
 
-                    if sourceMode == .ownDB {
-                        Picker("Lens", selection: $lensFilter) {
-                            ForEach(SessionLensFilter.allCases) { Text($0.rawValue).tag($0) }
-                        }
-                        .labelsHidden()
-                        .frame(maxWidth: 130)
-                    }
                     Spacer()
+
+                    HStack(spacing: 8) {
+                        ResearchSessionMenu(
+                            platform: platformFilter,
+                            profiles: sessionProfiles,
+                            activeProfileID: $activeSessionID,
+                            onManage: { showSessionSheet = true }
+                        )
+
+                        if sourceMode == .ownDB {
+                            Picker("Lens", selection: $lensFilter) {
+                                ForEach(SessionLensFilter.allCases) { Text($0.rawValue).tag($0) }
+                            }
+                            .labelsHidden()
+                            .controlSize(.small)
+                            .frame(maxWidth: 115)
+                        }
+                    }
+                    .padding(.bottom, 4)
                 }
-                .font(.callout)
             }
 
             if let current = activeResponse {
+                SwissHairline()
+                SwissFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
+                    Button("All (\(current.posts.count))") { contentFilter = .all }
+                        .buttonStyle(SwissOutlineButtonStyle(active: contentFilter == .all, compact: true))
+                    Button("Organic (\(current.organicPosts.count))") { contentFilter = .organic }
+                        .buttonStyle(SwissOutlineButtonStyle(active: contentFilter == .organic, compact: true))
+                    Button("Sponsored (\(current.sponsoredPosts.count))") { contentFilter = .sponsored }
+                        .buttonStyle(SwissOutlineButtonStyle(active: contentFilter == .sponsored, compact: true))
 
-                HStack(spacing: 12) {
-                    Picker("Content", selection: $contentFilter) {
-                        Text("All (\(current.posts.count))").tag(NicheContentFilter.all)
-                        Text("Organic (\(current.organicPosts.count))").tag(NicheContentFilter.organic)
-                        Text("Sponsored (\(current.sponsoredPosts.count))").tag(NicheContentFilter.sponsored)
+                    Button("Outliers (\(cohortOutliers.count))") {
+                        outliersOnly.toggle()
                     }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(maxWidth: 340)
-
-                    Toggle("Outliers (\(cohortOutliers.count))", systemImage: "flame.fill", isOn: $outliersOnly)
-                        .toggleStyle(.button)
+                    .buttonStyle(SwissOutlineButtonStyle(active: outliersOnly, compact: true))
 
                     Picker("Sort", selection: $localSort) {
                         ForEach(NicheLocalSort.allCases) { Text($0.rawValue).tag($0) }
-                    }.frame(maxWidth: 165)
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(width: 140)
 
                     if let tag = activeHashtag {
-                        Button("Clear #\(tag)", systemImage: "xmark.circle.fill") {
-                            activeHashtag = nil
-                        }
-                        .buttonStyle(.bordered)
+                        Button("× #\(tag)") { activeHashtag = nil }
+                            .buttonStyle(SwissOutlineButtonStyle(active: true, compact: true))
                     }
 
                     if let creatorHandle = activeCreatorFilter {
-                        Button("Clear @\(creatorHandle)", systemImage: "xmark.circle.fill") {
-                            activeCreatorFilter = nil
-                        }
-                        .buttonStyle(.bordered)
+                        Button("× @\(creatorHandle)") { activeCreatorFilter = nil }
+                            .buttonStyle(SwissOutlineButtonStyle(active: true, compact: true))
                     }
 
-                    Spacer()
                     if sourceMode == .alexandria && !selectedIDs.isEmpty {
-                        Button(
-                            importing ? "Importing…" : "Import selected (\(selectedIDs.count))",
-                            systemImage: "square.and.arrow.down"
-                        ) {
+                        Button(importing ? "Importing…" : "Import (\(selectedIDs.count))") {
                             importSelected()
                         }
+                        .buttonStyle(SwissPrimaryButtonStyle(compact: true))
                         .disabled(importing)
                     }
+
                     if !current.posts.isEmpty {
                         if platformFilter == .youtube && selectedIDs.isEmpty {
                             let longCount = visiblePosts.filter { !$0.isYouTubeShort }.count
                             let shortCount = visiblePosts.filter(\.isYouTubeShort).count
                             Menu {
-                                Button("YouTube Long-Form Brief (\(longCount))") {
-                                    generateBriefForSelection(format: .longForm)
-                                }
-                                .disabled(longCount == 0)
-                                Button("YouTube Shorts Brief (\(shortCount))") {
-                                    generateBriefForSelection(format: .shortForm)
-                                }
-                                .disabled(shortCount == 0)
+                                Button("YouTube Long-Form Brief (\(longCount))") { generateBriefForSelection(format: .longForm) }
+                                    .disabled(longCount == 0)
+                                Button("YouTube Shorts Brief (\(shortCount))") { generateBriefForSelection(format: .shortForm) }
+                                    .disabled(shortCount == 0)
                                 Divider()
-                                Button("Combined YouTube Brief (Shorts + Long-Form)") {
-                                    generateBriefForSelection(format: .mixed)
-                                }
+                                Button("Combined YouTube Brief") { generateBriefForSelection(format: .mixed) }
                             } label: {
-                                Label("Generate Brief", systemImage: "doc.text.magnifyingglass")
+                                Text("Brief")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(SwissColor.ink)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4.5)
+                                    .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
                             }
-                            .menuStyle(.borderedButton)
+                            .menuStyle(.borderlessButton)
                             .fixedSize()
                         } else {
-                            Button("Generate Brief", systemImage: "doc.text.magnifyingglass") {
-                                generateBriefForSelection(format: nil)
-                            }
+                            Button("Brief") { generateBriefForSelection(format: nil) }
+                                .buttonStyle(SwissOutlineButtonStyle(compact: true))
                         }
-                        Button("Analyze", systemImage: "sparkles") {
+                        Button(analyzing ? "Analyzing…" : "Analyze") {
                             runAnalysis(current, scope: contentFilter)
                         }
+                        .buttonStyle(SwissOutlineButtonStyle(compact: true))
                         .disabled(analyzing)
                     }
                 }
-                .font(.callout)
             }
 
-            if let statusMessage {
-                Text(statusMessage).font(.caption).foregroundStyle(.secondary)
-            }
-            if let errorMessage {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                    Text(errorMessage).font(.callout)
-                    if let termsURL {
-                        Link("Accept Oriane terms", destination: termsURL)
+            if scrapingStatus != nil || statusMessage != nil || errorMessage != nil {
+                HStack(spacing: 12) {
+                    if let scrapingStatus {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            Text(scrapingStatus).font(SwissFont.micro).foregroundStyle(SwissColor.ink)
+                        }
+                    }
+                    if let statusMessage {
+                        Text(statusMessage).font(SwissFont.micro).foregroundStyle(SwissColor.positive)
+                    }
+                    if let errorMessage {
+                        Text(errorMessage).font(SwissFont.micro).foregroundStyle(SwissColor.accent)
+                        if let termsURL {
+                            Link("Accept Oriane terms ↗", destination: termsURL)
+                                .font(SwissFont.microStrong)
+                                .foregroundStyle(SwissColor.ink)
+                        }
                     }
                 }
             }
         }
-        .padding(12)
+        .padding(.horizontal, 28)
+        .padding(.top, 20)
+        .padding(.bottom, 12)
+        .background(SwissColor.surface)
     }
 
     @ViewBuilder
@@ -1422,7 +1461,7 @@ struct NicheExplorerView: View {
                 )
             } else {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 26) {
                         if sourceMode == .ownDB && !ownDBSuggestions.isEmpty {
                             suggestedSearchesPanel(ownDBSuggestions)
                         }
@@ -1434,20 +1473,27 @@ struct NicheExplorerView: View {
                             relatedNichesPanel(current)
                         }
                         if visiblePosts.isEmpty && !current.posts.isEmpty {
-                            ContentUnavailableView(
-                                outliersOnly ? "No outliers detected in this slice" : "No posts match the current filter",
-                                systemImage: outliersOnly ? "flame" : "line.3.horizontal.decrease.circle",
-                                description: Text(outliersOnly
-                                    ? "Outlier detection requires at least \(CohortOutlierDetector.minimumCohortSize) \(platformFilter.rawValue) posts with engagement metrics and a breakout ≥1.8× above the peer median."
-                                    : "Switch between All, Organic, and Sponsored or clear the active creator or hashtag filter.")
-                            )
-                            .padding(.vertical, 24)
+                            VStack(alignment: .leading, spacing: 6) {
+                                SwissKicker("NO MATCHES")
+                                Text(outliersOnly ? "No outliers detected in this slice" : "No posts match the current filter")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(SwissColor.ink)
+                                Text(outliersOnly
+                                    ? "Outlier detection requires ≥\(CohortOutlierDetector.minimumCohortSize) posts with engagement metrics."
+                                    : "Adjust content filter or clear creator/hashtag selection.")
+                                    .font(SwissFont.body)
+                                    .foregroundStyle(SwissColor.inkSecondary)
+                            }
+                            .padding(.vertical, 20)
                         } else if !visiblePosts.isEmpty {
                             resultsList
                         }
                     }
-                    .padding(14)
+                    .padding(.horizontal, 28)
+                    .padding(.vertical, 22)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
             }
         } else if sourceMode == .ownDB {
             ContentUnavailableView {
@@ -1483,31 +1529,20 @@ struct NicheExplorerView: View {
     }
 
     private func suggestedSearchesPanel(_ suggestions: [String]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Label("Suggested searches (\(suggestions.count))", systemImage: "magnifyingglass")
-                    .font(.headline)
-                Spacer()
-                Text("Click any suggestion to explore it").font(.caption).foregroundStyle(.secondary)
-            }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(suggestions, id: \.self) { suggestion in
-                        Button {
-                            query = suggestion
-                        } label: {
-                            Label(suggestion, systemImage: "magnifyingglass")
-                                .font(.caption)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
+        VStack(alignment: .leading, spacing: 10) {
+            SwissSectionHeader(
+                index: "01",
+                title: "Suggested Searches",
+                subtitle: "\(suggestions.count) English"
+            )
+            SwissFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                ForEach(suggestions, id: \.self) { suggestion in
+                    Button(suggestion) { query = suggestion }
+                        .buttonStyle(SwissOutlineButtonStyle(compact: true))
                 }
             }
         }
-        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
     }
 
     private func topCreatorsPanel(
@@ -1525,152 +1560,162 @@ struct NicheExplorerView: View {
         }()
         let derivedByHandle = Dictionary(uniqueKeysWithValues: derivedCreators.map { ($0.handle.lowercased(), $0) })
 
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
-                Label(
-                    effectiveMode == .fromWinningVideos
-                        ? "Top \(derivedCreators.count) creators (from winning videos)"
-                        : "Top \(platformUsers.count) \(platformFilter == .youtube ? "channels" : "creators") (platform search)",
-                    systemImage: "person.2.fill"
+        return VStack(alignment: .leading, spacing: 10) {
+            SwissSectionHeader(
+                index: "02",
+                title: "Top Creators"
+            ) {
+                SwissUnderlineTabs(
+                    items: [
+                        SwissUnderlineTabItem(TopCreatorsMode.fromWinningVideos, label: "From Videos", count: derivedCreators.count),
+                        SwissUnderlineTabItem(TopCreatorsMode.platformSearch, label: "Platform Search", count: platformUsers.count),
+                    ],
+                    selection: $topCreatorsMode,
+                    compact: true
                 )
-                .font(.headline)
-                Spacer()
-                Picker("Creator source", selection: $topCreatorsMode) {
-                    Text("From winning videos (\(derivedCreators.count))").tag(TopCreatorsMode.fromWinningVideos)
-                    Text("Platform search (\(platformUsers.count))").tag(TopCreatorsMode.platformSearch)
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 340)
             }
 
             if effectiveMode == .fromWinningVideos {
-                ForEach(Array(derivedCreators.enumerated()), id: \.element.id) { idx, creator in
-                    let tracking = library.trackingState(platform: creator.platform, handle: creator.handle)
-                    let isSelected = activeCreatorFilter?.caseInsensitiveCompare(creator.handle) == .orderedSame
-                    HStack(spacing: 10) {
-                        Text("#\(idx + 1)")
-                            .font(.caption.monospacedDigit().weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 24, alignment: .trailing)
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Button {
-                                    activeCreatorFilter = isSelected ? nil : creator.handle
-                                } label: {
-                                    Text("@\(creator.handle)")
-                                        .font(.callout.weight(.semibold))
-                                        .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
-                                }
-                                .buttonStyle(.plain)
-                                .help(isSelected ? "Clear creator filter" : "Filter videos below to @\(creator.handle)")
+                VStack(spacing: 0) {
+                    ForEach(Array(derivedCreators.enumerated()), id: \.element.id) { idx, creator in
+                        let tracking = library.trackingState(platform: creator.platform, handle: creator.handle)
+                        let isSelected = activeCreatorFilter?.caseInsensitiveCompare(creator.handle) == .orderedSame
+                        HStack(spacing: 12) {
+                            Text(String(format: "%02d", idx + 1))
+                                .font(SwissFont.microTabular)
+                                .foregroundStyle(SwissColor.inkTertiary)
+                                .frame(width: 22, alignment: .leading)
 
-                                badge(
-                                    "\(creator.videoCount) video\(creator.videoCount == 1 ? "" : "s") · \(creator.totalViews.formatted(.number.notation(.compactName))) views",
-                                    color: .secondary
-                                )
+                            Button {
+                                activeCreatorFilter = isSelected ? nil : creator.handle
+                            } label: {
+                                Text("@\(creator.handle)")
+                                    .font(SwissFont.bodyStrong)
+                                    .foregroundStyle(isSelected ? SwissColor.accent : SwissColor.ink)
+                            }
+                            .buttonStyle(.plain)
+                            .help(isSelected ? "Clear creator filter" : "Filter videos below to @\(creator.handle)")
 
+                            if creator.sponsoredCount > 0 {
+                                SwissTag("\(creator.sponsoredCount) AD", tone: .caution)
+                            }
+
+                            Spacer()
+
+                            Text("\(creator.videoCount) vid")
+                                .font(SwissFont.microTabular)
+                                .foregroundStyle(SwissColor.inkSecondary)
+                                .frame(width: 48, alignment: .trailing)
+
+                            Text(SwissNumber.compact(creator.totalViews))
+                                .font(SwissFont.tabularStrong)
+                                .foregroundStyle(SwissColor.ink)
+                                .frame(width: 66, alignment: .trailing)
+
+                            Group {
                                 if let best = creator.bestOutlierSignal {
-                                    let countSuffix = creator.outlierVideoCount > 1 ? " (\(creator.outlierVideoCount) outliers)" : ""
-                                    Label("\(best.badgeText)\(countSuffix)", systemImage: "flame.fill")
-                                        .font(.caption2.weight(.semibold))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(Color.purple.opacity(0.18), in: Capsule())
-                                        .foregroundStyle(.purple)
+                                    Text(best.badgeText)
+                                        .font(SwissFont.tabularStrong)
+                                        .foregroundStyle(SwissColor.accent)
                                         .help(creator.outlierDetailTooltip ?? best.detailText)
-                                }
-
-                                if creator.sponsoredCount > 0 {
-                                    badge("\(creator.sponsoredCount) sponsored", color: .orange)
+                                } else {
+                                    Text("—")
+                                        .font(SwissFont.tabular)
+                                        .foregroundStyle(SwissColor.inkTertiary)
                                 }
                             }
+                            .frame(width: 72, alignment: .trailing)
+
+                            CreatorTrackingMenu(
+                                tracksContent: tracking.content,
+                                tracksAds: tracking.ads
+                            ) { content, ads in
+                                updateCreatorTracking(handle: creator.handle, platform: creator.platform, content: content, ads: ads)
+                            }
+
+                            let profileBase = creator.platform == "youtube" ? "https://www.youtube.com/@" : "https://www.tiktok.com/@"
+                            if let url = URL(string: "\(profileBase)\(creator.handle)") {
+                                Link("↗", destination: url)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(SwissColor.inkSecondary)
+                            }
                         }
-                        Spacer()
-                        let profileBase = creator.platform == "youtube" ? "https://www.youtube.com/@" : "https://www.tiktok.com/@"
-                        if let url = URL(string: "\(profileBase)\(creator.handle)") {
-                            Link("Profile", destination: url).font(.caption)
-                        }
-                        CreatorTrackingMenu(
-                            tracksContent: tracking.content,
-                            tracksAds: tracking.ads
-                        ) { content, ads in
-                            updateCreatorTracking(handle: creator.handle, platform: creator.platform, content: content, ads: ads)
-                        }
+                        .padding(.vertical, 8)
+                        .padding(.horizontal, isSelected ? 6 : 0)
+                        .background(isSelected ? SwissColor.surfaceMuted : Color.clear)
+                        SwissHairline()
                     }
-                    .padding(.vertical, 3)
-                    .padding(.horizontal, 6)
-                    .background(isSelected ? Color.accentColor.opacity(0.1) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
                 }
             } else {
-                ForEach(Array(platformUsers.prefix(10).enumerated()), id: \.element.id) { idx, user in
-                    let tracking = library.trackingState(platform: user.platform, handle: user.handle)
-                    let matched = derivedByHandle[user.handle.lowercased()]
-                    let isSelected = activeCreatorFilter?.caseInsensitiveCompare(user.handle) == .orderedSame
-                    HStack(spacing: 10) {
-                        Text("#\(idx + 1)")
-                            .font(.caption.monospacedDigit().weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 24, alignment: .trailing)
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Button {
-                                    if matched != nil {
-                                        activeCreatorFilter = isSelected ? nil : user.handle
-                                    }
-                                } label: {
-                                    Text("@\(user.handle)")
-                                        .font(.callout.weight(.semibold))
-                                        .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
-                                }
-                                .buttonStyle(.plain)
+                VStack(spacing: 0) {
+                    ForEach(Array(platformUsers.prefix(10).enumerated()), id: \.element.id) { idx, user in
+                        let tracking = library.trackingState(platform: user.platform, handle: user.handle)
+                        let matched = derivedByHandle[user.handle.lowercased()]
+                        let isSelected = activeCreatorFilter?.caseInsensitiveCompare(user.handle) == .orderedSame
+                        HStack(spacing: 12) {
+                            Text(String(format: "%02d", idx + 1))
+                                .font(SwissFont.microTabular)
+                                .foregroundStyle(SwissColor.inkTertiary)
+                                .frame(width: 22, alignment: .leading)
 
-                                if let name = user.displayName {
-                                    Text(name).font(.caption).foregroundStyle(.secondary)
-                                }
-                                if let followers = user.followers {
-                                    badge(followers, color: .secondary)
-                                }
-                                if let matched {
-                                    badge("\(matched.videoCount) in top videos", color: .blue)
-                                    if let best = matched.bestOutlierSignal {
-                                        Label(best.badgeText, systemImage: "flame.fill")
-                                            .font(.caption2.weight(.semibold))
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(Color.purple.opacity(0.18), in: Capsule())
-                                            .foregroundStyle(.purple)
-                                            .help(matched.outlierDetailTooltip ?? best.detailText)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 8) {
+                                    Button {
+                                        if matched != nil {
+                                            activeCreatorFilter = isSelected ? nil : user.handle
+                                        }
+                                    } label: {
+                                        Text("@\(user.handle)")
+                                            .font(SwissFont.bodyStrong)
+                                            .foregroundStyle(isSelected ? SwissColor.accent : SwissColor.ink)
                                     }
-                                } else if !derivedCreators.isEmpty {
-                                    badge("0 in top videos", color: .orange)
+                                    .buttonStyle(.plain)
+
+                                    if let name = user.displayName {
+                                        Text(name).font(SwissFont.micro).foregroundStyle(SwissColor.inkSecondary).lineLimit(1)
+                                    }
+                                    if let followers = user.followers {
+                                        Text(followers).font(SwissFont.microTabular).foregroundStyle(SwissColor.inkSecondary)
+                                    }
+                                    if let matched {
+                                        SwissTag("\(matched.videoCount) IN TOP", tone: .ink)
+                                        if let best = matched.bestOutlierSignal {
+                                            SwissTag(best.badgeText, tone: .accent)
+                                        }
+                                    } else if !derivedCreators.isEmpty {
+                                        SwissTag("0 IN TOP", tone: .caution)
+                                    }
+                                }
+                                if let bio = user.bio {
+                                    Text(bio).font(SwissFont.micro).foregroundStyle(SwissColor.inkSecondary).lineLimit(1)
                                 }
                             }
-                            if let bio = user.bio {
-                                Text(bio).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+
+                            Spacer()
+
+                            CreatorTrackingMenu(
+                                tracksContent: tracking.content,
+                                tracksAds: tracking.ads
+                            ) { content, ads in
+                                updateCreatorTracking(handle: user.handle, platform: user.platform, content: content, ads: ads)
+                            }
+
+                            let profileBase = user.platform == "youtube" ? "https://www.youtube.com/@" : "https://www.tiktok.com/@"
+                            if let url = URL(string: "\(profileBase)\(user.handle)") {
+                                Link("↗", destination: url)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(SwissColor.inkSecondary)
                             }
                         }
-                        Spacer()
-                        let profileBase = user.platform == "youtube" ? "https://www.youtube.com/@" : "https://www.tiktok.com/@"
-                        if let url = URL(string: "\(profileBase)\(user.handle)") {
-                            Link("Profile", destination: url).font(.caption)
-                        }
-                        CreatorTrackingMenu(
-                            tracksContent: tracking.content,
-                            tracksAds: tracking.ads
-                        ) { content, ads in
-                            updateCreatorTracking(handle: user.handle, platform: user.platform, content: content, ads: ads)
-                        }
+                        .padding(.vertical, 8)
+                        .padding(.horizontal, isSelected ? 6 : 0)
+                        .background(isSelected ? SwissColor.surfaceMuted : Color.clear)
+                        SwissHairline()
                     }
-                    .padding(.vertical, 3)
-                    .padding(.horizontal, 6)
-                    .background(isSelected ? Color.accentColor.opacity(0.1) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
                 }
             }
         }
-        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
     }
 
     private func insightsPanel(_ response: NicheSearchResponse) -> some View {
@@ -1679,59 +1724,55 @@ struct NicheExplorerView: View {
         let organicRates = response.organicPosts.compactMap(\.likeRate).sorted()
         let medianRate = organicRates.isEmpty ? nil : organicRates[organicRates.count / 2]
 
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label(
-                    insights?.generatedByModel == true
-                        ? "Patterns in \(contentFilter.rawValue.lowercased()) results (Apple Intelligence)"
-                        : "Niche overview & engagement signals",
-                    systemImage: "sparkles"
-                )
-                .font(.headline)
-                Spacer()
+        return VStack(alignment: .leading, spacing: 14) {
+            SwissSectionHeader(
+                index: "03",
+                title: insights?.generatedByModel == true ? "Patterns (AI)" : "Overview & Signals"
+            ) {
                 if analyzing {
                     HStack(spacing: 6) {
-                        ProgressView().controlSize(.small)
-                        Text("Analyzing on-device…").font(.caption).foregroundStyle(.secondary)
+                        ProgressView().controlSize(.mini)
+                        Text("Analyzing…").font(SwissFont.micro).foregroundStyle(SwissColor.inkSecondary)
                     }
                 }
             }
 
-            HStack(spacing: 16) {
-                statChip("Returned", "\(response.posts.count)")
-                if let total = response.totalIndexed {
-                    statChip("Indexed", total.formatted(.number.notation(.compactName)))
-                }
-                statChip("Organic", "\(organicCount)")
-                statChip("Sponsored / Ads", "\(adCount)")
-                statChip("Outliers", "\(cohortOutliers.count)")
-                if let medianRate {
-                    statChip("Organic median like rate", "\((medianRate * 100).formatted(.number.precision(.fractionLength(1))))%")
-                }
-            }
+            SwissKPIStrip(items: [
+                SwissKPIItem(label: "Returned", value: "\(response.posts.count)", detail: response.totalIndexed.map { "\(SwissNumber.compact($0)) indexed" } ?? "Local slice"),
+                SwissKPIItem(label: "Organic / Ads", value: "\(organicCount) / \(adCount)", detail: "Content split"),
+                SwissKPIItem(label: "Outliers", value: "\(cohortOutliers.count)", detail: "≥1.8× peer median", emphasize: !cohortOutliers.isEmpty),
+                SwissKPIItem(label: "Med Like Rate", value: medianRate.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))%" } ?? "—", detail: "Organic posts"),
+            ])
 
             if let insights {
-                Text(insights.overview).font(.callout)
-                if !insights.commonPatterns.isEmpty {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ForEach(Array(insights.commonPatterns.enumerated()), id: \.offset) { _, pattern in
-                            HStack(alignment: .top, spacing: 6) {
-                                Text("•").foregroundStyle(.secondary)
-                                Text(pattern).font(.callout)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(insights.overview)
+                        .font(SwissFont.body)
+                        .foregroundStyle(SwissColor.ink)
+                    if !insights.commonPatterns.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(Array(insights.commonPatterns.enumerated()), id: \.offset) { _, pattern in
+                                HStack(alignment: .top, spacing: 8) {
+                                    Text("—").foregroundStyle(SwissColor.inkTertiary)
+                                    Text(pattern).font(SwissFont.body).foregroundStyle(SwissColor.inkSecondary)
+                                }
                             }
                         }
                     }
+                    HStack(alignment: .top, spacing: 10) {
+                        Rectangle().fill(SwissColor.accent).frame(width: 2)
+                        Text("Next angle: \(insights.whatToPostNext)")
+                            .font(SwissFont.bodyStrong)
+                            .foregroundStyle(SwissColor.ink)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    Text(insights.dataGaps)
+                        .font(SwissFont.micro)
+                        .foregroundStyle(SwissColor.inkTertiary)
                 }
-                Text("Next post angle: \(insights.whatToPostNext)")
-                    .font(.callout.weight(.medium))
-                Text(insights.dataGaps)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
         }
-        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
     }
 
     @ViewBuilder
@@ -1740,101 +1781,96 @@ struct NicheExplorerView: View {
         let suggestedNiches = insights?.relatedNiches ?? []
         if !organicTags.isEmpty || !suggestedNiches.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Label("Related hashtags & niches (organic only)", systemImage: "number")
-                        .font(.headline)
-                    Spacer()
-                    Text("Excludes sponsored posts & ad tags")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                SwissSectionHeader(
+                    index: "04",
+                    title: "Organic Hashtags & Adjacent Niches"
+                )
 
                 if !organicTags.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(organicTags, id: \.tag) { item in
-                                let isSelected = activeHashtag == item.tag
-                                HStack(spacing: 4) {
-                                    Button {
-                                        if isSelected {
-                                            activeHashtag = nil
-                                        } else {
-                                            activeHashtag = item.tag
-                                            if contentFilter == .sponsored {
-                                                contentFilter = .organic
-                                            }
+                    SwissFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                        ForEach(organicTags, id: \.tag) { item in
+                            let isSelected = activeHashtag == item.tag
+                            HStack(spacing: 5) {
+                                Button {
+                                    if isSelected {
+                                        activeHashtag = nil
+                                    } else {
+                                        activeHashtag = item.tag
+                                        if contentFilter == .sponsored {
+                                            contentFilter = .organic
                                         }
-                                    } label: {
-                                        Text("#\(item.tag) · \(item.count)")
-                                            .font(.caption.weight(isSelected ? .semibold : .regular))
                                     }
-                                    .buttonStyle(.plain)
+                                } label: {
+                                    Text("#\(item.tag) \(item.count)")
+                                        .font(SwissFont.microTabular)
+                                        .foregroundStyle(isSelected ? SwissColor.surface : SwissColor.ink)
+                                }
+                                .buttonStyle(.plain)
 
-                                    Button {
-                                        exploreRelatedNiche(item.tag)
-                                    } label: {
-                                        Image(systemName: "magnifyingglass")
-                                            .font(.caption2)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .help("Search \"\(item.tag)\" as a new niche")
+                                Button {
+                                    exploreRelatedNiche(item.tag)
+                                } label: {
+                                    Image(systemName: "arrow.up.right")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundStyle(isSelected ? SwissColor.surface : SwissColor.inkTertiary)
                                 }
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 5)
-                                .background(
-                                    isSelected ? Color.accentColor.opacity(0.2) : Color.secondary.opacity(0.12),
-                                    in: Capsule()
-                                )
-                                .overlay {
-                                    Capsule().strokeBorder(
-                                        isSelected ? Color.accentColor : Color.clear,
-                                        lineWidth: 1
-                                    )
-                                }
+                                .buttonStyle(.plain)
+                                .help("Search \"\(item.tag)\" as a new niche")
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4.5)
+                            .background(isSelected ? SwissColor.ink : Color.clear, in: Rectangle())
+                            .overlay {
+                                Rectangle().strokeBorder(isSelected ? SwissColor.ink : SwissColor.hairline, lineWidth: 1)
                             }
                         }
                     }
                 }
 
                 if !suggestedNiches.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            Text("Explore next:")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 6) {
+                        SwissKicker("Explore next")
+                        SwissFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
                             ForEach(suggestedNiches, id: \.self) { niche in
-                                Button {
+                                Button("\(niche) ↗") {
                                     exploreRelatedNiche(niche)
-                                } label: {
-                                    Label(niche, systemImage: "arrow.up.right")
-                                        .font(.caption)
                                 }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
+                                .buttonStyle(SwissOutlineButtonStyle(compact: true))
                             }
                         }
                     }
                 }
             }
-            .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
-        }
-    }
-
-    private func statChip(_ label: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label).font(.caption2).foregroundStyle(.secondary)
-            Text(value).font(.callout.monospacedDigit().weight(.semibold))
         }
     }
 
     private var resultsList: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 0) {
+            SwissSectionHeader(
+                index: "05",
+                title: "Results",
+                subtitle: "\(visiblePosts.count) video\(visiblePosts.count == 1 ? "" : "s")"
+            )
+            .padding(.bottom, 10)
+
+            SwissTableHeaderRow {
+                Text("").frame(width: 18)
+                Text("#").frame(width: 24, alignment: .leading)
+                Text("POST / CREATOR").frame(maxWidth: .infinity, alignment: .leading)
+                Text("VIEWS").frame(width: 62, alignment: .trailing)
+                Text("LIKES").frame(width: 56, alignment: .trailing)
+                Text("LIKE %").frame(width: 50, alignment: .trailing)
+                Text("SIGNAL").frame(width: 72, alignment: .trailing)
+                Text("").frame(width: 112, alignment: .trailing)
+            }
+
             ForEach(visiblePosts) { post in
                 let inCatalog = existingPostIDs.contains(post.id)
                 let outlier = cohortOutliers[post.id]
                 let tracking = library.trackingState(platform: post.platform, handle: post.handle)
+                let paw = library.punchAboveWeight(views: post.views, platform: post.platform, handle: post.handle)
+
                 HStack(alignment: .top, spacing: 12) {
                     Toggle(isOn: Binding(
                         get: { selectedIDs.contains(post.id) },
@@ -1846,99 +1882,109 @@ struct NicheExplorerView: View {
                     }
                     .toggleStyle(.checkbox)
                     .labelsHidden()
-                    .padding(.top, 4)
+                    .frame(width: 18)
+                    .padding(.top, 2)
 
-                    Text("#\(post.rank)")
-                        .font(.callout.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 28, alignment: .trailing)
+                    Text(String(format: "%02d", post.rank))
+                        .font(SwissFont.microTabular)
+                        .foregroundStyle(SwissColor.inkTertiary)
+                        .frame(width: 24, alignment: .leading)
+                        .padding(.top, 2)
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 8) {
-                            Text("@\(post.handle)").font(.headline)
-                            if let best = outlier?.best {
-                                Label(best.badgeText, systemImage: "flame.fill")
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.purple.opacity(0.18), in: Capsule())
-                                    .foregroundStyle(.purple)
-                                    .help(outlier?.signals.map(\.detailText).joined(separator: "\n") ?? best.detailText)
-                            }
-                            if let paw = library.punchAboveWeight(views: post.views, platform: post.platform, handle: post.handle),
-                               paw.ratio >= Library.punchAboveWeightThreshold {
-                                Label("\(paw.ratio.formatted(.number.precision(.fractionLength(1))))× fol", systemImage: "bolt.fill")
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.yellow.opacity(0.22), in: Capsule())
-                                    .foregroundStyle(.orange)
-                                    .help("Punching Above Weight: \((post.views ?? 0).formatted(.number.notation(.compactName))) views ÷ \(paw.followers.formatted(.number.notation(.compactName))) \(post.platform == "youtube" ? "subscribers" : "followers") = \(paw.ratio.formatted(.number.precision(.fractionLength(1))))×")
-                            }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(post.displayTitle)
+                            .font(SwissFont.bodyStrong)
+                            .foregroundStyle(SwissColor.ink)
+                            .lineLimit(2)
+
+                        HStack(spacing: 6) {
+                            Text("@\(post.handle)")
+                                .font(SwissFont.micro)
+                                .foregroundStyle(SwissColor.inkSecondary)
                             if post.isLikelyAd {
-                                badge("Sponsored / Ad", color: .orange)
+                                SwissTag("AD", tone: .caution)
                             } else if post.isOrganicHit {
-                                badge("Organic hit", color: .green)
-                            }
-                            if sourceMode == .ownDB && lensFilter == .all && post.sessionMode == "authenticated" {
-                                badge(post.sessionLabel.map { "Logged in: \($0)" } ?? "Logged in", color: .secondary)
+                                SwissTag("HIT", tone: .positive)
                             }
                             if inCatalog {
-                                badge("In catalog", color: .blue)
+                                SwissTag("SAVED")
+                            }
+                            if sourceMode == .ownDB && lensFilter == .all && post.sessionMode == "authenticated" {
+                                SwissTag(post.sessionLabel ?? "AUTH")
                             }
                             if let date = post.publishedAt {
                                 Text(date.formatted(date: .abbreviated, time: .omitted))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    .font(SwissFont.microTabular)
+                                    .foregroundStyle(SwissColor.inkTertiary)
                             }
-                            Spacer()
-                            CreatorTrackingMenu(
-                                tracksContent: tracking.content,
-                                tracksAds: tracking.ads
-                            ) { content, ads in
-                                updateCreatorTracking(handle: post.handle, platform: post.platform, content: content, ads: ads)
-                            }
-                            if let url = URL(string: post.postUrl) {
-                                Link("Open on \(post.platformLabel)", destination: url)
-                                    .font(.caption)
-                            }
-                        }
-
-                        Text(post.displayTitle)
-                            .font(.callout)
-                            .lineLimit(2)
-
-                        HStack(spacing: 14) {
-                            metric("Views", "play.fill", post.views)
-                            metric("Likes", "heart.fill", post.likes)
-                            if let rate = post.likeRate {
-                                Label(
-                                    "\((rate * 100).formatted(.number.precision(.fractionLength(1))))% like rate",
-                                    systemImage: "percent"
-                                )
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(post.isLikelyAd ? .orange : (post.isOrganicHit ? .green : .secondary))
-                            }
-                            metric("Comments", "bubble.left", post.comments)
-                            metric("Shares", "arrowshape.turn.up.right", post.shares)
                         }
 
                         if !post.hashtags.isEmpty {
                             HStack(spacing: 6) {
-                                ForEach(post.hashtags.prefix(8), id: \.self) { tag in
+                                ForEach(post.hashtags.prefix(6), id: \.self) { tag in
                                     Button("#\(tag)") {
                                         activeHashtag = (activeHashtag == tag) ? nil : tag
                                     }
                                     .buttonStyle(.plain)
-                                    .font(.caption2)
-                                    .foregroundStyle(activeHashtag == tag ? Color.accentColor : .secondary)
+                                    .font(SwissFont.micro)
+                                    .foregroundStyle(activeHashtag == tag ? SwissColor.accent : SwissColor.inkTertiary)
                                 }
                             }
                         }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Text(post.views.map { SwissNumber.compact($0) } ?? "—")
+                        .font(SwissFont.tabularStrong)
+                        .foregroundStyle(SwissColor.ink)
+                        .frame(width: 62, alignment: .trailing)
+
+                    Text(post.likes.map { SwissNumber.compact($0) } ?? "—")
+                        .font(SwissFont.tabular)
+                        .foregroundStyle(SwissColor.inkSecondary)
+                        .frame(width: 56, alignment: .trailing)
+
+                    Text(post.likeRate.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))%" } ?? "—")
+                        .font(SwissFont.tabular)
+                        .foregroundStyle(post.isOrganicHit ? SwissColor.positive : SwissColor.inkSecondary)
+                        .frame(width: 50, alignment: .trailing)
+
+                    VStack(alignment: .trailing, spacing: 2) {
+                        if let best = outlier?.best {
+                            Text(best.badgeText)
+                                .font(SwissFont.tabularStrong)
+                                .foregroundStyle(SwissColor.accent)
+                                .help(outlier?.signals.map(\.detailText).joined(separator: "\n") ?? best.detailText)
+                        } else if let paw, paw.ratio >= Library.punchAboveWeightThreshold {
+                            Text("\(paw.ratio.formatted(.number.precision(.fractionLength(1))))× fol")
+                                .font(SwissFont.tabularStrong)
+                                .foregroundStyle(SwissColor.caution)
+                        } else {
+                            Text("—")
+                                .font(SwissFont.tabular)
+                                .foregroundStyle(SwissColor.inkTertiary)
+                        }
+                    }
+                    .frame(width: 72, alignment: .trailing)
+
+                    HStack(spacing: 8) {
+                        CreatorTrackingMenu(
+                            tracksContent: tracking.content,
+                            tracksAds: tracking.ads
+                        ) { content, ads in
+                            updateCreatorTracking(handle: post.handle, platform: post.platform, content: content, ads: ads)
+                        }
+                        if let url = URL(string: post.postUrl) {
+                            Link("↗", destination: url)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(SwissColor.inkSecondary)
+                                .help("Open on \(post.platformLabel)")
+                        }
+                    }
+                    .frame(width: 112, alignment: .trailing)
                 }
-                .padding(10)
-                .background(.background.secondary, in: RoundedRectangle(cornerRadius: 8))
+                .padding(.vertical, 10)
+                SwissHairline()
             }
         }
     }
@@ -2393,6 +2439,9 @@ enum FirecrawlLocalScraper {
         let sugURL = tiktokURL(path: "/api/search/general/sug/", queryItems: [
             URLQueryItem(name: "keyword", value: trimmed),
             URLQueryItem(name: "aid", value: "1988"),
+            URLQueryItem(name: "app_language", value: "en"),
+            URLQueryItem(name: "region", value: "US"),
+            URLQueryItem(name: "priority_region", value: "US"),
         ])
         if let sugPage = try? await scrapePage(url: sugURL, localBaseURL: localBaseURL, authHeader: authHeader) {
             suggestions.append(contentsOf: extractSuggestions(from: sugPage, original: trimmed))
@@ -2400,14 +2449,18 @@ enum FirecrawlLocalScraper {
         if suggestions.isEmpty {
             let ts = String(Int(Date().timeIntervalSince1970 * 1000))
             let searchURL = tiktokURL(path: "/search", queryItems: [
-                URLQueryItem(name: "lang", value: "en-GB"),
+                URLQueryItem(name: "lang", value: "en-US"),
                 URLQueryItem(name: "q", value: trimmed),
                 URLQueryItem(name: "t", value: ts),
             ])
             let page = try await scrapePage(url: searchURL, localBaseURL: localBaseURL, authHeader: authHeader)
             suggestions.append(contentsOf: extractSuggestions(from: page, original: trimmed))
         }
-        return dedupeStrings(suggestions, excluding: trimmed, limit: 15)
+        return dedupeStrings(
+            suggestions.filter { SwissLanguageFilter.isEnglishSuggestion($0) },
+            excluding: trimmed,
+            limit: 15
+        )
     }
 
     private static func extractSuggestions(from page: PageResult, original: String) -> [String] {

@@ -88,7 +88,6 @@ struct ResearchSessionMenu: View {
 
     var body: some View {
         let isAnon = activeProfile == nil
-        let tint: Color = isAnon ? .secondary : .orange
         Menu {
             Button {
                 activeProfileID = nil
@@ -118,18 +117,22 @@ struct ResearchSessionMenu: View {
             Divider()
             Button("Manage \(platform.rawValue) sessions…", action: onManage)
         } label: {
-            Label(
-                activeProfile.map { "Logged in: \($0.name)" } ?? "Anonymous",
-                systemImage: isAnon ? "person.crop.circle.badge.questionmark" : "person.crop.circle.badge.checkmark"
-            )
-            .font(.caption.weight(.semibold))
+            HStack(spacing: 5) {
+                Rectangle()
+                    .fill(isAnon ? SwissColor.inkTertiary : SwissColor.accent)
+                    .frame(width: 5, height: 5)
+                Text(activeProfile.map { "Session: \($0.name)" } ?? "Anonymous")
+                    .font(SwissFont.microStrong)
+                    .foregroundStyle(isAnon ? SwissColor.inkSecondary : SwissColor.ink)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4.5)
+            .overlay {
+                Rectangle().strokeBorder(isAnon ? SwissColor.hairline : SwissColor.accent.opacity(0.5), lineWidth: 1)
+            }
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(tint.opacity(0.14), in: Capsule())
-        .foregroundStyle(tint)
     }
 }
 

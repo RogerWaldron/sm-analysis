@@ -22,40 +22,48 @@ struct CreatorCRMHeader: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
+            SwissHairline()
             HStack(spacing: 10) {
                 ForEach(creator.accounts) { account in
                     let stats = platformStats(for: account.platform)
-                    let viewsText = stats.medianViews.map { " · med \($0.formatted(.number.notation(.compactName))) views" } ?? ""
-                    let rateText = stats.medianLikeRate.map { " · \((($0) * 100).formatted(.number.precision(.fractionLength(1))))% like rate" } ?? ""
+                    let viewsText = stats.medianViews.map { " · med \(SwissNumber.compact($0))" } ?? ""
+                    let rateText = stats.medianLikeRate.map { " · \((($0) * 100).formatted(.number.precision(.fractionLength(1))))%" } ?? ""
                     HStack(spacing: 6) {
-                        Text("\(account.platformLabel) @\(account.handle)")
-                            .font(.caption.weight(.semibold))
-                        Text("(\(stats.count) posts\(viewsText)\(rateText))")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        Text(account.platformLabel.uppercased())
+                            .font(SwissFont.kicker)
+                            .foregroundStyle(SwissColor.inkTertiary)
+                        Text("@\(account.handle)")
+                            .font(SwissFont.microStrong)
+                            .foregroundStyle(SwissColor.ink)
+                        Text("\(stats.count) posts\(viewsText)\(rateText)")
+                            .font(SwissFont.microTabular)
+                            .foregroundStyle(SwissColor.inkSecondary)
                     }
                     .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(.background.secondary, in: Capsule())
+                    .padding(.vertical, 5)
+                    .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
                 }
+
                 CreatorTrackingMenu(
                     tracksContent: creator.tracksContent,
                     tracksAds: creator.tracksAds,
                     onChange: onSetTracking
                 )
-                Button("Link platform account", systemImage: "link.badge.plus", action: onLinkPlatform)
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+
+                Button("Link Account", action: onLinkPlatform)
+                    .buttonStyle(SwissOutlineButtonStyle(compact: true))
+
                 Spacer()
             }
 
             HStack(spacing: 10) {
-                Text("Outreach").font(.caption).foregroundStyle(.secondary)
+                SwissKicker("Outreach")
                 Picker("Outreach", selection: $selectedStatus) {
                     ForEach(CreatorOutreachStatus.allCases) { Text($0.label).tag($0) }
                 }
                 .labelsHidden()
+                .controlSize(.small)
                 .frame(maxWidth: 145)
                 .onChange(of: selectedStatus) { _, newStatus in
                     if newStatus != creator.effectiveOutreach {
@@ -64,21 +72,22 @@ struct CreatorCRMHeader: View {
                 }
 
                 TextField("UGC outreach notes, rates, email…", text: $notesDraft)
-                    .textFieldStyle(.roundedBorder)
-                    .controlSize(.small)
-                    .frame(maxWidth: 320)
+                    .textFieldStyle(.plain)
+                    .font(SwissFont.micro)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(SwissColor.canvas)
+                    .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
+                    .frame(maxWidth: 340)
 
                 Button("Save CRM") {
                     onUpdateOutreach(selectedStatus, notesDraft)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(SwissPrimaryButtonStyle(compact: true))
 
                 Spacer()
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.bottom, 8)
         .onAppear { selectedStatus = creator.effectiveOutreach }
         .onChange(of: creator.id) { _, _ in selectedStatus = creator.effectiveOutreach }
     }
@@ -93,9 +102,9 @@ struct CreatorTrackingMenu: View {
 
     private var buttonLabel: String {
         switch (tracksContent, tracksAds) {
-        case (true, true): "Tracking: Content + Ads"
-        case (true, false): "Tracking: Content"
-        case (false, true): "Tracking: Ads"
+        case (true, true): "Content + Ads"
+        case (true, false): "Content"
+        case (false, true): "Ads"
         case (false, false): "Track"
         }
     }
@@ -118,7 +127,7 @@ struct CreatorTrackingMenu: View {
                 Button {
                     onChange(true, true)
                 } label: {
-                    Label("Track Content + Ads", systemImage: "sparkles")
+                    Label("Track Content + Ads", systemImage: "checkmark.circle.fill")
                 }
             }
 
@@ -131,11 +140,22 @@ struct CreatorTrackingMenu: View {
                 }
             }
         } label: {
-            Label(buttonLabel, systemImage: isTracked ? "checkmark.circle.fill" : "plus.circle")
-                .font(.caption.weight(.medium))
+            HStack(spacing: 5) {
+                Rectangle()
+                    .fill(isTracked ? SwissColor.positive : SwissColor.inkTertiary)
+                    .frame(width: 5, height: 5)
+                Text(buttonLabel)
+                    .font(.system(size: 11, weight: isTracked ? .semibold : .medium))
+                    .foregroundStyle(isTracked ? SwissColor.ink : SwissColor.inkSecondary)
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4)
+            .background(isTracked ? SwissColor.surfaceMuted : Color.clear, in: Rectangle())
+            .overlay {
+                Rectangle().strokeBorder(isTracked ? SwissColor.ink.opacity(0.35) : SwissColor.hairline, lineWidth: 1)
+            }
         }
-        .menuStyle(.borderedButton)
-        .controlSize(.small)
-        .tint(isTracked ? .green : .accentColor)
+        .menuStyle(.borderlessButton)
+        .fixedSize()
     }
 }

@@ -449,7 +449,7 @@ struct CreativeBriefSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 680, height: 560)
+        .frame(minWidth: 540, idealWidth: 680, minHeight: 420, idealHeight: 560)
         .task(id: initialBrief.id) {
             guard !brief.generatedByModel else { return }
             enhancing = true

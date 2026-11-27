@@ -13,13 +13,16 @@ struct HelpView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 20) {
                 VStack(alignment: .leading, spacing: 6) {
+                    SwissKicker("DOCUMENTATION")
                     Text("How SM Analysis Works")
-                        .font(.largeTitle.bold())
+                        .font(SwissFont.displayTitle)
+                        .tracking(-0.5)
+                        .foregroundStyle(SwissColor.ink)
                     Text("Your local-first marketing research workspace for discovering organic breakouts, analyzing competitor ads, tracking creators selectively, and turning winners into UGC creative briefs.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                        .font(SwissFont.body)
+                        .foregroundStyle(SwissColor.inkSecondary)
                 }
 
                 helpCard(
@@ -132,9 +135,10 @@ struct HelpView: View {
                 }
             }
             .frame(maxWidth: 820, alignment: .leading)
-            .padding(24)
+            .padding(28)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .background(SwissColor.canvas)
         .navigationTitle("How It Works")
     }
 
@@ -145,24 +149,25 @@ struct HelpView: View {
         @ViewBuilder content: () -> Content
     ) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label(title, systemImage: icon)
-                .font(.headline)
-                .foregroundStyle(tint == .secondary ? .primary : tint)
+            SwissHairline()
+            Text(title.uppercased())
+                .font(SwissFont.kicker)
+                .tracking(1.1)
+                .foregroundStyle(SwissColor.ink)
             VStack(alignment: .leading, spacing: 7) {
                 content()
             }
         }
-        .padding(16)
+        .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
     }
 
     private func bullet(_ lead: String, _ body: String) -> some View {
         HStack(alignment: .top, spacing: 8) {
-            Text("•")
-                .foregroundStyle(.secondary)
-            Text("\(Text("\(lead): ").fontWeight(.semibold))\(Text(body).foregroundStyle(.secondary))")
-                .font(.callout)
+            Text("—")
+                .foregroundStyle(SwissColor.inkTertiary)
+            Text("\(Text("\(lead): ").fontWeight(.semibold).foregroundStyle(SwissColor.ink))\(Text(body).foregroundStyle(SwissColor.inkSecondary))")
+                .font(SwissFont.body)
                 .textSelection(.enabled)
         }
     }
@@ -171,13 +176,16 @@ struct HelpView: View {
 struct AnalyticsHelpView: View {
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 20) {
                 VStack(alignment: .leading, spacing: 6) {
+                    SwissKicker("METHODOLOGY")
                     Text("Analytics, Scoring & Niche Scorecard")
-                        .font(.largeTitle.bold())
+                        .font(SwissFont.displayTitle)
+                        .tracking(-0.5)
+                        .foregroundStyle(SwissColor.ink)
                     Text("How SM Analysis calculates Opportunity Scores, Creator Concentration, Recency & Velocity, 3-Way Platform Traffic, and Format-Isolated Breakouts.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                        .font(SwissFont.body)
+                        .foregroundStyle(SwissColor.inkSecondary)
                 }
 
                 card(
@@ -267,9 +275,10 @@ struct AnalyticsHelpView: View {
                 }
             }
             .frame(maxWidth: 820, alignment: .leading)
-            .padding(24)
+            .padding(28)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .background(SwissColor.canvas)
         .navigationTitle("Analytics & Scoring")
     }
 
@@ -280,24 +289,25 @@ struct AnalyticsHelpView: View {
         @ViewBuilder content: () -> Content
     ) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label(title, systemImage: icon)
-                .font(.headline)
-                .foregroundStyle(tint == .secondary ? .primary : tint)
+            SwissHairline()
+            Text(title.uppercased())
+                .font(SwissFont.kicker)
+                .tracking(1.1)
+                .foregroundStyle(SwissColor.ink)
             VStack(alignment: .leading, spacing: 7) {
                 content()
             }
         }
-        .padding(16)
+        .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
     }
 
     private func bullet(_ lead: String, _ body: String) -> some View {
         HStack(alignment: .top, spacing: 8) {
-            Text("•")
-                .foregroundStyle(.secondary)
-            Text("\(Text("\(lead): ").fontWeight(.semibold))\(Text(body).foregroundStyle(.secondary))")
-                .font(.callout)
+            Text("—")
+                .foregroundStyle(SwissColor.inkTertiary)
+            Text("\(Text("\(lead): ").fontWeight(.semibold).foregroundStyle(SwissColor.ink))\(Text(body).foregroundStyle(SwissColor.inkSecondary))")
+                .font(SwissFont.body)
                 .textSelection(.enabled)
         }
     }

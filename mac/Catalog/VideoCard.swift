@@ -29,40 +29,73 @@ struct VideoCard: View {
 
     var body: some View {
         Button(action: select) {
-            VStack(alignment: .leading, spacing: 8) {
-                Rectangle().fill(.black.opacity(0.85))
-                    .aspectRatio(4 / 3, contentMode: .fit)
+            VStack(alignment: .leading, spacing: 0) {
+                Rectangle()
+                    .fill(SwissColor.surfaceMuted)
+                    .aspectRatio(5 / 4, contentMode: .fit)
                     .overlay {
                         if let cover {
-                            Image(decorative: cover, scale: 1).resizable().scaledToFit()
+                            Image(decorative: cover, scale: 1)
+                                .resizable()
+                                .scaledToFill()
                         } else if let raw = video.thumbnailUrl, let url = URL(string: raw), url.scheme == "https" {
                             AsyncImage(url: url) { phase in
-                                if let image = phase.image { image.resizable().scaledToFit() } else { placeholder }
+                                if let image = phase.image {
+                                    image.resizable().scaledToFill()
+                                } else {
+                                    placeholder
+                                }
                             }
                         } else {
                             placeholder
                         }
-                    }.clipped()
+                    }
+                    .clipped()
+
+                SwissHairline()
+
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(video.name).font(.headline).lineLimit(1)
-                    if !video.hashtags.isEmpty {
-                        Text(video.hashtags.map { "#" + $0 }.joined(separator: " "))
-                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Text(video.name)
+                        .font(SwissFont.bodyStrong)
+                        .foregroundStyle(SwissColor.ink)
+                        .lineLimit(1)
+
+                    HStack(spacing: 6) {
+                        Text("@\(video.handle)")
+                            .font(SwissFont.micro)
+                            .foregroundStyle(SwissColor.inkSecondary)
+                            .lineLimit(1)
+                        Spacer()
+                        Text(video.platform == "youtube" ? (video.isYouTubeShort ? "YT SH" : "YT") : "TT")
+                            .font(SwissFont.kicker)
+                            .foregroundStyle(SwissColor.inkTertiary)
                     }
-                    HStack(spacing: 12) {
-                        metric("Likes", "heart", video.likes)
-                        metric("Comments", "bubble.left", video.comments)
-                        metric("Shares", "arrowshape.turn.up.right", video.shares)
+
+                    SwissHairline()
+
+                    HStack(spacing: 10) {
+                        stat(label: "V", count: video.views)
+                        stat(label: "L", count: video.likes)
+                        stat(label: "C", count: video.comments)
+                        Spacer()
+                        HStack(spacing: 4) {
+                            Rectangle()
+                                .fill(video.downloaded ? SwissColor.positive : (saveAvailable == false ? SwissColor.inkTertiary : SwissColor.hairline))
+                                .frame(width: 6, height: 6)
+                            Text(video.downloaded ? "SAVED" : (saveAvailable == false ? "N/A" : "REMOTE"))
+                                .font(SwissFont.kicker)
+                                .foregroundStyle(video.downloaded ? SwissColor.positive : SwissColor.inkTertiary)
+                        }
                     }
-                    Label(video.downloaded ? "Downloaded" : (saveAvailable == false ? "Save unavailable" : "Not downloaded"),
-                          systemImage: video.downloaded ? "checkmark.circle.fill" : "arrow.down.circle")
-                        .foregroundStyle(video.downloaded ? Color.green : .secondary)
-                }.padding(.horizontal, 10).padding(.bottom, 10)
+                }
+                .padding(10)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.background.secondary, in: RoundedRectangle(cornerRadius: 8))
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-            .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(selected ? Color.accentColor : .secondary.opacity(0.25), lineWidth: selected ? 3 : 1) }
+            .background(SwissColor.surface)
+            .overlay {
+                Rectangle()
+                    .strokeBorder(selected ? SwissColor.accent : SwissColor.hairline, lineWidth: selected ? 2 : 1)
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -75,12 +108,18 @@ struct VideoCard: View {
     }
 
     private var placeholder: some View {
-        Label("No preview", systemImage: "film").font(.caption).foregroundStyle(.white.opacity(0.7))
+        SwissKicker("NO PREVIEW", color: SwissColor.inkTertiary)
     }
 
-    private func metric(_ name: String, _ symbol: String, _ count: Int?) -> some View {
-        Label(count.map { $0.formatted(.number.notation(.compactName)) } ?? "—", systemImage: symbol)
-            .font(.caption.monospacedDigit()).help("\(name): \(count.map(String.init) ?? "Unavailable")")
-            .accessibilityLabel("\(name): \(count.map(String.init) ?? "Unavailable")")
+    private func stat(label: String, count: Int?) -> some View {
+        HStack(spacing: 3) {
+            Text(label)
+                .font(SwissFont.kicker)
+                .foregroundStyle(SwissColor.inkTertiary)
+            Text(count.map { SwissNumber.compact($0) } ?? "—")
+                .font(SwissFont.microTabular)
+                .foregroundStyle(count != nil ? SwissColor.ink : SwissColor.inkTertiary)
+        }
+        .accessibilityLabel("\(label): \(count.map(String.init) ?? "Unavailable")")
     }
 }

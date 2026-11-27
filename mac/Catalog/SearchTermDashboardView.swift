@@ -35,7 +35,7 @@ enum YouTubeFormatTab: String, CaseIterable, Identifiable {
 }
 
 enum DashboardRecencyFilter: String, CaseIterable, Identifiable {
-    case allTime = "All time"
+    case allTime = "All"
     case last90Days = "90d"
     case last30Days = "30d"
 
@@ -167,7 +167,7 @@ struct SearchTermDashboardView: View {
     private func compactAgeText(for video: Video) -> String? {
         guard let published = video.publishedAt else { return nil }
         let days = max(0, Int((Date().timeIntervalSince1970 - published) / 86_400.0))
-        if days < 1 { return "today" }
+        if days < 1 { return "0d" }
         if days < 30 { return "\(days)d" }
         if days < 365 { return "\(days / 30)mo" }
         return "\(days / 365)y"
@@ -176,24 +176,22 @@ struct SearchTermDashboardView: View {
     private var sortAvailabilityNote: String? {
         switch videoSort {
         case .outlier:
-            return outliers.isEmpty ? "No outliers detected yet (need ≥5 videos with metrics) — falling back to Total Views." : nil
+            return outliers.isEmpty ? "Need ≥5 peers with metrics for outliers — showing Total Views." : nil
         case .viewsPerDay:
             let count = scopedVideos.filter { effectiveViewsPerDay(for: $0) != nil }.count
             return count == 0
-                ? "0 of \(scopedVideos.count) videos have publish timestamps or multi-day snapshots yet — Views / Day falls back to Total Views."
-                : "Sorted by Views / Day (\(count) of \(scopedVideos.count) videos have velocity data)"
+                ? "0/\(scopedVideos.count) videos have publish timestamps — falling back to Total Views."
+                : "Velocity data available for \(count)/\(scopedVideos.count) videos."
         case .punchAboveWeight:
             let count = scopedVideos.filter { library.punchAboveWeight(views: $0.views, platform: $0.platform, handle: $0.handle) != nil }.count
             return count == 0
-                ? "No follower counts saved yet — click Fetch followers above to sort by Views ÷ Followers."
-                : "Sorted by Views ÷ Followers (\(count) of \(scopedVideos.count) videos have follower data)"
+                ? "No follower counts saved — click Fetch followers to score Views ÷ Followers."
+                : "Follower ratio available for \(count)/\(scopedVideos.count) videos."
         case .newest:
             let count = scopedVideos.filter { $0.publishedAt != nil }.count
-            return count == 0
-                ? "No publish timestamps recorded for these videos — showing most recently scraped first."
-                : "Sorted by publish date (\(count) of \(scopedVideos.count) videos have publish dates)"
+            return count == 0 ? "No publish dates recorded — ordered by scrape date." : nil
         case .totalViews:
-            return "Sorted by Total Views"
+            return nil
         }
     }
 
@@ -321,7 +319,8 @@ struct SearchTermDashboardView: View {
         let rows = library.nicheSuggestions.filter {
             $0.platform == platformFilter.platformKey && $0.query.caseInsensitiveCompare(term) == .orderedSame
         }
-        return Array(NSOrderedSet(array: rows.map(\.suggestion))).compactMap { $0 as? String }
+        let unique = Array(NSOrderedSet(array: rows.map(\.suggestion))).compactMap { $0 as? String }
+        return unique.filter { SwissLanguageFilter.isEnglishSuggestion($0) }
     }
 
     private var savedComments: [(handle: String, text: String, likes: Int?)] {
@@ -342,9 +341,9 @@ struct SearchTermDashboardView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             headerBar
-            Divider()
+            SwissHairline()
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 28) {
                     PlatformTrafficChartCard(
                         term: term,
                         allTermVideos: allTermVideos,
@@ -354,25 +353,32 @@ struct SearchTermDashboardView: View {
                             onOpenNicheExplorer(term, targetPlatform)
                         }
                     )
+
                     if !platformVideos.isEmpty {
                         dashboardFilterBar
                     }
+
                     kpiRow
+
                     if scopedVideos.isEmpty && savedSuggestions.isEmpty {
-                        ContentUnavailableView {
-                            Label("No saved \(platformFilter.rawValue) research for \"\(term)\"", systemImage: "chart.bar.doc.horizontal")
-                        } description: {
-                            Text("Open Niche Explorer to scrape \(platformFilter.rawValue) for \"\(term)\", or switch platforms above.")
-                        } actions: {
-                            Button("Open in Niche Explorer", systemImage: "sparkles.rectangle.stack") {
+                        VStack(alignment: .leading, spacing: 10) {
+                            SwissKicker("NO DATA")
+                            Text("No saved \(platformFilter.rawValue) research for \"\(term)\"")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(SwissColor.ink)
+                            Text("Scrape \(platformFilter.rawValue) in Niche Explorer or switch platforms above.")
+                                .font(SwissFont.body)
+                                .foregroundStyle(SwissColor.inkSecondary)
+                            Button("Open in Niche Explorer") {
                                 onOpenNicheExplorer(term, platformFilter)
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(SwissPrimaryButtonStyle())
+                            .padding(.top, 4)
                         }
-                        .padding(.vertical, 32)
+                        .padding(.vertical, 28)
                     } else {
                         if !topBreakoutVideos.isEmpty {
-                            topVideosCard
+                            topVideosSection
                         }
                         if scopedVideos.count >= 2 {
                             HookPatternBreakdownCard(
@@ -381,24 +387,28 @@ struct SearchTermDashboardView: View {
                             )
                         }
                         if !topWinningCreators.isEmpty {
-                            topCreatorsCard
+                            topCreatorsSection
                         }
                         if !adVideos.isEmpty {
-                            adsHighlightCard
+                            adsHighlightSection
                         }
                         if !organicHashtags.isEmpty || !savedSuggestions.isEmpty {
-                            tagsAndSuggestionsCard
+                            tagsAndSuggestionsSection
                         }
                         if !savedComments.isEmpty {
-                            vocCard
+                            vocSection
                         }
                     }
                 }
-                .padding(18)
-                .frame(maxWidth: 1020, alignment: .leading)
+                .padding(.horizontal, 28)
+                .padding(.vertical, 24)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+            .background(SwissColor.canvas)
         }
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+        .background(SwissColor.canvas)
         .navigationTitle(term)
         .onAppear { selectBestPlatform() }
         .onChange(of: term) { _, _ in
@@ -422,114 +432,136 @@ struct SearchTermDashboardView: View {
     private var headerBar: some View {
         let ttCount = allTermVideos.filter { $0.platform == "tiktok" }.count
         let ytCount = allTermVideos.filter { $0.platform == "youtube" }.count
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("\(isArchived ? "Archived Dashboard" : (isSavedNiche ? "Niche Dashboard" : "Research Dashboard")) · \(term)")
-                        .font(.title2.bold())
-                    Text("Best of what your \(platformFilter.rawValue) research revealed for this \(isSavedNiche ? "niche" : "search term")")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
+        let kickerText = isArchived ? "Archived Dashboard" : (isSavedNiche ? "Niche Dashboard" : "Research Dashboard")
 
-                if !isArchived {
-                    Button(
-                        isSavedNiche ? "Kept as Niche" : "Keep as Niche",
-                        systemImage: isSavedNiche ? "star.fill" : "star"
-                    ) {
-                        onToggleSavedNiche()
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(isSavedNiche ? .yellow : .accentColor)
-                    .help(isSavedNiche ? "Click to move back to Search terms" : "Move from Search terms to the Niche section")
-
-                    Button("Archive", systemImage: "archivebox") {
-                        onArchive()
-                    }
-                    .buttonStyle(.bordered)
-                    .help("Move this dashboard to Archive")
-                } else {
-                    Button("Restore", systemImage: "arrow.uturn.backward") {
-                        onRestore()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .help("Restore this dashboard back to Search terms")
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .bottom, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    SwissKicker(kickerText, color: isSavedNiche ? SwissColor.accent : SwissColor.inkSecondary)
+                    Text(term)
+                        .font(SwissFont.displayTitle)
+                        .tracking(-0.5)
+                        .foregroundStyle(SwissColor.ink)
                 }
-
-                Button("Delete", systemImage: "trash", role: .destructive) {
-                    showDeleteConfirm = true
-                }
-                .buttonStyle(.bordered)
-                .help("Permanently delete this dashboard and its saved media")
-            }
-
-            HStack(spacing: 10) {
-                Text("Platform").font(.caption).foregroundStyle(.secondary)
-                Picker("Platform", selection: $platformFilter) {
-                    Text("TikTok (\(ttCount))").tag(NichePlatformFilter.tiktok)
-                    Text("YouTube (\(ytCount))").tag(NichePlatformFilter.youtube)
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 260)
 
                 Spacer()
 
-                Button("Open in Niche Explorer", systemImage: "sparkles.rectangle.stack") {
-                    onOpenNicheExplorer(term, platformFilter)
-                }
-                .buttonStyle(.borderedProminent)
+                HStack(spacing: 8) {
+                    if !isArchived {
+                        Button {
+                            onToggleSavedNiche()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: isSavedNiche ? "star.fill" : "star")
+                                    .font(.system(size: 11))
+                                Text(isSavedNiche ? "Kept" : "Keep Niche")
+                            }
+                        }
+                        .buttonStyle(SwissOutlineButtonStyle(active: isSavedNiche))
+                        .help(isSavedNiche ? "Move back to Search terms" : "Promote to Niche section")
+                    } else {
+                        Button("Restore") { onRestore() }
+                            .buttonStyle(SwissPrimaryButtonStyle())
+                    }
 
-                Button("Open in Ad Explorer (\(adVideos.count))", systemImage: "megaphone") {
-                    onOpenAdExplorer(term, platformFilter)
-                }
-                .buttonStyle(.bordered)
+                    briefActionControl
 
-                if platformFilter == .youtube {
-                    let longCount = platformVideos.filter { !$0.isYouTubeShort }.count
-                    let shortCount = platformVideos.filter(\.isYouTubeShort).count
+                    Button("Explore") {
+                        onOpenNicheExplorer(term, platformFilter)
+                    }
+                    .buttonStyle(SwissPrimaryButtonStyle())
+                    .help("Open \"\(term)\" in Niche Explorer")
+
                     Menu {
-                        Button("YouTube Long-Form Brief (\(longCount))") {
-                            generateBrief(format: .longForm)
+                        Button("Open in Ad Explorer (\(adVideos.count))") {
+                            onOpenAdExplorer(term, platformFilter)
                         }
-                        .disabled(longCount == 0)
-                        Button("YouTube Shorts Brief (\(shortCount))") {
-                            generateBrief(format: .shortForm)
+                        if !isArchived {
+                            Button("Archive Dashboard") { onArchive() }
                         }
-                        .disabled(shortCount == 0)
                         Divider()
-                        Button("Combined YouTube Brief (Shorts + Long-Form)") {
-                            generateBrief(format: .mixed)
+                        Button("Delete Dashboard & Media…", role: .destructive) {
+                            showDeleteConfirm = true
                         }
-                        .disabled(platformVideos.isEmpty)
                     } label: {
-                        Label("Generate Brief", systemImage: "doc.text.magnifyingglass")
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(SwissColor.ink)
+                            .frame(width: 28, height: 26)
+                            .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
                     }
-                    .menuStyle(.borderedButton)
+                    .menuStyle(.borderlessButton)
                     .fixedSize()
-                    .disabled(platformVideos.isEmpty)
-                } else {
-                    Button("Generate Brief", systemImage: "doc.text.magnifyingglass") {
-                        generateBrief(format: .shortForm)
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(platformVideos.isEmpty)
                 }
             }
 
-            if statusMessage != nil || errorMessage != nil {
-                HStack(spacing: 10) {
-                    if let statusMessage {
-                        Text(statusMessage).font(.caption).foregroundStyle(.green)
-                    }
-                    if let errorMessage {
-                        Text(errorMessage).font(.caption).foregroundStyle(.orange)
-                    }
+            HStack(alignment: .bottom, spacing: 16) {
+                SwissUnderlineTabs(
+                    items: [
+                        SwissUnderlineTabItem(NichePlatformFilter.tiktok, label: "TikTok", count: ttCount),
+                        SwissUnderlineTabItem(NichePlatformFilter.youtube, label: "YouTube", count: ytCount),
+                    ],
+                    selection: $platformFilter
+                )
+
+                Spacer()
+
+                if let statusMessage {
+                    Text(statusMessage)
+                        .font(SwissFont.micro)
+                        .foregroundStyle(SwissColor.positive)
+                        .padding(.bottom, 5)
+                }
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(SwissFont.micro)
+                        .foregroundStyle(SwissColor.accent)
+                        .padding(.bottom, 5)
                 }
             }
         }
-        .padding(14)
+        .padding(.horizontal, 28)
+        .padding(.top, 20)
+        .background(SwissColor.surface)
+    }
+
+    @ViewBuilder
+    private var briefActionControl: some View {
+        if platformFilter == .youtube {
+            let longCount = platformVideos.filter { !$0.isYouTubeShort }.count
+            let shortCount = platformVideos.filter(\.isYouTubeShort).count
+            Menu {
+                Button("YouTube Long-Form Brief (\(longCount))") {
+                    generateBrief(format: .longForm)
+                }
+                .disabled(longCount == 0)
+                Button("YouTube Shorts Brief (\(shortCount))") {
+                    generateBrief(format: .shortForm)
+                }
+                .disabled(shortCount == 0)
+                Divider()
+                Button("Combined YouTube Brief") {
+                    generateBrief(format: .mixed)
+                }
+                .disabled(platformVideos.isEmpty)
+            } label: {
+                Text("Brief")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(platformVideos.isEmpty ? SwissColor.inkTertiary : SwissColor.ink)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .disabled(platformVideos.isEmpty)
+        } else {
+            Button("Brief") {
+                generateBrief(format: .shortForm)
+            }
+            .buttonStyle(SwissOutlineButtonStyle())
+            .disabled(platformVideos.isEmpty)
+        }
     }
 
     private var unresolvedYouTubeVideos: [Video] {
@@ -552,42 +584,38 @@ struct SearchTermDashboardView: View {
         let unresolved = platformFilter == .youtube ? unresolvedYouTubeVideos : []
         let missingFollowers = handlesMissingFollowers
         let datedCount = formatScopedVideos.filter { $0.publishedAt != nil }.count
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 10) {
+
+        return VStack(alignment: .leading, spacing: 8) {
+            SwissFlowLayout(horizontalSpacing: 14, verticalSpacing: 8) {
                 if platformFilter == .youtube {
-                    Picker("YouTube Format", selection: $youtubeFormatTab) {
-                        Text("Short-Form (\(youtubeShortVideos.count))").tag(YouTubeFormatTab.shorts)
-                        Text("Long-Form (\(youtubeLongVideos.count))").tag(YouTubeFormatTab.longForm)
-                        Text("All YouTube (\(platformVideos.count))").tag(YouTubeFormatTab.all)
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .controlSize(.small)
-                    .fixedSize(horizontal: true, vertical: false)
+                    SwissUnderlineTabs(
+                        items: [
+                            SwissUnderlineTabItem(YouTubeFormatTab.longForm, label: "Long-Form", count: youtubeLongVideos.count),
+                            SwissUnderlineTabItem(YouTubeFormatTab.shorts, label: "Shorts", count: youtubeShortVideos.count),
+                            SwissUnderlineTabItem(YouTubeFormatTab.all, label: "All", count: platformVideos.count),
+                        ],
+                        selection: $youtubeFormatTab,
+                        compact: true
+                    )
                 }
 
-                HStack(spacing: 5) {
-                    Text("Recency").font(.caption).foregroundStyle(.secondary)
-                    Picker("Recency", selection: $recencyFilter) {
-                        ForEach(DashboardRecencyFilter.allCases) { Text($0.rawValue).tag($0) }
+                HStack(spacing: 6) {
+                    SwissKicker("Window")
+                    ForEach(DashboardRecencyFilter.allCases) { window in
+                        Button(window.rawValue) { recencyFilter = window }
+                            .buttonStyle(SwissOutlineButtonStyle(active: recencyFilter == window, compact: true))
                     }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .controlSize(.small)
-                    .fixedSize(horizontal: true, vertical: false)
                 }
 
-                HStack(spacing: 5) {
-                    Text("Sort").font(.caption).foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    SwissKicker("Sort")
                     Picker("Sort", selection: $videoSort) {
                         ForEach(DashboardVideoSort.allCases) { Text($0.rawValue).tag($0) }
                     }
                     .labelsHidden()
                     .controlSize(.small)
-                    .frame(width: 132)
+                    .frame(width: 128)
                 }
-
-                Spacer()
 
                 if !missingFollowers.isEmpty {
                     Button {
@@ -599,13 +627,12 @@ struct SearchTermDashboardView: View {
                                 Text("Fetching…")
                             }
                         } else {
-                            Label("Fetch followers (\(missingFollowers.count))", systemImage: "bolt.circle")
+                            Text("Fetch followers (\(missingFollowers.count))")
                         }
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(SwissOutlineButtonStyle(compact: true))
                     .disabled(fetchingFollowers || resolvingCreators)
-                    .help("Fetch subscriber/follower counts to score Views ÷ Followers (Punching Above Weight)")
+                    .help("Fetch subscriber/follower counts to score Views ÷ Followers")
                 }
 
                 if !unresolved.isEmpty {
@@ -615,34 +642,23 @@ struct SearchTermDashboardView: View {
                         if resolvingCreators {
                             HStack(spacing: 5) {
                                 ProgressView().controlSize(.mini)
-                                Text("Resolving creators…")
+                                Text("Resolving…")
                             }
                         } else {
-                            Label("Resolve \(unresolved.count) creator\(unresolved.count == 1 ? "" : "s")", systemImage: "person.crop.circle.badge.checkmark")
+                            Text("Resolve \(unresolved.count) creator\(unresolved.count == 1 ? "" : "s")")
                         }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                    .buttonStyle(SwissPrimaryButtonStyle(useAccent: true, compact: true))
                     .disabled(resolvingCreators)
-                    .help("Look up the real YouTube @handles for Shorts saved as @youtube_shorts")
                 }
             }
 
             if recencyFilter != .allTime && scopedVideos.isEmpty {
-                Text("No videos with publish timestamps in the last \(recencyFilter.rawValue) (\(datedCount) of \(formatScopedVideos.count) have publish dates). Switch to All time or re-scrape.")
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-            } else if platformFilter == .youtube {
-                Text(youtubeFormatTab == .all
-                    ? "Combined YouTube view — switch to Short-Form or Long-Form for separate medians & breakouts"
-                    : "Peer median & breakout outliers computed strictly within \(activeSliceLabel)\(recencyFilter == .allTime ? "" : " (\(recencyFilter.rawValue))")")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                Text("No videos published within \(recencyFilter.rawValue) (\(datedCount)/\(formatScopedVideos.count) have publish dates). Switch to All or re-scrape.")
+                    .font(SwissFont.micro)
+                    .foregroundStyle(SwissColor.caution)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
     }
 
     private var kpiRow: some View {
@@ -651,350 +667,427 @@ struct SearchTermDashboardView: View {
         let topViews = views.last
         let rates = organicVideos.compactMap(\.likeRate).sorted()
         let medianRate = rates.isEmpty ? nil : rates[rates.count / 2]
+        let creatorTotal = Set(scopedVideos.map { $0.handle.lowercased() }).count
 
-        return HStack(spacing: 12) {
-            kpiCard(
-                title: platformFilter == .youtube ? "\(activeSliceLabel) Saved" : "Videos Saved",
+        return SwissKPIStrip(items: [
+            SwissKPIItem(
+                label: platformFilter == .youtube ? "\(activeSliceLabel)" : "Videos Saved",
                 value: "\(scopedVideos.count)",
-                subtitle: "\(organicVideos.count) organic · \(adVideos.count) ads",
-                icon: "film.stack",
-                tint: .blue
-            )
-            kpiCard(
-                title: "Breakout Outliers",
+                detail: "\(organicVideos.count) organic · \(adVideos.count) ads"
+            ),
+            SwissKPIItem(
+                label: "Breakout Outliers",
                 value: "\(outliers.count)",
-                subtitle: outliers.isEmpty ? "Need ≥5 peers with metrics" : "≥1.8× \(activeSliceLabel) median",
-                icon: "flame.fill",
-                tint: .purple
-            )
-            kpiCard(
-                title: "Top / Median Views",
-                value: topViews.map { $0.formatted(.number.notation(.compactName)) } ?? "—",
-                subtitle: medianViews.map { "Med \($0.formatted(.number.notation(.compactName)))\(medianRate.map { " · \((($0) * 100).formatted(.number.precision(.fractionLength(1))))% like" } ?? "")" } ?? "No view counts yet",
-                icon: "play.fill",
-                tint: .orange
-            )
-            kpiCard(
-                title: "Tracked Creators",
+                detail: outliers.isEmpty ? "Need ≥5 peers" : "≥1.8× slice median",
+                emphasize: !outliers.isEmpty
+            ),
+            SwissKPIItem(
+                label: "Top / Median Views",
+                value: topViews.map { SwissNumber.compact($0) } ?? "—",
+                detail: medianViews.map {
+                    "Med \(SwissNumber.compact($0))\(medianRate.map { " · \((($0) * 100).formatted(.number.precision(.fractionLength(1))))% like" } ?? "")"
+                } ?? "No view counts"
+            ),
+            SwissKPIItem(
+                label: "Tracked Creators",
                 value: "\(trackedCreatorCount)",
-                subtitle: "of \(Set(scopedVideos.map { $0.handle.lowercased() }).count) in \(activeSliceLabel)",
-                icon: "person.2.fill",
-                tint: .green
-            )
-        }
+                detail: "of \(creatorTotal) in \(activeSliceLabel)"
+            ),
+        ])
     }
 
-    private var topVideosCard: some View {
+    private var topVideosSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label(
-                    platformFilter == .youtube
-                        ? "Best Performing & Breakout Videos · \(activeSliceLabel)"
-                        : "Best Performing & Breakout Videos",
-                    systemImage: "flame.fill"
-                )
-                .font(.headline)
-                .foregroundStyle(.purple)
-                Spacer()
-                Button("Explore all \(scopedVideos.count) in Niche Explorer →") {
+            SwissSectionHeader(
+                index: "02",
+                title: "Breakout & Top Videos",
+                subtitle: activeSliceLabel
+            ) {
+                Button("Explore all \(scopedVideos.count) →") {
                     onOpenNicheExplorer(term, platformFilter)
                 }
-                .buttonStyle(.link)
-                .font(.caption)
+                .buttonStyle(.plain)
+                .font(SwissFont.microStrong)
+                .foregroundStyle(SwissColor.ink)
             }
 
             if let note = sortAvailabilityNote {
                 Text(note)
-                    .font(.caption2)
-                    .foregroundStyle(note.contains("0 of") || note.contains("No ") ? .orange : .secondary)
+                    .font(SwissFont.micro)
+                    .foregroundStyle(note.contains("0/") || note.contains("No ") ? SwissColor.caution : SwissColor.inkSecondary)
             }
 
-            ForEach(Array(topBreakoutVideos.enumerated()), id: \.element.id) { idx, video in
-                let outlier = outliers[video.id]
-                let tracking = library.trackingState(platform: video.platform, handle: video.handle)
-                HStack(alignment: .center, spacing: 10) {
-                    Text("#\(idx + 1)")
-                        .font(.caption.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24, alignment: .trailing)
+            VStack(spacing: 0) {
+                SwissTableHeaderRow {
+                    Text("#").frame(width: 22, alignment: .leading)
+                    Text("VIDEO / CREATOR").frame(maxWidth: .infinity, alignment: .leading)
+                    Text("VIEWS").frame(width: 62, alignment: .trailing)
+                    Text("VEL/D").frame(width: 60, alignment: .trailing)
+                    Text("OUTLIER").frame(width: 68, alignment: .trailing)
+                    Text("V÷FOL").frame(width: 54, alignment: .trailing)
+                    Text("LIKE").frame(width: 48, alignment: .trailing)
+                    Text("AGE").frame(width: 34, alignment: .trailing)
+                    Text("").frame(width: 112, alignment: .trailing)
+                }
 
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Text("@\(video.handle)").font(.callout.weight(.semibold))
-                            if platformFilter == .youtube && youtubeFormatTab == .all {
-                                pill(video.isYouTubeShort ? "Short" : "Long-Form", color: video.isYouTubeShort ? .pink : .red)
-                            }
-                            if let best = outlier?.best {
-                                Label(best.badgeText, systemImage: "flame.fill")
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.purple.opacity(0.18), in: Capsule())
-                                    .foregroundStyle(.purple)
-                                    .help(outlier?.signals.map(\.detailText).joined(separator: "\n") ?? best.detailText)
-                            }
-                            if video.isLikelyAd {
-                                pill("Sponsored / Ad", color: .orange)
-                            }
-                            if let paw = library.punchAboveWeight(views: video.views, platform: video.platform, handle: video.handle) {
-                                if paw.ratio >= Library.punchAboveWeightThreshold {
-                                    Label("\(paw.ratio.formatted(.number.precision(.fractionLength(1))))× fol", systemImage: "bolt.fill")
-                                        .font(.caption2.weight(.semibold))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(Color.yellow.opacity(0.22), in: Capsule())
-                                        .foregroundStyle(.orange)
-                                        .help("Punching Above Weight: \((video.views ?? 0).formatted(.number.notation(.compactName))) views ÷ \(paw.followers.formatted(.number.notation(.compactName))) \(video.platform == "youtube" ? "subscribers" : "followers") = \(paw.ratio.formatted(.number.precision(.fractionLength(1))))×")
-                                } else {
-                                    pill("\(paw.followers.formatted(.number.notation(.compactName))) \(video.platform == "youtube" ? "subs" : "fol")", color: .secondary)
+                ForEach(Array(topBreakoutVideos.enumerated()), id: \.element.id) { idx, video in
+                    let outlier = outliers[video.id]
+                    let tracking = library.trackingState(platform: video.platform, handle: video.handle)
+                    let paw = library.punchAboveWeight(views: video.views, platform: video.platform, handle: video.handle)
+                    let vpd = effectiveViewsPerDay(for: video)
+
+                    HStack(alignment: .center, spacing: 12) {
+                        Text(String(format: "%02d", idx + 1))
+                            .font(SwissFont.microTabular)
+                            .foregroundStyle(SwissColor.inkTertiary)
+                            .frame(width: 22, alignment: .leading)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(video.name)
+                                .font(SwissFont.bodyStrong)
+                                .foregroundStyle(SwissColor.ink)
+                                .lineLimit(1)
+                            HStack(spacing: 6) {
+                                Text("@\(video.handle)")
+                                    .font(SwissFont.micro)
+                                    .foregroundStyle(SwissColor.inkSecondary)
+                                if platformFilter == .youtube && youtubeFormatTab == .all {
+                                    SwissTag(video.isYouTubeShort ? "SHORT" : "LONG")
+                                }
+                                if video.isLikelyAd {
+                                    SwissTag("AD", tone: .caution)
+                                }
+                                if let paw, paw.ratio < Library.punchAboveWeightThreshold {
+                                    Text("\(SwissNumber.compact(paw.followers)) \(video.platform == "youtube" ? "subs" : "fol")")
+                                        .font(SwissFont.microTabular)
+                                        .foregroundStyle(SwissColor.inkTertiary)
                                 }
                             }
-                            if let views = video.views {
-                                pill("\(views.formatted(.number.notation(.compactName))) views", color: .secondary)
-                            }
-                            if let vpd = effectiveViewsPerDay(for: video) {
-                                pill("\(Int(vpd.rounded()).formatted(.number.notation(.compactName)))/day", color: .teal)
-                            }
-                            if let age = compactAgeText(for: video) {
-                                pill(age, color: .secondary)
-                            }
-                            if let rate = video.likeRate {
-                                pill("\((rate * 100).formatted(.number.precision(.fractionLength(1))))% like", color: .green)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        Text(video.views.map { SwissNumber.compact($0) } ?? "—")
+                            .font(SwissFont.tabularStrong)
+                            .foregroundStyle(SwissColor.ink)
+                            .frame(width: 62, alignment: .trailing)
+
+                        Text(vpd.map { SwissNumber.compact($0) } ?? "—")
+                            .font(SwissFont.tabular)
+                            .foregroundStyle(vpd != nil ? SwissColor.inkSecondary : SwissColor.inkTertiary)
+                            .frame(width: 60, alignment: .trailing)
+
+                        Group {
+                            if let best = outlier?.best {
+                                Text(best.badgeText)
+                                    .font(SwissFont.tabularStrong)
+                                    .foregroundStyle(SwissColor.accent)
+                                    .help(outlier?.signals.map(\.detailText).joined(separator: "\n") ?? best.detailText)
+                            } else {
+                                Text("—")
+                                    .font(SwissFont.tabular)
+                                    .foregroundStyle(SwissColor.inkTertiary)
                             }
                         }
-                        Text(video.name)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                        .frame(width: 68, alignment: .trailing)
+
+                        Group {
+                            if let paw, paw.ratio >= Library.punchAboveWeightThreshold {
+                                Text("\(paw.ratio.formatted(.number.precision(.fractionLength(1))))×")
+                                    .font(SwissFont.tabularStrong)
+                                    .foregroundStyle(SwissColor.caution)
+                                    .help("Punching Above Weight: \((video.views ?? 0).formatted(.number.notation(.compactName))) views ÷ \(paw.followers.formatted(.number.notation(.compactName))) audience")
+                            } else {
+                                Text("—")
+                                    .font(SwissFont.tabular)
+                                    .foregroundStyle(SwissColor.inkTertiary)
+                            }
+                        }
+                        .frame(width: 54, alignment: .trailing)
+
+                        Text(video.likeRate.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))%" } ?? "—")
+                            .font(SwissFont.tabular)
+                            .foregroundStyle(SwissColor.inkSecondary)
+                            .frame(width: 48, alignment: .trailing)
+
+                        Text(compactAgeText(for: video) ?? "—")
+                            .font(SwissFont.microTabular)
+                            .foregroundStyle(SwissColor.inkSecondary)
+                            .frame(width: 34, alignment: .trailing)
+
+                        HStack(spacing: 8) {
+                            CreatorTrackingMenu(tracksContent: tracking.content, tracksAds: tracking.ads) { content, ads in
+                                updateTracking(handle: video.handle, platform: video.platform, content: content, ads: ads)
+                            }
+                            let urlStr = video.platform == "youtube"
+                                ? (video.isYouTubeShort ? "https://www.youtube.com/shorts/\(video.postId)" : "https://www.youtube.com/watch?v=\(video.postId)")
+                                : "https://www.tiktok.com/@\(video.handle)/video/\(video.postId)"
+                            if let url = URL(string: urlStr) {
+                                Link("↗", destination: url)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(SwissColor.inkSecondary)
+                                    .help("Open video in browser")
+                            }
+                        }
+                        .frame(width: 112, alignment: .trailing)
                     }
-                    Spacer()
-                    CreatorTrackingMenu(tracksContent: tracking.content, tracksAds: tracking.ads) { content, ads in
-                        updateTracking(handle: video.handle, platform: video.platform, content: content, ads: ads)
-                    }
-                    let urlStr = video.platform == "youtube"
-                        ? (video.isYouTubeShort ? "https://www.youtube.com/shorts/\(video.postId)" : "https://www.youtube.com/watch?v=\(video.postId)")
-                        : "https://www.tiktok.com/@\(video.handle)/video/\(video.postId)"
-                    if let url = URL(string: urlStr) {
-                        Link("Open", destination: url).font(.caption)
-                    }
+                    .padding(.vertical, 9)
+                    SwissHairline()
                 }
-                .padding(.vertical, 4)
             }
         }
-        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
     }
 
-    private var topCreatorsCard: some View {
+    private var topCreatorsSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label(
-                    platformFilter == .youtube
-                        ? "Top Creators Winning This Topic · \(activeSliceLabel)"
-                        : "Top Creators Winning This Topic",
-                    systemImage: "person.2.fill"
-                )
-                .font(.headline)
-                Spacer()
-                Button("Compare with Platform Search in Niche Explorer →") {
+            SwissSectionHeader(
+                index: "04",
+                title: "Top Creators",
+                subtitle: activeSliceLabel
+            ) {
+                Button("Compare platform search →") {
                     onOpenNicheExplorer(term, platformFilter)
                 }
-                .buttonStyle(.link)
-                .font(.caption)
+                .buttonStyle(.plain)
+                .font(SwissFont.microStrong)
+                .foregroundStyle(SwissColor.ink)
             }
 
-            ForEach(Array(topWinningCreators.enumerated()), id: \.element.id) { idx, creator in
-                let tracking = library.trackingState(platform: creator.platform, handle: creator.handle)
-                HStack(spacing: 10) {
-                    Text("#\(idx + 1)")
-                        .font(.caption.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24, alignment: .trailing)
-                    Text("@\(creator.handle)").font(.callout.weight(.semibold))
-                    if let fol = library.followerCount(platform: creator.platform, handle: creator.handle) {
-                        pill("\(fol.formatted(.number.notation(.compactName))) \(creator.platform == "youtube" ? "subs" : "fol")", color: .secondary)
-                    }
-                    if let paw = library.punchAboveWeight(views: creator.bestViews, platform: creator.platform, handle: creator.handle),
-                       paw.ratio >= Library.punchAboveWeightThreshold {
-                        Label("\(paw.ratio.formatted(.number.precision(.fractionLength(1))))× fol", systemImage: "bolt.fill")
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.yellow.opacity(0.22), in: Capsule())
-                            .foregroundStyle(.orange)
-                            .help("Punching Above Weight: best video \((creator.bestViews ?? 0).formatted(.number.notation(.compactName))) views ÷ \(paw.followers.formatted(.number.notation(.compactName))) \(creator.platform == "youtube" ? "subscribers" : "followers") = \(paw.ratio.formatted(.number.precision(.fractionLength(1))))×")
-                    }
-                    pill("\(creator.videoCount) video\(creator.videoCount == 1 ? "" : "s") · \(creator.totalViews.formatted(.number.notation(.compactName))) views", color: .secondary)
-                    if let best = creator.bestOutlierSignal {
-                        Label(best.badgeText, systemImage: "flame.fill")
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.purple.opacity(0.18), in: Capsule())
-                            .foregroundStyle(.purple)
-                            .help(creator.outlierDetailTooltip ?? best.detailText)
-                    }
-                    if creator.sponsoredCount > 0 {
-                        pill("\(creator.sponsoredCount) sponsored", color: .orange)
-                    }
-                    Spacer()
-                    let profileBase = creator.platform == "youtube" ? "https://www.youtube.com/@" : "https://www.tiktok.com/@"
-                    if let url = URL(string: "\(profileBase)\(creator.handle)") {
-                        Link("Profile", destination: url).font(.caption)
-                    }
-                    CreatorTrackingMenu(tracksContent: tracking.content, tracksAds: tracking.ads) { content, ads in
-                        updateTracking(handle: creator.handle, platform: creator.platform, content: content, ads: ads)
-                    }
+            VStack(spacing: 0) {
+                SwissTableHeaderRow {
+                    Text("#").frame(width: 22, alignment: .leading)
+                    Text("CREATOR").frame(maxWidth: .infinity, alignment: .leading)
+                    Text("AUDIENCE").frame(width: 72, alignment: .trailing)
+                    Text("VIDEOS").frame(width: 52, alignment: .trailing)
+                    Text("VIEWS").frame(width: 68, alignment: .trailing)
+                    Text("SIGNAL").frame(width: 110, alignment: .trailing)
+                    Text("").frame(width: 118, alignment: .trailing)
                 }
-                .padding(.vertical, 3)
+
+                ForEach(Array(topWinningCreators.enumerated()), id: \.element.id) { idx, creator in
+                    let tracking = library.trackingState(platform: creator.platform, handle: creator.handle)
+                    let followers = library.followerCount(platform: creator.platform, handle: creator.handle)
+                    let paw = library.punchAboveWeight(views: creator.bestViews, platform: creator.platform, handle: creator.handle)
+
+                    HStack(spacing: 12) {
+                        Text(String(format: "%02d", idx + 1))
+                            .font(SwissFont.microTabular)
+                            .foregroundStyle(SwissColor.inkTertiary)
+                            .frame(width: 22, alignment: .leading)
+
+                        HStack(spacing: 8) {
+                            Text("@\(creator.handle)")
+                                .font(SwissFont.bodyStrong)
+                                .foregroundStyle(SwissColor.ink)
+                                .lineLimit(1)
+                            if creator.sponsoredCount > 0 {
+                                SwissTag("\(creator.sponsoredCount) AD", tone: .caution)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        Text(followers.map { SwissNumber.compact($0) } ?? "—")
+                            .font(SwissFont.tabular)
+                            .foregroundStyle(followers != nil ? SwissColor.inkSecondary : SwissColor.inkTertiary)
+                            .frame(width: 72, alignment: .trailing)
+
+                        Text("\(creator.videoCount)")
+                            .font(SwissFont.tabular)
+                            .foregroundStyle(SwissColor.inkSecondary)
+                            .frame(width: 52, alignment: .trailing)
+
+                        Text(SwissNumber.compact(creator.totalViews))
+                            .font(SwissFont.tabularStrong)
+                            .foregroundStyle(SwissColor.ink)
+                            .frame(width: 68, alignment: .trailing)
+
+                        HStack(spacing: 6) {
+                            if let best = creator.bestOutlierSignal {
+                                Text(best.badgeText)
+                                    .font(SwissFont.tabularStrong)
+                                    .foregroundStyle(SwissColor.accent)
+                                    .help(creator.outlierDetailTooltip ?? best.detailText)
+                            } else if let paw, paw.ratio >= Library.punchAboveWeightThreshold {
+                                Text("\(paw.ratio.formatted(.number.precision(.fractionLength(1))))× fol")
+                                    .font(SwissFont.tabularStrong)
+                                    .foregroundStyle(SwissColor.caution)
+                            } else {
+                                Text("—")
+                                    .font(SwissFont.tabular)
+                                    .foregroundStyle(SwissColor.inkTertiary)
+                            }
+                        }
+                        .frame(width: 110, alignment: .trailing)
+
+                        HStack(spacing: 8) {
+                            CreatorTrackingMenu(tracksContent: tracking.content, tracksAds: tracking.ads) { content, ads in
+                                updateTracking(handle: creator.handle, platform: creator.platform, content: content, ads: ads)
+                            }
+                            let profileBase = creator.platform == "youtube" ? "https://www.youtube.com/@" : "https://www.tiktok.com/@"
+                            if let url = URL(string: "\(profileBase)\(creator.handle)") {
+                                Link("↗", destination: url)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(SwissColor.inkSecondary)
+                                    .help("Open creator profile")
+                            }
+                        }
+                        .frame(width: 118, alignment: .trailing)
+                    }
+                    .padding(.vertical, 8)
+                    SwissHairline()
+                }
             }
         }
-        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
     }
 
-    private var adsHighlightCard: some View {
+    private var adsHighlightSection: some View {
         let topAds = Array(adVideos.sorted { ($0.viewsPerDay ?? Double($0.views ?? -1)) > ($1.viewsPerDay ?? Double($1.views ?? -1)) }.prefix(4))
         return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("Top Ads & Sponsored Creatives (\(adVideos.count))", systemImage: "megaphone")
-                    .font(.headline)
-                    .foregroundStyle(.orange)
-                Spacer()
-                Button("Open in Ad Explorer →") {
+            SwissSectionHeader(
+                index: "05",
+                title: "Ads & Sponsored Creatives",
+                subtitle: "\(adVideos.count) detected"
+            ) {
+                Button("Open Ad Explorer →") {
                     onOpenAdExplorer(term, platformFilter)
                 }
-                .buttonStyle(.link)
-                .font(.caption)
+                .buttonStyle(.plain)
+                .font(SwissFont.microStrong)
+                .foregroundStyle(SwissColor.ink)
             }
 
-            ForEach(topAds) { ad in
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Text("@\(ad.handle)").font(.callout.weight(.semibold))
-                            if let brand = ad.brand { pill(brand, color: .blue) }
-                            if let format = ad.creativeFormat { pill(format, color: .secondary) }
-                            if let hook = ad.hookType { pill(hook, color: .purple) }
-                            if let velocity = ad.viewsPerDay {
-                                pill("\(Int(velocity.rounded()).formatted(.number.notation(.compactName)))/day", color: .green)
-                            }
-                            if let days = ad.daysActive, days > 0 {
-                                pill("\(days)d active", color: .secondary)
+            VStack(spacing: 0) {
+                SwissTableHeaderRow {
+                    Text("CREATIVE / CREATOR").frame(maxWidth: .infinity, alignment: .leading)
+                    Text("BRAND / FORMAT").frame(width: 180, alignment: .leading)
+                    Text("VEL/D").frame(width: 72, alignment: .trailing)
+                    Text("ACTIVE").frame(width: 56, alignment: .trailing)
+                    Text("VIEWS").frame(width: 72, alignment: .trailing)
+                }
+
+                ForEach(topAds) { ad in
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(ad.name)
+                                .font(SwissFont.bodyStrong)
+                                .foregroundStyle(SwissColor.ink)
+                                .lineLimit(1)
+                            Text("@\(ad.handle)")
+                                .font(SwissFont.micro)
+                                .foregroundStyle(SwissColor.inkSecondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        HStack(spacing: 5) {
+                            if let brand = ad.brand { SwissTag(brand, tone: .ink) }
+                            if let format = ad.creativeFormat { SwissTag(format) }
+                            if let hook = ad.hookType { SwissTag(hook, tone: .accent) }
+                            if ad.brand == nil && ad.creativeFormat == nil && ad.hookType == nil {
+                                Text("Untagged").font(SwissFont.micro).foregroundStyle(SwissColor.inkTertiary)
                             }
                         }
-                        Text(ad.name).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        .frame(width: 180, alignment: .leading)
+
+                        Text(ad.viewsPerDay.map { SwissNumber.compact($0) } ?? "—")
+                            .font(SwissFont.tabularStrong)
+                            .foregroundStyle(ad.viewsPerDay != nil ? SwissColor.positive : SwissColor.inkTertiary)
+                            .frame(width: 72, alignment: .trailing)
+
+                        Text((ad.daysActive ?? 0) > 0 ? "\(ad.daysActive!)d" : "—")
+                            .font(SwissFont.microTabular)
+                            .foregroundStyle(SwissColor.inkSecondary)
+                            .frame(width: 56, alignment: .trailing)
+
+                        Text(ad.views.map { SwissNumber.compact($0) } ?? "—")
+                            .font(SwissFont.tabularStrong)
+                            .foregroundStyle(SwissColor.ink)
+                            .frame(width: 72, alignment: .trailing)
                     }
-                    Spacer()
-                    if let views = ad.views {
-                        Text("\(views.formatted(.number.notation(.compactName))) views")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
+                    .padding(.vertical, 8)
+                    SwissHairline()
                 }
-                .padding(.vertical, 3)
             }
         }
-        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
     }
 
-    private var tagsAndSuggestionsCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label("Organic Hashtags & Adjacent Searches", systemImage: "number")
-                .font(.headline)
+    private var tagsAndSuggestionsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SwissSectionHeader(
+                index: "06",
+                title: "Hashtags & Adjacent Searches"
+            )
 
             if !organicHashtags.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(organicHashtags, id: \.tag) { item in
-                            Button {
-                                onOpenNicheExplorer(item.tag, platformFilter)
-                            } label: {
-                                Text("#\(item.tag) · \(item.count)")
-                                    .font(.caption)
+                SwissFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                    ForEach(organicHashtags, id: \.tag) { item in
+                        Button {
+                            onOpenNicheExplorer(item.tag, platformFilter)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text("#\(item.tag)")
+                                Text("\(item.count)")
+                                    .font(SwissFont.kicker.monospacedDigit())
+                                    .foregroundStyle(SwissColor.inkTertiary)
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
                         }
+                        .buttonStyle(SwissOutlineButtonStyle(compact: true))
                     }
                 }
             }
 
             if !savedSuggestions.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        Text("Suggested:").font(.caption).foregroundStyle(.secondary)
-                        ForEach(savedSuggestions.prefix(10), id: \.self) { sug in
-                            Button {
+                VStack(alignment: .leading, spacing: 6) {
+                    SwissKicker("Suggested Searches")
+                    SwissFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                        ForEach(savedSuggestions.prefix(15), id: \.self) { sug in
+                            Button(sug) {
                                 onOpenNicheExplorer(sug, platformFilter)
-                            } label: {
-                                Label(sug, systemImage: "magnifyingglass").font(.caption)
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
+                            .buttonStyle(SwissOutlineButtonStyle(compact: true))
                         }
                     }
                 }
             }
         }
-        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
     }
 
-    private var vocCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Label("Voice-of-Customer Highlights (\(savedComments.count) comments)", systemImage: "text.bubble")
-                    .font(.headline)
-                Spacer()
-                Button("Mine more in Ad Explorer →") {
+    private var vocSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            SwissSectionHeader(
+                index: "07",
+                title: "Voice of Customer",
+                subtitle: "\(savedComments.count) comments"
+            ) {
+                Button("Mine more →") {
                     onOpenAdExplorer(term, platformFilter)
                 }
-                .buttonStyle(.link)
-                .font(.caption)
+                .buttonStyle(.plain)
+                .font(SwissFont.microStrong)
+                .foregroundStyle(SwissColor.ink)
             }
-            ForEach(Array(savedComments.prefix(5).enumerated()), id: \.offset) { _, comment in
-                HStack(alignment: .top, spacing: 6) {
-                    Text("“\(comment.text)”").font(.caption)
-                    Spacer()
-                    Text("on @\(comment.handle)").font(.caption2).foregroundStyle(.secondary)
+
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(Array(savedComments.prefix(5).enumerated()), id: \.offset) { _, comment in
+                    HStack(alignment: .top, spacing: 12) {
+                        Rectangle()
+                            .fill(SwissColor.hairline)
+                            .frame(width: 2)
+                        Text("“\(comment.text)”")
+                            .font(SwissFont.body)
+                            .foregroundStyle(SwissColor.ink)
+                        Spacer()
+                        Text("@\(comment.handle)")
+                            .font(SwissFont.micro)
+                            .foregroundStyle(SwissColor.inkSecondary)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
-        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
-    }
-
-    private func kpiCard(title: String, value: String, subtitle: String, icon: String, tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Label(title, systemImage: icon)
-                .font(.caption)
-                .foregroundStyle(tint)
-            Text(value)
-                .font(.title2.monospacedDigit().bold())
-            Text(subtitle)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
-    }
-
-    private func pill(_ text: String, color: Color) -> some View {
-        Text(text)
-            .font(.caption2.weight(.semibold))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(color.opacity(0.15), in: Capsule())
-            .foregroundStyle(color)
     }
 
     private func selectBestPlatform() {
@@ -1020,9 +1113,9 @@ struct SearchTermDashboardView: View {
             do {
                 let saved = try await onFetchFollowers(platformKey, handles)
                 if saved > 0 {
-                    statusMessage = "Saved follower/subscriber counts for \(saved) creator(s)."
+                    statusMessage = "Saved follower counts for \(saved) creator(s)."
                 } else {
-                    errorMessage = "Could not fetch follower counts for these creators right now."
+                    errorMessage = "Could not fetch follower counts right now."
                 }
             } catch {
                 errorMessage = error.localizedDescription
@@ -1040,9 +1133,9 @@ struct SearchTermDashboardView: View {
             do {
                 let updated = try await onResolveYouTubeCreators(videos, term)
                 if updated > 0 {
-                    statusMessage = "Resolved real YouTube creator handles for \(updated) video(s)."
+                    statusMessage = "Resolved YouTube creator handles for \(updated) video(s)."
                 } else {
-                    errorMessage = "Could not resolve creator handles from YouTube right now."
+                    errorMessage = "Could not resolve creator handles right now."
                 }
             } catch {
                 errorMessage = error.localizedDescription
@@ -1062,7 +1155,7 @@ struct SearchTermDashboardView: View {
                 case (false, true): "Ads"
                 case (false, false): ""
                 }
-                statusMessage = label.isEmpty ? "Stopped tracking @\(handle)." : "Tracking @\(handle) for \(label)."
+                statusMessage = label.isEmpty ? "Stopped tracking @\(handle)." : "Tracking @\(handle) (\(label))."
             } catch {
                 errorMessage = error.localizedDescription
             }
@@ -1160,58 +1253,78 @@ struct ArchivedDashboardsView: View {
     }
 
     var body: some View {
-        Group {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 4) {
+                SwissKicker("SYSTEM")
+                Text("Archive")
+                    .font(SwissFont.displayTitle)
+                    .tracking(-0.5)
+                    .foregroundStyle(SwissColor.ink)
+            }
+            .padding(.horizontal, 28)
+            .padding(.vertical, 20)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(SwissColor.surface)
+
+            SwissHairline()
+
             if archivedTerms.isEmpty {
-                ContentUnavailableView {
-                    Label("No Archived Dashboards", systemImage: "archivebox")
-                } description: {
-                    Text("Click Archive on any Search Term or Niche Research Dashboard to move it here. You can restore or permanently delete archived dashboards at any time.")
+                VStack(alignment: .leading, spacing: 8) {
+                    SwissKicker("EMPTY")
+                    Text("No archived dashboards")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(SwissColor.ink)
+                    Text("Archived search terms and niches appear here and can be restored at any time.")
+                        .font(SwissFont.body)
+                        .foregroundStyle(SwissColor.inkSecondary)
                 }
+                .padding(28)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             } else {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("Archived Research Dashboards")
-                            .font(.title2.bold())
-                        Text("Restore a dashboard to move it back under Search terms, or permanently delete it along with its saved media.")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 0) {
+                        SwissTableHeaderRow {
+                            Text("TOPIC").frame(maxWidth: .infinity, alignment: .leading)
+                            Text("TIKTOK").frame(width: 72, alignment: .trailing)
+                            Text("YOUTUBE").frame(width: 72, alignment: .trailing)
+                            Text("").frame(width: 210, alignment: .trailing)
+                        }
 
                         ForEach(archivedTerms, id: \.self) { term in
                             let stat = counts(for: term)
                             HStack(spacing: 12) {
-                                Image(systemName: "archivebox.fill")
-                                    .foregroundStyle(.secondary)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(term).font(.headline)
-                                    Text("TikTok: \(stat.tiktok) video(s) · YouTube: \(stat.youtube) video(s)")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                Text(term)
+                                    .font(SwissFont.bodyStrong)
+                                    .foregroundStyle(SwissColor.ink)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                Text("\(stat.tiktok)")
+                                    .font(SwissFont.tabular)
+                                    .foregroundStyle(SwissColor.inkSecondary)
+                                    .frame(width: 72, alignment: .trailing)
+                                Text("\(stat.youtube)")
+                                    .font(SwissFont.tabular)
+                                    .foregroundStyle(SwissColor.inkSecondary)
+                                    .frame(width: 72, alignment: .trailing)
+                                HStack(spacing: 6) {
+                                    Button("View") { onOpen(term) }
+                                        .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                                    Button("Restore") { onRestore(term) }
+                                        .buttonStyle(SwissPrimaryButtonStyle(compact: true))
+                                    Button("Delete") { termPendingDelete = term }
+                                        .buttonStyle(SwissOutlineButtonStyle(destructive: true, compact: true))
                                 }
-                                Spacer()
-                                Button("View") { onOpen(term) }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-                                Button("Restore", systemImage: "arrow.uturn.backward") {
-                                    onRestore(term)
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
-                                Button("Delete", systemImage: "trash", role: .destructive) {
-                                    termPendingDelete = term
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
+                                .frame(width: 210, alignment: .trailing)
                             }
-                            .padding(12)
-                            .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
+                            .padding(.vertical, 10)
+                            SwissHairline()
                         }
                     }
-                    .frame(maxWidth: 840, alignment: .leading)
-                    .padding(20)
+                    .padding(28)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }
+        .background(SwissColor.canvas)
         .navigationTitle("Archive")
         .alert(
             "Delete \"\(termPendingDelete ?? "")\"?",

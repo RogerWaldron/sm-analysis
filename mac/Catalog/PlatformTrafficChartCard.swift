@@ -19,8 +19,8 @@ private enum TrafficCompareMetric: String, CaseIterable, Identifiable {
 }
 
 private enum TrafficFormatScope: String, CaseIterable, Identifiable {
-    case allThree = "3-Way (All)"
-    case shortFormOnly = "Shorts vs TikTok"
+    case allThree = "3-Way"
+    case shortFormOnly = "Short-Form"
 
     var id: String { rawValue }
 }
@@ -87,14 +87,14 @@ struct PlatformTrafficChartCard: View {
         switch formatScope {
         case .shortFormOnly:
             return [
-                ("TikTok", .tiktok, .cyan, tiktokVideos),
-                ("YouTube Shorts", .youtube, .pink, youtubeShortVideos),
+                ("TikTok", .tiktok, SwissColor.seriesPrimary, tiktokVideos),
+                ("YouTube Shorts", .youtube, SwissColor.accent, youtubeShortVideos),
             ]
         case .allThree:
             return [
-                ("TikTok", .tiktok, .cyan, tiktokVideos),
-                ("YouTube Shorts", .youtube, .pink, youtubeShortVideos),
-                ("YouTube Long-Form", .youtube, .red, youtubeLongVideos),
+                ("TikTok", .tiktok, SwissColor.seriesPrimary, tiktokVideos),
+                ("YouTube Shorts", .youtube, SwissColor.accent, youtubeShortVideos),
+                ("YouTube Long-Form", .youtube, SwissColor.seriesSecondary, youtubeLongVideos),
             ]
         }
     }
@@ -256,75 +256,54 @@ struct PlatformTrafficChartCard: View {
         let summaries = seriesSummaries
         let matchedN = matchedSampleLimit
 
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 10) {
-                Label("Traffic by Platform", systemImage: "chart.bar.xaxis")
-                    .font(.headline)
-
-                Picker("Scope", selection: $formatScope) {
-                    ForEach(TrafficFormatScope.allCases) { Text($0.rawValue).tag($0) }
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .controlSize(.small)
-                .fixedSize(horizontal: true, vertical: false)
-
-                Toggle(
-                    matchedN.map { "Match Top-\($0)" } ?? "Match Top-N",
-                    isOn: $matchTopN
+        VStack(alignment: .leading, spacing: 14) {
+            SwissSectionHeader(
+                index: "01",
+                title: "Traffic by Platform",
+                subtitle: matchedN.map { "Top \($0) matched per series" }
+            ) {
+                SwissUnderlineTabs(
+                    items: TrafficChartViewMode.allCases.map { SwissUnderlineTabItem($0, label: $0.rawValue) },
+                    selection: $viewMode,
+                    compact: true
                 )
-                .toggleStyle(.button)
-                .controlSize(.small)
-                .help("Compare an equal number of top-performing videos from each series so deeper scrape lists don't skew the median")
-
-                Spacer()
-
-                Picker("View", selection: $viewMode) {
-                    ForEach(TrafficChartViewMode.allCases) { Text($0.rawValue).tag($0) }
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .controlSize(.small)
-                .fixedSize(horizontal: true, vertical: false)
             }
 
-            // Clickable series confidence pills
-            HStack(spacing: 8) {
+            // Wrapping control rail + clickable series index
+            SwissFlowLayout(horizontalSpacing: 12, verticalSpacing: 8) {
                 ForEach(summaries) { summary in
-                    seriesConfidencePill(summary: summary)
+                    seriesLegendButton(summary: summary)
                 }
+
                 if tiktokVideos.isEmpty {
-                    Button("Scrape TikTok", systemImage: "arrow.down.doc") {
-                        onScrapePlatform(.tiktok)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    Button("Scrape TikTok") { onScrapePlatform(.tiktok) }
+                        .buttonStyle(SwissOutlineButtonStyle(compact: true))
                 }
                 if youtubeShortVideos.isEmpty && youtubeLongVideos.isEmpty {
-                    Button("Scrape YouTube", systemImage: "arrow.down.doc") {
-                        onScrapePlatform(.youtube)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    Button("Scrape YouTube") { onScrapePlatform(.youtube) }
+                        .buttonStyle(SwissOutlineButtonStyle(compact: true))
                 }
-                Spacer()
-            }
 
-            if let matchedN {
-                Text("Apples-to-apples mode: comparing the top \(matchedN) videos by views from each active series.")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    ForEach(TrafficFormatScope.allCases) { scope in
+                        Button(scope.rawValue) { formatScope = scope }
+                            .buttonStyle(SwissOutlineButtonStyle(active: formatScope == scope, compact: true))
+                    }
+                    Button(matchedN.map { "Top-\($0)" } ?? "Match N") {
+                        matchTopN.toggle()
+                    }
+                    .buttonStyle(SwissOutlineButtonStyle(active: matchTopN, compact: true))
+                    .help("Compare an equal number of top-performing videos from each series so deeper scrape lists don't skew the median")
+                }
             }
 
             if viewMode == .compare {
                 HStack {
-                    Picker("Metric", selection: $compareMetric) {
-                        ForEach(TrafficCompareMetric.allCases) { Text($0.rawValue).tag($0) }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .controlSize(.small)
-                    .fixedSize(horizontal: true, vertical: false)
+                    SwissUnderlineTabs(
+                        items: TrafficCompareMetric.allCases.map { SwissUnderlineTabItem($0, label: $0.rawValue) },
+                        selection: $compareMetric,
+                        compact: true
+                    )
                     Spacer()
                 }
                 compareChartView(summaries: summaries)
@@ -334,9 +313,7 @@ struct PlatformTrafficChartCard: View {
                 trendChartView
             }
         }
-        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
     }
 
     private func isSeriesSelected(_ label: String, platform: NichePlatformFilter) -> Bool {
@@ -360,32 +337,39 @@ struct PlatformTrafficChartCard: View {
         }
     }
 
-    private func seriesConfidencePill(summary: TrafficSeriesSummary) -> some View {
+    private func seriesLegendButton(summary: TrafficSeriesSummary) -> some View {
         let isSelected = isSeriesSelected(summary.label, platform: summary.platform)
         return Button {
             selectSeries(summary.label, platform: summary.platform)
         } label: {
             HStack(spacing: 6) {
-                Circle().fill(summary.tint).frame(width: 8, height: 8)
-                Text(summary.label).font(.caption.weight(.semibold))
+                Rectangle()
+                    .fill(summary.tint)
+                    .frame(width: 7, height: 7)
+                Text(summary.label)
+                    .font(.system(size: 11.5, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? SwissColor.ink : SwissColor.inkSecondary)
                 if summary.totalCount == 0 {
-                    Text("0 saved").font(.caption2).foregroundStyle(.secondary)
+                    Text("0")
+                        .font(SwissFont.microTabular)
+                        .foregroundStyle(SwissColor.inkTertiary)
                 } else {
-                    let medText = summary.sampledCount > 0 ? " · med \(formatCompact(summary.medianViews))" : ""
+                    let medText = summary.sampledCount > 0 ? " · \(SwissNumber.compact(summary.medianViews))" : ""
                     Text("\(summary.totalCount)\(medText)")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        .font(SwissFont.microTabular)
+                        .foregroundStyle(SwissColor.inkSecondary)
                 }
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(isSelected ? summary.tint.opacity(0.18) : Color.secondary.opacity(0.1), in: Capsule())
-            .overlay {
-                Capsule().strokeBorder(isSelected ? summary.tint : Color.clear, lineWidth: 1)
+            .padding(.bottom, 3)
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(isSelected ? SwissColor.ink : Color.clear)
+                    .frame(height: 1.5)
             }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help("Click to filter dashboard below to \(summary.label)")
+        .help("Filter dashboard below to \(summary.label)")
     }
 
     @ViewBuilder
@@ -395,58 +379,67 @@ struct PlatformTrafficChartCard: View {
         let domainMax = compareMetric == .totalSplit
             ? max(maxVal, summaries.map(\.totalViews).max() ?? 0)
             : maxVal
-        let chartHeight: CGFloat = formatScope == .allThree ? 148 : 108
+        let chartHeight: CGFloat = formatScope == .allThree ? 126 : 90
         if domainMax <= 0 {
             Text(compareMetric == .velocity
-                ? "Velocity requires publish timestamps or multiple observation checks over time. Re-scrape this topic later or switch to Median."
-                : "No view counts recorded yet for \"\(term)\" in this view. Scrape videos on TikTok or YouTube to populate traffic comparisons.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .padding(.vertical, 18)
+                ? "Velocity requires publish timestamps or multiple observation checks over time."
+                : "No view counts recorded yet for \"\(term)\". Scrape TikTok or YouTube to populate traffic comparisons.")
+                .font(SwissFont.micro)
+                .foregroundStyle(SwissColor.inkSecondary)
+                .padding(.vertical, 14)
         } else {
             Chart(bars) { item in
                 BarMark(
                     x: .value(compareMetric.rawValue, item.value),
                     y: .value("Series", item.series),
-                    height: .fixed(22)
+                    height: .fixed(14)
                 )
                 .foregroundStyle(by: .value("Series", compareMetric == .totalSplit ? item.category : item.series))
-                .cornerRadius(6)
+                .cornerRadius(0)
                 .annotation(position: .trailing, alignment: .leading, spacing: 8) {
                     if compareMetric != .totalSplit && item.value > 0 {
-                        Text("\(formatCompact(item.value)) (n=\(item.sampleCount))")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 4) {
+                            Text(SwissNumber.compact(item.value))
+                                .font(SwissFont.microTabular)
+                                .foregroundStyle(SwissColor.ink)
+                            Text("n=\(item.sampleCount)")
+                                .font(SwissFont.kicker.monospacedDigit())
+                                .foregroundStyle(SwissColor.inkTertiary)
+                        }
                     }
                 }
             }
             .chartForegroundStyleScale(
                 compareMetric == .totalSplit
-                    ? ["Organic": Color.green, "Sponsored / Ad": Color.orange]
-                    : ["TikTok": Color.cyan, "YouTube Shorts": Color.pink, "YouTube Long-Form": Color.red]
+                    ? ["Organic": SwissColor.seriesPrimary, "Sponsored / Ad": SwissColor.accent]
+                    : [
+                        "TikTok": SwissColor.seriesPrimary,
+                        "YouTube Shorts": SwissColor.accent,
+                        "YouTube Long-Form": SwissColor.seriesSecondary,
+                    ]
             )
-            .chartXScale(domain: 0...(domainMax * (compareMetric == .totalSplit ? 1.12 : 1.22)))
+            .chartXScale(domain: 0...(domainMax * (compareMetric == .totalSplit ? 1.12 : 1.24)))
             .chartYAxis {
                 AxisMarks(preset: .aligned, position: .leading) { value in
                     AxisValueLabel {
                         if let label = value.as(String.self) {
                             Text(label)
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.primary)
-                                .padding(.trailing, 6)
+                                .font(SwissFont.microStrong)
+                                .foregroundStyle(SwissColor.ink)
+                                .padding(.trailing, 8)
                         }
                     }
                 }
             }
             .chartXAxis {
                 AxisMarks(values: .automatic(desiredCount: 5)) { value in
-                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
-                        .foregroundStyle(.secondary.opacity(0.35))
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                        .foregroundStyle(SwissColor.hairline)
                     AxisValueLabel {
                         if let num = value.as(Double.self) {
-                            Text(formatCompact(num))
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
+                            Text(SwissNumber.compact(num))
+                                .font(SwissFont.kicker.monospacedDigit())
+                                .foregroundStyle(SwissColor.inkSecondary)
                         }
                     }
                 }
@@ -467,11 +460,11 @@ struct PlatformTrafficChartCard: View {
             }
 
             if compareMetric == .totalSplit {
-                HStack(spacing: 14) {
+                HStack(spacing: 16) {
                     ForEach(summaries) { s in
-                        Text("\(s.label): \(formatCompact(s.totalViews)) (n=\(s.sampledCount))")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                        Text("\(s.label)  \(SwissNumber.compact(s.totalViews)) (n=\(s.sampledCount))")
+                            .font(SwissFont.microTabular)
+                            .foregroundStyle(SwissColor.inkSecondary)
                     }
                     Spacer()
                 }
@@ -482,12 +475,12 @@ struct PlatformTrafficChartCard: View {
     @ViewBuilder
     private func distributionChartView(summaries: [TrafficSeriesSummary]) -> some View {
         let points = distributionPoints
-        let chartHeight: CGFloat = formatScope == .allThree ? 156 : 116
+        let chartHeight: CGFloat = formatScope == .allThree ? 140 : 104
         if points.isEmpty {
             Text("No videos with view counts yet to plot traffic distribution.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .padding(.vertical, 18)
+                .font(SwissFont.micro)
+                .foregroundStyle(SwissColor.inkSecondary)
+                .padding(.vertical, 14)
         } else {
             let minLog = max(1.0, floor((points.map(\.logViews).min() ?? 2.0)))
             let maxLog = max(minLog + 1.0, ceil((points.map(\.logViews).max() ?? 6.0)))
@@ -502,8 +495,8 @@ struct PlatformTrafficChartCard: View {
                         y: .value("Series", pt.series)
                     )
                     .foregroundStyle(by: .value("Type", pt.kind))
-                    .symbolSize(pt.kind == "Outlier" ? 72 : 42)
-                    .opacity(0.85)
+                    .symbolSize(pt.kind == "Outlier" ? 68 : 36)
+                    .opacity(pt.kind == "Outlier" ? 0.95 : 0.72)
                 }
                 ForEach(medianMarks, id: \.series) { mark in
                     PointMark(
@@ -511,25 +504,25 @@ struct PlatformTrafficChartCard: View {
                         y: .value("Series", mark.series)
                     )
                     .symbol(.diamond)
-                    .symbolSize(95)
-                    .foregroundStyle(.primary)
+                    .symbolSize(90)
+                    .foregroundStyle(SwissColor.ink)
                 }
             }
             .chartForegroundStyleScale([
-                "Organic": Color.green,
-                "Sponsored / Ad": Color.orange,
-                "Outlier": Color.purple,
+                "Organic": SwissColor.seriesSecondary,
+                "Sponsored / Ad": SwissColor.caution,
+                "Outlier": SwissColor.accent,
             ])
             .chartYAxis {
                 AxisMarks(preset: .aligned, position: .leading) { value in
                     AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
-                        .foregroundStyle(.secondary.opacity(0.18))
+                        .foregroundStyle(SwissColor.hairlineSubtle)
                     AxisValueLabel {
                         if let label = value.as(String.self) {
                             Text(label)
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.primary)
-                                .padding(.trailing, 6)
+                                .font(SwissFont.microStrong)
+                                .foregroundStyle(SwissColor.ink)
+                                .padding(.trailing, 8)
                         }
                     }
                 }
@@ -537,25 +530,22 @@ struct PlatformTrafficChartCard: View {
             .chartXScale(domain: minLog...maxLog)
             .chartXAxis {
                 AxisMarks(values: Array(stride(from: minLog, through: maxLog, by: 1.0))) { value in
-                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
-                        .foregroundStyle(.secondary.opacity(0.35))
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                        .foregroundStyle(SwissColor.hairline)
                     AxisValueLabel {
                         if let exp = value.as(Double.self) {
-                            Text(formatCompact(pow(10.0, exp)))
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
+                            Text(SwissNumber.compact(pow(10.0, exp)))
+                                .font(SwissFont.kicker.monospacedDigit())
+                                .foregroundStyle(SwissColor.inkSecondary)
                         }
                     }
                 }
             }
             .frame(height: chartHeight)
 
-            HStack(spacing: 12) {
-                Label("Diamond = series median · Purple = breakout outlier (≥1.8× peer median)", systemImage: "info.circle")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                Spacer()
-            }
+            Text("Diamond = series median  ·  Red = breakout outlier (≥1.8× peer median)")
+                .font(SwissFont.micro)
+                .foregroundStyle(SwissColor.inkSecondary)
         }
     }
 
@@ -564,9 +554,9 @@ struct PlatformTrafficChartCard: View {
         let data = trendData
         if data.points.isEmpty {
             Text("No videos with view counts yet to plot traffic over time.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .padding(.vertical, 18)
+                .font(SwissFont.micro)
+                .foregroundStyle(SwissColor.inkSecondary)
+                .padding(.vertical, 14)
         } else {
             let uniqueDates = Set(data.points.map(\.date)).count
             Chart(data.points) { pt in
@@ -575,52 +565,42 @@ struct PlatformTrafficChartCard: View {
                     y: .value("Views", pt.totalViews)
                 )
                 .foregroundStyle(by: .value("Series", pt.series))
-                .interpolationMethod(.catmullRom)
+                .lineStyle(StrokeStyle(lineWidth: 1.5))
 
                 PointMark(
                     x: .value("Date", pt.date),
                     y: .value("Views", pt.totalViews)
                 )
                 .foregroundStyle(by: .value("Series", pt.series))
-                .symbolSize(48)
+                .symbolSize(34)
             }
             .chartForegroundStyleScale([
-                "TikTok": Color.cyan,
-                "YouTube Shorts": Color.pink,
-                "YouTube Long-Form": Color.red,
+                "TikTok": SwissColor.seriesPrimary,
+                "YouTube Shorts": SwissColor.accent,
+                "YouTube Long-Form": SwissColor.seriesSecondary,
             ])
             .chartYAxis {
                 AxisMarks(values: .automatic(desiredCount: 4)) { value in
-                    AxisGridLine()
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                        .foregroundStyle(SwissColor.hairline)
                     AxisValueLabel {
                         if let num = value.as(Double.self) {
-                            Text(formatCompact(num)).font(.caption2)
+                            Text(SwissNumber.compact(num))
+                                .font(SwissFont.kicker.monospacedDigit())
+                                .foregroundStyle(SwissColor.inkSecondary)
                         }
                     }
                 }
             }
-            .frame(height: 150)
+            .frame(height: 140)
 
-            HStack {
-                Text(data.usesPublishDate
-                    ? "Grouped by video publish month across active series."
-                    : (uniqueDates <= 1
-                        ? "Showing single observation snapshot — re-scrape this topic on future days to track traffic momentum over time."
-                        : "Grouped by observation check date across active series."))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                Spacer()
-            }
+            Text(data.usesPublishDate
+                ? "Grouped by video publish month across active series."
+                : (uniqueDates <= 1
+                    ? "Single observation snapshot — re-scrape later to track traffic momentum over time."
+                    : "Grouped by observation check date across active series."))
+                .font(SwissFont.micro)
+                .foregroundStyle(SwissColor.inkSecondary)
         }
-    }
-
-    private func formatCompact(_ value: Double) -> String {
-        if value >= 1_000_000 {
-            return "\((value / 1_000_000).formatted(.number.precision(.fractionLength(1))))M"
-        }
-        if value >= 1_000 {
-            return "\((value / 1_000).formatted(.number.precision(.fractionLength(1))))K"
-        }
-        return "\(Int(value.rounded()))"
     }
 }

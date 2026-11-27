@@ -167,9 +167,11 @@ struct AdExplorerView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             headerBar
-            Divider()
+            SwissHairline()
             gridArea
         }
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+        .background(SwissColor.canvas)
         .navigationTitle("Ad Explorer")
         .inspector(isPresented: Binding(get: { selectedID != nil }, set: { if !$0 { selectedID = nil } })) {
             if let ad = visibleAds.first(where: { $0.id == selectedID }) {
@@ -222,49 +224,92 @@ struct AdExplorerView: View {
     private var headerBar: some View {
         let tiktokCount = allAds.filter { $0.platform == "tiktok" }.count
         let youtubeCount = allAds.filter { $0.platform == "youtube" }.count
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
-                Text("Platform").font(.caption).foregroundStyle(.secondary)
-                Picker("Platform", selection: $platformFilter) {
-                    Text("TikTok (\(tiktokCount))").tag(NichePlatformFilter.tiktok)
-                    Text("YouTube (\(youtubeCount))").tag(NichePlatformFilter.youtube)
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .bottom, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    SwissKicker("CREATIVE INTELLIGENCE")
+                    Text("Ad Explorer")
+                        .font(SwissFont.displayTitle)
+                        .tracking(-0.5)
+                        .foregroundStyle(SwissColor.ink)
                 }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 260)
-
-                Divider().frame(height: 16)
-
-                ResearchSessionMenu(
-                    platform: platformFilter,
-                    profiles: sessionProfiles,
-                    activeProfileID: $activeSessionID,
-                    onManage: { showSessionSheet = true }
-                )
-
-                Picker("Lens", selection: $lensFilter) {
-                    ForEach(SessionLensFilter.allCases) { Text($0.rawValue).tag($0) }
-                }
-                .labelsHidden()
-                .frame(maxWidth: 130)
 
                 Spacer()
-            }
-            .font(.callout)
 
-            HStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    Button("Brief") { generateBrief() }
+                        .buttonStyle(SwissOutlineButtonStyle())
+                        .disabled(visibleAds.isEmpty || busy)
+
+                    Button(hasCookieFile ? URL(fileURLWithPath: cookieFilePath).lastPathComponent : "Cookie File") {
+                        pickCookieFile()
+                    }
+                    .buttonStyle(SwissOutlineButtonStyle())
+                    .help(hasCookieFile ? "Cookie file: \(cookieFilePath)" : "Select your TikTok session cookie file for downloads")
+
+                    Button("Add URL") {
+                        directURL = ""
+                        directTopic = selectedTopic ?? ""
+                        showDirectURLSheet = true
+                    }
+                    .buttonStyle(SwissOutlineButtonStyle())
+
+                    Button(chosen.isEmpty ? "Download" : "Download (\(chosen.count))") {
+                        downloadSelection()
+                    }
+                    .buttonStyle(SwissPrimaryButtonStyle())
+                    .disabled(chosen.isEmpty || busy)
+                }
+            }
+
+            HStack(alignment: .bottom, spacing: 16) {
+                SwissUnderlineTabs(
+                    items: [
+                        SwissUnderlineTabItem(NichePlatformFilter.tiktok, label: "TikTok", count: tiktokCount),
+                        SwissUnderlineTabItem(NichePlatformFilter.youtube, label: "YouTube", count: youtubeCount),
+                    ],
+                    selection: $platformFilter
+                )
+
+                Spacer()
+
+                HStack(spacing: 8) {
+                    ResearchSessionMenu(
+                        platform: platformFilter,
+                        profiles: sessionProfiles,
+                        activeProfileID: $activeSessionID,
+                        onManage: { showSessionSheet = true }
+                    )
+
+                    Picker("Lens", selection: $lensFilter) {
+                        ForEach(SessionLensFilter.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(maxWidth: 118)
+                }
+                .padding(.bottom, 4)
+            }
+
+            SwissHairline()
+
+            SwissFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
                 Picker("Search term", selection: $selectedTopic) {
-                    Text("All search terms").tag(String?.none)
+                    Text("All terms").tag(String?.none)
                     ForEach(topics, id: \.self) { Text($0).tag(Optional($0)) }
                 }
-                .frame(maxWidth: 175)
+                .labelsHidden()
+                .controlSize(.small)
+                .frame(width: 145)
 
                 if !brands.isEmpty {
                     Picker("Brand", selection: $selectedBrand) {
                         Text("All brands").tag(String?.none)
                         ForEach(brands, id: \.self) { Text($0).tag(Optional($0)) }
                     }
-                    .frame(maxWidth: 145)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(width: 130)
                 }
 
                 if !formats.isEmpty {
@@ -272,76 +317,57 @@ struct AdExplorerView: View {
                         Text("All formats").tag(String?.none)
                         ForEach(formats, id: \.self) { Text($0).tag(Optional($0)) }
                     }
-                    .frame(maxWidth: 155)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(width: 135)
                 }
 
                 Picker("Status", selection: $downloadFilter) {
                     ForEach(DownloadFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }
-                .frame(maxWidth: 145)
+                .labelsHidden()
+                .controlSize(.small)
+                .frame(width: 130)
 
-                Toggle("Outliers (\(adOutliers.count))", systemImage: "flame.fill", isOn: $outliersOnly)
-                    .toggleStyle(.button)
+                Button("Outliers (\(adOutliers.count))") {
+                    outliersOnly.toggle()
+                }
+                .buttonStyle(SwissOutlineButtonStyle(active: outliersOnly, compact: true))
 
                 Picker("Sort", selection: $sort) {
                     ForEach(AdSort.allCases) { Text($0.rawValue).tag($0) }
                 }
-                .frame(maxWidth: 155)
+                .labelsHidden()
+                .controlSize(.small)
+                .frame(width: 140)
 
-                Spacer()
-
-                Button("Generate Brief", systemImage: "doc.text.magnifyingglass") {
-                    generateBrief()
-                }
-                .disabled(visibleAds.isEmpty || busy)
-
-                Button(
-                    hasCookieFile ? URL(fileURLWithPath: cookieFilePath).lastPathComponent : "Select cookie file",
-                    systemImage: hasCookieFile ? "checkmark.shield.fill" : "key"
-                ) {
-                    pickCookieFile()
-                }
-                .help(hasCookieFile ? "Cookie file: \(cookieFilePath)" : "Select your TikTok session cookie file for downloads")
-
-                Button("Add ad URL", systemImage: "link.badge.plus") {
-                    directURL = ""
-                    directTopic = selectedTopic ?? ""
-                    showDirectURLSheet = true
-                }
-
-                Button(
-                    chosen.isEmpty ? "Download selected" : "Download selected (\(chosen.count))",
-                    systemImage: "arrow.down.to.line"
-                ) {
-                    downloadSelection()
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(chosen.isEmpty || busy)
+                Text("\(visibleAds.count) shown · \(platformAds.filter(\.downloaded).count) saved")
+                    .font(SwissFont.microTabular)
+                    .foregroundStyle(SwissColor.inkSecondary)
+                    .padding(.vertical, 4)
             }
 
-            HStack(spacing: 12) {
-                Text("\(visibleAds.count) \(platformFilter.rawValue) ad(s) shown · \(adOutliers.count) outlier(s) · \(platformAds.filter(\.downloaded).count) downloaded into <search_term>/<creator>/\(platformFilter.platformKey)/Ads")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                if let activity {
-                    HStack(spacing: 6) {
-                        ProgressView().controlSize(.small)
-                        Text(activity).font(.caption)
+            if activity != nil || statusMessage != nil || errorMessage != nil {
+                HStack(spacing: 12) {
+                    if let activity {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            Text(activity).font(SwissFont.micro).foregroundStyle(SwissColor.ink)
+                        }
                     }
-                }
-                if let statusMessage {
-                    Text(statusMessage).font(.caption).foregroundStyle(.green)
-                }
-            }
-
-            if let errorMessage {
-                HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                    Text(errorMessage).font(.callout)
+                    if let statusMessage {
+                        Text(statusMessage).font(SwissFont.micro).foregroundStyle(SwissColor.positive)
+                    }
+                    if let errorMessage {
+                        Text(errorMessage).font(SwissFont.micro).foregroundStyle(SwissColor.accent)
+                    }
                 }
             }
         }
-        .padding(12)
+        .padding(.horizontal, 28)
+        .padding(.top, 20)
+        .padding(.bottom, 12)
+        .background(SwissColor.surface)
     }
 
     @ViewBuilder
@@ -378,7 +404,7 @@ struct AdExplorerView: View {
         } else {
             let outliers = adOutliers
             ScrollView {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 188, maximum: 285), spacing: 14)], spacing: 14) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 205, maximum: 290), spacing: 18)], spacing: 18) {
                     ForEach(visibleAds) { ad in
                         let outlier = outliers[ad.id]
                         VideoCard(video: ad, selected: selectedID == ad.id, saveAvailable: nil) {
@@ -396,37 +422,28 @@ struct AdExplorerView: View {
                                 }
                                 .toggleStyle(.checkbox)
                                 .labelsHidden()
-                                .padding(5)
-                                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 5))
                                 .padding(6)
+                                .background(SwissColor.surface.opacity(0.92), in: Rectangle())
+                                .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
+                                .padding(8)
                             }
                         }
                         .overlay(alignment: .topTrailing) {
-                            if let views = ad.views {
-                                let rateText = ad.likeRate.map { " · \((($0) * 100).formatted(.number.precision(.fractionLength(1))))%" } ?? ""
-                                Text("\(views.formatted(.number.notation(.compactName))) views\(rateText)")
-                                    .font(.caption2.monospacedDigit().weight(.semibold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 3)
-                                    .background(.regularMaterial, in: Capsule())
-                                    .padding(6)
-                            }
-                        }
-                        .overlay(alignment: .bottomLeading) {
                             if let best = outlier?.best {
-                                Label(best.badgeText, systemImage: "flame.fill")
-                                    .font(.caption2.weight(.semibold))
+                                Text(best.badgeText)
+                                    .font(SwissFont.kicker.monospacedDigit())
+                                    .foregroundStyle(.white)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 3)
-                                    .background(.purple.opacity(0.9), in: Capsule())
-                                    .foregroundStyle(.white)
-                                    .padding(6)
+                                    .background(SwissColor.accent, in: Rectangle())
+                                    .padding(8)
                                     .help(outlier?.signals.map(\.detailText).joined(separator: "\n") ?? best.detailText)
                             }
                         }
                     }
                 }
-                .padding(14)
+                .padding(.horizontal, 28)
+                .padding(.vertical, 22)
             }
         }
     }
@@ -623,166 +640,228 @@ private struct AdInspector: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                Text(video.name).font(.title2.bold())
-                HStack(spacing: 8) {
-                    Text("@\(video.handle) · \(video.platformLabel)").foregroundStyle(.secondary)
-                    Spacer()
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 4) {
+                    SwissKicker("AD INSPECTOR · \(video.platformLabel)")
+                    Text(video.name)
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(SwissColor.ink)
+                    HStack(spacing: 8) {
+                        Text("@\(video.handle)")
+                            .font(SwissFont.micro)
+                            .foregroundStyle(SwissColor.inkSecondary)
+                        Spacer()
+                        CreatorTrackingMenu(
+                            tracksContent: tracksContent,
+                            tracksAds: tracksAds
+                        ) { content, ads in
+                            localBusy = true
+                            inspectorMessage = nil
+                            inspectorError = nil
+                            Task {
+                                defer { localBusy = false }
+                                do {
+                                    try await onSetTracking(content, ads)
+                                    inspectorMessage = (content || ads)
+                                        ? "Updated tracking for @\(video.handle)."
+                                        : "Stopped tracking @\(video.handle)."
+                                } catch {
+                                    inspectorError = error.localizedDescription
+                                }
+                            }
+                        }
+                        .disabled(localBusy || busy)
+                    }
                 }
-                CreatorTrackingMenu(
-                    tracksContent: tracksContent,
-                    tracksAds: tracksAds
-                ) { content, ads in
-                    localBusy = true
-                    inspectorMessage = nil
-                    inspectorError = nil
-                    Task {
-                        defer { localBusy = false }
-                        do {
-                            try await onSetTracking(content, ads)
-                            inspectorMessage = (content || ads)
-                                ? "Updated tracking for @\(video.handle)."
-                                : "Stopped tracking @\(video.handle)."
-                        } catch {
-                            inspectorError = error.localizedDescription
+
+                SwissHairline(strong: true)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    if let topic = video.topic { adRow("Topic", topic) }
+                    adRow("Session", video.sessionBadgeLabel)
+                    adRow("Observed", checkDate(video.checkedAt))
+                    if let date = video.publishedAt { adRow("Posted", checkDate(date)) }
+                    if let days = video.daysActive {
+                        adRow("Active", "\(days)d (\(video.observationCount ?? 1) checks)")
+                    }
+                    if let velocity = video.viewsPerDay {
+                        adRow("Velocity", "\(SwissNumber.compact(velocity))/day")
+                    }
+                }
+
+                if let signals = outlierSummary?.signals, !signals.isEmpty {
+                    SwissHairline()
+                    HStack(alignment: .top, spacing: 8) {
+                        Rectangle().fill(SwissColor.accent).frame(width: 2)
+                        VStack(alignment: .leading, spacing: 4) {
+                            SwissKicker("Outlier Signals", color: SwissColor.accent)
+                            ForEach(signals) { signal in
+                                Text(signal.detailText)
+                                    .font(SwissFont.micro)
+                                    .foregroundStyle(SwissColor.inkSecondary)
+                            }
                         }
                     }
+                    .fixedSize(horizontal: false, vertical: true)
                 }
-                .disabled(localBusy || busy)
-                if let topic = video.topic { LabeledContent("Search term", value: topic) }
-                LabeledContent("Session", value: video.sessionBadgeLabel)
-                LabeledContent("Observed", value: checkDate(video.checkedAt))
-                if let date = video.publishedAt { LabeledContent("Posted", value: checkDate(date)) }
-                if let days = video.daysActive {
-                    LabeledContent("Days active", value: "\(days)d (\(video.observationCount ?? 1) check(s))")
-                }
-                if let velocity = video.viewsPerDay {
-                    LabeledContent("Velocity", value: "\(Int(velocity.rounded()).formatted(.number.notation(.compactName))) views/day")
-                }
-                if let signals = outlierSummary?.signals, !signals.isEmpty {
-                    Divider()
-                    Label("Outlier signals", systemImage: "flame.fill")
-                        .font(.headline)
-                        .foregroundStyle(.purple)
-                    ForEach(signals) { signal in
-                        Text(signal.detailText)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+
+                SwissHairline()
+
+                VStack(alignment: .leading, spacing: 6) {
+                    SwissKicker("Metrics")
+                    ForEach([("Views", video.views), ("Likes", video.likes), ("Comments", video.comments), ("Shares", video.shares)], id: \.0) { label, count in
+                        adRow(label, count?.formatted() ?? "—")
+                    }
+                    if let rate = video.likeRate {
+                        adRow("Like rate", "\((rate * 100).formatted(.number.precision(.fractionLength(2))))%")
                     }
                 }
-                Divider()
-                ForEach([("Views", video.views), ("Likes", video.likes), ("Comments", video.comments), ("Shares", video.shares)], id: \.0) { label, count in
-                    LabeledContent(label, value: count?.formatted() ?? "Unavailable")
-                }
-                if let rate = video.likeRate {
-                    LabeledContent("Like rate", value: "\((rate * 100).formatted(.number.precision(.fractionLength(2))))%")
-                }
-                Divider()
+
+                SwissHairline()
+
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Competitor & Creative Tags").font(.headline)
+                    SwissKicker("Competitor & Creative Tags")
                     TextField("Competitor brand / app", text: $brandDraft)
-                        .textFieldStyle(.roundedBorder)
+                        .textFieldStyle(.plain)
+                        .font(SwissFont.micro)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(SwissColor.canvas)
+                        .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
                     Picker("Format", selection: $formatDraft) {
                         Text("Unspecified").tag("")
                         ForEach(CreativeDeconstructor.creativeFormats, id: \.self) { Text($0).tag($0) }
                     }
+                    .controlSize(.small)
                     Picker("Hook type", selection: $hookDraft) {
                         Text("Unspecified").tag("")
                         ForEach(CreativeDeconstructor.hookTypes, id: \.self) { Text($0).tag($0) }
                     }
+                    .controlSize(.small)
                     TextField("CTA text", text: $ctaDraft)
-                        .textFieldStyle(.roundedBorder)
+                        .textFieldStyle(.plain)
+                        .font(SwissFont.micro)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(SwissColor.canvas)
+                        .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
                     HStack(spacing: 8) {
-                        Button("Save tags") { saveTags() }
-                            .buttonStyle(.borderedProminent)
+                        Button("Save Tags") { saveTags() }
+                            .buttonStyle(SwissPrimaryButtonStyle(compact: true))
                             .disabled(localBusy || busy)
-                        Button("Deconstruct (OCR + AI)", systemImage: "wand.and.stars") { runDeconstruction() }
+                        Button("Deconstruct AI") { runDeconstruction() }
+                            .buttonStyle(SwissOutlineButtonStyle(compact: true))
                             .disabled(localBusy || busy || !video.downloaded)
                     }
-                    .controlSize(.small)
                 }
+
                 if let decon = video.parsedDeconstruction {
-                    Divider()
+                    SwissHairline()
                     VStack(alignment: .leading, spacing: 6) {
-                        Label(decon.generatedByModel ? "Swipe File Deconstruction (AI)" : "Swipe File Deconstruction", systemImage: "sparkles")
-                            .font(.headline)
-                        Text(decon.hookSummary).font(.caption)
-                        LabeledContent("Angle", value: decon.marketingAngle).font(.caption)
-                        LabeledContent("App reveal", value: decon.appRevealTiming).font(.caption)
+                        SwissKicker(decon.generatedByModel ? "Deconstruction (AI)" : "Deconstruction")
+                        Text(decon.hookSummary).font(SwissFont.micro).foregroundStyle(SwissColor.ink)
+                        adRow("Angle", decon.marketingAngle)
+                        adRow("App reveal", decon.appRevealTiming)
                         if !decon.onScreenHookText.isEmpty {
                             Text("0–3s OCR: \(decon.onScreenHookText.prefix(4).joined(separator: " · "))")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                                .font(SwissFont.micro)
+                                .foregroundStyle(SwissColor.inkSecondary)
                         }
                     }
                 }
-                Divider()
+
+                SwissHairline()
+
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        Text("Comments & VoC (\(video.savedComments?.count ?? 0))").font(.headline)
+                        SwissKicker("Comments & VoC (\(video.savedComments?.count ?? 0))")
                         Spacer()
-                        Button("Mine VoC", systemImage: "text.bubble") { mineCommentsAndVoC() }
-                            .controlSize(.small)
+                        Button("Mine VoC") { mineCommentsAndVoC() }
+                            .buttonStyle(SwissOutlineButtonStyle(compact: true))
                             .disabled(localBusy || busy)
                     }
                     if let voc = vocInsights {
                         if !voc.objections.isEmpty {
-                            Text("Objections").font(.caption.bold())
-                            ForEach(voc.objections, id: \.self) { Text("• \($0)").font(.caption2).foregroundStyle(.secondary) }
+                            Text("Objections").font(SwissFont.microStrong)
+                            ForEach(voc.objections, id: \.self) { Text("— \($0)").font(SwissFont.micro).foregroundStyle(SwissColor.inkSecondary) }
                         }
                         if !voc.featureRequests.isEmpty {
-                            Text("Feature requests").font(.caption.bold())
-                            ForEach(voc.featureRequests, id: \.self) { Text("• \($0)").font(.caption2).foregroundStyle(.secondary) }
+                            Text("Feature requests").font(SwissFont.microStrong)
+                            ForEach(voc.featureRequests, id: \.self) { Text("— \($0)").font(SwissFont.micro).foregroundStyle(SwissColor.inkSecondary) }
                         }
                         if !voc.verbatimPhrases.isEmpty {
-                            Text("Verbatim hook phrases").font(.caption.bold())
-                            ForEach(voc.verbatimPhrases, id: \.self) { Text("“\($0)”").font(.caption2).foregroundStyle(.secondary) }
+                            Text("Verbatim phrases").font(SwissFont.microStrong)
+                            ForEach(voc.verbatimPhrases, id: \.self) { Text("“\($0)”").font(SwissFont.micro).foregroundStyle(SwissColor.inkSecondary) }
                         }
                     } else if let comments = video.savedComments, !comments.isEmpty {
                         ForEach(comments.prefix(4)) { comment in
-                            Text("• \(comment.text)").font(.caption2).foregroundStyle(.secondary)
+                            Text("— \(comment.text)").font(SwissFont.micro).foregroundStyle(SwissColor.inkSecondary)
                         }
                     }
                 }
+
                 if let inspectorMessage {
-                    Text(inspectorMessage).font(.caption).foregroundStyle(.green)
+                    Text(inspectorMessage).font(SwissFont.micro).foregroundStyle(SwissColor.positive)
                 }
                 if let inspectorError {
-                    Text(inspectorError).font(.caption).foregroundStyle(.orange)
+                    Text(inspectorError).font(SwissFont.micro).foregroundStyle(SwissColor.accent)
                 }
+
                 if !video.hashtags.isEmpty {
-                    Divider()
+                    SwissHairline()
                     Text(video.hashtags.map { "#\($0)" }.joined(separator: " "))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(SwissFont.micro)
+                        .foregroundStyle(SwissColor.inkSecondary)
                 }
-                Divider()
-                if !video.downloaded {
-                    Button("Download ad to Ads folder", systemImage: "arrow.down.to.line", action: download)
-                        .buttonStyle(.borderedProminent)
-                        .disabled(busy)
-                }
-                if video.downloaded, let file = video.moviePath {
-                    Button("Show movie in Finder") {
-                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: file)])
+
+                SwissHairline()
+
+                VStack(alignment: .leading, spacing: 8) {
+                    if !video.downloaded {
+                        Button("Download to Ads", action: download)
+                            .buttonStyle(SwissPrimaryButtonStyle(compact: true))
+                            .disabled(busy)
                     }
+                    if video.downloaded, let file = video.moviePath {
+                        Button("Show Movie in Finder") {
+                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: file)])
+                        }
+                        .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                    }
+                    let postURLString = video.platform == "youtube"
+                        ? "https://www.youtube.com/watch?v=\(video.postId)"
+                        : "https://www.tiktok.com/@\(video.handle)/video/\(video.postId)"
+                    if let url = URL(string: postURLString) {
+                        Link("Open on \(video.platformLabel) ↗", destination: url)
+                            .font(SwissFont.microStrong)
+                            .foregroundStyle(SwissColor.ink)
+                    }
+                    Button("Link Local Movie", action: attach)
+                        .buttonStyle(SwissOutlineButtonStyle(compact: true))
                 }
-                let postURLString = video.platform == "youtube"
-                    ? "https://www.youtube.com/watch?v=\(video.postId)"
-                    : "https://www.tiktok.com/@\(video.handle)/video/\(video.postId)"
-                if let url = URL(string: postURLString) {
-                    Link("View post on \(video.platformLabel)", destination: url)
-                }
-                Button("Link local movie", action: attach)
             }
-            .padding()
+            .padding(18)
         }
+        .background(SwissColor.surface)
         .onAppear { syncDrafts() }
         .onChange(of: video.id) { _, _ in
             syncDrafts()
             vocInsights = nil
             inspectorMessage = nil
             inspectorError = nil
+        }
+    }
+
+    private func adRow(_ label: String, _ value: String) -> some View {
+        HStack {
+            Text(label)
+                .font(SwissFont.micro)
+                .foregroundStyle(SwissColor.inkSecondary)
+            Spacer()
+            Text(value)
+                .font(SwissFont.microTabular)
+                .foregroundStyle(SwissColor.ink)
+                .lineLimit(1)
         }
     }
 
