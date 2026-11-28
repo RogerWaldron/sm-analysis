@@ -406,6 +406,13 @@ final class CatalogStore {
             for (idx, video) in ytVideos.enumerated() {
                 guard let details = detailsMap[video.postId], details.hasAnyValue else { continue }
                 let resolvedHandle = (video.handle.isPlaceholder && details.handle != nil) ? (details.handle ?? video.handle) : video.handle
+                let resolvedTitle: String = {
+                    let existing = (video.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if (existing.isEmpty || existing == "Post \(video.postId)"), let t = details.title, !t.isEmpty {
+                        return t
+                    }
+                    return video.title ?? details.title ?? video.name
+                }()
                 let url = AnalyticsCore.postURL(for: video)?.absoluteString
                     ?? (video.isYouTubeShort ? "https://www.youtube.com/shorts/\(video.postId)" : "https://www.youtube.com/watch?v=\(video.postId)")
                 updatedPosts.append(NichePost(
@@ -414,7 +421,7 @@ final class CatalogStore {
                     postId: video.postId,
                     handle: resolvedHandle,
                     session: video.session,
-                    caption: video.title ?? video.name,
+                    caption: resolvedTitle,
                     postUrl: url,
                     thumbnailUrl: video.thumbnailUrl,
                     publishedAt: details.publishedAt ?? video.publishedAt.map { Date(timeIntervalSince1970: $0) },
@@ -436,17 +443,22 @@ final class CatalogStore {
             for (idx, video) in ttVideos.enumerated() {
                 guard let stats = statsMap[video.postKey], stats.hasAnyValue else { continue }
                 let url = AnalyticsCore.postURL(for: video)?.absoluteString ?? "https://www.tiktok.com/@\(video.handle)/video/\(video.postId)"
+                let resolvedTitle: String = {
+                    if let cap = stats.caption, !cap.isEmpty { return cap }
+                    return video.title ?? video.name
+                }()
+                let mergedTags = Array(Set(video.hashtags + stats.hashtags)).sorted()
                 updatedPosts.append(NichePost(
                     rank: idx + 1,
                     platform: .tiktok,
                     postId: video.postId,
                     handle: video.handle,
                     session: video.session,
-                    caption: video.title ?? video.name,
+                    caption: resolvedTitle,
                     postUrl: url,
                     thumbnailUrl: video.thumbnailUrl,
                     publishedAt: stats.publishedAt ?? video.publishedAt.map { Date(timeIntervalSince1970: $0) },
-                    hashtags: video.hashtags,
+                    hashtags: mergedTags,
                     views: stats.views ?? video.views,
                     likes: stats.likes ?? video.likes,
                     comments: stats.comments ?? video.comments,

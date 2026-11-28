@@ -1241,14 +1241,15 @@ struct CatalogTests {
 
     @MainActor
     private static func testVideoStatEnrichmentAndMerge() async throws {
-        // 1. YouTube watch-page HTML parser extracts exact views, likes, publishDate, and canonical @handle
+        // 1. YouTube watch-page HTML parser extracts title, exact views, likes, publishDate, and ownerProfileUrl @handle
         let ytHTML = """
-        {"videoDetails":{"viewCount":"166788"},"microformat":{"playerMicroformatRenderer":{"publishDate":"2026-11-23T05:02:51-08:00"}},"likeCount":"6713","canonicalBaseUrl":"/@lifeactuator"}
+        <meta name="title" content="Things people with ADHD have a hard time with">{"videoDetails":{"viewCount":"166788"},"microformat":{"playerMicroformatRenderer":{"publishDate":"2026-11-23T05:02:51-08:00","ownerProfileUrl":"http://www.youtube.com/@lifeactuator"}},"likeCount":"6713","canonicalBaseUrl":"/@otherchannel"}
         """
         let ytDetails = YouTubeLocalScraper.parseWatchPageDetails(html: ytHTML)
+        try expectEqual(ytDetails.title, "Things people with ADHD have a hard time with")
         try expectEqual(ytDetails.views, 166_788)
         try expectEqual(ytDetails.likes, 6_713)
-        try expectEqual(ytDetails.handle, CreatorHandle("lifeactuator"))
+        try expectEqual(ytDetails.handle, CreatorHandle("lifeactuator"), "ownerProfileUrl must take precedence over canonicalBaseUrl")
         try expect(ytDetails.publishedAt != nil, "Must parse ISO-8601 publishDate")
 
         let ytFallbackHTML = #"like this video along with 5,029 other people "uploadDate":"2025-05-01""#
@@ -1256,17 +1257,43 @@ struct CatalogTests {
         try expectEqual(ytFallback.likes, 5_029)
         try expect(ytFallback.publishedAt != nil, "Must parse YYYY-MM-DD uploadDate")
 
-        // 2. TikTok date & stats parser
+        // 2. TikTok date, caption, hashtags & stats parser + enrichTikTokPosts
         let anchor = Date(timeIntervalSince1970: 1_760_000_000)
         try expect(FirecrawlLocalScraper.parseTikTokDate("2025-4-12", now: anchor) != nil, "Should parse YYYY-M-D")
         try expectEqual(FirecrawlLocalScraper.parseTikTokDate("3d ago", now: anchor), anchor.addingTimeInterval(-3 * 86_400))
-        let ttHTML = #"{"playCount":"425000","diggCount":"18200","commentCount":"410","shareCount":"920","createTime":"1750000000"}"#
+        let ttHTML = #"{"desc":"What was the thing that always distracted you? #adhd #focus","playCount":"4800000","diggCount":"173200","commentCount":"1310","shareCount":"23100","createTime":"1763062469"}"#
         let ttStats = FirecrawlLocalScraper.parseTikTokVideoStats(html: ttHTML)
-        try expectEqual(ttStats.views, 425_000)
-        try expectEqual(ttStats.likes, 18_200)
-        try expectEqual(ttStats.comments, 410)
-        try expectEqual(ttStats.shares, 920)
-        try expectEqual(ttStats.publishedAt, Date(timeIntervalSince1970: 1_750_000_000))
+        try expectEqual(ttStats.caption, "What was the thing that always distracted you? #adhd #focus")
+        try expectEqual(ttStats.hashtags, ["adhd", "focus"])
+        try expectEqual(ttStats.views, 4_800_000)
+        try expectEqual(ttStats.likes, 173_200)
+        try expectEqual(ttStats.comments, 1_310)
+        try expectEqual(ttStats.shares, 23_100)
+        try expectEqual(ttStats.publishedAt, Date(timeIntervalSince1970: 1_763_062_469))
+
+        let rawTTPost = NichePost(
+            rank: 1,
+            platform: .tiktok,
+            postId: "7572295596321656096",
+            handle: CreatorHandle("propeladhd"),
+            session: .anonymous,
+            caption: "",
+            postUrl: "https://www.tiktok.com/@propeladhd/video/7572295596321656096",
+            thumbnailUrl: nil,
+            publishedAt: nil,
+            hashtags: [],
+            views: 173_200,
+            likes: nil,
+            comments: nil,
+            shares: nil
+        )
+        let enrichedTT = await FirecrawlLocalScraper.enrichTikTokPosts([rawTTPost]) { req in
+            (Data(ttHTML.utf8), makeHTTPResponse(url: req.url!, status: 200))
+        }
+        try expectEqual(enrichedTT.first?.views, 4_800_000, "Enrichment must replace card like-count with true playCount")
+        try expectEqual(enrichedTT.first?.likes, 173_200)
+        try expectEqual(enrichedTT.first?.caption, "What was the thing that always distracted you? #adhd #focus")
+        try expectEqual(enrichedTT.first?.hashtags, ["adhd", "focus"])
 
         // 3. CatalogStore.enrichVideoStats updates YouTube video stats + creator subscriber counts
         let suiteName = "SMAnalysis.EnrichStatsTests.\(UUID().uuidString)"

@@ -560,6 +560,9 @@ struct CatalogView: View {
                 },
                 onSetTracking: { handle, platform, content, ads in
                     try await setTrackingAsync(handle: handle, platform: platform, content: content, ads: ads)
+                },
+                onSyncStats: { videos, topic in
+                    try await store.enrichVideoStats(videos: videos, topic: topic)
                 }
             )
         case .adExplorer:

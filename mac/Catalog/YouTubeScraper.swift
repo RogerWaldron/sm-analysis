@@ -1,13 +1,14 @@
 import Foundation
 
 struct YouTubeVideoDetails: Equatable, Sendable {
+    let title: String?
     let views: Int?
     let likes: Int?
     let publishedAt: Date?
     let handle: CreatorHandle?
 
     var hasAnyValue: Bool {
-        views != nil || likes != nil || publishedAt != nil || handle != nil
+        title != nil || views != nil || likes != nil || publishedAt != nil || handle != nil
     }
 }
 
@@ -118,13 +119,20 @@ enum YouTubeLocalScraper {
                 }
                 return post.handle
             }()
+            let resolvedCaption: String = {
+                let trimmed = post.caption.trimmingCharacters(in: .whitespacesAndNewlines)
+                if (trimmed.isEmpty || trimmed == "Post \(post.postId)"), let t = details.title, !t.isEmpty {
+                    return t
+                }
+                return post.caption
+            }()
             return NichePost(
                 rank: post.rank,
                 platform: post.platform,
                 postId: post.postId,
                 handle: resolvedHandle,
                 session: post.session,
-                caption: post.caption,
+                caption: resolvedCaption,
                 postUrl: post.postUrl,
                 thumbnailUrl: post.thumbnailUrl,
                 publishedAt: details.publishedAt ?? post.publishedAt,
@@ -203,6 +211,20 @@ enum YouTubeLocalScraper {
 
     /// Pure parser for exact YouTube watch-page HTML stats (works for both Long-Form and Shorts).
     static func parseWatchPageDetails(html: String) -> YouTubeVideoDetails {
+        let title: String? = {
+            if let m = html.firstMatch(of: /<meta\s+name="title"\s+content="([^"]{2,240})"/) {
+                let decoded = decodeHTMLEntities(String(m.1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !decoded.isEmpty { return decoded }
+            }
+            if let m = html.firstMatch(of: /<title>([^<]{2,240})<\/title>/) {
+                let decoded = decodeHTMLEntities(String(m.1))
+                    .replacingOccurrences(of: " - YouTube", with: "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !decoded.isEmpty && decoded.lowercased() != "youtube" { return decoded }
+            }
+            return nil
+        }()
+
         let views: Int? = {
             if let m = html.firstMatch(of: /"viewCount"\s*:\s*"(\d+)"/),
                let n = Int(m.1), n > 0 {
@@ -232,6 +254,10 @@ enum YouTubeLocalScraper {
         }()
 
         let handle: CreatorHandle? = {
+            if let m = html.firstMatch(of: /"ownerProfileUrl"\s*:\s*"https?:\/\/(?:www\.)?youtube\.com\/@([A-Za-z0-9._-]{2,50})"/) {
+                let candidate = CreatorHandle(String(m.1))
+                if !candidate.isPlaceholder { return candidate }
+            }
             if let m = html.firstMatch(of: /"canonicalBaseUrl"\s*:\s*"\/@([A-Za-z0-9._-]{2,50})"/) {
                 let candidate = CreatorHandle(String(m.1))
                 if !candidate.isPlaceholder { return candidate }
@@ -239,7 +265,16 @@ enum YouTubeLocalScraper {
             return nil
         }()
 
-        return YouTubeVideoDetails(views: views, likes: likes, publishedAt: publishedAt, handle: handle)
+        return YouTubeVideoDetails(title: title, views: views, likes: likes, publishedAt: publishedAt, handle: handle)
+    }
+
+    private static func decodeHTMLEntities(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&#x27;", with: "'")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
     }
 
     private static func parseISODate(_ raw: String) -> Date? {

@@ -904,6 +904,7 @@ struct NicheExplorerView: View {
     let onImport: ([NichePost], String, String, SessionContext) async throws -> Int
     let onSaveNiche: (String, Platform, SessionContext, [String]?, [ScrapedNicheUser]?) async throws -> Void
     let onSetTracking: (CreatorHandle, Platform, Bool, Bool) async throws -> Void
+    var onSyncStats: (([Video], String) async throws -> (videosUpdated: Int, followersUpdated: Int))? = nil
 
     @State private var sourceMode: NicheSourceMode = .ownDB
     @State private var apiSort: NicheSort = .views
@@ -1868,12 +1869,38 @@ struct NicheExplorerView: View {
     }
 
     private var resultsList: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let visibleKeys = Set(visiblePosts.map(\.postKey))
+        let incompleteVideos: [Video] = sourceMode == .ownDB
+            ? library.videos.filter { video in
+                visibleKeys.contains(video.postKey) && (
+                    video.handle.isPlaceholder
+                    || video.views == nil
+                    || video.likes == nil
+                    || video.publishedAt == nil
+                    || video.title == nil
+                    || video.title?.hasPrefix("Post ") == true
+                )
+            }
+            : []
+
+        return VStack(alignment: .leading, spacing: 0) {
             SwissSectionHeader(
                 index: "05",
                 title: "Results",
                 subtitle: "\(visiblePosts.count) video\(visiblePosts.count == 1 ? "" : "s")"
-            )
+            ) {
+                if sourceMode == .ownDB, onSyncStats != nil, !visiblePosts.isEmpty {
+                    let targetVideos = incompleteVideos.isEmpty
+                        ? library.videos.filter { visibleKeys.contains($0.postKey) }
+                        : incompleteVideos
+                    Button(incompleteVideos.isEmpty ? "Sync Stats" : "Sync Stats (\(incompleteVideos.count))") {
+                        syncExplorerStats(Array(targetVideos.prefix(40)))
+                    }
+                    .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                    .disabled(status.isBusy)
+                    .help("Fetch real creator handles, titles, exact views, likes, publish dates, and follower counts for these results")
+                }
+            }
             .padding(.bottom, 10)
 
             SwissTableHeaderRow {
@@ -1922,7 +1949,7 @@ struct NicheExplorerView: View {
                         HStack(spacing: 6) {
                             Text("@\(post.handle)")
                                 .font(SwissFont.micro)
-                                .foregroundStyle(SwissColor.inkSecondary)
+                                .foregroundStyle(post.handle.isPlaceholder ? SwissColor.caution : SwissColor.inkSecondary)
                             if post.isLikelyAd {
                                 SwissTag("AD", tone: .caution)
                             } else if post.isOrganicHit {
@@ -2179,6 +2206,30 @@ struct NicheExplorerView: View {
             format: effectiveFormat,
             items: items
         )
+    }
+
+    private func syncExplorerStats(_ videos: [Video]) {
+        guard let onSyncStats, !videos.isEmpty else { return }
+        let topic = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveTopic = topic.isEmpty ? (videos.first?.topic ?? "research") : topic
+        coordinator.runOperation(initialStatus: .scraping("Syncing creators & stats for \(videos.count) \(platformFilter.displayName) video(s)…")) {
+            do {
+                let result = try await onSyncStats(videos, effectiveTopic)
+                if result.videosUpdated > 0 || result.followersUpdated > 0 {
+                    var parts: [String] = []
+                    if result.videosUpdated > 0 {
+                        parts.append("\(result.videosUpdated) video(s) enriched with creator/views/likes/dates")
+                    }
+                    if result.followersUpdated > 0 {
+                        parts.append("\(result.followersUpdated) creator follower count(s) saved")
+                    }
+                    return .succeeded("Synced: \(parts.joined(separator: ", ")).")
+                }
+                return .failed(message: "Could not extract additional stats right now.")
+            } catch {
+                return .failed(message: error.localizedDescription)
+            }
+        }
     }
 
     private func scrapeSuggestionsOnly() {
@@ -2643,7 +2694,7 @@ enum FirecrawlLocalScraper {
         topic: String,
         localBaseURL: String,
         authHeader: String? = nil,
-        httpLoader: HTTPDataLoader = DefaultAsyncDependencies.httpLoader
+        httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async throws -> [NichePost] {
         let trimmed = topic.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -2666,7 +2717,8 @@ enum FirecrawlLocalScraper {
             page = try await scrapePage(url: generalURL, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
             posts = parseTopicVideos(from: page)
         }
-        return posts
+        guard !posts.isEmpty else { return posts }
+        return await enrichTikTokPosts(posts, httpLoader: httpLoader)
     }
 
     private static func parseTopicVideos(from page: PageResult) -> [NichePost] {
@@ -2839,7 +2891,8 @@ enum FirecrawlLocalScraper {
                     .replacing(/\*\*/, with: "")
                     .replacing(/\s+/, with: " ")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                appendPost(postId: postId, handle: handle, caption: String(context.prefix(280)), views: views)
+                let publishedAt = parseTikTokDate(rawWindow)
+                appendPost(postId: postId, handle: handle, caption: String(context.prefix(280)), views: views, publishedAt: publishedAt)
             }
         }
 
@@ -2921,6 +2974,8 @@ enum FirecrawlLocalScraper {
     }
 
     struct TikTokVideoStats: Equatable, Sendable {
+        let caption: String?
+        let hashtags: [String]
         let views: Int?
         let likes: Int?
         let comments: Int?
@@ -2928,11 +2983,11 @@ enum FirecrawlLocalScraper {
         let publishedAt: Date?
 
         var hasAnyValue: Bool {
-            views != nil || likes != nil || comments != nil || shares != nil || publishedAt != nil
+            caption != nil || !hashtags.isEmpty || views != nil || likes != nil || comments != nil || shares != nil || publishedAt != nil
         }
     }
 
-    /// Parses TikTok relative (`3d ago`, `2w ago`) or calendar (`2025-4-12`, `4-12`) dates.
+    /// Parses TikTok relative (`3d ago`, `2w ago`) or calendar (`2025-4-12`) dates.
     static func parseTikTokDate(_ raw: String, now: Date = Date()) -> Date? {
         if let rel = YouTubeLocalScraper.parseRelativeDate(raw, now: now) {
             return rel
@@ -2963,7 +3018,24 @@ enum FirecrawlLocalScraper {
             if let item = found.first {
                 let stats = (item["statsV2"] as? [String: Any]) ?? (item["stats"] as? [String: Any])
                 let created = anyInt(item["createTime"]).flatMap { $0 > 0 ? Date(timeIntervalSince1970: Double($0)) : nil }
+                let desc = anyString(item["desc"])?.trimmingCharacters(in: .whitespacesAndNewlines)
+                var tags: [String] = []
+                if let textExtra = item["textExtra"] as? [[String: Any]] {
+                    tags.append(contentsOf: textExtra.compactMap { $0["hashtagName"] as? String })
+                }
+                if let challenges = item["challenges"] as? [[String: Any]] {
+                    tags.append(contentsOf: challenges.compactMap { $0["title"] as? String })
+                }
+                if let desc {
+                    tags.append(contentsOf: desc.matches(of: /#([\p{L}\p{M}\p{N}_]+)/).map { String($0.1) })
+                }
+                let normalizedTags = Array(Set(
+                    tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "#")).lowercased() }
+                        .filter { !$0.isEmpty && !$0.contains(where: \.isWhitespace) && !$0.contains("#") }
+                )).sorted()
                 let parsed = TikTokVideoStats(
+                    caption: (desc?.isEmpty == false) ? desc : nil,
+                    hashtags: normalizedTags,
                     views: anyInt(stats?["playCount"]),
                     likes: anyInt(stats?["diggCount"]),
                     comments: anyInt(stats?["commentCount"]),
@@ -2978,7 +3050,83 @@ enum FirecrawlLocalScraper {
         let comments = html.firstMatch(of: /"commentCount"\s*:\s*"?(\d+)"?/).flatMap { Int($0.1) }
         let shares = html.firstMatch(of: /"shareCount"\s*:\s*"?(\d+)"?/).flatMap { Int($0.1) }
         let created = html.firstMatch(of: /"createTime"\s*:\s*"?(\d{9,11})"?/).flatMap { Double($0.1) }.map { Date(timeIntervalSince1970: $0) }
-        return TikTokVideoStats(views: views, likes: likes, comments: comments, shares: shares, publishedAt: created)
+        let caption: String? = html.firstMatch(of: /"desc"\s*:\s*"([^"\\]{3,280})"/).map {
+            String($0.1).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let captionTags = (caption ?? "").matches(of: /#([\p{L}\p{M}\p{N}_]+)/).map { String($0.1).lowercased() }
+        return TikTokVideoStats(
+            caption: caption,
+            hashtags: Array(Set(captionTags)).sorted(),
+            views: views,
+            likes: likes,
+            comments: comments,
+            shares: shares,
+            publishedAt: created
+        )
+    }
+
+    /// Enriches scraped TikTok search posts with exact playCount, diggCount, commentCount, shareCount, createTime, and desc.
+    static func enrichTikTokPosts(
+        _ posts: [NichePost],
+        httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
+    ) async -> [NichePost] {
+        let needsEnrichment = posts.filter { $0.likes == nil || $0.publishedAt == nil || $0.views == nil }
+        guard !needsEnrichment.isEmpty else { return posts }
+        let statsById: [String: TikTokVideoStats] = await concurrentCompactMapValues(
+            needsEnrichment.map(\.postId).uniqued(),
+            maxConcurrency: 5
+        ) { postId in
+            guard let post = needsEnrichment.first(where: { $0.postId == postId }),
+                  let url = URL(string: post.postUrl) else { return nil }
+            return await fetchTikTokVideoStats(url: url, httpLoader: httpLoader)
+        }
+        guard !statsById.isEmpty else { return posts }
+        return posts.map { post in
+            guard let stats = statsById[post.postId] else { return post }
+            let resolvedCaption: String = {
+                if let c = stats.caption, !c.isEmpty { return c }
+                return post.caption
+            }()
+            let mergedTags = Array(Set(post.hashtags + stats.hashtags)).sorted()
+            return NichePost(
+                rank: post.rank,
+                platform: post.platform,
+                postId: post.postId,
+                handle: post.handle,
+                session: post.session,
+                caption: resolvedCaption,
+                postUrl: post.postUrl,
+                thumbnailUrl: post.thumbnailUrl,
+                publishedAt: stats.publishedAt ?? post.publishedAt,
+                hashtags: mergedTags,
+                views: stats.views ?? post.views,
+                likes: stats.likes ?? post.likes,
+                comments: stats.comments ?? post.comments,
+                shares: stats.shares ?? post.shares,
+                adOverride: post.adOverride
+            )
+        }
+    }
+
+    private static func fetchTikTokVideoStats(
+        url: URL,
+        httpLoader: HTTPDataLoader
+    ) async -> TikTokVideoStats? {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 8
+        request.setValue(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+            forHTTPHeaderField: "User-Agent"
+        )
+        request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+        guard let (data, response) = try? await httpLoader(request),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode) else {
+            return nil
+        }
+        let html = String(decoding: data, as: UTF8.self)
+        let stats = parseTikTokVideoStats(html: html)
+        return stats.hasAnyValue ? stats : nil
     }
 
     static func enrichTikTokVideoStats(
@@ -2986,24 +3134,10 @@ enum FirecrawlLocalScraper {
         httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async -> [PostKey: TikTokVideoStats] {
         let targets = videos.filter { $0.platform == .tiktok }
-        return await concurrentCompactMapValues(targets.map(\.postKey), maxConcurrency: 4) { key in
+        return await concurrentCompactMapValues(targets.map(\.postKey), maxConcurrency: 5) { key in
             guard let video = targets.first(where: { $0.postKey == key }),
                   let url = AnalyticsCore.postURL(for: video) else { return nil }
-            var request = URLRequest(url: url)
-            request.timeoutInterval = 8
-            request.setValue(
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
-                forHTTPHeaderField: "User-Agent"
-            )
-            request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
-            guard let (data, response) = try? await httpLoader(request),
-                  let http = response as? HTTPURLResponse,
-                  (200...299).contains(http.statusCode) else {
-                return nil
-            }
-            let html = String(decoding: data, as: UTF8.self)
-            let stats = parseTikTokVideoStats(html: html)
-            return stats.hasAnyValue ? stats : nil
+            return await fetchTikTokVideoStats(url: url, httpLoader: httpLoader)
         }
     }
 
