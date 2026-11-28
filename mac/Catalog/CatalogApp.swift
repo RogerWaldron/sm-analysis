@@ -880,7 +880,11 @@ struct CatalogView: View {
         if video.platform == .youtube {
             cookiePath = nil
         } else {
-            guard let resolved = MediaDownloadAuthHelper.resolveCookiePathIfNeeded(for: url) else {
+            guard let resolved = MediaDownloadAuthHelper.resolveCookiePathIfNeeded(
+                for: url,
+                term: video.topic,
+                creatorID: video.creatorId
+            ) else {
                 throw CancellationError()
             }
             cookiePath = resolved

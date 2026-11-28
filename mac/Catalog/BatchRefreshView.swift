@@ -212,12 +212,15 @@ struct BatchRefreshDependencies {
         BatchRefreshDependencies(
             scrapeTikTok: { term, baseURL in
                 let resolved = ResearchSessionStore.resolveSession(forPlatform: .tiktok, term: term)
-                return try await FirecrawlLocalScraper.scrapeTopicVideos(
+                let outcome = try await FirecrawlLocalScraper.scrapeTopicVideosResult(
                     topic: term,
                     localBaseURL: baseURL,
-                    authHeader: resolved.authHeader,
-                    sessionProfileID: resolved.profile?.id
+                    authHeader: resolved.authHeader
                 )
+                if let profileID = resolved.profile?.id {
+                    await MainActor.run { outcome.sessionHealth.apply(to: profileID) }
+                }
+                return outcome.posts
             },
             scrapeYouTube: { term, baseURL in
                 let resolved = ResearchSessionStore.resolveSession(forPlatform: .youtube, term: term)
@@ -233,14 +236,17 @@ struct BatchRefreshDependencies {
                 let resolved = ResearchSessionStore.resolveSession(forPlatform: window.platform, term: term)
                 switch window {
                 case .tiktok:
-                    return try await FirecrawlLocalScraper.scrapeTopicVideos(
+                    let outcome = try await FirecrawlLocalScraper.scrapeTopicVideosResult(
                         topic: term,
                         targetCount: RankingWindow.trackedLimit,
                         localBaseURL: baseURL,
                         authHeader: resolved.authHeader,
-                        sessionProfileID: resolved.profile?.id,
                         skipEnrichmentIDs: skipIDs
                     )
+                    if let profileID = resolved.profile?.id {
+                        await MainActor.run { outcome.sessionHealth.apply(to: profileID) }
+                    }
+                    return outcome.posts
                 case .youtubeShorts, .youtubeLong:
                     return try await YouTubeLocalScraper.scrapeWindowVideos(
                         topic: term,

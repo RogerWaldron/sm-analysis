@@ -67,6 +67,40 @@ struct NichePost: Identifiable, Sendable {
 
     static var adHashtags: Set<String> { ContentClassifier.adHashtags }
     static var genericHashtags: Set<String> { ContentClassifier.genericHashtags }
+
+    /// Pure immutable copy-update combinators so callers never hand-copy all 15 fields.
+    func withRank(_ newRank: Int) -> NichePost {
+        updating(rank: newRank)
+    }
+
+    func updating(
+        rank: Int? = nil,
+        caption: String? = nil,
+        publishedAt: Date? = nil,
+        hashtags: [String]? = nil,
+        views: Int? = nil,
+        likes: Int? = nil,
+        comments: Int? = nil,
+        shares: Int? = nil
+    ) -> NichePost {
+        NichePost(
+            rank: rank ?? self.rank,
+            platform: platform,
+            postId: postId,
+            handle: handle,
+            session: session,
+            caption: caption ?? self.caption,
+            postUrl: postUrl,
+            thumbnailUrl: thumbnailUrl,
+            publishedAt: publishedAt ?? self.publishedAt,
+            hashtags: hashtags ?? self.hashtags,
+            views: views ?? self.views,
+            likes: likes ?? self.likes,
+            comments: comments ?? self.comments,
+            shares: shares ?? self.shares,
+            adOverride: adOverride
+        )
+    }
 }
 
 struct NicheSearchResponse: Sendable {
@@ -959,15 +993,11 @@ struct NicheExplorerView: View {
         if platform == platformFilter,
            let id = activeSessionID,
            let manual = sessionProfiles.first(where: { $0.id == id && $0.platform == platform }) {
-            let header = manual.loadHeaderValue()
-            let ctx: SessionContext = (header != nil) ? .authenticated(label: manual.name) : .anonymous
-            return ResolvedResearchSession(
-                profile: manual,
-                context: ctx,
-                authHeader: header,
-                matchedReason: "Manual override: \(manual.name)",
-                isAssignedMatch: false
-            )
+            let source: SessionResolutionSource = .manualOverride(manual.name)
+            if let header = manual.loadHeaderValue() {
+                return .authenticated(profile: manual, cookieHeader: header, source: source)
+            }
+            return .needsSignIn(profile: manual, source: source)
         }
         return ResearchSessionStore.resolveSession(
             forPlatform: platform,
@@ -1057,23 +1087,7 @@ struct NicheExplorerView: View {
             }
             return true
         }.enumerated().map { idx, post in
-            NichePost(
-                rank: idx + 1,
-                platform: post.platform,
-                postId: post.postId,
-                handle: post.handle,
-                session: post.session,
-                caption: post.caption,
-                postUrl: post.postUrl,
-                thumbnailUrl: post.thumbnailUrl,
-                publishedAt: post.publishedAt,
-                hashtags: post.hashtags,
-                views: post.views,
-                likes: post.likes,
-                comments: post.comments,
-                shares: post.shares,
-                adOverride: post.adOverride
-            )
+            post.withRank(idx + 1)
         }
         let indexed: Int? = sourceMode == .ownDB
             ? library.videos.filter { $0.platform == platformFilter }.count
@@ -1210,8 +1224,7 @@ struct NicheExplorerView: View {
                         Spacer()
                         if let onToggleFavorite {
                             Button {
-                                let nextFav = !video.favorite
-                                Task { try? await onToggleFavorite(video, nextFav) }
+                                toggleFavoriteWithFeedback(video, nextFavorite: !video.favorite, action: onToggleFavorite)
                             } label: {
                                 Label(video.favorite ? "Favorited" : "Favorite", systemImage: video.favorite ? "star.fill" : "star")
                             }
@@ -2188,8 +2201,7 @@ struct NicheExplorerView: View {
                     HStack(spacing: 8) {
                         if let catalogVideo, let onToggleFavorite {
                             Button {
-                                let nextFav = !catalogVideo.favorite
-                                Task { try? await onToggleFavorite(catalogVideo, nextFav) }
+                                toggleFavoriteWithFeedback(catalogVideo, nextFavorite: !catalogVideo.favorite, action: onToggleFavorite)
                             } label: {
                                 Image(systemName: catalogVideo.favorite ? "star.fill" : "star")
                                     .font(.system(size: 11.5))
@@ -2455,6 +2467,20 @@ struct NicheExplorerView: View {
         }
     }
 
+    private func toggleFavoriteWithFeedback(
+        _ video: Video,
+        nextFavorite: Bool,
+        action: @escaping (Video, Bool) async throws -> Void
+    ) {
+        Task {
+            do {
+                try await action(video, nextFavorite)
+            } catch {
+                coordinator.status = .failed(message: "Could not update favorite: \(error.localizedDescription)")
+            }
+        }
+    }
+
     private func scrapeWindowPosts(
         topic: String,
         window: RankingWindow,
@@ -2462,18 +2488,22 @@ struct NicheExplorerView: View {
         resolved: ResolvedResearchSession
     ) async throws -> String {
         let frozenIDs = library.frozenFavoritePostIDs(forTerm: topic, window: window)
-        let posts: [NichePost] = switch window {
+        let posts: [NichePost]
+        switch window {
         case .tiktok:
-            try await FirecrawlLocalScraper.scrapeTopicVideos(
+            let outcome = try await FirecrawlLocalScraper.scrapeTopicVideosResult(
                 topic: topic,
                 targetCount: RankingWindow.trackedLimit,
                 localBaseURL: baseURL,
                 authHeader: resolved.authHeader,
-                sessionProfileID: resolved.profile?.id,
                 skipEnrichmentIDs: frozenIDs
             )
+            if let profileID = resolved.profile?.id {
+                outcome.sessionHealth.apply(to: profileID)
+            }
+            posts = outcome.posts
         case .youtubeShorts, .youtubeLong:
-            try await YouTubeLocalScraper.scrapeWindowVideos(
+            posts = try await YouTubeLocalScraper.scrapeWindowVideos(
                 topic: topic,
                 window: window,
                 targetCount: RankingWindow.trackedLimit,
@@ -3021,15 +3051,52 @@ enum FirecrawlLocalScraper {
         return out
     }
 
+    /// Pure data reporting whether an authenticated TikTok scrape confirmed a live session or hit a login wall.
+    enum TikTokSessionHealth: Equatable, Sendable {
+        case notApplicable
+        case valid
+        case expired
+
+        func apply(to profileID: String, defaults: UserDefaults = .standard) {
+            switch self {
+            case .notApplicable: break
+            case .valid: ResearchSessionStore.markSessionExpired(profileID: profileID, expired: false, defaults: defaults)
+            case .expired: ResearchSessionStore.markSessionExpired(profileID: profileID, expired: true, defaults: defaults)
+            }
+        }
+    }
+
+    struct TikTokScrapeOutcome: Sendable {
+        let posts: [NichePost]
+        let sessionHealth: TikTokSessionHealth
+    }
+
     static func scrapeTopicVideos(
         topic: String,
         targetCount: Int = RankingWindow.trackedLimit,
         localBaseURL: String,
         authHeader: String? = nil,
-        sessionProfileID: String? = nil,
         skipEnrichmentIDs: Set<String> = [],
         httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async throws -> [NichePost] {
+        try await scrapeTopicVideosResult(
+            topic: topic,
+            targetCount: targetCount,
+            localBaseURL: localBaseURL,
+            authHeader: authHeader,
+            skipEnrichmentIDs: skipEnrichmentIDs,
+            httpLoader: httpLoader
+        ).posts
+    }
+
+    static func scrapeTopicVideosResult(
+        topic: String,
+        targetCount: Int = RankingWindow.trackedLimit,
+        localBaseURL: String,
+        authHeader: String? = nil,
+        skipEnrichmentIDs: Set<String> = [],
+        httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
+    ) async throws -> TikTokScrapeOutcome {
         let trimmed = topic.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw FirecrawlError.apiError("Enter a topic to scrape videos and tags.")
@@ -3130,17 +3197,12 @@ enum FirecrawlLocalScraper {
             }
         }
 
-        if let sessionProfileID, isAuthenticated {
-            if primarySearchYield > 0 {
-                await MainActor.run {
-                    ResearchSessionStore.markSessionExpired(profileID: sessionProfileID, expired: false)
-                }
-            } else if sawLoginWallWhileAuthenticated {
-                await MainActor.run {
-                    ResearchSessionStore.markSessionExpired(profileID: sessionProfileID, expired: true)
-                }
-            }
-        }
+        let sessionHealth: TikTokSessionHealth = {
+            guard isAuthenticated else { return .notApplicable }
+            if primarySearchYield > 0 { return .valid }
+            if sawLoginWallWhileAuthenticated { return .expired }
+            return .notApplicable
+        }()
 
         // Step 2: Expand via TikTok `/discover/<slug>` pages in parallel batches of 3.
         // TikTok caps anonymous `/search` to ~12 videos (or returns "Something went wrong"),
@@ -3194,28 +3256,15 @@ enum FirecrawlLocalScraper {
         if collected.isEmpty, let lastError {
             throw lastError
         }
-        guard !collected.isEmpty else { return [] }
+        guard !collected.isEmpty else {
+            return TikTokScrapeOutcome(posts: [], sessionHealth: sessionHealth)
+        }
 
         let ranked = collected.prefix(targetCount).enumerated().map { idx, post in
-            NichePost(
-                rank: idx + 1,
-                platform: post.platform,
-                postId: post.postId,
-                handle: post.handle,
-                session: post.session,
-                caption: post.caption,
-                postUrl: post.postUrl,
-                thumbnailUrl: post.thumbnailUrl,
-                publishedAt: post.publishedAt,
-                hashtags: post.hashtags,
-                views: post.views,
-                likes: post.likes,
-                comments: post.comments,
-                shares: post.shares,
-                adOverride: post.adOverride
-            )
+            post.withRank(idx + 1)
         }
-        return await enrichTikTokPosts(ranked, authHeader: authHeader, skipEnrichmentIDs: skipEnrichmentIDs, httpLoader: httpLoader)
+        let enriched = await enrichTikTokPosts(ranked, authHeader: authHeader, skipEnrichmentIDs: skipEnrichmentIDs, httpLoader: httpLoader)
+        return TikTokScrapeOutcome(posts: enriched, sessionHealth: sessionHealth)
     }
 
     private static func parseTopicVideos(from page: PageResult) -> [NichePost] {
@@ -3591,22 +3640,14 @@ enum FirecrawlLocalScraper {
                 return post.caption
             }()
             let mergedTags = Array(Set(post.hashtags + stats.hashtags)).sorted()
-            return NichePost(
-                rank: post.rank,
-                platform: post.platform,
-                postId: post.postId,
-                handle: post.handle,
-                session: post.session,
+            return post.updating(
                 caption: resolvedCaption,
-                postUrl: post.postUrl,
-                thumbnailUrl: post.thumbnailUrl,
-                publishedAt: stats.publishedAt ?? post.publishedAt,
+                publishedAt: stats.publishedAt,
                 hashtags: mergedTags,
-                views: stats.views ?? post.views,
-                likes: stats.likes ?? post.likes,
-                comments: stats.comments ?? post.comments,
-                shares: stats.shares ?? post.shares,
-                adOverride: post.adOverride
+                views: stats.views,
+                likes: stats.likes,
+                comments: stats.comments,
+                shares: stats.shares
             )
         }
     }

@@ -190,9 +190,32 @@ struct AdExplorerView: View {
         }
     }
 
+    private func resolvedDownloadAuthPath(for ad: Video) -> String? {
+        if ad.platform == platformFilter,
+           let profile = activeSessionProfile,
+           profile.isFileReadable() {
+            return profile.authFilePath
+        }
+        let resolved = ResearchSessionStore.resolveSession(
+            forPlatform: ad.platform,
+            term: ad.topic ?? selectedTopic,
+            creatorID: ad.creatorId
+        )
+        if let path = resolved.readableCookieFilePath {
+            return path
+        }
+        if ad.platform == .tiktok, !cookieFilePath.isEmpty, FileManager.default.isReadableFile(atPath: cookieFilePath) {
+            return cookieFilePath
+        }
+        return nil
+    }
+
     private var activeDownloadAuthPath: String? {
         if let profile = activeSessionProfile, profile.isFileReadable() {
             return profile.authFilePath
+        }
+        if let path = ResearchSessionStore.resolveSession(forPlatform: platformFilter, term: selectedTopic).readableCookieFilePath {
+            return path
         }
         if !cookieFilePath.isEmpty && FileManager.default.isReadableFile(atPath: cookieFilePath) {
             return cookieFilePath
@@ -256,8 +279,13 @@ struct AdExplorerView: View {
             ResearchSessionManagerSheet(
                 platform: platformFilter,
                 profiles: $sessionProfiles,
-                activeProfileID: $activeSessionID
+                activeProfileID: $activeSessionID,
+                suggestedKeyword: selectedTopic ?? ""
             )
+        }
+        .onReceive(NotificationCenter.default.publisher(for: ResearchSessionStore.didChangeNotification)) { _ in
+            sessionProfiles = ResearchSessionStore.loadProfiles()
+            activeSessionID = ResearchSessionStore.activeProfileID(for: platformFilter)
         }
         .sheet(item: $generatedBrief) { brief in
             CreativeBriefSheet(brief: brief)
@@ -563,10 +591,14 @@ struct AdExplorerView: View {
         let url = AnalyticsCore.postURL(for: ad)?.absoluteString ?? "https://www.tiktok.com/@\(ad.handle)/video/\(ad.postId)"
         let cookiePath: String?
         if ad.platform == .youtube {
-            cookiePath = activeSessionProfile?.isFileReadable() == true ? activeSessionProfile?.authFilePath : nil
+            cookiePath = resolvedDownloadAuthPath(for: ad)
         } else {
-            guard let ensured = ensureCookieFile() else { return }
-            cookiePath = ensured
+            if let resolved = resolvedDownloadAuthPath(for: ad) {
+                cookiePath = resolved
+            } else {
+                guard let ensured = ensureCookieFile() else { return }
+                cookiePath = ensured
+            }
         }
         let topic = ad.topic ?? selectedTopic
         coordinator.runOperation(activity: "Downloading @\(ad.handle)…") {
@@ -583,13 +615,12 @@ struct AdExplorerView: View {
     private func downloadSelection() {
         let posts = visibleAds.filter { chosen.contains($0.id) }
         guard !posts.isEmpty, !busy else { return }
-        let needsTikTokCookie = posts.contains { $0.platform == .tiktok }
-        var tiktokCookiePath: String?
-        if needsTikTokCookie {
+        let needsFallbackTikTokCookie = posts.contains { $0.platform == .tiktok && resolvedDownloadAuthPath(for: $0) == nil }
+        var fallbackTikTokCookiePath: String?
+        if needsFallbackTikTokCookie {
             guard let ensured = ensureCookieFile() else { return }
-            tiktokCookiePath = ensured
+            fallbackTikTokCookiePath = ensured
         }
-        let ytCookiePath = activeSessionProfile?.isFileReadable() == true ? activeSessionProfile?.authFilePath : nil
         coordinator.runOperation(activity: "Starting ad downloads…") {
             var errors: [String] = []
             var savedCount = 0
@@ -598,7 +629,7 @@ struct AdExplorerView: View {
                 coordinator.updateActivity("Downloading ad \(idx + 1) of \(posts.count) · @\(ad.handle)")
                 let url = AnalyticsCore.postURL(for: ad)?.absoluteString ?? "https://www.tiktok.com/@\(ad.handle)/video/\(ad.postId)"
                 let topic = ad.topic ?? selectedTopic
-                let cookiePath = ad.platform == .youtube ? ytCookiePath : tiktokCookiePath
+                let cookiePath = resolvedDownloadAuthPath(for: ad) ?? (ad.platform == .tiktok ? fallbackTikTokCookiePath : nil)
                 do {
                     _ = try await onDownloadAd(url, topic, cookiePath, ad.handle)
                     chosen.remove(ad.id)

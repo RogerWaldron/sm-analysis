@@ -275,15 +275,17 @@ final class CatalogStore {
             if Task.isCancelled { break }
             let ttResolved = ResearchSessionStore.resolveSession(forPlatform: .tiktok, term: term, defaults: defaults)
             do {
-                let ttPosts = try await FirecrawlLocalScraper.scrapeTopicVideos(
+                let outcome = try await FirecrawlLocalScraper.scrapeTopicVideosResult(
                     topic: term,
                     localBaseURL: baseURL,
                     authHeader: ttResolved.authHeader,
-                    sessionProfileID: ttResolved.profile?.id,
                     httpLoader: httpLoader
                 )
-                if !ttPosts.isEmpty {
-                    _ = try await importNichePosts(ttPosts, topic: term, source: "Auto refresh TikTok", session: ttResolved.context)
+                if let profileID = ttResolved.profile?.id {
+                    outcome.sessionHealth.apply(to: profileID, defaults: defaults)
+                }
+                if !outcome.posts.isEmpty {
+                    _ = try await importNichePosts(outcome.posts, topic: term, source: "Auto refresh TikTok", session: ttResolved.context)
                 }
             } catch {
                 failures.append("TikTok (\(term)): \(error.localizedDescription)")
@@ -379,25 +381,7 @@ final class CatalogStore {
             .uniqued(by: \.postId)
             .prefix(RankingWindow.trackedLimit)
             .enumerated()
-            .map { idx, post in
-                NichePost(
-                    rank: idx + 1,
-                    platform: post.platform,
-                    postId: post.postId,
-                    handle: post.handle,
-                    session: post.session,
-                    caption: post.caption,
-                    postUrl: post.postUrl,
-                    thumbnailUrl: post.thumbnailUrl,
-                    publishedAt: post.publishedAt,
-                    hashtags: post.hashtags,
-                    views: post.views,
-                    likes: post.likes,
-                    comments: post.comments,
-                    shares: post.shares,
-                    adOverride: post.adOverride
-                )
-            }
+            .map { idx, post in post.withRank(idx + 1) }
         let merged = mergeWithExistingStats(Array(scoped), existingByKey: existingByKey)
         let shouldPrune = pruneIfSufficient && merged.count >= 10
 

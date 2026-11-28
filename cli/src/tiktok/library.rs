@@ -197,7 +197,39 @@ fn parse_outreach_col(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<O
     })
 }
 
+fn compute_views_per_day(
+    views: Option<i64>,
+    published_at: Option<i64>,
+    first_views: Option<i64>,
+    first_views_at: Option<i64>,
+    checked_at: i64,
+    now_ts: i64,
+) -> Option<f64> {
+    match (views, published_at) {
+        (Some(latest_v), Some(pub_t)) if now_ts >= pub_t => {
+            let age_days = ((now_ts - pub_t) as f64 / 86400.0).max(1.0);
+            Some((latest_v as f64) / age_days)
+        }
+        (Some(latest_v), None) => match (first_views, first_views_at) {
+            (Some(first_v), Some(first_t)) if checked_at - first_t >= 3600 => {
+                let elapsed_days = (checked_at - first_t) as f64 / 86400.0;
+                Some(((latest_v - first_v).max(0) as f64) / elapsed_days)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub(super) fn read(db: &Connection) -> Result<Library> {
+    let now_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    read_at(db, now_ts)
+}
+
+pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
     let mut creator_stmt = db.prepare(
         "SELECT id, display_name, tracked, track_content, track_ads, outreach_status, outreach_notes FROM creator ORDER BY display_name, id",
     )?;
@@ -312,24 +344,15 @@ pub(super) fn read(db: &Connection) -> Result<Library> {
                 (Some(delta), Some(prev_v)) if prev_v > 0 => Some(delta as f64 / prev_v as f64),
                 _ => None,
             };
-            let now_ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(checked_at);
-            let views_per_day = match (views, published_at) {
-                (Some(latest_v), Some(pub_t)) if now_ts >= pub_t => {
-                    let age_days = ((now_ts - pub_t) as f64 / 86400.0).max(1.0);
-                    Some((latest_v as f64) / age_days)
-                }
-                (Some(latest_v), None) => match (first_views, first_views_at) {
-                    (Some(first_v), Some(first_t)) if checked_at - first_t >= 3600 => {
-                        let elapsed_days = (checked_at - first_t) as f64 / 86400.0;
-                        Some(((latest_v - first_v).max(0) as f64) / elapsed_days)
-                    }
-                    _ => None,
-                },
-                _ => None,
-            };
+            let effective_now = if now_ts > 0 { now_ts } else { checked_at };
+            let views_per_day = compute_views_per_day(
+                views,
+                published_at,
+                first_views,
+                first_views_at,
+                checked_at,
+                effective_now,
+            );
             let hashtags = serde_json::from_str(&tags).map_err(|e| {
                 rusqlite::Error::FromSqlConversionFailure(
                     10,
@@ -748,5 +771,45 @@ mod tests {
         assert_eq!(quantile(&[10, 20, 30, 40], 0.5), Some(25.0));
         assert_eq!(quantile(&[10, 20, 30, 40], -1.0), Some(10.0));
         assert_eq!(quantile(&[10, 20, 30, 40], 2.0), Some(40.0));
+    }
+
+    #[test]
+    fn compute_views_per_day_uses_posted_age_with_1d_clamp_and_observation_fallback() {
+        let now = 1_795_850_000_i64;
+        // Posted 100 days ago with 1,000,000 views -> 10,000/day even if multi-check delta differs.
+        let vpd = compute_views_per_day(
+            Some(1_000_000),
+            Some(now - 100 * 86_400),
+            Some(900_000),
+            Some(now - 86_400),
+            now,
+            now,
+        );
+        assert_eq!(vpd, Some(10_000.0));
+
+        // Posted 2 hours ago -> clamped to 1.0 day minimum so velocity equals views (not 12x).
+        let clamped = compute_views_per_day(
+            Some(5_000),
+            Some(now - 7_200),
+            None,
+            None,
+            now,
+            now,
+        );
+        assert_eq!(clamped, Some(5_000.0));
+
+        // Missing posted date -> falls back to multi-observation delta over elapsed days.
+        let fallback = compute_views_per_day(
+            Some(30_000),
+            None,
+            Some(10_000),
+            Some(now - 2 * 86_400),
+            now,
+            now,
+        );
+        assert_eq!(fallback, Some(10_000.0));
+
+        // Missing both -> None.
+        assert_eq!(compute_views_per_day(Some(30_000), None, None, None, now, now), None);
     }
 }

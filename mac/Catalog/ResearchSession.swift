@@ -82,6 +82,40 @@ struct ResearchSessionProfile: Codable, Identifiable, Hashable, Sendable {
         cleanKeywords(csv.split(whereSeparator: { $0 == "," || $0 == ";" || $0 == "\n" }).map(String.init))
     }
 
+    func credentials(fileManager: FileManager = .default) -> AccountCredentials {
+        guard isFileReadable(fileManager: fileManager) else { return .unsigned }
+        let signedDate = lastSignedInAt.map { Date(timeIntervalSince1970: $0) }
+        return sessionExpired
+            ? .expired(cookieFilePath: authFilePath, signedInAt: signedDate)
+            : .active(cookieFilePath: authFilePath, signedInAt: signedDate)
+    }
+
+    func withSignedIn(cookieFilePath: String, at date: Date) -> ResearchSessionProfile {
+        ResearchSessionProfile(
+            id: id,
+            name: name,
+            platform: platform,
+            authFilePath: cookieFilePath,
+            notes: notes,
+            assignedKeywords: assignedKeywords,
+            lastSignedInAt: date.timeIntervalSince1970,
+            sessionExpired: false
+        )
+    }
+
+    func withExpired(_ expired: Bool) -> ResearchSessionProfile {
+        ResearchSessionProfile(
+            id: id,
+            name: name,
+            platform: platform,
+            authFilePath: authFilePath,
+            notes: notes,
+            assignedKeywords: assignedKeywords,
+            lastSignedInAt: lastSignedInAt,
+            sessionExpired: authFilePath.isEmpty ? false : expired
+        )
+    }
+
     func isFileReadable(fileManager: FileManager = .default) -> Bool {
         !authFilePath.isEmpty && fileManager.isReadableFile(atPath: authFilePath)
     }
@@ -96,20 +130,102 @@ struct ResearchSessionProfile: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
-struct ResolvedResearchSession: Equatable, Sendable {
-    let profile: ResearchSessionProfile?
-    let context: SessionContext
-    let authHeader: String?
-    let matchedReason: String
-    let isAssignedMatch: Bool
+/// Explicit sum type representing a profile's authentication credential state.
+enum AccountCredentials: Equatable, Hashable, Sendable {
+    case unsigned
+    case active(cookieFilePath: String, signedInAt: Date?)
+    case expired(cookieFilePath: String, signedInAt: Date?)
 
-    static let anonymous = ResolvedResearchSession(
-        profile: nil,
-        context: .anonymous,
-        authHeader: nil,
-        matchedReason: "Anonymous",
-        isAssignedMatch: false
-    )
+    var cookieFilePath: String? {
+        switch self {
+        case .unsigned: nil
+        case .active(let path, _), .expired(let path, _): path
+        }
+    }
+
+    var isExpired: Bool {
+        if case .expired = self { true } else { false }
+    }
+}
+
+/// Explains why a session resolution selected a given account.
+enum SessionResolutionSource: Equatable, Sendable {
+    case anonymous
+    case assignedChannel
+    case assignedTopic(String)
+    case matchedKeyword(String)
+    case defaultSession
+    case manualOverride(String)
+
+    var isAssignedMatch: Bool {
+        switch self {
+        case .assignedChannel, .assignedTopic, .matchedKeyword: true
+        case .anonymous, .defaultSession, .manualOverride: false
+        }
+    }
+
+    var displayReason: String {
+        switch self {
+        case .anonymous: "Anonymous"
+        case .assignedChannel: "Assigned to channel"
+        case .assignedTopic(let term): "Assigned to \"\(term)\""
+        case .matchedKeyword(let kw): "Matched keyword \"\(kw)\""
+        case .defaultSession: "Default session"
+        case .manualOverride(let name): "Manual override: \(name)"
+        }
+    }
+}
+
+/// Explicit sum type replacing loose `(profile?, context, authHeader?, isAssignedMatch)` products.
+/// Prevents silently losing track of an assigned account that still needs sign-in or re-auth.
+enum ResolvedResearchSession: Equatable, Sendable {
+    case anonymous
+    case authenticated(profile: ResearchSessionProfile, cookieHeader: String, source: SessionResolutionSource)
+    case needsSignIn(profile: ResearchSessionProfile, source: SessionResolutionSource)
+
+    var profile: ResearchSessionProfile? {
+        switch self {
+        case .anonymous: nil
+        case .authenticated(let p, _, _), .needsSignIn(let p, _): p
+        }
+    }
+
+    var authHeader: String? {
+        switch self {
+        case .authenticated(_, let header, _): header
+        case .anonymous, .needsSignIn: nil
+        }
+    }
+
+    var context: SessionContext {
+        switch self {
+        case .authenticated(let p, _, _): .authenticated(label: p.name)
+        case .anonymous, .needsSignIn: .anonymous
+        }
+    }
+
+    var source: SessionResolutionSource {
+        switch self {
+        case .anonymous: .anonymous
+        case .authenticated(_, _, let src), .needsSignIn(_, let src): src
+        }
+    }
+
+    var matchedReason: String { source.displayReason }
+    var isAssignedMatch: Bool { source.isAssignedMatch }
+
+    var needsSignIn: Bool {
+        if case .needsSignIn = self { true } else { false }
+    }
+
+    var readableCookieFilePath: String? {
+        switch self {
+        case .authenticated(let p, _, _):
+            return p.authFilePath.isEmpty ? nil : p.authFilePath
+        case .anonymous, .needsSignIn:
+            return nil
+        }
+    }
 }
 
 enum ResearchSessionStore {
@@ -120,8 +236,10 @@ enum ResearchSessionStore {
     private static let topicAssignmentsKey = "SMAnalysis.topicSessionAssignments"
     private static let creatorAssignmentsKey = "SMAnalysis.creatorSessionAssignments"
 
-    private static func notifyChanged() {
-        NotificationCenter.default.post(name: didChangeNotification, object: nil)
+    private static func notifyChangedIfStandard(_ defaults: UserDefaults) {
+        if defaults === UserDefaults.standard {
+            NotificationCenter.default.post(name: didChangeNotification, object: nil)
+        }
     }
 
     // MARK: - Secure Cookie Storage
@@ -176,7 +294,7 @@ enum ResearchSessionStore {
             let data = try JSONEncoder().encode(profiles)
             defaults.set(data, forKey: profilesKey)
         }
-        if case .success = result { notifyChanged() }
+        if case .success = result { notifyChangedIfStandard(defaults) }
         return result
     }
 
@@ -187,8 +305,9 @@ enum ResearchSessionStore {
     static func markSessionExpired(profileID: String, expired: Bool, defaults: UserDefaults = .standard) {
         var profiles = loadProfiles(defaults: defaults)
         guard let idx = profiles.firstIndex(where: { $0.id == profileID }) else { return }
-        guard profiles[idx].sessionExpired != expired else { return }
-        profiles[idx].sessionExpired = expired
+        let updated = profiles[idx].withExpired(expired)
+        guard updated != profiles[idx] else { return }
+        profiles[idx] = updated
         saveProfiles(profiles, defaults: defaults)
     }
 
@@ -204,7 +323,7 @@ enum ResearchSessionStore {
         } else {
             defaults.removeObject(forKey: activePrefix + platform.rawValue)
         }
-        notifyChanged()
+        notifyChangedIfStandard(defaults)
     }
 
     // MARK: - Per-Topic & Per-Creator Account Assignments
@@ -222,11 +341,18 @@ enum ResearchSessionStore {
         return dict
     }
 
-    private static func saveMap(_ map: [String: String], forKey key: String, defaults: UserDefaults) {
-        if let data = try? JSONEncoder().encode(map) {
+    @discardableResult
+    private static func saveMapResult(_ map: [String: String], forKey key: String, defaults: UserDefaults) -> Result<Void, Error> {
+        let result = Result {
+            let data = try JSONEncoder().encode(map)
             defaults.set(data, forKey: key)
-            notifyChanged()
         }
+        if case .success = result { notifyChangedIfStandard(defaults) }
+        return result
+    }
+
+    private static func saveMap(_ map: [String: String], forKey key: String, defaults: UserDefaults) {
+        _ = saveMapResult(map, forKey: key, defaults: defaults)
     }
 
     static func assignedProfileID(forTopic term: String, platform: Platform, defaults: UserDefaults = .standard) -> String? {
@@ -311,60 +437,56 @@ enum ResearchSessionStore {
         return kwTokens.allSatisfy { querySet.contains($0) }
     }
 
+    /// Pure functional core for session routing (zero I/O, zero `UserDefaults`, deterministic).
     static func resolveSession(
         forPlatform platform: Platform,
         term: String? = nil,
         creatorID: String? = nil,
         creatorTopics: [String] = [],
+        profiles allProfiles: [ResearchSessionProfile],
+        topicAssignments: [String: String],
+        creatorAssignments: [String: String],
+        defaultProfileID: String? = nil,
         fallbackToActive: Bool = true,
-        defaults: UserDefaults = .standard,
-        fileManager: FileManager = .default
+        loadCookie: (ResearchSessionProfile) -> String?
     ) -> ResolvedResearchSession {
-        let profiles = loadProfiles(defaults: defaults).filter { $0.platform == platform }
+        let profiles = allProfiles.filter { $0.platform == platform }
         let byID = Dictionary(profiles.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
 
-        func makeResolved(_ profile: ResearchSessionProfile, reason: String, assigned: Bool) -> ResolvedResearchSession {
-            let header = profile.loadHeaderValue(fileManager: fileManager)
-            let context: SessionContext = (header != nil)
-                ? .authenticated(label: profile.name)
-                : .anonymous
-            return ResolvedResearchSession(
-                profile: profile,
-                context: context,
-                authHeader: header,
-                matchedReason: reason,
-                isAssignedMatch: assigned
-            )
+        func makeResolved(_ profile: ResearchSessionProfile, source: SessionResolutionSource) -> ResolvedResearchSession {
+            if let header = loadCookie(profile)?.trimmingCharacters(in: .whitespacesAndNewlines), !header.isEmpty {
+                return .authenticated(profile: profile, cookieHeader: header, source: source)
+            }
+            return .needsSignIn(profile: profile, source: source)
         }
 
         // 1. Direct creator assignment
-        if let creatorID,
-           let assignedID = assignedProfileID(forCreatorID: creatorID, platform: platform, defaults: defaults),
-           let profile = byID[assignedID] {
-            return makeResolved(profile, reason: "Assigned to channel", assigned: true)
+        if let creatorID {
+            let cleanCreator = creatorID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if let assignedID = creatorAssignments[cleanCreator], let profile = byID[assignedID] {
+                return makeResolved(profile, source: .assignedChannel)
+            }
         }
-
-        let topicMap = allTopicAssignments(for: platform, defaults: defaults)
 
         func matchTerm(_ rawTerm: String) -> ResolvedResearchSession? {
             let normalized = AnalyticsCore.normalizedTerm(rawTerm)
             guard !normalized.isEmpty else { return nil }
 
-            // 2. Exact topic assignment
-            if let exactID = topicMap[normalized], let profile = byID[exactID] {
-                return makeResolved(profile, reason: "Assigned to \"\(normalized)\"", assigned: true)
+            // 2. Exact per-dashboard topic assignment
+            if let exactID = topicAssignments[normalized], let profile = byID[exactID] {
+                return makeResolved(profile, source: .assignedTopic(normalized))
             }
 
-            // 3. Longest-first whole-word match across topic assignments and profile main keywords
-            var keywordCandidates: [(keyword: String, profile: ResearchSessionProfile, source: String)] = []
-            for (assignedTopic, pid) in topicMap {
+            // 3. Longest-first whole-word match across topic overrides and profile main keywords
+            var keywordCandidates: [(keyword: String, profile: ResearchSessionProfile, source: SessionResolutionSource)] = []
+            for (assignedTopic, pid) in topicAssignments {
                 if let profile = byID[pid] {
-                    keywordCandidates.append((assignedTopic, profile, "Matched niche \"\(assignedTopic)\""))
+                    keywordCandidates.append((assignedTopic, profile, .assignedTopic(assignedTopic)))
                 }
             }
             for profile in profiles {
                 for kw in profile.assignedKeywords {
-                    keywordCandidates.append((kw, profile, "Matched keyword \"\(kw)\""))
+                    keywordCandidates.append((kw, profile, .matchedKeyword(kw)))
                 }
             }
             keywordCandidates.sort { lhs, rhs in
@@ -376,7 +498,7 @@ enum ResearchSessionStore {
             }
             for candidate in keywordCandidates {
                 if query(normalized, matchesKeyword: candidate.keyword) {
-                    return makeResolved(candidate.profile, reason: candidate.source, assigned: true)
+                    return makeResolved(candidate.profile, source: candidate.source)
                 }
             }
             return nil
@@ -393,14 +515,48 @@ enum ResearchSessionStore {
             }
         }
 
-        // 5. Fallback to platform's active session (if requested)
+        // 5. Fallback to platform's active default session (if requested)
         if fallbackToActive,
-           let activeID = activeProfileID(for: platform, defaults: defaults),
-           let profile = byID[activeID] {
-            return makeResolved(profile, reason: "Default session", assigned: false)
+           let defaultProfileID,
+           let profile = byID[defaultProfileID] {
+            return makeResolved(profile, source: .defaultSession)
         }
 
         return .anonymous
+    }
+
+    static func allCreatorAssignments(for platform: Platform, defaults: UserDefaults = .standard) -> [String: String] {
+        let prefix = "\(platform.rawValue):"
+        let map = loadMap(forKey: creatorAssignmentsKey, defaults: defaults)
+        var out: [String: String] = [:]
+        for (k, v) in map where k.hasPrefix(prefix) {
+            out[String(k.dropFirst(prefix.count))] = v
+        }
+        return out
+    }
+
+    /// Imperative shell wrapper reading persisted profiles/assignments and loading cookie files.
+    static func resolveSession(
+        forPlatform platform: Platform,
+        term: String? = nil,
+        creatorID: String? = nil,
+        creatorTopics: [String] = [],
+        fallbackToActive: Bool = true,
+        defaults: UserDefaults = .standard,
+        fileManager: FileManager = .default
+    ) -> ResolvedResearchSession {
+        resolveSession(
+            forPlatform: platform,
+            term: term,
+            creatorID: creatorID,
+            creatorTopics: creatorTopics,
+            profiles: loadProfiles(defaults: defaults),
+            topicAssignments: allTopicAssignments(for: platform, defaults: defaults),
+            creatorAssignments: allCreatorAssignments(for: platform, defaults: defaults),
+            defaultProfileID: activeProfileID(for: platform, defaults: defaults),
+            fallbackToActive: fallbackToActive,
+            loadCookie: { $0.loadHeaderValue(fileManager: fileManager) }
+        )
     }
 
     static func looksLikeExpiredTikTokSession(html: String, markdown: String) -> Bool {
@@ -680,6 +836,13 @@ struct ResearchSessionMenu: View {
     var body: some View {
         let isAnon = effectiveProfile == nil
         let isExpired = effectiveProfile?.sessionExpired == true
+        let needsSignIn = (effectiveProfile != nil) && (effectiveProfile?.isFileReadable() == false)
+        let warnState = isExpired || needsSignIn
+        let displayText: String = {
+            if isExpired { return "\(labelText) · Expired" }
+            if needsSignIn { return "\(labelText) · Sign in" }
+            return labelText
+        }()
         Menu {
             Button {
                 activeProfileID = nil
@@ -701,7 +864,7 @@ struct ResearchSessionMenu: View {
                         activeProfileID = profile.id
                         ResearchSessionStore.setActiveProfileID(profile.id, for: platform)
                     } label: {
-                        let suffix = profile.sessionExpired ? " (Expired)" : ""
+                        let suffix = profile.sessionExpired ? " (Expired)" : (profile.isFileReadable() ? "" : " (Not signed in)")
                         if activeProfileID == profile.id {
                             Label("Logged in: \(profile.name)\(suffix)", systemImage: "checkmark")
                         } else {
@@ -715,9 +878,9 @@ struct ResearchSessionMenu: View {
         } label: {
             HStack(spacing: 5) {
                 Rectangle()
-                    .fill(isExpired ? SwissColor.caution : (isAnon ? SwissColor.inkTertiary : SwissColor.positive))
+                    .fill(warnState ? SwissColor.caution : (isAnon ? SwissColor.inkTertiary : SwissColor.positive))
                     .frame(width: 5, height: 5)
-                Text(isExpired ? "\(labelText) · Expired" : labelText)
+                Text(displayText)
                     .font(SwissFont.microStrong)
                     .foregroundStyle(isAnon ? SwissColor.inkSecondary : SwissColor.ink)
             }
@@ -726,7 +889,7 @@ struct ResearchSessionMenu: View {
             .background(isHovered ? SwissColor.surfaceMuted.opacity(0.65) : Color.clear, in: Rectangle())
             .overlay {
                 Rectangle().strokeBorder(
-                    isExpired
+                    warnState
                         ? SwissColor.caution.opacity(0.8)
                         : (isAnon
                             ? (isHovered ? SwissColor.ink.opacity(0.45) : SwissColor.hairline)
@@ -1019,9 +1182,7 @@ struct ResearchSessionManagerSheet: View {
         .sheet(item: $signingInProfile) { profile in
             InAppPlatformLoginSheet(profile: profile) { savedPath, signedInDate in
                 if let idx = profiles.firstIndex(where: { $0.id == profile.id }) {
-                    profiles[idx].authFilePath = savedPath
-                    profiles[idx].lastSignedInAt = signedInDate.timeIntervalSince1970
-                    profiles[idx].sessionExpired = false
+                    profiles[idx] = profiles[idx].withSignedIn(cookieFilePath: savedPath, at: signedInDate)
                     ResearchSessionStore.saveProfiles(profiles)
                 }
             }
@@ -1142,9 +1303,6 @@ struct ResearchSessionManagerSheet: View {
         let parsed = ResearchSessionProfile.parseKeywordsCSV(editingKeywordsDraft)
         profiles[idx].assignedKeywords = parsed
         ResearchSessionStore.saveProfiles(profiles)
-        for kw in parsed {
-            ResearchSessionStore.setAssignedProfileID(profileID, forTopic: kw, platform: platform)
-        }
         editingKeywordsForID = nil
     }
 
@@ -1162,9 +1320,6 @@ struct ResearchSessionManagerSheet: View {
         )
         profiles.append(profile)
         ResearchSessionStore.saveProfiles(profiles)
-        for kw in keywords {
-            ResearchSessionStore.setAssignedProfileID(profile.id, forTopic: kw, platform: platform)
-        }
         name = ""
         keywordsCSV = ""
         authFilePath = ""
@@ -1187,9 +1342,6 @@ struct ResearchSessionManagerSheet: View {
         )
         profiles.append(profile)
         ResearchSessionStore.saveProfiles(profiles)
-        for kw in keywords {
-            ResearchSessionStore.setAssignedProfileID(profile.id, forTopic: kw, platform: platform)
-        }
         name = ""
         keywordsCSV = ""
         authFilePath = ""

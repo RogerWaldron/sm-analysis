@@ -1594,10 +1594,10 @@ struct SearchTermDashboardView: View {
         statusMessage = nil
         errorMessage = nil
         let baseURL = FirecrawlKeyStore.loadLocalURL()
-        let authHeader: String? = {
-            guard let id = ResearchSessionStore.activeProfileID(for: platformFilter) else { return nil }
-            return ResearchSessionStore.loadProfiles().first { $0.id == id && $0.platform == platformFilter }?.loadHeaderValue()
-        }()
+        let authHeader = ResearchSessionStore.resolveSession(
+            forPlatform: platformFilter,
+            term: term
+        ).authHeader
 
         Task {
             defer { scrapingTopComments = false }

@@ -1628,5 +1628,66 @@ struct CatalogTests {
         ResearchSessionStore.markSessionExpired(profileID: "asl-acc", expired: true, defaults: defaults)
         let reloaded = ResearchSessionStore.loadProfiles(defaults: defaults)
         try expectEqual(reloaded.first(where: { $0.id == "asl-acc" })?.sessionExpired, true)
+
+        // 6. Pure functional core routing (zero UserDefaults/FileManager) + .needsSignIn ADT state
+        let unsignedProfile = ResearchSessionProfile(
+            id: "unsigned-keto",
+            name: "Keto Account",
+            platform: .tiktok,
+            authFilePath: "",
+            assignedKeywords: ["keto"]
+        )
+        let pureNeedsSignIn = ResearchSessionStore.resolveSession(
+            forPlatform: .tiktok,
+            term: "keto recipes",
+            profiles: [unsignedProfile],
+            topicAssignments: [:],
+            creatorAssignments: [:],
+            loadCookie: { _ in nil }
+        )
+        try expect(pureNeedsSignIn.needsSignIn, "Unsigned matched account must resolve to .needsSignIn rather than .anonymous")
+        try expectEqual(pureNeedsSignIn.profile?.id, "unsigned-keto")
+        try expectEqual(pureNeedsSignIn.context, .anonymous)
+
+        // 7. Single-source-of-truth: removing keyword from profile immediately stops matching it
+        var updatedProfiles = ResearchSessionStore.loadProfiles(defaults: defaults)
+        if let idx = updatedProfiles.firstIndex(where: { $0.id == "asl-acc" }) {
+            updatedProfiles[idx].assignedKeywords = ["sign language"]
+        }
+        ResearchSessionStore.saveProfiles(updatedProfiles, defaults: defaults)
+        let afterRemoval = ResearchSessionStore.resolveSession(forPlatform: .tiktok, term: "asl", defaults: defaults)
+        try expectEqual(afterRemoval, .anonymous, "Removing 'asl' from assignedKeywords must immediately stop matching 'asl'")
+
+        // 8. MediaDownloadAuthHelper routes TikTok download cookies by topic/creator assignment
+        let downloadCookie = MediaDownloadAuthHelper.savedTikTokCookiePath(
+            term: "adhd focus",
+            defaults: defaults
+        )
+        try expectEqual(downloadCookie, adhdPath, "TikTok download helper must resolve assigned keyword account cookie")
+
+        // 9. NichePost pure copy-update combinators preserve all fields
+        let basePost = NichePost(
+            rank: 1,
+            platform: .tiktok,
+            postId: "777",
+            handle: CreatorHandle("creator"),
+            session: .authenticated(label: "ADHD Account"),
+            caption: "Original",
+            postUrl: "https://www.tiktok.com/@creator/video/777",
+            thumbnailUrl: "https://img/thumb.jpg",
+            publishedAt: nil,
+            hashtags: ["adhd"],
+            views: 100,
+            likes: 10,
+            comments: nil,
+            shares: nil,
+            adOverride: true
+        )
+        let reranked = basePost.withRank(9).updating(views: 500, likes: 45)
+        try expectEqual(reranked.rank, 9)
+        try expectEqual(reranked.views, 500)
+        try expectEqual(reranked.likes, 45)
+        try expectEqual(reranked.adOverride, true, "updating() must preserve adOverride and untouched fields")
+        try expectEqual(reranked.session, .authenticated(label: "ADHD Account"))
     }
 }

@@ -21,14 +21,20 @@ enum MediaDownloadAuthHelper {
     }
 
     static func savedTikTokCookiePath(
+        term: String? = nil,
+        creatorID: String? = nil,
         defaults: UserDefaults = .standard,
         fileManager: FileManager = .default
     ) -> String? {
-        if let activeID = ResearchSessionStore.activeProfileID(for: .tiktok, defaults: defaults),
-           let profile = ResearchSessionStore.loadProfiles(defaults: defaults).first(where: {
-               $0.id == activeID && $0.platform == .tiktok && $0.isFileReadable(fileManager: fileManager)
-           }) {
-            return profile.authFilePath
+        let resolved = ResearchSessionStore.resolveSession(
+            forPlatform: .tiktok,
+            term: term,
+            creatorID: creatorID,
+            defaults: defaults,
+            fileManager: fileManager
+        )
+        if let path = resolved.readableCookieFilePath {
+            return path
         }
         if let saved = defaults.string(forKey: tiktokAuthKey),
            !saved.isEmpty,
@@ -41,13 +47,15 @@ enum MediaDownloadAuthHelper {
     @MainActor
     static func resolveCookiePathIfNeeded(
         for url: String,
+        term: String? = nil,
+        creatorID: String? = nil,
         defaults: UserDefaults = .standard,
         fileManager: FileManager = .default
     ) -> String? {
         if isYouTubeURL(url) {
             return nil
         }
-        if let existing = savedTikTokCookiePath(defaults: defaults, fileManager: fileManager) {
+        if let existing = savedTikTokCookiePath(term: term, creatorID: creatorID, defaults: defaults, fileManager: fileManager) {
             return existing
         }
         return pickAndStoreCookieFile(defaults: defaults)
@@ -459,10 +467,11 @@ struct VideoCreativeToolsSection: View {
 
     private func runMineVoC() {
         let baseURL = FirecrawlKeyStore.loadLocalURL()
-        let authHeader: String? = {
-            guard let id = ResearchSessionStore.activeProfileID(for: video.platform) else { return nil }
-            return ResearchSessionStore.loadProfiles().first { $0.id == id && $0.platform == video.platform }?.loadHeaderValue()
-        }()
+        let authHeader = ResearchSessionStore.resolveSession(
+            forPlatform: video.platform,
+            term: video.topic,
+            creatorID: video.creatorId
+        ).authHeader
         runAction(activity: "Mining comments & VoC…") {
             var texts = (video.savedComments ?? []).map(\.text)
             var savedCount: Int?
