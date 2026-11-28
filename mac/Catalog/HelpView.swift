@@ -1,8 +1,25 @@
 import AppKit
 import SwiftUI
 
+enum HelpPageTab: String, CaseIterable, Identifiable {
+    case metrics = "How Metrics Are Calculated"
+    case howItWorks = "How It Works"
+    case analytics = "Analytics & Scoring"
+
+    var id: String { rawValue }
+}
+
 struct HelpView: View {
     let mediaFolder: String?
+    var initialTab: HelpPageTab = .howItWorks
+
+    @State private var selectedTab: HelpPageTab
+
+    init(mediaFolder: String?, initialTab: HelpPageTab = .howItWorks) {
+        self.mediaFolder = mediaFolder
+        self.initialTab = initialTab
+        self._selectedTab = State(initialValue: initialTab)
+    }
 
     private var databaseURL: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
@@ -12,6 +29,126 @@ struct HelpView: View {
     }
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                ForEach(HelpPageTab.allCases) { tab in
+                    Button(tab.rawValue) {
+                        selectedTab = tab
+                    }
+                    .buttonStyle(SwissOutlineButtonStyle(active: selectedTab == tab, compact: true))
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 28)
+            .padding(.top, 18)
+            .padding(.bottom, 12)
+
+            SwissHairline()
+
+            switch selectedTab {
+            case .metrics:
+                metricsContent
+            case .howItWorks:
+                howItWorksContent
+            case .analytics:
+                AnalyticsHelpView()
+            }
+        }
+        .background(SwissColor.canvas)
+        .navigationTitle("Help")
+    }
+
+    private var metricsContent: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                VStack(alignment: .leading, spacing: 6) {
+                    SwissKicker("HELP · METRICS REFERENCE")
+                    Text("How Metrics Are Calculated")
+                        .font(SwissFont.displayTitle)
+                        .tracking(-0.5)
+                        .foregroundStyle(SwissColor.ink)
+                    Text("Exact formulas and rules behind Velocity, Outlier Multipliers, Punching Above Weight, Opportunity Scores, Momentum Deltas, and Top-50 / Top-100 ranking windows.")
+                        .font(SwissFont.body)
+                        .foregroundStyle(SwissColor.inkSecondary)
+                }
+
+                helpCard(
+                    title: "1. Velocity (Views / Day)",
+                    icon: "speedometer",
+                    tint: .teal
+                ) {
+                    bullet("Primary Formula (when Posted date is known)", "views ÷ max(1.0, (current time − posted date) ÷ 86,400).")
+                    bullet("1-Day Minimum Clamp", "Age in days is clamped to at least 1.0 day so a brand-new video posted 2 hours ago does not divide by 0.08 and inflate velocity 12× above its actual views.")
+                    bullet("Worked Example", "16,337,303 views posted 28 Feb 2023 (~1,369 days ago) → 16,337,303 ÷ 1,369 ≈ 11.9K/day.")
+                    bullet("Fallback Formula (when Posted date is missing)", "If a video has no publish timestamp yet, velocity falls back to multi-observation growth: max(0, latest views − first observed views) ÷ elapsed days between first and latest scrape (requires at least 1 hour between checks). If neither is available, velocity displays as —.")
+                }
+
+                helpCard(
+                    title: "2. Outlier Multiplier (Breakout Signal)",
+                    icon: "flame.fill",
+                    tint: .orange
+                ) {
+                    bullet("Cohort Baseline", "Videos are grouped strictly within the active platform, format (TikTok, YouTube Shorts, or YouTube Long-Form), and Recency window so formats never distort each other.")
+                    bullet("Breakout Threshold", "Each video's views, likes, comments, and shares are compared against the cohort median and Tukey IQR fence. Posts reaching ≥1.8× above the peer median receive a Breakout multiplier badge (e.g. 4.2× views).")
+                }
+
+                helpCard(
+                    title: "3. Views ÷ Followers (Punching Above Weight)",
+                    icon: "bolt.fill",
+                    tint: .yellow
+                ) {
+                    bullet("Formula", "video views ÷ creator follower or subscriber count.")
+                    bullet("Threshold (≥5×)", "Videos earning at least 5× their creator's audience receive an amber ⚡️ badge (e.g. 18.4× fol), highlighting replicable hooks and high-leverage small UGC creators.")
+                }
+
+                helpCard(
+                    title: "4. Like Rate & Share Rate",
+                    icon: "hand.thumbsup",
+                    tint: .green
+                ) {
+                    bullet("Like Rate", "likes ÷ views. Organic (non-ad) videos with a like rate ≥3.0% are tagged as HIT.")
+                    bullet("Share Rate", "shares ÷ views. Useful for spotting save/send-worthy educational or relatable hooks.")
+                }
+
+                helpCard(
+                    title: "5. Opportunity Score (0–100) & Creator Concentration",
+                    icon: "tablecells",
+                    tint: .blue
+                ) {
+                    bullet("Median Reach (45 pts)", "Log-scaled median views on the niche's strongest format so a single viral anomaly does not skew the score.")
+                    bullet("Creator Openness (25 pts)", "1 − Top-1 creator's share of total topic views. Higher openness means the niche is not controlled by a single mega-channel.")
+                    bullet("Breakout Rate (15 pts)", "Share of videos outperforming their cohort median by ≥1.8×.")
+                    bullet("Commercial Intent (15 pts)", "Share of sponsored or likely-ad posts, signaling active competitor spend and proven buyer intent.")
+                    bullet("Creator Concentration", "Top-1 creator views ÷ total topic views: Open (<35%), Moderate (35–65%), or Dominated (>65%).")
+                }
+
+                helpCard(
+                    title: "6. Momentum Delta (+Views / +%)",
+                    icon: "chart.line.uptrend.xyaxis",
+                    tint: .mint
+                ) {
+                    bullet("Snapshot Delta", "latest views − previous snapshot views, with percentage gain = (delta ÷ previous views) × 100%.")
+                    bullet("Where It Appears", "Powers the Rising Feed, Batch Refresh Accelerating Videos report, and per-video Snapshot History sparklines.")
+                }
+
+                helpCard(
+                    title: "7. Top-50 / Top-100 Windows, Days Seen & Favorites",
+                    icon: "list.number",
+                    tint: .purple
+                ) {
+                    bullet("3 Separate Windows", "TikTok, YouTube Shorts, and YouTube Long-Form each track their own Top 100 scrapes and display their own Top 50 window.")
+                    bullet("Days Seen & Rank Movement", "Counts distinct days a video has been observed in that window and plots its rank history (#1 at top to #50/#100 below) with rank delta (↑ / ↓).")
+                    bullet("#51–100 Background Tracking", "Videos that drop out of Top 50 but remain in Top 100 are hidden from the Top 50 list while their stats and rank history continue updating in SQLite.")
+                    bullet("Drop-Out Pruning & Frozen Favorites", "Non-favorited videos that drop out of Top 100 are pruned from SQLite automatically. Favorited videos are kept permanently in a frozen state (no stat updates) unless they reappear in Top 50.")
+                }
+            }
+            .frame(maxWidth: 820, alignment: .leading)
+            .padding(28)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var howItWorksContent: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 VStack(alignment: .leading, spacing: 6) {
@@ -23,6 +160,17 @@ struct HelpView: View {
                     Text("Your local-first marketing research workspace for discovering organic breakouts, analyzing competitor ads, tracking creators selectively, and turning winners into UGC creative briefs.")
                         .font(SwissFont.body)
                         .foregroundStyle(SwissColor.inkSecondary)
+                    HStack(spacing: 10) {
+                        Button("How Metrics Are Calculated →") {
+                            selectedTab = .metrics
+                        }
+                        .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                        Button("Analytics & Scoring →") {
+                            selectedTab = .analytics
+                        }
+                        .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                    }
+                    .padding(.top, 4)
                 }
 
                 helpCard(
