@@ -2558,6 +2558,26 @@ struct NicheExplorerView: View {
             var notes: [String] = []
             var failures: [String] = []
 
+            // Run the 3 Top-100 ranking window scrapes FIRST so TikTok's anonymous rate limit
+            // is never consumed by optional suggestions/users metadata scrapes beforehand.
+            for win in RankingWindow.allCases {
+                coordinator.status = .scraping("Scraping \(win.shortLabel) Top 100 for \"\(q)\"…")
+                let auth = win.platform == .tiktok ? ttAuth : ytAuth
+                do {
+                    let summary = try await scrapeWindowPosts(
+                        topic: q,
+                        window: win,
+                        baseURL: base,
+                        authHeader: auth,
+                        session: session
+                    )
+                    notes.append(summary)
+                } catch {
+                    failures.append("\(win.shortLabel): \(error.localizedDescription)")
+                }
+            }
+
+            coordinator.status = .scraping("Updating suggestions & top creators for \"\(q)\"…")
             do {
                 let ttSug = try await FirecrawlLocalScraper.scrapeSuggestedSearches(keyword: q, localBaseURL: base, authHeader: ttAuth)
                 let ttUsers = try? await FirecrawlLocalScraper.scrapeTopUsers(topic: q, localBaseURL: base, authHeader: ttAuth)
@@ -2576,23 +2596,6 @@ struct NicheExplorerView: View {
                 }
             } catch {
                 failures.append("YouTube metadata: \(error.localizedDescription)")
-            }
-
-            for win in RankingWindow.allCases {
-                coordinator.status = .scraping("Scraping \(win.shortLabel) Top 100 for \"\(q)\"…")
-                let auth = win.platform == .tiktok ? ttAuth : ytAuth
-                do {
-                    let summary = try await scrapeWindowPosts(
-                        topic: q,
-                        window: win,
-                        baseURL: base,
-                        authHeader: auth,
-                        session: session
-                    )
-                    notes.append(summary)
-                } catch {
-                    failures.append("\(win.shortLabel): \(error.localizedDescription)")
-                }
             }
 
             return multiStepScrapeStatus(
@@ -2902,6 +2905,96 @@ enum FirecrawlLocalScraper {
         return users
     }
 
+    /// Builds deduplicated TikTok `/discover/<slug>` candidates for a topic, keeping only
+    /// whole-word topic matches so prefix collisions (e.g. "asleep"/"aslan" for "asl") are rejected.
+    static func discoverSlugs(for topic: String, suggestions: [String] = []) -> [String] {
+        func tokens(of text: String) -> [String] {
+            text.lowercased()
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { !$0.isEmpty }
+        }
+        let topicTokens = tokens(of: topic)
+        guard !topicTokens.isEmpty else { return [] }
+        let baseSlug = topicTokens.joined(separator: "-")
+
+        var slugs: [String] = []
+        var seen = Set<String>()
+        func addPhrase(_ phrase: String, requireWholeWordMatch: Bool = false) {
+            let phraseTokens = tokens(of: phrase)
+            guard !phraseTokens.isEmpty else { return }
+            if requireWholeWordMatch {
+                guard SwissLanguageFilter.isEnglishSuggestion(phrase) else { return }
+                let tokenSet = Set(phraseTokens)
+                guard topicTokens.allSatisfy({ tokenSet.contains($0) }) else { return }
+            }
+            let slug = phraseTokens.joined(separator: "-")
+            guard slug.count >= 3, seen.insert(slug).inserted else { return }
+            slugs.append(slug)
+        }
+
+        // High-yield universal TikTok /discover/<slug> patterns first.
+        addPhrase("learn \(baseSlug)")
+        addPhrase("\(baseSlug) for beginners")
+        addPhrase("\(baseSlug) tutorial")
+        addPhrase("\(baseSlug) basics")
+
+        // Dynamic whole-word-matched autocomplete phrases next.
+        for suggestion in suggestions {
+            addPhrase(suggestion, requireWholeWordMatch: true)
+        }
+
+        // Additional universal topic-agnostic discover templates.
+        for phrase in [
+            baseSlug,
+            "\(baseSlug) tips",
+            "\(baseSlug) lessons",
+            "\(baseSlug) practice",
+            "\(baseSlug) guide",
+            "how to \(baseSlug)",
+            "\(baseSlug) ideas",
+            "best \(baseSlug)",
+            "\(baseSlug) explained",
+            "\(baseSlug) hacks",
+            "\(baseSlug) routine",
+            "\(baseSlug) review",
+        ] {
+            addPhrase(phrase)
+        }
+
+        return Array(slugs.prefix(18))
+    }
+
+    private static func fetchWholeWordTopicSuggestions(
+        topic: String,
+        httpLoader: @escaping HTTPDataLoader
+    ) async -> [String] {
+        let trimmed = topic.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let wordCount = trimmed.split(whereSeparator: \.isWhitespace).count
+        let queries = wordCount <= 2 ? ["\(trimmed) ", "learn \(trimmed) "] : ["\(trimmed) "]
+        var out: [String] = []
+        for q in queries {
+            var comps = URLComponents(string: "https://suggestqueries.google.com/complete/search")
+            comps?.queryItems = [
+                URLQueryItem(name: "client", value: "firefox"),
+                URLQueryItem(name: "ds", value: "yt"),
+                URLQueryItem(name: "q", value: q),
+            ]
+            guard let url = comps?.url else { continue }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 5
+            req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", forHTTPHeaderField: "User-Agent")
+            guard let (data, response) = try? await httpLoader(req),
+                  let http = response as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode),
+                  let arr = (try? JSONSerialization.jsonObject(with: data)) as? [Any],
+                  arr.count > 1,
+                  let list = arr[1] as? [String] else { continue }
+            out.append(contentsOf: list)
+        }
+        return out
+    }
+
     static func scrapeTopicVideos(
         topic: String,
         targetCount: Int = RankingWindow.trackedLimit,
@@ -2915,38 +3008,168 @@ enum FirecrawlLocalScraper {
             throw FirecrawlError.apiError("Enter a topic to scrape videos and tags.")
         }
         let ts = String(Int(Date().timeIntervalSince1970 * 1000))
-        let scrollCount = targetCount > 40 ? 8 : 0
-        let videoURL = tiktokURL(path: "/search/video", queryItems: [
-            URLQueryItem(name: "lang", value: "en-GB"),
-            URLQueryItem(name: "q", value: trimmed),
-            URLQueryItem(name: "t", value: ts),
-        ])
-        var page = try await scrapePage(
-            url: videoURL,
-            localBaseURL: localBaseURL,
-            authHeader: authHeader,
-            scrollPasses: scrollCount,
-            httpLoader: httpLoader
-        )
-        var posts = parseTopicVideos(from: page)
-        if posts.isEmpty {
-            let generalURL = tiktokURL(path: "/search", queryItems: [
-                URLQueryItem(name: "lang", value: "en-GB"),
-                URLQueryItem(name: "q", value: trimmed),
-                URLQueryItem(name: "t", value: ts),
-            ])
-            page = try await scrapePage(
-                url: generalURL,
-                localBaseURL: localBaseURL,
-                authHeader: authHeader,
-                scrollPasses: scrollCount,
-                httpLoader: httpLoader
-            )
-            posts = parseTopicVideos(from: page)
+        let isAuthenticated = !(authHeader?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+
+        var collected: [NichePost] = []
+        var seenIDs = Set<String>()
+        var lastError: Error?
+
+        func merge(_ batch: [NichePost]) -> Int {
+            var added = 0
+            for post in batch {
+                if seenIDs.insert(post.postId).inserted {
+                    collected.append(post)
+                    added += 1
+                    if collected.count >= targetCount { break }
+                }
+            }
+            return added
         }
-        guard !posts.isEmpty else { return posts }
-        let capped = Array(posts.prefix(targetCount))
-        return await enrichTikTokPosts(capped, skipEnrichmentIDs: skipEnrichmentIDs, httpLoader: httpLoader)
+
+        // Step 1: Primary TikTok search.
+        // Anonymous TikTok `/search/video` always hits a login wall & burns rate limit;
+        // go straight to `/search` (and `#tag` search) without scroll actions when anonymous.
+        let primaryURLs: [(url: String, scrollPasses: Int)] = {
+            if isAuthenticated {
+                return [
+                    (
+                        tiktokURL(path: "/search/video", queryItems: [
+                            URLQueryItem(name: "lang", value: "en-GB"),
+                            URLQueryItem(name: "q", value: trimmed),
+                            URLQueryItem(name: "t", value: ts),
+                        ]),
+                        targetCount > 40 ? 8 : 0
+                    ),
+                    (
+                        tiktokURL(path: "/search", queryItems: [
+                            URLQueryItem(name: "lang", value: "en-GB"),
+                            URLQueryItem(name: "q", value: trimmed),
+                            URLQueryItem(name: "t", value: ts),
+                        ]),
+                        0
+                    ),
+                ]
+            } else {
+                var urls: [(String, Int)] = [
+                    (
+                        tiktokURL(path: "/search", queryItems: [
+                            URLQueryItem(name: "lang", value: "en-GB"),
+                            URLQueryItem(name: "q", value: trimmed),
+                            URLQueryItem(name: "t", value: ts),
+                        ]),
+                        0
+                    ),
+                ]
+                let compactTag = trimmed.lowercased()
+                    .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                    .joined()
+                if targetCount > 20 && !compactTag.isEmpty {
+                    urls.append((
+                        tiktokURL(path: "/search", queryItems: [
+                            URLQueryItem(name: "lang", value: "en-GB"),
+                            URLQueryItem(name: "q", value: "#\(compactTag)"),
+                            URLQueryItem(name: "t", value: ts),
+                        ]),
+                        0
+                    ))
+                }
+                return urls
+            }
+        }()
+
+        for candidate in primaryURLs {
+            if collected.count >= targetCount { break }
+            do {
+                let page = try await scrapePage(
+                    url: candidate.url,
+                    localBaseURL: localBaseURL,
+                    authHeader: authHeader,
+                    scrollPasses: candidate.scrollPasses,
+                    httpLoader: httpLoader
+                )
+                _ = merge(parseTopicVideos(from: page))
+            } catch let fcError as FirecrawlError {
+                if case .localServerUnavailable = fcError { throw fcError }
+                lastError = fcError
+            } catch {
+                lastError = error
+            }
+        }
+
+        // Step 2: Expand via TikTok `/discover/<slug>` pages in parallel batches of 3.
+        // TikTok caps anonymous `/search` to ~12 videos (or returns "Something went wrong"),
+        // whereas `/discover/<slug>` pages reliably return 15–16 ranked videos per page.
+        if collected.count < targetCount && targetCount > 20 {
+            let suggestions = await fetchWholeWordTopicSuggestions(topic: trimmed, httpLoader: httpLoader)
+            let slugs = discoverSlugs(for: trimmed, suggestions: suggestions)
+            let batchSize = 3
+            var consecutiveEmptyBatches = 0
+
+            var offset = 0
+            while offset < slugs.count && collected.count < targetCount {
+                let slice = Array(slugs[offset..<min(slugs.count, offset + batchSize)])
+                offset += batchSize
+
+                let batchResults: [(Int, [NichePost])] = await withTaskGroup(of: (Int, [NichePost]).self) { group in
+                    for (idx, slug) in slice.enumerated() {
+                        let discoverURL = tiktokURL(path: "/discover/\(slug)", queryItems: [])
+                        group.addTask {
+                            guard let page = try? await scrapePage(
+                                url: discoverURL,
+                                localBaseURL: localBaseURL,
+                                authHeader: authHeader,
+                                scrollPasses: 0,
+                                httpLoader: httpLoader
+                            ) else {
+                                return (idx, [])
+                            }
+                            return (idx, parseTopicVideos(from: page))
+                        }
+                    }
+                    var out: [(Int, [NichePost])] = []
+                    for await pair in group { out.append(pair) }
+                    return out.sorted { $0.0 < $1.0 }
+                }
+
+                var addedInBatch = 0
+                for (_, posts) in batchResults {
+                    addedInBatch += merge(posts)
+                    if collected.count >= targetCount { break }
+                }
+                if addedInBatch == 0 {
+                    consecutiveEmptyBatches += 1
+                    if consecutiveEmptyBatches >= 2 { break }
+                } else {
+                    consecutiveEmptyBatches = 0
+                }
+            }
+        }
+
+        if collected.isEmpty, let lastError {
+            throw lastError
+        }
+        guard !collected.isEmpty else { return [] }
+
+        let ranked = collected.prefix(targetCount).enumerated().map { idx, post in
+            NichePost(
+                rank: idx + 1,
+                platform: post.platform,
+                postId: post.postId,
+                handle: post.handle,
+                session: post.session,
+                caption: post.caption,
+                postUrl: post.postUrl,
+                thumbnailUrl: post.thumbnailUrl,
+                publishedAt: post.publishedAt,
+                hashtags: post.hashtags,
+                views: post.views,
+                likes: post.likes,
+                comments: post.comments,
+                shares: post.shares,
+                adOverride: post.adOverride
+            )
+        }
+        return await enrichTikTokPosts(ranked, skipEnrichmentIDs: skipEnrichmentIDs, httpLoader: httpLoader)
     }
 
     private static func parseTopicVideos(from page: PageResult) -> [NichePost] {
@@ -3307,7 +3530,7 @@ enum FirecrawlLocalScraper {
         guard !needsEnrichment.isEmpty else { return posts }
         let statsById: [String: TikTokVideoStats] = await concurrentCompactMapValues(
             needsEnrichment.map(\.postId).uniqued(),
-            maxConcurrency: 5
+            maxConcurrency: 6
         ) { postId in
             guard let post = needsEnrichment.first(where: { $0.postId == postId }),
                   let url = URL(string: post.postUrl) else { return nil }

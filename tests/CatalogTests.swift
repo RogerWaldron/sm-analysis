@@ -1464,5 +1464,61 @@ struct CatalogTests {
             }
         )
         try expectEqual(ytWindowPosts.map(\.postId), ["longvid0001", "longvid0002"], "Pagination must collect results across continuation pages")
+
+        // 4. TikTok whole-word discover slug filtering & multi-page Top-100 harvesting
+        let slugs = FirecrawlLocalScraper.discoverSlugs(
+            for: "asl",
+            suggestions: ["asl alphabet", "asleep the smiths", "aslan", "asl for beginners", "aslam", "asl songs"]
+        )
+        try expect(slugs.contains("learn-asl"), "Should include learn-<topic> template")
+        try expect(slugs.contains("asl-alphabet"), "Should keep whole-word match asl alphabet")
+        try expect(slugs.contains("asl-songs"), "Should keep whole-word match asl songs")
+        try expect(!slugs.contains("asleep-the-smiths"), "Must reject prefix false-positive asleep")
+        try expect(!slugs.contains("aslan"), "Must reject prefix false-positive aslan")
+        try expect(!slugs.contains("aslam"), "Must reject prefix false-positive aslam")
+
+        let ttHarvested = try await FirecrawlLocalScraper.scrapeTopicVideos(
+            topic: "asl",
+            targetCount: 100,
+            localBaseURL: "http://localhost:3002",
+            httpLoader: { req in
+                let url = req.url!.absoluteString
+                if url.contains("suggestqueries.google.com") {
+                    return (Data(#"["asl ",["asl alphabet","asl songs"]]"#.utf8), makeHTTPResponse(url: req.url!, status: 200))
+                }
+                if url.contains("/v2/scrape"), let body = req.httpBody,
+                   let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
+                   let target = obj["url"] as? String {
+                    let links: [String]
+                    if target.contains("/search") && !target.contains("%23") {
+                        links = [
+                            "https://www.tiktok.com/@creator1/video/7000000000000000001",
+                            "https://www.tiktok.com/@creator2/video/7000000000000000002",
+                        ]
+                    } else if target.contains("/discover/learn-asl") {
+                        links = [
+                            "https://www.tiktok.com/@creator2/video/7000000000000000002",
+                            "https://www.tiktok.com/@creator3/video/7000000000000000003",
+                        ]
+                    } else if target.contains("/discover/asl-alphabet") {
+                        links = [
+                            "https://www.tiktok.com/@creator4/video/7000000000000000004",
+                        ]
+                    } else {
+                        links = []
+                    }
+                    let payload: [String: Any] = ["data": ["markdown": "", "rawHtml": "", "html": "", "links": links]]
+                    let data = try JSONSerialization.data(withJSONObject: payload)
+                    return (data, makeHTTPResponse(url: req.url!, status: 200))
+                }
+                return (Data(), makeHTTPResponse(url: req.url!, status: 404))
+            }
+        )
+        try expectEqual(
+            ttHarvested.map(\.postId),
+            ["7000000000000000001", "7000000000000000002", "7000000000000000003", "7000000000000000004"],
+            "TikTok harvester must combine search + discover pages with deduplication"
+        )
+        try expectEqual(ttHarvested.map(\.rank), [1, 2, 3, 4], "TikTok harvester must assign sequential ranks 1...N")
     }
 }
