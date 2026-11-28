@@ -291,3 +291,102 @@ private final class SpeechRecognitionBox: @unchecked Sendable {
         }
     }
 }
+
+enum BatchDeconstructionState: Equatable, Sendable {
+    case idle
+    case running(step: Int, total: Int, label: String, completed: Int, failed: Int)
+    case finished(completed: Int, failed: Int, cancelled: Bool, summary: String)
+
+    var isRunning: Bool {
+        if case .running = self { true } else { false }
+    }
+}
+
+struct BatchDeconstructionDependencies {
+    var downloadVideo: @MainActor (Video) async throws -> String
+    var latestVideo: @MainActor (PostKey) -> Video?
+    var deconstruct: @Sendable (Video) async throws -> CreativeDeconstruction
+    var persistLesson: @Sendable (Video, CreativeDeconstruction) -> Void
+    var tagVideo: @MainActor (Video, CreativeDeconstruction) async throws -> Void
+}
+
+/// Testable `@MainActor` runner that downloads (when needed) and deconstructs up to N breakout videos sequentially.
+@MainActor
+@Observable
+final class BatchDeconstructionRunner {
+    private(set) var state: BatchDeconstructionState = .idle
+    @ObservationIgnored private var activeTask: Task<Void, Never>?
+
+    @discardableResult
+    func start(
+        videos: [Video],
+        limit: Int = 5,
+        dependencies: BatchDeconstructionDependencies
+    ) -> Task<Void, Never>? {
+        guard !state.isRunning else { return nil }
+        let targets = Array(videos.filter { $0.deconstruction == nil }.prefix(max(1, limit)))
+        guard !targets.isEmpty else {
+            state = .finished(completed: 0, failed: 0, cancelled: false, summary: "All top breakout videos are already deconstructed.")
+            return nil
+        }
+
+        state = .running(step: 0, total: targets.count, label: "Starting batch deconstruction…", completed: 0, failed: 0)
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer { self.activeTask = nil }
+
+            var completed = 0
+            var failed = 0
+            var wasCancelled = false
+
+            for (idx, initialVideo) in targets.enumerated() {
+                if Task.isCancelled {
+                    wasCancelled = true
+                    break
+                }
+                self.state = .running(
+                    step: idx + 1,
+                    total: targets.count,
+                    label: "@\(initialVideo.handle) · \(initialVideo.name)",
+                    completed: completed,
+                    failed: failed
+                )
+                do {
+                    var currentVideo = dependencies.latestVideo(initialVideo.postKey) ?? initialVideo
+                    if !currentVideo.downloaded {
+                        _ = try await dependencies.downloadVideo(currentVideo)
+                        try Task.checkCancellation()
+                        currentVideo = dependencies.latestVideo(initialVideo.postKey) ?? currentVideo
+                    }
+                    let decon = try await dependencies.deconstruct(currentVideo)
+                    try Task.checkCancellation()
+                    dependencies.persistLesson(currentVideo, decon)
+                    try await dependencies.tagVideo(currentVideo, decon)
+                    completed += 1
+                } catch is CancellationError {
+                    wasCancelled = true
+                    break
+                } catch {
+                    failed += 1
+                }
+            }
+
+            let prefix = wasCancelled ? "Stopped early" : "Deconstruction complete"
+            let failNote = failed > 0 ? " (\(failed) skipped/failed)" : ""
+            self.state = .finished(
+                completed: completed,
+                failed: failed,
+                cancelled: wasCancelled,
+                summary: "\(prefix): \(completed)/\(targets.count) video(s) deconstructed\(failNote)."
+            )
+        }
+        activeTask = task
+        return task
+    }
+
+    func cancel() {
+        activeTask?.cancel()
+        activeTask = nil
+    }
+}

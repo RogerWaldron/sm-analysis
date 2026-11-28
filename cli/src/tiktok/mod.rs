@@ -122,6 +122,34 @@ pub(super) enum TopicStateArg {
     Archived,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+#[value(rename_all = "lowercase")]
+pub(super) enum OpportunityCategoryArg {
+    Frustration,
+    Request,
+    Mention,
+}
+
+impl OpportunityCategoryArg {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Frustration => "frustration",
+            Self::Request => "request",
+            Self::Mention => "mention",
+        }
+    }
+
+    pub(super) fn parse_db(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "frustration" => Ok(Self::Frustration),
+            "request" | "requests" => Ok(Self::Request),
+            "mention" | "mentions" => Ok(Self::Mention),
+            other => bail!("unknown opportunity category in database: '{other}'"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MediaBucket {
     Auto,
@@ -247,6 +275,22 @@ enum CatalogCommand {
         term: String,
         #[arg(long, value_enum)]
         state: TopicStateArg,
+    },
+    /// Add a custom opportunity trigger phrase for a niche/topic.
+    AddOpportunityKeyword {
+        term: String,
+        #[arg(long, value_enum)]
+        category: OpportunityCategoryArg,
+        #[arg(long)]
+        phrase: String,
+    },
+    /// Remove a custom opportunity trigger phrase for a niche/topic.
+    RemoveOpportunityKeyword {
+        term: String,
+        #[arg(long, value_enum)]
+        category: OpportunityCategoryArg,
+        #[arg(long)]
+        phrase: String,
     },
     /// Save scraped niche search suggestions and top creators into the catalog.
     NicheSave { file: PathBuf },
@@ -1025,7 +1069,7 @@ fn connect(path: &Path) -> Result<Connection> {
         )?;
         ensure!(empty, "selected database already contains other tables");
         tx.execute_batch(include_str!("schema.sql"))?;
-    } else if app == CREATOR_DB_APP_ID && (1..=7).contains(&version) {
+    } else if app == CREATOR_DB_APP_ID && (1..=8).contains(&version) {
         if version < 2 {
             tx.execute_batch(
                 "ALTER TABLE account_check ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated'));
@@ -1133,6 +1177,18 @@ fn connect(path: &Path) -> Result<Connection> {
                      updated_at INTEGER NOT NULL
                  );
                  PRAGMA user_version = 7;",
+            )?;
+        }
+        if version < 8 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS opportunity_keyword (
+                     term TEXT NOT NULL,
+                     category TEXT NOT NULL CHECK(category IN ('frustration', 'request', 'mention')),
+                     phrase TEXT NOT NULL,
+                     created_at INTEGER NOT NULL,
+                     PRIMARY KEY(term, category, phrase)
+                 );
+                 PRAGMA user_version = 8;",
             )?;
         }
     } else {
@@ -1311,6 +1367,34 @@ pub fn run(args: CatalogArgs) -> Result<()> {
                 }
             }
             tx.commit()?;
+        }
+        CatalogCommand::AddOpportunityKeyword {
+            term,
+            category,
+            phrase,
+        } => {
+            let clean_term = term.trim().to_lowercase();
+            let clean_phrase = phrase.trim().to_lowercase();
+            ensure!(!clean_term.is_empty(), "topic term cannot be blank");
+            ensure!(clean_phrase.len() >= 2, "opportunity phrase must be at least 2 characters");
+            db.execute(
+                "INSERT INTO opportunity_keyword(term, category, phrase, created_at) VALUES (?1, ?2, ?3, unixepoch())
+                 ON CONFLICT(term, category, phrase) DO UPDATE SET created_at=excluded.created_at",
+                params![&clean_term, category.as_str(), &clean_phrase],
+            )?;
+        }
+        CatalogCommand::RemoveOpportunityKeyword {
+            term,
+            category,
+            phrase,
+        } => {
+            let clean_term = term.trim().to_lowercase();
+            let clean_phrase = phrase.trim().to_lowercase();
+            ensure!(!clean_term.is_empty(), "topic term cannot be blank");
+            db.execute(
+                "DELETE FROM opportunity_keyword WHERE term = ?1 AND category = ?2 AND phrase = ?3",
+                params![&clean_term, category.as_str(), &clean_phrase],
+            )?;
         }
         CatalogCommand::NicheSave { file } => save_niche(&mut db, &file)?,
         CatalogCommand::AttachMovie {

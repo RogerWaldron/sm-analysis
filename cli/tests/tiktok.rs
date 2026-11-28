@@ -704,4 +704,51 @@ fn marketing_crm_tagging_comments_and_ad_velocity_work_end_to_end() {
     db.ok(&["set-topic-state", "asl", "--state", "saved"]);
     assert_eq!(db.json(&["library"])["savedNiches"], json!(["asl"]));
     assert!(!db.cmd(&["set-topic-state", "asl", "--state", "bogus"]).status.success());
+
+    // Custom opportunity keywords per niche (SQLite v8)
+    db.ok(&[
+        "add-opportunity-keyword",
+        "ASL",
+        "--category",
+        "frustration",
+        "--phrase",
+        "finger spelling too fast",
+    ]);
+    db.ok(&[
+        "add-opportunity-keyword",
+        "asl",
+        "--category",
+        "mention",
+        "--phrase",
+        "lingvano",
+    ]);
+    let kws = db.json(&["library"])["opportunityKeywords"].as_array().unwrap().clone();
+    assert_eq!(kws.len(), 2);
+    assert_eq!(kws[0]["term"], "asl");
+    assert_eq!(kws[0]["category"], "frustration");
+    assert_eq!(kws[0]["phrase"], "finger spelling too fast");
+    assert_eq!(kws[1]["category"], "mention");
+    assert_eq!(kws[1]["phrase"], "lingvano");
+
+    db.ok(&[
+        "remove-opportunity-keyword",
+        "asl",
+        "--category",
+        "mention",
+        "--phrase",
+        "lingvano",
+    ]);
+    assert_eq!(db.json(&["library"])["opportunityKeywords"].as_array().unwrap().len(), 1);
+    assert!(
+        !db.cmd(&[
+            "add-opportunity-keyword",
+            "asl",
+            "--category",
+            "bogus",
+            "--phrase",
+            "test"
+        ])
+        .status
+        .success()
+    );
 }

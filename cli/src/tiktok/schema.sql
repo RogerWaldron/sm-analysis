@@ -153,5 +153,13 @@ CREATE TABLE topic_state (
     updated_at INTEGER NOT NULL
 );
 
+CREATE TABLE opportunity_keyword (
+    term TEXT NOT NULL,
+    category TEXT NOT NULL CHECK(category IN ('frustration', 'request', 'mention')),
+    phrase TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(term, category, phrase)
+);
+
 PRAGMA application_id = 1397576780;
-PRAGMA user_version = 7;
+PRAGMA user_version = 8;

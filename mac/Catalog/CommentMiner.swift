@@ -7,12 +7,35 @@ struct ScrapedCommentItem: Sendable {
     let likes: Int?
 }
 
-enum OpportunityCategory: String, CaseIterable, Identifiable, Sendable {
+enum OpportunityCategory: String, CaseIterable, Identifiable, Decodable, Hashable, Sendable {
     case frustration = "Frustration"
     case request = "Requests"
     case mention = "Mentions"
 
     var id: String { rawValue }
+
+    var cliKey: String {
+        switch self {
+        case .frustration: "frustration"
+        case .request: "request"
+        case .mention: "mention"
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch raw {
+        case "frustration", "frustrations": self = .frustration
+        case "request", "requests": self = .request
+        case "mention", "mentions": self = .mention
+        default:
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Unknown opportunity category: '\(raw)'"
+            )
+        }
+    }
 }
 
 struct OpportunityCommentMatch: Identifiable, Equatable, Sendable {
@@ -25,6 +48,17 @@ struct OpportunityCommentMatch: Identifiable, Equatable, Sendable {
     let videoPostKey: PostKey
     let videoHandle: CreatorHandle
     let videoTitle: String
+    let videoTopic: String?
+    let mentionedEntities: [String]
+}
+
+struct MentionEntityRollup: Identifiable, Equatable, Sendable {
+    let id: String
+    let displayName: String
+    let mentionCount: Int
+    let frustrationCount: Int
+    let requestCount: Int
+    let sampleComments: [OpportunityCommentMatch]
 }
 
 struct OpportunityAnalysisReport: Equatable, Sendable {
@@ -36,9 +70,14 @@ struct OpportunityAnalysisReport: Equatable, Sendable {
     let frustrations: [OpportunityCommentMatch]
     let requests: [OpportunityCommentMatch]
     let mentions: [OpportunityCommentMatch]
+    let mentionRollup: [MentionEntityRollup]
 
     var totalSignals: Int {
         frustrations.count + requests.count + mentions.count
+    }
+
+    var allMatches: [OpportunityCommentMatch] {
+        frustrations + requests + mentions
     }
 
     func matches(for category: OpportunityCategory) -> [OpportunityCommentMatch] {
@@ -130,17 +169,78 @@ enum CommentOpportunityAnalyzer {
         return false
     }
 
-    static func frustrationTrigger(in text: String) -> String? {
+    private static let entityStopWords: Set<String> = [
+        "a", "an", "the", "this", "that", "these", "those", "it", "its", "my", "your",
+        "our", "their", "his", "her", "some", "any", "best", "good", "great", "free",
+        "paid", "new", "old", "other", "another", "same", "real", "nice", "cool",
+        "amazing", "awesome", "one", "to", "for", "on", "in", "of", "with", "and",
+        "or", "but", "just", "only", "actually", "really", "also", "still", "every",
+        "mobile", "phone", "ios", "android", "iphone", "web", "online", "random",
+    ]
+
+    /// Extracts mentioned competitor/tool names from `@handles`, `"i use <Product>"`, and `"<Product> app/website"`.
+    static func extractMentionedEntities(from text: String) -> [String] {
+        var found: [String] = []
+
+        for match in text.matches(of: /@([A-Za-z0-9._-]{2,40})/) {
+            found.append("@\(match.1)")
+        }
+
+        for match in text.matches(of: /(?i:\b(?:i\s+use|i['’]?ve\s+been\s+using|we\s+use)\s+(?:the\s+)?)([A-Za-z][A-Za-z0-9._-]{1,28}(?:\s+[A-Z][A-Za-z0-9._-]{1,20})?)/) {
+            let parts = String(match.1)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .split(separator: " ")
+                .map(String.init)
+            guard let first = parts.first, !entityStopWords.contains(first.lowercased()), first.count >= 2 else {
+                continue
+            }
+            if parts.count == 2, !entityStopWords.contains(parts[1].lowercased()) {
+                found.append("\(first) \(parts[1])")
+            } else {
+                found.append(first)
+            }
+        }
+
+        for match in text.matches(of: /(?i)\b([A-Za-z][A-Za-z0-9._-]{2,28})\s+(?:apps?|websites?)\b/) {
+            let candidate = String(match.1).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !entityStopWords.contains(candidate.lowercased()) {
+                found.append(candidate)
+            }
+        }
+
+        return found.uniqued { $0.lowercased() }
+    }
+
+    static func frustrationTrigger(in text: String, customPhrases: [String] = []) -> String? {
         let lower = text.lowercased()
+        for custom in customPhrases {
+            let clean = custom.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !clean.isEmpty, lower.contains(clean) {
+                return clean
+            }
+        }
         return frustrationPhrases.first { lower.contains($0) }?.trimmingCharacters(in: .whitespaces)
     }
 
-    static func requestTrigger(in text: String) -> String? {
+    static func requestTrigger(in text: String, customPhrases: [String] = []) -> String? {
         let lower = text.lowercased()
+        for custom in customPhrases {
+            let clean = custom.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !clean.isEmpty, lower.contains(clean) {
+                return clean
+            }
+        }
         return requestPhrases.first { lower.contains($0) }?.trimmingCharacters(in: .whitespaces)
     }
 
-    static func mentionTrigger(in text: String) -> String? {
+    static func mentionTrigger(in text: String, customPhrases: [String] = []) -> String? {
+        let lower = text.lowercased()
+        for custom in customPhrases {
+            let clean = custom.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !clean.isEmpty, lower.contains(clean) {
+                return clean
+            }
+        }
         if text.firstMatch(of: /(?i)\bi\s+use\b/) != nil {
             return "i use"
         }
@@ -156,7 +256,14 @@ enum CommentOpportunityAnalyzer {
         return nil
     }
 
-    static func analyze(videos: [Video]) -> OpportunityAnalysisReport {
+    static func analyze(
+        videos: [Video],
+        customKeywords: [CustomOpportunityKeyword] = []
+    ) -> OpportunityAnalysisReport {
+        let customFrustration = customKeywords.filter { $0.category == .frustration }.map(\.phrase)
+        let customRequest = customKeywords.filter { $0.category == .request }.map(\.phrase)
+        let customMention = customKeywords.filter { $0.category == .mention }.map(\.phrase)
+
         var totalRaw = 0
         var ignoredShort = 0
         var ignoredEmoji = 0
@@ -164,6 +271,15 @@ enum CommentOpportunityAnalyzer {
         var frustrations: [OpportunityCommentMatch] = []
         var requests: [OpportunityCommentMatch] = []
         var mentions: [OpportunityCommentMatch] = []
+
+        struct EntityAccumulator {
+            var displayName: String
+            var mentionCount = 0
+            var frustrationCount = 0
+            var requestCount = 0
+            var samples: [OpportunityCommentMatch] = []
+        }
+        var entityMap: [String: EntityAccumulator] = [:]
 
         for video in videos {
             for comment in video.savedComments ?? [] {
@@ -181,8 +297,15 @@ enum CommentOpportunityAnalyzer {
                 }
                 processed += 1
 
-                if let trigger = frustrationTrigger(in: clean) {
-                    frustrations.append(OpportunityCommentMatch(
+                let entities = extractMentionedEntities(from: clean)
+                let frust = frustrationTrigger(in: clean, customPhrases: customFrustration)
+                let req = requestTrigger(in: clean, customPhrases: customRequest)
+                let ment = mentionTrigger(in: clean, customPhrases: customMention)
+
+                var firstMatchForEntity: OpportunityCommentMatch?
+
+                if let trigger = frust {
+                    let match = OpportunityCommentMatch(
                         id: "frustration:\(video.postKey):\(comment.id)",
                         category: .frustration,
                         matchedTrigger: trigger,
@@ -191,11 +314,15 @@ enum CommentOpportunityAnalyzer {
                         likes: comment.likes,
                         videoPostKey: video.postKey,
                         videoHandle: video.handle,
-                        videoTitle: video.name
-                    ))
+                        videoTitle: video.name,
+                        videoTopic: video.topic,
+                        mentionedEntities: entities
+                    )
+                    frustrations.append(match)
+                    if firstMatchForEntity == nil { firstMatchForEntity = match }
                 }
-                if let trigger = requestTrigger(in: clean) {
-                    requests.append(OpportunityCommentMatch(
+                if let trigger = req {
+                    let match = OpportunityCommentMatch(
                         id: "request:\(video.postKey):\(comment.id)",
                         category: .request,
                         matchedTrigger: trigger,
@@ -204,11 +331,15 @@ enum CommentOpportunityAnalyzer {
                         likes: comment.likes,
                         videoPostKey: video.postKey,
                         videoHandle: video.handle,
-                        videoTitle: video.name
-                    ))
+                        videoTitle: video.name,
+                        videoTopic: video.topic,
+                        mentionedEntities: entities
+                    )
+                    requests.append(match)
+                    if firstMatchForEntity == nil { firstMatchForEntity = match }
                 }
-                if let trigger = mentionTrigger(in: clean) {
-                    mentions.append(OpportunityCommentMatch(
+                if let trigger = ment {
+                    let match = OpportunityCommentMatch(
                         id: "mention:\(video.postKey):\(comment.id)",
                         category: .mention,
                         matchedTrigger: trigger,
@@ -217,8 +348,24 @@ enum CommentOpportunityAnalyzer {
                         likes: comment.likes,
                         videoPostKey: video.postKey,
                         videoHandle: video.handle,
-                        videoTitle: video.name
-                    ))
+                        videoTitle: video.name,
+                        videoTopic: video.topic,
+                        mentionedEntities: entities
+                    )
+                    mentions.append(match)
+                    firstMatchForEntity = match
+                }
+
+                for entity in entities {
+                    let key = entity.lowercased()
+                    var acc = entityMap[key] ?? EntityAccumulator(displayName: entity)
+                    acc.mentionCount += 1
+                    if frust != nil { acc.frustrationCount += 1 }
+                    if req != nil { acc.requestCount += 1 }
+                    if let sample = firstMatchForEntity, acc.samples.count < 5 {
+                        acc.samples.append(sample)
+                    }
+                    entityMap[key] = acc
                 }
             }
         }
@@ -232,6 +379,22 @@ enum CommentOpportunityAnalyzer {
             }
         }
 
+        let rollup = entityMap.map { key, acc in
+            MentionEntityRollup(
+                id: key,
+                displayName: acc.displayName,
+                mentionCount: acc.mentionCount,
+                frustrationCount: acc.frustrationCount,
+                requestCount: acc.requestCount,
+                sampleComments: acc.samples
+            )
+        }
+        .sorted { lhs, rhs in
+            if lhs.mentionCount != rhs.mentionCount { return lhs.mentionCount > rhs.mentionCount }
+            if lhs.frustrationCount != rhs.frustrationCount { return lhs.frustrationCount > rhs.frustrationCount }
+            return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+        }
+
         return OpportunityAnalysisReport(
             sourceVideoCount: videos.count,
             totalRawComments: totalRaw,
@@ -240,7 +403,8 @@ enum CommentOpportunityAnalyzer {
             processedCommentCount: processed,
             frustrations: sortMatches(frustrations),
             requests: sortMatches(requests),
-            mentions: sortMatches(mentions)
+            mentions: sortMatches(mentions),
+            mentionRollup: rollup
         )
     }
 }

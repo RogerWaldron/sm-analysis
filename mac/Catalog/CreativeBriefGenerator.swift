@@ -25,6 +25,29 @@ struct BriefReferenceItem: Identifiable, Sendable {
     let sampleComments: [String]
 }
 
+struct OpportunityBriefContext: Equatable, Sendable {
+    let frustrations: [String]
+    let requests: [String]
+    let mentions: [String]
+
+    init(frustrations: [String] = [], requests: [String] = [], mentions: [String] = []) {
+        self.frustrations = frustrations
+        self.requests = requests
+        self.mentions = mentions
+    }
+
+    init?(report: OpportunityAnalysisReport?) {
+        guard let report, report.totalSignals > 0 else { return nil }
+        self.frustrations = Array(report.frustrations.prefix(4).map(\.commentText))
+        self.requests = Array(report.requests.prefix(4).map(\.commentText))
+        self.mentions = Array(report.mentionRollup.prefix(5).map { "\($0.displayName) (\($0.mentionCount) mentions)" })
+    }
+
+    var isEmpty: Bool {
+        frustrations.isEmpty && requests.isEmpty && mentions.isEmpty
+    }
+}
+
 struct CreativeBrief: Identifiable, Sendable {
     let id: UUID
     let topic: String
@@ -33,10 +56,12 @@ struct CreativeBrief: Identifiable, Sendable {
     let format: BriefFormat
     let targetAudience: String
     let coreAngle: String
+    let painPointsAddressed: [String]
     let hookVariations: [String]
     let shotList: [String]
     let ctaOptions: [String]
     let references: [BriefReferenceItem]
+    let opportunityContext: OpportunityBriefContext?
     let generatedByModel: Bool
 
     init(
@@ -47,10 +72,12 @@ struct CreativeBrief: Identifiable, Sendable {
         format: BriefFormat = .shortForm,
         targetAudience: String,
         coreAngle: String,
+        painPointsAddressed: [String] = [],
         hookVariations: [String],
         shotList: [String],
         ctaOptions: [String],
         references: [BriefReferenceItem],
+        opportunityContext: OpportunityBriefContext? = nil,
         generatedByModel: Bool
     ) {
         self.id = id
@@ -60,10 +87,12 @@ struct CreativeBrief: Identifiable, Sendable {
         self.format = format
         self.targetAudience = targetAudience
         self.coreAngle = coreAngle
+        self.painPointsAddressed = painPointsAddressed
         self.hookVariations = hookVariations
         self.shotList = shotList
         self.ctaOptions = ctaOptions
         self.references = references
+        self.opportunityContext = opportunityContext
         self.generatedByModel = generatedByModel
     }
 
@@ -76,6 +105,13 @@ struct CreativeBrief: Identifiable, Sendable {
         lines.append("- **Target Audience:** \(targetAudience)")
         lines.append("- **Core Angle:** \(coreAngle)")
         lines.append("")
+        if !painPointsAddressed.isEmpty {
+            lines.append("## Pain Points & Audience Requests Addressed")
+            for point in painPointsAddressed {
+                lines.append("- \(point)")
+            }
+            lines.append("")
+        }
         switch format {
         case .longForm:
             lines.append("## Title, Thumbnail & 0–30s Intro Hooks")
@@ -126,6 +162,8 @@ private struct GeneratedCreativeBrief {
     var targetAudience: String
     @Guide(description: "One-sentence core marketing angle.")
     var coreAngle: String
+    @Guide(description: "2-4 specific buyer pain points or feature requests addressed, citing real comment frustrations/requests when supplied.")
+    var painPointsAddressed: [String]
     @Guide(description: "Three distinct hook or title/thumbnail packaging options tailored to the requested format.")
     var hookVariations: [String]
     @Guide(description: "Four to six beat-by-beat shot list steps (short-form) or chaptered video outline beats (long-form).")
@@ -139,18 +177,32 @@ enum CreativeBriefGenerator {
         topic: String,
         platform: String,
         format: BriefFormat = .shortForm,
-        items: [BriefReferenceItem]
+        items: [BriefReferenceItem],
+        opportunities: OpportunityAnalysisReport? = nil
     ) -> CreativeBrief {
-        deterministicFallback(topic: topic, platform: platform, format: format, items: items)
+        deterministicFallback(
+            topic: topic,
+            platform: platform,
+            format: format,
+            items: items,
+            opportunityContext: OpportunityBriefContext(report: opportunities)
+        )
     }
 
     static func generate(
         topic: String,
         platform: String,
         format: BriefFormat = .shortForm,
-        items: [BriefReferenceItem]
+        items: [BriefReferenceItem],
+        opportunities: OpportunityAnalysisReport? = nil
     ) async -> CreativeBrief {
-        let fallback = deterministicFallback(topic: topic, platform: platform, format: format, items: items)
+        let fallback = deterministicFallback(
+            topic: topic,
+            platform: platform,
+            format: format,
+            items: items,
+            opportunityContext: OpportunityBriefContext(report: opportunities)
+        )
         let (enhanced, _) = await enhanceWithAI(base: fallback, timeoutSeconds: 12)
         return enhanced ?? fallback
     }
@@ -180,12 +232,19 @@ enum CreativeBriefGenerator {
                 "comments": Array(item.sampleComments.prefix(4).map { String($0.prefix(120)) }),
             ]
         }
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "topic": base.topic,
             "platform": base.platform,
             "format": base.format.rawValue,
             "references": encodedItems,
         ]
+        if let opp = base.opportunityContext, !opp.isEmpty {
+            payload["opportunitySignals"] = [
+                "frustrations": opp.frustrations,
+                "requests": opp.requests,
+                "competitorMentions": opp.mentions,
+            ]
+        }
         let formatGuidance: String = switch base.format {
         case .longForm:
             """
@@ -223,6 +282,8 @@ enum CreativeBriefGenerator {
         let platform = base.platform
         let format = base.format
         let references = base.references
+        let opportunityContext = base.opportunityContext
+        let fallbackPainPoints = base.painPointsAddressed
         let briefID = base.id
 
         do {
@@ -248,10 +309,12 @@ enum CreativeBriefGenerator {
                         format: format,
                         targetAudience: c.targetAudience,
                         coreAngle: c.coreAngle,
+                        painPointsAddressed: c.painPointsAddressed.isEmpty ? fallbackPainPoints : c.painPointsAddressed,
                         hookVariations: c.hookVariations,
                         shotList: c.shotList,
                         ctaOptions: c.ctaOptions,
                         references: references,
+                        opportunityContext: opportunityContext,
                         generatedByModel: true
                     )
                 }
@@ -276,7 +339,8 @@ enum CreativeBriefGenerator {
         topic: String,
         platform: String,
         format: BriefFormat,
-        items: [BriefReferenceItem]
+        items: [BriefReferenceItem],
+        opportunityContext: OpportunityBriefContext? = nil
     ) -> CreativeBrief {
         let cleanTopic = topic.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "App Campaign"
@@ -286,7 +350,21 @@ enum CreativeBriefGenerator {
         let topRef = items.first
         let topViewsNote = topRef?.views.map { " (\($0.formatted(.number.notation(.compactName))) views)" } ?? ""
         let topHandleNote = topRef.map { "@\($0.handle)\(topViewsNote)" } ?? "top \(platform) creators"
-        let sampleComment = items.flatMap(\.sampleComments).first
+        let topFrustration = opportunityContext?.frustrations.first
+        let topRequest = opportunityContext?.requests.first
+        let topCompetitor = opportunityContext?.mentions.first
+        let sampleComment = topFrustration ?? topRequest ?? items.flatMap(\.sampleComments).first
+
+        var painPoints: [String] = []
+        if let f = topFrustration {
+            painPoints.append("Frustration voiced in breakout comments: \"\(f)\"")
+        }
+        if let r = topRequest {
+            painPoints.append("Direct viewer request: \"\(r)\"")
+        }
+        if let m = topCompetitor {
+            painPoints.append("Competitor/tool already mentioned by viewers: \(m) — contrast clearly.")
+        }
 
         switch format {
         case .longForm:
@@ -304,9 +382,11 @@ enum CreativeBriefGenerator {
                 format: .longForm,
                 targetAudience: "Search-intent YouTube viewers looking for a clear, step-by-step \(cleanTopic) guide or honest walkthrough.",
                 coreAngle: "Build a high-retention long-form pillar video modeled on \(topHandleNote), pairing a high-CTR search title with clear chapters and visual proof.",
+                painPointsAddressed: painPoints,
                 hookVariations: [
                     "Search-Intent Title + Thumbnail: \"\(cleanTopic.capitalized) Explained (Step-by-Step for Beginners)\" — 0–30s intro previews the exact finished result first.",
-                    "Mistake-Avoidance Angle: \"Stop Making These 3 \(cleanTopic.capitalized) Mistakes\" — 0–30s shows the common pain point before walking through the fix.",
+                    topFrustration.map { "Pain-Point Hook: Directly call out \"\($0)\" in the first 15s before walking through the exact fix." }
+                        ?? "Mistake-Avoidance Angle: \"Stop Making These 3 \(cleanTopic.capitalized) Mistakes\" — 0–30s shows the common pain point before walking through the fix.",
                     "Comparison / Proof Angle: \"I Tested the Fastest Way to Learn \(cleanTopic.capitalized)\" — 0–30s opens with a real before/after demonstration inspired by \(topHandleNote).",
                 ],
                 shotList: [
@@ -319,6 +399,7 @@ enum CreativeBriefGenerator {
                 ],
                 ctaOptions: ctas,
                 references: items,
+                opportunityContext: opportunityContext,
                 generatedByModel: false
             )
 
@@ -335,15 +416,18 @@ enum CreativeBriefGenerator {
                 format: .mixed,
                 targetAudience: "Both search-driven YouTube Long-Form learners and Shorts feed viewers discovering \(cleanTopic).",
                 coreAngle: "Film one Long-Form pillar video (modeled on \(longNote)) and slice 3 high-retention Shorts (modeled on \(shortNote)) that funnel discovery traffic back to the full guide.",
+                painPointsAddressed: painPoints,
                 hookVariations: [
                     "Long-Form Title/Thumbnail (0–30s): \"Complete \(cleanTopic.capitalized) Walkthrough\" — preview the end result in the first 15 seconds.",
-                    "Short Cutdown #1 (0–3s): Lead with the single sharpest tip or visual payoff from the full video with burned-in captions.",
+                    topFrustration.map { "Short Cutdown #1 (0–3s): Lead with viewer frustration \"\($0)\" and immediately show the faster fix." }
+                        ?? "Short Cutdown #1 (0–3s): Lead with the single sharpest tip or visual payoff from the full video with burned-in captions.",
                     "Short Cutdown #2 (0–3s): Call out a relatable \(cleanTopic) mistake and link the related Long-Form video directly on the Short.",
                 ],
                 shotList: [
                     "Pillar Long-Form (0:00–0:30): Immediate payoff preview + clear roadmap of the 3–5 chapters.",
                     "Pillar Long-Form (0:30–7:00): Chaptered step-by-step demonstration with visual callouts and proof moments.",
-                    "Pillar Long-Form (7:00–9:00): Viewer objection Q&A, recap, and pinned-comment + end-screen CTA.",
+                    sampleComment.map { "Pillar Long-Form (7:00–9:00): Answer real comment signal (\"\($0)\"), recap, and pinned-comment CTA." }
+                        ?? "Pillar Long-Form (7:00–9:00): Viewer objection Q&A, recap, and pinned-comment + end-screen CTA.",
                     "Shorts Cutdowns (3 × 20–35s): Extract the 3 most self-contained moments, tighten pacing with jump cuts, and attach the YouTube Related Video link to the full guide.",
                 ],
                 ctaOptions: [
@@ -351,6 +435,7 @@ enum CreativeBriefGenerator {
                     "On Long-Form: pin the primary resource/app link in the top comment and first 2 lines of the description.",
                 ],
                 references: items,
+                opportunityContext: opportunityContext,
                 generatedByModel: false
             )
 
@@ -369,10 +454,13 @@ enum CreativeBriefGenerator {
                 format: .shortForm,
                 targetAudience: "Viewers actively searching for \(cleanTopic) on \(platform) who engage with fast, practical demonstrations.",
                 coreAngle: "Model the breakout short-form hook and pacing patterns led by \(topHandleNote) for \"\(cleanTopic)\" on \(platform).",
+                painPointsAddressed: painPoints,
                 hookVariations: [
-                    "Problem / Agitation (0–3s): Call out the #1 frustration people face with \(cleanTopic) while showing the fix immediately on-screen.",
+                    topFrustration.map { "Problem / Agitation (0–3s): Open with real viewer pain point (\"\($0)\") while showing the fix immediately on-screen." }
+                        ?? "Problem / Agitation (0–3s): Call out the #1 frustration people face with \(cleanTopic) while showing the fix immediately on-screen.",
                     "Demo-First (0–3s): Open straight on the core \(cleanTopic) moment (inspired by \(topHandleNote)) with bold, high-contrast captions.",
-                    "Social Proof / POV (0–3s): \"POV: You finally found an easier way to handle \(cleanTopic) in under 5 minutes a day.\"",
+                    topRequest.map { "Request-Answered POV (0–3s): \"Someone asked: '\($0)' — here's the exact way to do it.\"" }
+                        ?? "Social Proof / POV (0–3s): \"POV: You finally found an easier way to handle \(cleanTopic) in under 5 minutes a day.\"",
                 ],
                 shotList: [
                     "0–3s: Visual + spoken hook\(topHooks.first.map { " (\($0))" } ?? "") with burned-in caption in the top third.",
@@ -383,6 +471,7 @@ enum CreativeBriefGenerator {
                 ],
                 ctaOptions: ctas,
                 references: items,
+                opportunityContext: opportunityContext,
                 generatedByModel: false
             )
         }
@@ -429,13 +518,21 @@ struct CreativeBriefSheet: View {
                     }
                 }
                 Spacer()
-                Button(copied ? "Copied" : "Copy Markdown", systemImage: copied ? "checkmark" : "doc.on.doc") {
+                Button(copied ? "Copied" : "Copy Markdown") {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(brief.markdown, forType: .string)
                     copied = true
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(1600))
+                        copied = false
+                    }
                 }
-                Button("Export .md", systemImage: "square.and.arrow.up") { exportMarkdown() }
-                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+                .buttonStyle(SwissOutlineButtonStyle(active: copied, compact: true))
+                Button("Export .md") { exportMarkdown() }
+                    .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                Button("Done") { dismiss() }
+                    .buttonStyle(SwissPrimaryButtonStyle(compact: true))
+                    .keyboardShortcut(.defaultAction)
             }
             if let exportMessage {
                 Text(exportMessage).font(.caption).foregroundStyle(.green)

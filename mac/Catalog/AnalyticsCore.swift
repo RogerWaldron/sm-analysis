@@ -2,6 +2,7 @@ import Foundation
 
 enum WorkspaceRoute: Hashable, Sendable {
     case allVideos
+    case risingFeed
     case nicheExplorer
     case adExplorer
     case creatorPipeline

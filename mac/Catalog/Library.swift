@@ -1,5 +1,13 @@
 import Foundation
 
+struct CustomOpportunityKeyword: Decodable, Identifiable, Equatable, Hashable, Sendable {
+    let term: String
+    let category: OpportunityCategory
+    let phrase: String
+
+    var id: String { "\(term.lowercased()):\(category.cliKey):\(phrase.lowercased())" }
+}
+
 struct Library: Decodable, Sendable {
     let mediaFolder: String?
     let playlists: [CatalogPlaylist]
@@ -10,6 +18,7 @@ struct Library: Decodable, Sendable {
     let nicheCreators: [SavedNicheCreator]
     let savedNiches: [String]?
     let archivedTopics: [String]?
+    let opportunityKeywords: [CustomOpportunityKeyword]
 
     private let trackingByAccount: [AccountKey: (content: Bool, ads: Bool)]
     private let followersByAccount: [AccountKey: Int]
@@ -17,6 +26,7 @@ struct Library: Decodable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case mediaFolder, playlists, creators, videos, outliers
         case nicheSuggestions, nicheCreators, savedNiches, archivedTopics
+        case opportunityKeywords
     }
 
     init(
@@ -28,7 +38,8 @@ struct Library: Decodable, Sendable {
         nicheSuggestions: [SavedNicheSuggestion] = [],
         nicheCreators: [SavedNicheCreator] = [],
         savedNiches: [String]? = nil,
-        archivedTopics: [String]? = nil
+        archivedTopics: [String]? = nil,
+        opportunityKeywords: [CustomOpportunityKeyword] = []
     ) {
         self.mediaFolder = mediaFolder
         self.playlists = playlists
@@ -39,6 +50,7 @@ struct Library: Decodable, Sendable {
         self.nicheCreators = nicheCreators
         self.savedNiches = savedNiches
         self.archivedTopics = archivedTopics
+        self.opportunityKeywords = opportunityKeywords
         let indices = Self.buildIndices(creators: creators, nicheCreators: nicheCreators)
         self.trackingByAccount = indices.tracking
         self.followersByAccount = indices.followers
@@ -55,8 +67,16 @@ struct Library: Decodable, Sendable {
             nicheSuggestions: try c.decodeIfPresent([SavedNicheSuggestion].self, forKey: .nicheSuggestions) ?? [],
             nicheCreators: try c.decodeIfPresent([SavedNicheCreator].self, forKey: .nicheCreators) ?? [],
             savedNiches: try c.decodeIfPresent([String].self, forKey: .savedNiches),
-            archivedTopics: try c.decodeIfPresent([String].self, forKey: .archivedTopics)
+            archivedTopics: try c.decodeIfPresent([String].self, forKey: .archivedTopics),
+            opportunityKeywords: try c.decodeIfPresent([CustomOpportunityKeyword].self, forKey: .opportunityKeywords) ?? []
         )
+    }
+
+    func customKeywords(forTerm term: String?) -> [CustomOpportunityKeyword] {
+        guard let term else { return opportunityKeywords }
+        let normalized = AnalyticsCore.normalizedTerm(term)
+        guard !normalized.isEmpty else { return opportunityKeywords }
+        return opportunityKeywords.filter { AnalyticsCore.normalizedTerm($0.term) == normalized }
     }
 
     private static func buildIndices(

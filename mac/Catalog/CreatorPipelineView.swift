@@ -8,6 +8,7 @@ struct CreatorPipelineView: View {
 
     @State private var statusFilter: CreatorOutreachStatus? = nil
     @State private var searchText = ""
+    @State private var draftingCreator: Creator? = nil
 
     private var trackedCreators: [Creator] {
         library.creators.filter(\.isTracked)
@@ -138,8 +139,8 @@ struct CreatorPipelineView: View {
                                 Text("VIDEOS").frame(width: 56, alignment: .trailing)
                                 Text("BEST V÷FOL").frame(width: 78, alignment: .trailing)
                                 Text("STAGE").frame(width: 132, alignment: .leading)
-                                Text("NOTES").frame(width: 190, alignment: .leading)
-                                Text("").frame(width: 56, alignment: .trailing)
+                                Text("NOTES").frame(width: 170, alignment: .leading)
+                                Text("").frame(width: 126, alignment: .trailing)
                             }
 
                             ForEach(filteredCreators) { creator in
@@ -205,13 +206,19 @@ struct CreatorPipelineView: View {
                                         .font(SwissFont.micro)
                                         .foregroundStyle(cleanNotes?.isEmpty == false ? SwissColor.inkSecondary : SwissColor.inkTertiary)
                                         .lineLimit(1)
-                                        .frame(width: 190, alignment: .leading)
+                                        .frame(width: 170, alignment: .leading)
 
-                                    Button("Open") {
-                                        onOpenCreator(creator.id)
+                                    HStack(spacing: 6) {
+                                        Button("Draft DM") {
+                                            draftingCreator = creator
+                                        }
+                                        .buttonStyle(SwissPrimaryButtonStyle(compact: true))
+                                        Button("Open") {
+                                            onOpenCreator(creator.id)
+                                        }
+                                        .buttonStyle(SwissOutlineButtonStyle(compact: true))
                                     }
-                                    .buttonStyle(SwissOutlineButtonStyle(compact: true))
-                                    .frame(width: 56, alignment: .trailing)
+                                    .frame(width: 126, alignment: .trailing)
                                 }
                                 .padding(.vertical, 10)
                                 .swissRowHover()
@@ -228,5 +235,16 @@ struct CreatorPipelineView: View {
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         .background(SwissColor.canvas)
         .navigationTitle("Creator Pipeline")
+        .sheet(item: $draftingCreator) { target in
+            CreatorOutreachSheet(creator: target, library: library) { subject in
+                let mergedNotes: String
+                if let existing = target.outreachNotes?.trimmingCharacters(in: .whitespacesAndNewlines), !existing.isEmpty {
+                    mergedNotes = existing
+                } else {
+                    mergedNotes = "DM drafted: \(subject)"
+                }
+                onUpdateOutreach(target.id, .contacted, mergedNotes)
+            }
+        }
     }
 }

@@ -1,4 +1,4 @@
-use super::{OutreachStatus, Platform};
+use super::{OpportunityCategoryArg, OutreachStatus, Platform};
 use anyhow::Result;
 use rusqlite::Connection;
 use serde::Serialize;
@@ -135,6 +135,14 @@ pub(super) struct NicheCreator {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub(super) struct OpportunityKeyword {
+    term: String,
+    category: OpportunityCategoryArg,
+    phrase: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct Library {
     media_folder: Option<std::path::PathBuf>,
     playlists: Vec<super::playlist::Playlist>,
@@ -145,6 +153,7 @@ pub(super) struct Library {
     niche_creators: Vec<NicheCreator>,
     saved_niches: Vec<String>,
     archived_topics: Vec<String>,
+    opportunity_keywords: Vec<OpportunityKeyword>,
 }
 
 fn parse_platform_col(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Platform> {
@@ -461,6 +470,23 @@ pub(super) fn read(db: &Connection) -> Result<Library> {
         }
     }
 
+    let mut kw_stmt = db.prepare(
+        "SELECT term, category, phrase FROM opportunity_keyword ORDER BY term, category, phrase",
+    )?;
+    let opportunity_keywords = kw_stmt
+        .query_map([], |r| {
+            let raw_cat: String = r.get(1)?;
+            let category = OpportunityCategoryArg::parse_db(&raw_cat).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, e.into())
+            })?;
+            Ok(OpportunityKeyword {
+                term: r.get(0)?,
+                category,
+                phrase: r.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
     Ok(Library {
         media_folder,
         playlists: super::playlist::all(db)?,
@@ -471,6 +497,7 @@ pub(super) fn read(db: &Connection) -> Result<Library> {
         niche_creators,
         saved_niches,
         archived_topics,
+        opportunity_keywords,
     })
 }
 

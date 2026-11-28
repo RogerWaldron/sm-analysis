@@ -80,6 +80,8 @@ struct SearchTermDashboardView: View {
     let onDownloadVideo: (Video) async throws -> String
     let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> Void
     let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
+    var onAddOpportunityKeyword: ((String, OpportunityCategory, String) async throws -> Void)? = nil
+    var onRemoveOpportunityKeyword: ((String, OpportunityCategory, String) async throws -> Void)? = nil
 
     @State private var platformFilter: Platform = .tiktok
     @State private var youtubeFormatTab: YouTubeFormatTab = .longForm
@@ -90,7 +92,12 @@ struct SearchTermDashboardView: View {
     @State private var resolvingCreators = false
     @State private var fetchingFollowers = false
     @State private var scrapingTopComments = false
+    @State private var deconstructionRunner = BatchDeconstructionRunner()
     @State private var selectedOpportunityTab: OpportunityCategory = .frustration
+    @State private var selectedMentionEntity: String? = nil
+    @State private var showCustomTriggers = false
+    @State private var newTriggerCategory: OpportunityCategory = .frustration
+    @State private var newTriggerPhrase = ""
     @State private var copiedOpportunityID: String? = nil
     @State private var overflowHovered = false
     @State private var showDeleteConfirm = false
@@ -305,8 +312,15 @@ struct SearchTermDashboardView: View {
         .sorted { ($0.likes ?? -1) > ($1.likes ?? -1) }
     }
 
+    private var customKeywordsForTerm: [CustomOpportunityKeyword] {
+        library.customKeywords(forTerm: term)
+    }
+
     private var opportunityReport: OpportunityAnalysisReport {
-        CommentOpportunityAnalyzer.analyze(videos: topBreakoutVideos)
+        CommentOpportunityAnalyzer.analyze(
+            videos: topBreakoutVideos,
+            customKeywords: customKeywordsForTerm
+        )
     }
 
     private var trackedCreatorCount: Int {
@@ -752,7 +766,22 @@ struct SearchTermDashboardView: View {
                 title: "Breakout & Top Videos",
                 subtitle: activeSliceLabel
             ) {
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    if deconstructionRunner.state.isRunning {
+                        Button("Stop Deconstruct") {
+                            deconstructionRunner.cancel()
+                        }
+                        .buttonStyle(SwissOutlineButtonStyle(destructive: true, compact: true))
+                    } else {
+                        let pendingCount = topBreakoutVideos.filter { $0.deconstruction == nil }.prefix(5).count
+                        Button(pendingCount > 0 ? "Deconstruct Top \(pendingCount)" : "Top 5 Deconstructed") {
+                            runBatchDeconstructTop5()
+                        }
+                        .buttonStyle(SwissOutlineButtonStyle(active: pendingCount == 0, compact: true))
+                        .disabled(pendingCount == 0 || scrapingTopComments)
+                        .help("Download missing breakout videos and run 0–3s Vision OCR + Speech + AI hook deconstruction sequentially")
+                    }
+
                     Button {
                         scrapeTopBreakoutComments()
                     } label: {
@@ -766,7 +795,7 @@ struct SearchTermDashboardView: View {
                         }
                     }
                     .buttonStyle(SwissOutlineButtonStyle(compact: true))
-                    .disabled(scrapingTopComments)
+                    .disabled(scrapingTopComments || deconstructionRunner.state.isRunning)
                     .help("Scrape comment sections ONLY for these Breakout & Top Videos to mine frustration, request, and mention opportunities")
 
                     Button("Explore all \(scopedVideos.count) →") {
@@ -776,6 +805,34 @@ struct SearchTermDashboardView: View {
                     .font(SwissFont.microStrong)
                     .foregroundStyle(SwissColor.ink)
                 }
+            }
+
+            switch deconstructionRunner.state {
+            case .idle:
+                EmptyView()
+            case .running(let step, let total, let label, let completed, _):
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.mini)
+                        Text("Deconstructing \(step)/\(total): \(label)")
+                            .font(SwissFont.micro)
+                            .foregroundStyle(SwissColor.ink)
+                            .lineLimit(1)
+                        Spacer()
+                        Text("\(completed) done")
+                            .font(SwissFont.microTabular)
+                            .foregroundStyle(SwissColor.positive)
+                    }
+                    ProgressView(value: Double(step), total: Double(max(1, total)))
+                        .tint(SwissColor.ink)
+                }
+                .padding(.vertical, 4)
+                .transition(SwissMotion.transition(reduceMotion: reduceMotion))
+            case .finished(_, _, _, let summary):
+                Text(summary)
+                    .font(SwissFont.micro)
+                    .foregroundStyle(SwissColor.positive)
+                    .transition(SwissMotion.transition(reduceMotion: reduceMotion))
             }
 
             if let note = sortAvailabilityNote {
@@ -1132,7 +1189,13 @@ struct SearchTermDashboardView: View {
     private var vocSection: some View {
         let report = opportunityReport
         let ignoredTotal = report.ignoredTooShortCount + report.ignoredEmojiOnlyCount
-        let activeMatches = report.matches(for: selectedOpportunityTab)
+        let customKWs = customKeywordsForTerm
+        let tabMatches = report.matches(for: selectedOpportunityTab)
+        let activeMatches: [OpportunityCommentMatch] = selectedMentionEntity.map { entityID in
+            tabMatches.filter { match in
+                match.mentionedEntities.contains { $0.lowercased() == entityID }
+            }
+        } ?? tabMatches
 
         return VStack(alignment: .leading, spacing: 12) {
             SwissSectionHeader(
@@ -1141,6 +1204,15 @@ struct SearchTermDashboardView: View {
                 subtitle: "Breakout & Top Videos (\(report.sourceVideoCount))"
             ) {
                 HStack(spacing: 10) {
+                    if onAddOpportunityKeyword != nil {
+                        Button("Custom Triggers (\(customKWs.count))") {
+                            withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
+                                showCustomTriggers.toggle()
+                            }
+                        }
+                        .buttonStyle(SwissOutlineButtonStyle(active: showCustomTriggers, compact: true))
+                    }
+
                     Button {
                         scrapeTopBreakoutComments()
                     } label: {
@@ -1165,6 +1237,59 @@ struct SearchTermDashboardView: View {
                 }
             }
 
+            if showCustomTriggers {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Picker("Category", selection: $newTriggerCategory) {
+                            ForEach(OpportunityCategory.allCases) { Text($0.rawValue).tag($0) }
+                        }
+                        .labelsHidden()
+                        .controlSize(.small)
+                        .frame(width: 118)
+
+                        SwissTextField(
+                            placeholder: "Add niche trigger phrase (e.g. finger spelling, Lingvano)…",
+                            text: $newTriggerPhrase,
+                            font: SwissFont.micro,
+                            onSubmit: { addCustomTrigger() }
+                        )
+                        .frame(maxWidth: 320)
+
+                        Button("Add") { addCustomTrigger() }
+                            .buttonStyle(SwissPrimaryButtonStyle(compact: true))
+                            .disabled(newTriggerPhrase.trimmingCharacters(in: .whitespacesAndNewlines).count < 2)
+                    }
+
+                    if !customKWs.isEmpty {
+                        SwissFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                            ForEach(customKWs) { kw in
+                                HStack(spacing: 5) {
+                                    Text("\(kw.category.rawValue): \(kw.phrase)")
+                                        .font(SwissFont.micro)
+                                        .foregroundStyle(SwissColor.ink)
+                                    Button {
+                                        removeCustomTrigger(kw)
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 8, weight: .bold))
+                                            .foregroundStyle(SwissColor.inkSecondary)
+                                    }
+                                    .buttonStyle(SwissIconButtonStyle())
+                                }
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3.5)
+                                .background(SwissColor.surface, in: Rectangle())
+                                .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
+                            }
+                        }
+                    }
+                }
+                .padding(10)
+                .background(SwissColor.surfaceMuted.opacity(0.45), in: Rectangle())
+                .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
+                .transition(SwissMotion.transition(reduceMotion: reduceMotion))
+            }
+
             if report.totalRawComments == 0 {
                 Text("No comments collected yet for the \(topBreakoutVideos.count) Breakout & Top Video(s) above. Click Scrape Top Comments to extract frustration, request, and mention opportunities (ignoring <5 chars and emoji-only comments).")
                     .font(SwissFont.micro)
@@ -1173,6 +1298,31 @@ struct SearchTermDashboardView: View {
                 Text("\(report.processedCommentCount) comments processed · \(ignoredTotal) ignored (<5 chars or emoji-only) · \(report.totalSignals) opportunity signal(s)")
                     .font(SwissFont.microTabular)
                     .foregroundStyle(SwissColor.inkSecondary)
+
+                if !report.mentionRollup.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            SwissKicker("Competitor & Product Mentions")
+                            if selectedMentionEntity != nil {
+                                Button("Clear entity filter") { selectedMentionEntity = nil }
+                                    .buttonStyle(SwissLinkButtonStyle())
+                                    .font(SwissFont.microStrong)
+                                    .foregroundStyle(SwissColor.accent)
+                            }
+                        }
+                        SwissFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                            ForEach(report.mentionRollup.prefix(12)) { entity in
+                                let isSelected = selectedMentionEntity == entity.id
+                                let pain = entity.frustrationCount > 0 ? " · \(entity.frustrationCount) pain" : ""
+                                let req = entity.requestCount > 0 ? " · \(entity.requestCount) req" : ""
+                                Button("\(entity.displayName) · \(entity.mentionCount)\(pain)\(req)") {
+                                    selectedMentionEntity = isSelected ? nil : entity.id
+                                }
+                                .buttonStyle(SwissOutlineButtonStyle(active: isSelected, compact: true))
+                            }
+                        }
+                    }
+                }
 
                 SwissUnderlineTabs(
                     items: OpportunityCategory.allCases.map { category in
@@ -1391,6 +1541,55 @@ struct SearchTermDashboardView: View {
         }
     }
 
+    private func addCustomTrigger() {
+        let phrase = newTriggerPhrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard phrase.count >= 2, let onAddOpportunityKeyword else { return }
+        let category = newTriggerCategory
+        let currentTerm = term
+        newTriggerPhrase = ""
+        Task {
+            do {
+                try await onAddOpportunityKeyword(currentTerm, category, phrase)
+                statusMessage = "Added \(category.rawValue.lowercased()) trigger \"\(phrase)\"."
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func removeCustomTrigger(_ keyword: CustomOpportunityKeyword) {
+        guard let onRemoveOpportunityKeyword else { return }
+        Task {
+            do {
+                try await onRemoveOpportunityKeyword(keyword.term, keyword.category, keyword.phrase)
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func runBatchDeconstructTop5() {
+        let targets = topBreakoutVideos
+        let deps = BatchDeconstructionDependencies(
+            downloadVideo: { video in
+                try await onDownloadVideo(video)
+            },
+            latestVideo: { key in
+                library.videos.first { $0.postKey == key }
+            },
+            deconstruct: { video in
+                try await CreativeDeconstructor.deconstruct(video: video)
+            },
+            persistLesson: { video, decon in
+                try? CreativeDeconstructor.persistIntoLessonJSON(for: video, deconstruction: decon)
+            },
+            tagVideo: { video, decon in
+                try await onTagVideo(video, video.brand, decon.creativeFormat, decon.hookType, decon.cta, decon)
+            }
+        )
+        deconstructionRunner.start(videos: targets, limit: 5, dependencies: deps)
+    }
+
     private func generateBrief(format: BriefFormat = .shortForm) {
         let map = outliers
         let source: [Video]
@@ -1442,7 +1641,8 @@ struct SearchTermDashboardView: View {
             topic: term,
             platform: platformFilter.displayName,
             format: effectiveFormat,
-            items: refs
+            items: refs,
+            opportunities: opportunityReport
         )
     }
 }

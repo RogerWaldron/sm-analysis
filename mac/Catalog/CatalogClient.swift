@@ -267,6 +267,32 @@ enum CatalogClient {
         ])
     }
 
+    static func addOpportunityKeyword(
+        term: String,
+        category: OpportunityCategory,
+        phrase: String,
+        runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
+    ) async throws {
+        _ = try await runner([
+            "add-opportunity-keyword", term,
+            "--category", category.cliKey,
+            "--phrase", phrase,
+        ])
+    }
+
+    static func removeOpportunityKeyword(
+        term: String,
+        category: OpportunityCategory,
+        phrase: String,
+        runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
+    ) async throws {
+        _ = try await runner([
+            "remove-opportunity-keyword", term,
+            "--category", category.cliKey,
+            "--phrase", phrase,
+        ])
+    }
+
     static func downloadVideo(
         url: String,
         topic: String?,

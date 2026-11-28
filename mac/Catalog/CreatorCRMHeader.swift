@@ -7,6 +7,7 @@ struct CreatorCRMHeader: View {
     let onUpdateOutreach: (CreatorOutreachStatus, String) -> Void
     let onLinkPlatform: () -> Void
     let onSetTracking: (Bool, Bool) -> Void
+    var onDraftDM: (() -> Void)? = nil
 
     @State private var selectedStatus: CreatorOutreachStatus = .prospect
 
@@ -53,6 +54,12 @@ struct CreatorCRMHeader: View {
 
                 Button("Link Account", action: onLinkPlatform)
                     .buttonStyle(SwissOutlineButtonStyle(compact: true))
+
+                if let onDraftDM {
+                    Button("Draft DM", action: onDraftDM)
+                        .buttonStyle(SwissPrimaryButtonStyle(compact: true))
+                        .help("Generate a personalized UGC outreach DM using this creator's standout video and hook style")
+                }
 
                 Spacer()
             }

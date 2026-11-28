@@ -146,6 +146,8 @@ struct CatalogTests {
             ("GalleryFilter search, format pills, snapshots & download CLI args", testGalleryFilterSnapshotsAndDownload),
             ("FP totality, algebraic models, combinators & deterministic parsing", testFunctionalInvariantsAndCombinators),
             ("Comment opportunity filter & 3-source analyzer", testCommentOpportunityAnalyzer),
+            ("Mention entity rollup, custom keywords, brief pain points & opportunity export", testOpportunitiesBriefsAndExporters),
+            ("RisingFeedBuilder, BatchDeconstructionRunner & CreatorOutreachDrafter", testRisingFeedBatchDeconAndOutreach),
             ("BatchRefreshRunner happy path & momentum deltas", testBatchRefreshHappyPath),
             ("BatchRefreshRunner partial failure continues cleanly", testBatchRefreshPartialFailure),
             ("BatchRefreshRunner structured Task cancellation", testBatchRefreshCancellation),
@@ -1022,5 +1024,210 @@ struct CatalogTests {
         let urls = await requestedURLs.snapshot()
         try expectEqual(urls.count, 1)
         try expectEqual(scrapedMap[v1.postKey]?.map(\.text), ["I use Lingvano instead!"])
+    }
+
+    private static func testOpportunitiesBriefsAndExporters() async throws {
+        // 1. Entity extraction from "i use", "@handle", and "<Product> app/website"
+        let entities = CommentOpportunityAnalyzer.extractMentionedEntities(
+            from: "I use Lingvano and @aslcoach instead of this app, way better than Duolingo app"
+        )
+        try expect(entities.contains("Lingvano"), "Should extract 'Lingvano' after 'I use'")
+        try expect(entities.contains("@aslcoach"), "Should extract '@aslcoach'")
+        try expect(entities.contains("Duolingo"), "Should extract 'Duolingo' before 'app'")
+        try expect(!entities.contains("this"), "Must ignore stop word 'this' before 'app'")
+
+        // 2. Rollup counts + custom keywords per niche
+        let vJSON: [String: Any] = [
+            "platform": "tiktok",
+            "postId": "roll1",
+            "creatorId": "c1",
+            "handle": "SignCoach",
+            "topic": "asl",
+            "title": "Learn ASL basics",
+            "checkedAt": 1_700_000_000.0,
+            "hashtags": ["asl"],
+            "downloaded": false,
+            "views": 120_000,
+            "savedComments": [
+                ["commentId": "m1", "text": "I use Lingvano but it's too expensive", "likes": 45, "scrapedAt": 1.0],
+                ["commentId": "m2", "text": "Wish Lingvano app had offline finger spelling drills", "likes": 30, "scrapedAt": 1.0],
+                ["commentId": "m3", "text": "Check @aslcoach for free tips", "likes": 12, "scrapedAt": 1.0],
+            ],
+        ]
+        let video = try JSONDecoder().decode(Video.self, from: JSONSerialization.data(withJSONObject: vJSON))
+        let customKW = try JSONDecoder().decode(
+            CustomOpportunityKeyword.self,
+            from: Data(#"{"term":"asl","category":"request","phrase":"finger spelling"}"#.utf8)
+        )
+        let report = CommentOpportunityAnalyzer.analyze(videos: [video], customKeywords: [customKW])
+        try expectEqual(report.mentionRollup.first?.displayName, "Lingvano")
+        try expectEqual(report.mentionRollup.first?.mentionCount, 2)
+        try expectEqual(report.mentionRollup.first?.frustrationCount, 1)
+        try expectEqual(report.mentionRollup.first?.requestCount, 1)
+        try expectEqual(report.requests.first?.matchedTrigger, "finger spelling", "Custom niche keyword must match")
+
+        // 3. Opportunity-backed CreativeBrief includes Pain Points section
+        let ref = BriefReferenceItem(
+            id: video.postKey.description,
+            platformLabel: "TikTok",
+            handle: "SignCoach",
+            title: "Learn ASL basics",
+            url: "https://www.tiktok.com/@SignCoach/video/roll1",
+            views: 120_000,
+            likes: 6_000,
+            hookType: "Demo-first",
+            creativeFormat: "UGC talking head",
+            cta: "Link in bio",
+            outlierNote: "3.2× views",
+            sampleComments: []
+        )
+        let brief = CreativeBriefGenerator.instantBrief(
+            topic: "asl",
+            platform: "TikTok",
+            format: .shortForm,
+            items: [ref],
+            opportunities: report
+        )
+        try expect(!brief.painPointsAddressed.isEmpty, "Brief should include painPointsAddressed from opportunity report")
+        try expect(brief.markdown.contains("## Pain Points & Audience Requests Addressed"), "Markdown should render pain points section")
+        try expect(brief.markdown.contains("Lingvano"), "Markdown should cite top mentioned competitor")
+
+        // 4. CSV & Markdown opportunity export + CatalogClient keyword CLI args
+        let csv = ResearchExporter.opportunityReportCSV(report)
+        let md = ResearchExporter.opportunityReportMarkdown(report, scopeLabel: "asl")
+        try expect(csv.contains("Category,Trigger,Entities,Topic,Creator,Video,Likes,Comment"), "CSV header")
+        try expect(csv.contains("Lingvano"), "CSV should include extracted entity")
+        try expect(md.contains("## Competitor & Product Mentions"), "Markdown should include rollup table")
+
+        let recorded = RecordingBox<[String]>()
+        try await CatalogClient.addOpportunityKeyword(term: "asl", category: .frustration, phrase: "paywall", runner: { args in
+            await recorded.append(args)
+            return Data()
+        })
+        try await CatalogClient.removeOpportunityKeyword(term: "asl", category: .frustration, phrase: "paywall", runner: { args in
+            await recorded.append(args)
+            return Data()
+        })
+        let allArgs = await recorded.snapshot()
+        try expectEqual(allArgs[0], ["add-opportunity-keyword", "asl", "--category", "frustration", "--phrase", "paywall"])
+        try expectEqual(allArgs[1], ["remove-opportunity-keyword", "asl", "--category", "frustration", "--phrase", "paywall"])
+    }
+
+    @MainActor
+    private static func testRisingFeedBatchDeconAndOutreach() async throws {
+        let now = Date(timeIntervalSince1970: 1_700_500_000)
+
+        // 1. RisingFeedBuilder & unread badge tracking with isolated UserDefaults
+        let risingJSON: [String: Any] = [
+            "platform": "tiktok",
+            "postId": "rise1",
+            "creatorId": "c1",
+            "handle": "SignStar",
+            "topic": "asl",
+            "title": "ASL #ad breakout",
+            "checkedAt": 1_700_490_000.0,
+            "firstObservedAt": 1_700_400_000.0,
+            "hashtags": ["asl", "ad"],
+            "downloaded": false,
+            "views": 95_000,
+            "likes": 5_000,
+            "previousViews": 40_000,
+            "viewsDelta": 55_000,
+            "viewsDeltaPercent": 1.375,
+        ]
+        let risingVideo = try JSONDecoder().decode(Video.self, from: JSONSerialization.data(withJSONObject: risingJSON))
+        let peerVideos = try (1...5).map { idx in
+            try decodeVideo(platform: "tiktok", postId: "peer\(idx)", handle: "Peer\(idx)", title: "Peer \(idx)", views: 1_000 + idx * 100, likes: 50)
+        }
+        let lib = Library(videos: [risingVideo] + peerVideos)
+
+        let suiteName = "SMAnalysis.RisingTests.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            throw TestFailure(description: "Failed to create isolated UserDefaults")
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let initialUnread = RisingFeedBuilder.unreadCount(library: lib, lastSeenAt: RisingFeedStore.lastSeenAt(defaults: defaults), now: now)
+        try expectEqual(initialUnread, 1)
+        let feedItems = RisingFeedBuilder.build(library: lib, lastSeenAt: 0, now: now)
+        try expectEqual(feedItems.first?.id, risingVideo.postKey)
+        try expect(feedItems.first?.kinds.contains(.momentum) == true, "Must flag positive viewsDelta as momentum")
+        try expect(feedItems.first?.kinds.contains(.newAd) == true, "Must flag recent ad")
+
+        RisingFeedStore.markAllSeen(now: now, defaults: defaults)
+        try expectEqual(RisingFeedBuilder.unreadCount(library: lib, lastSeenAt: RisingFeedStore.lastSeenAt(defaults: defaults), now: now), 0)
+
+        // 2. BatchDeconstructionRunner downloads missing videos, deconstructs, persists & tags
+        let runner = BatchDeconstructionRunner()
+        let downloadedBox = RecordingBox<PostKey>()
+        let taggedBox = RecordingBox<PostKey>()
+        let stubDecon = CreativeDeconstruction(
+            hookType: "Demo-first",
+            hookSummary: "Shows sign immediately",
+            creativeFormat: "App screen demo",
+            marketingAngle: "Fast daily practice",
+            appRevealTiming: "0-3s",
+            cta: "Try free",
+            onScreenHookText: ["Learn ASL"],
+            transcriptExcerpt: "Watch this",
+            generatedByModel: false
+        )
+        let task = runner.start(
+            videos: [risingVideo],
+            limit: 5,
+            dependencies: BatchDeconstructionDependencies(
+                downloadVideo: { video in
+                    await downloadedBox.append(video.postKey)
+                    return "/tmp/source.mp4"
+                },
+                latestVideo: { _ in risingVideo },
+                deconstruct: { _ in stubDecon },
+                persistLesson: { _, _ in },
+                tagVideo: { video, _ in
+                    await taggedBox.append(video.postKey)
+                }
+            )
+        )
+        await task?.value
+        guard case .finished(let completed, let failed, let cancelled, _) = runner.state else {
+            throw TestFailure(description: "Expected .finished state, got \(runner.state)")
+        }
+        try expectEqual(completed, 1)
+        try expectEqual(failed, 0)
+        try expect(!cancelled, "Should not be cancelled")
+        try expectEqual(await downloadedBox.snapshot(), [risingVideo.postKey])
+        try expectEqual(await taggedBox.snapshot(), [risingVideo.postKey])
+
+        // 3. CreatorOutreachDrafter embeds standout video, breakout ratio, and hook style
+        let creator = try decodeCreator(
+            id: "c1",
+            displayName: "SignStar",
+            accounts: [("tiktok", "SignStar", 10_000)]
+        )
+        let hookVideoJSON: [String: Any] = [
+            "platform": "tiktok",
+            "postId": "hv1",
+            "creatorId": "c1",
+            "handle": "SignStar",
+            "title": "3 ASL signs every beginner misses",
+            "hookType": "Problem / Agitation",
+            "checkedAt": 1_700_000_000.0,
+            "hashtags": ["asl"],
+            "downloaded": false,
+            "views": 120_000,
+        ]
+        let hookVideo = try JSONDecoder().decode(Video.self, from: JSONSerialization.data(withJSONObject: hookVideoJSON))
+        let outreachLib = Library(creators: [creator], videos: [hookVideo])
+        let dm = CreatorOutreachDrafter.instantDraft(
+            creator: creator,
+            videos: outreachLib.videos,
+            library: outreachLib,
+            tone: .paidUGC,
+            productContext: "SignFlow ASL app"
+        )
+        try expect(dm.message.contains("3 ASL signs every beginner misses"), "DM must reference standout video title")
+        try expect(dm.message.contains("12.0×"), "DM must mention 12.0× Views ÷ Followers ratio")
+        try expect(dm.message.contains("problem / agitation"), "DM must reference creator's hook style")
+        try expect(dm.message.contains("SignFlow ASL app"), "DM must include product context")
     }
 }

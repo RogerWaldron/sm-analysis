@@ -15,6 +15,7 @@ struct CatalogView: View {
         case importPlaylist
         case trackCreator
         case linkAccount(Creator)
+        case draftDM(Creator)
         case observation(Video?)
         case commandPalette
         case batchRefresh
@@ -24,6 +25,7 @@ struct CatalogView: View {
             case .importPlaylist: "importPlaylist"
             case .trackCreator: "trackCreator"
             case .linkAccount(let creator): "linkAccount-\(creator.id)"
+            case .draftDM(let creator): "draftDM-\(creator.id)"
             case .observation(let video): "observation-\(video?.postKey.description ?? "new")"
             case .commandPalette: "commandPalette"
             case .batchRefresh: "batchRefresh"
@@ -48,6 +50,7 @@ struct CatalogView: View {
     @State private var linkHandle = ""
     @State private var linkPlatform: Platform = .youtube
     @State private var outreachNotesDraft = ""
+    @State private var risingLastSeenAt: Double = RisingFeedStore.lastSeenAt()
 
     private var library: Library { store.library }
     private var loadState: CatalogLoadState { store.loadState }
@@ -79,10 +82,24 @@ struct CatalogView: View {
             List(selection: Binding(get: { route }, set: { navigate(to: $0 ?? .allVideos) })) {
                 Section {
                     Label("All Videos", systemImage: "square.grid.2x2").tag(WorkspaceRoute.allVideos)
+                    HStack {
+                        Label("Rising Feed", systemImage: "chart.line.uptrend.xyaxis")
+                        Spacer()
+                        let unread = RisingFeedBuilder.unreadCount(library: library, lastSeenAt: risingLastSeenAt)
+                        if unread > 0 {
+                            Text("\(unread)")
+                                .font(SwissFont.kicker.monospacedDigit())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(SwissColor.accent, in: Rectangle())
+                        }
+                    }
+                    .tag(WorkspaceRoute.risingFeed)
                     Label("Niche Explorer", systemImage: "magnifyingglass").tag(WorkspaceRoute.nicheExplorer)
                     Label("Ad Explorer", systemImage: "megaphone").tag(WorkspaceRoute.adExplorer)
                     Label("Creator Pipeline", systemImage: "person.2").tag(WorkspaceRoute.creatorPipeline)
-                    Label("Hook & VoC Bank", systemImage: "text.quote").tag(WorkspaceRoute.hookBank)
+                    Label("Hook & Opportunity Bank", systemImage: "text.quote").tag(WorkspaceRoute.hookBank)
                 } header: {
                     SwissKicker("Workspace")
                 }
@@ -350,6 +367,14 @@ struct CatalogView: View {
             .frame(width: 400)
             .background(SwissColor.surface)
 
+        case .draftDM(let targetCreator):
+            CreatorOutreachSheet(creator: targetCreator, library: library) { subject in
+                let note = (targetCreator.outreachNotes?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                    ? targetCreator.outreachNotes!
+                    : "DM drafted: \(subject)"
+                run(["set-outreach", targetCreator.id, "--status", CreatorOutreachStatus.contacted.rawValue, "--notes", note])
+            }
+
         case .observation(let video):
             ObservationForm(
                 creatorHandle: video?.handle.rawValue ?? creator?.primaryAccount?.handle.rawValue ?? "",
@@ -402,6 +427,23 @@ struct CatalogView: View {
             HelpView(mediaFolder: library.mediaFolder)
         case .analyticsHelp:
             AnalyticsHelpView()
+        case .risingFeed:
+            RisingFeedView(
+                library: library,
+                lastSeenAt: risingLastSeenAt,
+                onMarkAllSeen: {
+                    let now = Date()
+                    RisingFeedStore.markAllSeen(now: now)
+                    risingLastSeenAt = now.timeIntervalSince1970
+                },
+                onOpenVideo: { video in
+                    navigate(to: .allVideos)
+                    filter = GalleryFilter(searchTerm: video.topic)
+                    selected = video.id
+                },
+                onOpenTopic: { navigate(to: .topic($0)) },
+                onBatchRefresh: { activeSheet = .batchRefresh }
+            )
         case .creatorPipeline:
             CreatorPipelineView(
                 library: library,
@@ -489,6 +531,12 @@ struct CatalogView: View {
                 },
                 onSaveComments: { video, comments in
                     try await saveVideoComments(video, comments: comments)
+                },
+                onAddOpportunityKeyword: { term, category, phrase in
+                    try await store.addOpportunityKeyword(term: term, category: category, phrase: phrase)
+                },
+                onRemoveOpportunityKeyword: { term, category, phrase in
+                    try await store.removeOpportunityKeyword(term: term, category: category, phrase: phrase)
                 }
             )
         case .nicheExplorer:
@@ -621,6 +669,9 @@ struct CatalogView: View {
                                     "--ads", ads ? "true" : "false",
                                 ])
                             }
+                        },
+                        onDraftDM: {
+                            activeSheet = .draftDM(creator)
                         }
                     )
                     .onAppear { outreachNotesDraft = creator.outreachNotes ?? "" }

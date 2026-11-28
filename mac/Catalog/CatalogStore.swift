@@ -454,4 +454,16 @@ final class CatalogStore {
             try await CatalogClient.recordRawCheck(data, runner: cliRunner)
         }
     }
+
+    func addOpportunityKeyword(term: String, category: OpportunityCategory, phrase: String) async throws {
+        try await mutateAndReload {
+            try await CatalogClient.addOpportunityKeyword(term: term, category: category, phrase: phrase, runner: cliRunner)
+        }
+    }
+
+    func removeOpportunityKeyword(term: String, category: OpportunityCategory, phrase: String) async throws {
+        try await mutateAndReload {
+            try await CatalogClient.removeOpportunityKeyword(term: term, category: category, phrase: phrase, runner: cliRunner)
+        }
+    }
 }

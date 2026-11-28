@@ -86,4 +86,56 @@ enum ResearchExporter {
 
         return lines.joined(separator: "\n")
     }
+
+    static func opportunityReportCSV(_ report: OpportunityAnalysisReport) -> String {
+        var lines = ["Category,Trigger,Entities,Topic,Creator,Video,Likes,Comment"]
+        for match in report.allMatches {
+            let row = [
+                match.category.rawValue,
+                match.matchedTrigger,
+                match.mentionedEntities.joined(separator: " | "),
+                match.videoTopic ?? "",
+                "@\(match.videoHandle)",
+                match.videoTitle,
+                match.likes.map(String.init) ?? "",
+                match.commentText,
+            ].map(csvEscape).joined(separator: ",")
+            lines.append(row)
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    static func opportunityReportMarkdown(_ report: OpportunityAnalysisReport, scopeLabel: String) -> String {
+        var lines: [String] = []
+        lines.append("# Opportunity Signals — \(scopeLabel)")
+        lines.append("")
+        lines.append("- **Source Videos**: \(report.sourceVideoCount)")
+        lines.append("- **Processed Comments**: \(report.processedCommentCount) (\(report.ignoredTooShortCount + report.ignoredEmojiOnlyCount) ignored)")
+        lines.append("- **Signals**: \(report.frustrations.count) frustrations · \(report.requests.count) requests · \(report.mentions.count) mentions")
+        lines.append("")
+
+        if !report.mentionRollup.isEmpty {
+            lines.append("## Competitor & Product Mentions")
+            lines.append("")
+            lines.append("| Product / Handle | Mentions | Frustrations | Requests |")
+            lines.append("|---|---:|---:|---:|")
+            for item in report.mentionRollup.prefix(15) {
+                lines.append("| \(item.displayName) | \(item.mentionCount) | \(item.frustrationCount) | \(item.requestCount) |")
+            }
+            lines.append("")
+        }
+
+        for category in OpportunityCategory.allCases {
+            let items = report.matches(for: category)
+            guard !items.isEmpty else { continue }
+            lines.append("## \(category.rawValue) (\(items.count))")
+            lines.append("")
+            for m in items.prefix(30) {
+                let topicTag = m.videoTopic.map { " [\($0)]" } ?? ""
+                lines.append("- `\(m.matchedTrigger)` \"\(m.commentText)\" — *@\(m.videoHandle)*\(topicTag)")
+            }
+            lines.append("")
+        }
+        return lines.joined(separator: "\n")
+    }
 }
