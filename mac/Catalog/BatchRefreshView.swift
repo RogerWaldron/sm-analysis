@@ -466,7 +466,8 @@ struct BatchRefreshSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 0) {
+            // Pinned Header (never clipped when results/logs grow)
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 4) {
                     SwissKicker("MOMENTUM TRACKING")
@@ -485,156 +486,173 @@ struct BatchRefreshSheet: View {
                     .buttonStyle(SwissOutlineButtonStyle(compact: true))
                     .disabled(state.isRunning)
             }
+            .padding(.horizontal, 24)
+            .padding(.top, 22)
+            .padding(.bottom, 14)
 
             SwissHairline(strong: true)
+                .padding(.horizontal, 24)
 
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 10) {
-                    SwissKicker("Scope")
-                    Button("Kept Niches (\(keptNiches.count))") { scope = .keptNiches }
-                        .buttonStyle(SwissOutlineButtonStyle(active: scope == .keptNiches, compact: true))
-                        .disabled(state.isRunning)
-                    Button("All Active (\(allActiveTerms.count))") { scope = .allActive }
-                        .buttonStyle(SwissOutlineButtonStyle(active: scope == .allActive, compact: true))
-                        .disabled(state.isRunning)
-                    Spacer()
-                }
-
-                HStack(spacing: 18) {
-                    Toggle("TikTok videos", isOn: $includeTikTok).disabled(state.isRunning)
-                    Toggle("YouTube Shorts + Long-Form", isOn: $includeYouTube).disabled(state.isRunning)
-                    Toggle("Tracked creators (\(trackedCreators.count))", isOn: $includeTrackedCreators)
-                        .disabled(state.isRunning || trackedCreators.isEmpty)
-                }
-                .font(SwissFont.body)
-
-                HStack(spacing: 8) {
-                    SwissKicker("Auto-Refresh")
-                    ForEach(AutoRefreshSchedule.allCases) { option in
-                        Button(option.label) {
-                            autoSchedule = option
-                            BatchRefreshStore.schedule = option
-                        }
-                        .buttonStyle(SwissOutlineButtonStyle(active: autoSchedule == option, compact: true))
-                        .disabled(state.isRunning)
-                    }
-                    Spacer()
-                }
-            }
-
-            Group {
-                switch state {
-                case .idle:
-                    EmptyView()
-                case .running(let step, let total, let label, let cancelling, _):
-                    VStack(alignment: .leading, spacing: 6) {
-                        SwissHairline()
-                        HStack {
-                            ProgressView().controlSize(.mini)
-                            Text(cancelling ? "Stopping… \(label)" : label)
-                                .font(SwissFont.micro)
-                                .foregroundStyle(SwissColor.ink)
-                                .lineLimit(1)
-                            Spacer()
-                            Text("\(step)/\(max(1, total))")
-                                .font(SwissFont.microTabular)
-                                .foregroundStyle(SwissColor.inkSecondary)
-                                .contentTransition(reduceMotion ? .identity : .numericText())
-                        }
-                        .padding(.top, 4)
-                        ProgressView(value: Double(step), total: Double(max(1, total)))
-                            .tint(SwissColor.ink)
-                            .animation(reduceMotion ? nil : SwissMotion.state, value: step)
-                    }
-                    .transition(SwissMotion.transition(reduceMotion: reduceMotion))
-                case .finished(let completed, let total, let summary, let cancelled, _, _):
-                    VStack(alignment: .leading, spacing: 6) {
-                        SwissHairline()
-                        HStack {
-                            Rectangle()
-                                .fill(cancelled ? SwissColor.caution : SwissColor.positive)
-                                .frame(width: 6, height: 6)
-                            Text(summary).font(SwissFont.microStrong).foregroundStyle(SwissColor.ink)
-                            Spacer()
-                            Text("\(completed)/\(max(1, total))")
-                                .font(SwissFont.microTabular)
-                                .foregroundStyle(SwissColor.inkSecondary)
-                        }
-                        .padding(.top, 4)
-                        ProgressView(value: Double(completed), total: Double(max(1, total)))
-                            .tint(SwissColor.ink)
-                    }
-                    .transition(SwissMotion.transition(reduceMotion: reduceMotion))
-                }
-            }
-            .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: state.isRunning)
-
-            if !state.deltas.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    SwissHairline()
-                    SwissKicker("Accelerating Videos", color: SwissColor.positive)
-                        .padding(.top, 4)
-                    ForEach(state.deltas.prefix(5)) { item in
+            // Scrollable Body (controls + live progress + accelerating videos + run log)
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 12) {
                         HStack(spacing: 10) {
-                            Text("@\(item.handle)")
-                                .font(SwissFont.microStrong)
-                                .foregroundStyle(SwissColor.ink)
-                                .frame(width: 110, alignment: .leading)
-                                .lineLimit(1)
-                            Text(item.title)
-                                .font(SwissFont.micro)
-                                .foregroundStyle(SwissColor.inkSecondary)
-                                .lineLimit(1)
+                            SwissKicker("Scope")
+                            Button("Kept Niches (\(keptNiches.count))") { scope = .keptNiches }
+                                .buttonStyle(SwissOutlineButtonStyle(active: scope == .keptNiches, compact: true))
+                                .disabled(state.isRunning)
+                            Button("All Active (\(allActiveTerms.count))") { scope = .allActive }
+                                .buttonStyle(SwissOutlineButtonStyle(active: scope == .allActive, compact: true))
+                                .disabled(state.isRunning)
                             Spacer()
-                            Text("+\(SwissNumber.compact(item.deltaViews)) (+\((item.deltaPercent * 100).formatted(.number.precision(.fractionLength(1))))%)")
-                                .font(SwissFont.microTabular)
-                                .foregroundStyle(SwissColor.positive)
                         }
-                        .padding(.vertical, 2)
-                        .swissRowHover(bleed: 6)
-                    }
-                }
-                .transition(SwissMotion.transition(reduceMotion: reduceMotion))
-            }
 
-            if !state.logs.isEmpty {
-                VStack(alignment: .leading, spacing: 0) {
-                    SwissHairline()
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 6) {
-                            ForEach(state.logs) { item in
-                                HStack(alignment: .top, spacing: 8) {
+                        HStack(spacing: 18) {
+                            Toggle("TikTok videos", isOn: $includeTikTok).disabled(state.isRunning)
+                            Toggle("YouTube Shorts + Long-Form", isOn: $includeYouTube).disabled(state.isRunning)
+                            Toggle("Tracked creators (\(trackedCreators.count))", isOn: $includeTrackedCreators)
+                                .disabled(state.isRunning || trackedCreators.isEmpty)
+                            Spacer(minLength: 0)
+                        }
+                        .toggleStyle(.checkbox)
+                        .font(SwissFont.body)
+
+                        HStack(spacing: 8) {
+                            SwissKicker("Auto-Refresh")
+                            ForEach(AutoRefreshSchedule.allCases) { option in
+                                Button(option.label) {
+                                    autoSchedule = option
+                                    BatchRefreshStore.schedule = option
+                                }
+                                .buttonStyle(SwissOutlineButtonStyle(active: autoSchedule == option, compact: true))
+                                .disabled(state.isRunning)
+                            }
+                            Spacer()
+                        }
+                    }
+
+                    Group {
+                        switch state {
+                        case .idle:
+                            EmptyView()
+                        case .running(let step, let total, let label, let cancelling, _):
+                            VStack(alignment: .leading, spacing: 8) {
+                                SwissHairline()
+                                HStack(spacing: 8) {
+                                    ProgressView().controlSize(.mini)
+                                    Text(cancelling ? "Stopping… \(label)" : label)
+                                        .font(SwissFont.micro)
+                                        .foregroundStyle(SwissColor.ink)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text("\(step)/\(max(1, total))")
+                                        .font(SwissFont.microTabular)
+                                        .foregroundStyle(SwissColor.inkSecondary)
+                                        .contentTransition(reduceMotion ? .identity : .numericText())
+                                }
+                                .padding(.top, 4)
+                                ProgressView(value: Double(step), total: Double(max(1, total)))
+                                    .tint(SwissColor.accent)
+                                    .animation(reduceMotion ? nil : SwissMotion.state, value: step)
+                            }
+                            .transition(SwissMotion.transition(reduceMotion: reduceMotion))
+                        case .finished(let completed, let total, let summary, let cancelled, _, _):
+                            VStack(alignment: .leading, spacing: 8) {
+                                SwissHairline()
+                                HStack(spacing: 8) {
                                     Rectangle()
-                                        .fill(item.succeeded ? SwissColor.positive : SwissColor.accent)
-                                        .frame(width: 5, height: 5)
-                                        .padding(.top, 5)
-                                    Text(item.label)
+                                        .fill(cancelled ? SwissColor.caution : SwissColor.positive)
+                                        .frame(width: 6, height: 6)
+                                    Text(summary)
                                         .font(SwissFont.microStrong)
                                         .foregroundStyle(SwissColor.ink)
-                                    Text(item.detail)
+                                    Spacer()
+                                    Text("\(completed)/\(max(1, total))")
+                                        .font(SwissFont.microTabular)
+                                        .foregroundStyle(SwissColor.inkSecondary)
+                                }
+                                .padding(.top, 4)
+                                ProgressView(value: Double(completed), total: Double(max(1, total)))
+                                    .tint(cancelled ? SwissColor.caution : SwissColor.positive)
+                            }
+                            .transition(SwissMotion.transition(reduceMotion: reduceMotion))
+                        }
+                    }
+                    .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: state.isRunning)
+
+                    if !state.deltas.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            SwissHairline()
+                            SwissKicker("Accelerating Videos", color: SwissColor.positive)
+                                .padding(.top, 4)
+                            ForEach(state.deltas.prefix(5)) { item in
+                                HStack(spacing: 10) {
+                                    Text("@\(item.handle)")
+                                        .font(SwissFont.microStrong)
+                                        .foregroundStyle(SwissColor.ink)
+                                        .frame(width: 112, alignment: .leading)
+                                        .lineLimit(1)
+                                    Text(item.title)
                                         .font(SwissFont.micro)
                                         .foregroundStyle(SwissColor.inkSecondary)
-                                    Spacer()
+                                        .lineLimit(1)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    Text("+\(SwissNumber.compact(item.deltaViews)) (+\((item.deltaPercent * 100).formatted(.number.precision(.fractionLength(1))))%)")
+                                        .font(SwissFont.microTabular)
+                                        .foregroundStyle(SwissColor.positive)
+                                        .fixedSize()
+                                }
+                                .padding(.vertical, 3)
+                                .swissRowHover(bleed: 6)
+                            }
+                        }
+                        .transition(SwissMotion.transition(reduceMotion: reduceMotion))
+                    }
+
+                    if !state.logs.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            SwissHairline()
+                            SwissKicker("Activity Log")
+                                .padding(.top, 4)
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(state.logs) { item in
+                                    HStack(alignment: .top, spacing: 8) {
+                                        Rectangle()
+                                            .fill(item.succeeded ? SwissColor.positive : SwissColor.accent)
+                                            .frame(width: 5, height: 5)
+                                            .padding(.top, 5)
+                                        Text(item.label)
+                                            .font(SwissFont.microStrong)
+                                            .foregroundStyle(SwissColor.ink)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                        Text(item.detail)
+                                            .font(SwissFont.micro)
+                                            .foregroundStyle(SwissColor.inkSecondary)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
                                 }
                             }
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.vertical, 8)
                     }
-                    .frame(maxHeight: 190)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 24)
+                .padding(.vertical, 16)
             }
-
-            Spacer(minLength: 0)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             SwissHairline()
+                .padding(.horizontal, 24)
 
+            // Pinned Footer (always visible, never clipped)
             HStack {
                 Text(plannedStepsCount == 0
                     ? "Select at least one niche or platform."
                     : "\(plannedStepsCount) step(s) queued · \(FirecrawlKeyStore.loadLocalURL())")
                     .font(SwissFont.microTabular)
                     .foregroundStyle(SwissColor.inkSecondary)
+                    .lineLimit(1)
                 Spacer()
                 if state.isRunning {
                     Button(state.isCancelling ? "Stopping…" : "Stop") { runner.cancel() }
@@ -646,9 +664,11 @@ struct BatchRefreshSheet: View {
                         .disabled(plannedStepsCount == 0)
                 }
             }
+            .padding(.horizontal, 24)
+            .padding(.top, 14)
+            .padding(.bottom, 20)
         }
-        .padding(24)
-        .frame(minWidth: 520, idealWidth: 640, minHeight: 400, idealHeight: 500)
+        .frame(width: 640, height: 560)
         .background(SwissColor.surface)
         .onAppear {
             if keptNiches.isEmpty && !allActiveTerms.isEmpty {
