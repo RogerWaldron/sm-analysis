@@ -52,6 +52,14 @@ struct CreatorCRMHeader: View {
                     onChange: onSetTracking
                 )
 
+                SessionAssignmentMenu(
+                    platform: .tiktok,
+                    target: .creator(
+                        id: creator.id,
+                        topics: videos.compactMap(\.topic).uniqued()
+                    )
+                )
+
                 Button("Link Account", action: onLinkPlatform)
                     .buttonStyle(SwissOutlineButtonStyle(compact: true))
 

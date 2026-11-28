@@ -200,6 +200,7 @@ struct BatchRefreshDependencies {
     var fetchFollowers: @MainActor (Platform, [CreatorHandle]) async throws -> Int
     var latestLibrary: @MainActor () -> Library
     var recordRefreshNow: @MainActor () -> Void
+    var resolveSessionContext: @Sendable (Platform, String) -> SessionContext = { _, _ in .anonymous }
 
     static func live(
         onImportPosts: @escaping @MainActor ([NichePost], String, String, SessionContext) async throws -> Int,
@@ -210,20 +211,34 @@ struct BatchRefreshDependencies {
     ) -> BatchRefreshDependencies {
         BatchRefreshDependencies(
             scrapeTikTok: { term, baseURL in
-                try await FirecrawlLocalScraper.scrapeTopicVideos(topic: term, localBaseURL: baseURL)
+                let resolved = ResearchSessionStore.resolveSession(forPlatform: .tiktok, term: term)
+                return try await FirecrawlLocalScraper.scrapeTopicVideos(
+                    topic: term,
+                    localBaseURL: baseURL,
+                    authHeader: resolved.authHeader,
+                    sessionProfileID: resolved.profile?.id
+                )
             },
             scrapeYouTube: { term, baseURL in
-                try await YouTubeLocalScraper.scrapeTopicVideos(topic: term, localBaseURL: baseURL)
+                let resolved = ResearchSessionStore.resolveSession(forPlatform: .youtube, term: term)
+                return try await YouTubeLocalScraper.scrapeTopicVideos(
+                    topic: term,
+                    localBaseURL: baseURL,
+                    authHeader: resolved.authHeader
+                )
             },
             importPosts: onImportPosts,
             syncWindow: onSyncWindow,
             scrapeWindow: { term, window, baseURL, skipIDs in
+                let resolved = ResearchSessionStore.resolveSession(forPlatform: window.platform, term: term)
                 switch window {
                 case .tiktok:
                     return try await FirecrawlLocalScraper.scrapeTopicVideos(
                         topic: term,
                         targetCount: RankingWindow.trackedLimit,
                         localBaseURL: baseURL,
+                        authHeader: resolved.authHeader,
+                        sessionProfileID: resolved.profile?.id,
                         skipEnrichmentIDs: skipIDs
                     )
                 case .youtubeShorts, .youtubeLong:
@@ -232,13 +247,17 @@ struct BatchRefreshDependencies {
                         window: window,
                         targetCount: RankingWindow.trackedLimit,
                         localBaseURL: baseURL,
+                        authHeader: resolved.authHeader,
                         skipEnrichmentIDs: skipIDs
                     )
                 }
             },
             fetchFollowers: onFetchFollowers,
             latestLibrary: latestLibrary,
-            recordRefreshNow: recordRefreshNow
+            recordRefreshNow: recordRefreshNow,
+            resolveSessionContext: { platform, term in
+                ResearchSessionStore.resolveSession(forPlatform: platform, term: term).context
+            }
         )
     }
 }
@@ -315,6 +334,7 @@ final class BatchRefreshRunner {
                     if Task.isCancelled || self.state.isCancelling { break outerLoop }
                     if let syncWindow = dependencies.syncWindow, let scrapeWindow = dependencies.scrapeWindow {
                         let windows: [RankingWindow] = spec.platform == .tiktok ? [.tiktok] : [.youtubeLong, .youtubeShorts]
+                        let sessionCtx = dependencies.resolveSessionContext(spec.platform, term)
                         let outcome = await self.runStep(
                             label: "\(spec.platform.displayName) · \(term)",
                             activity: "\(spec.activityPrefix) (Top 100) for \"\(term)\"…"
@@ -328,7 +348,7 @@ final class BatchRefreshRunner {
                                 let frozen = snapshotLib.frozenFavoritePostIDs(forTerm: term, window: win)
                                 let posts = try await scrapeWindow(term, win, plan.localBaseURL, frozen)
                                 try Task.checkCancellation()
-                                let report = try await syncWindow(posts, term, win, "\(spec.source) [\(win.shortLabel)]", .anonymous)
+                                let report = try await syncWindow(posts, term, win, "\(spec.source) [\(win.shortLabel)]", sessionCtx)
                                 savedInStep += report.saved
                                 top50Total += report.top50Count
                                 prunedTotal += report.prunedCount
@@ -341,13 +361,14 @@ final class BatchRefreshRunner {
                         case .cancelled: break outerLoop
                         }
                     } else {
+                        let sessionCtx = dependencies.resolveSessionContext(spec.platform, term)
                         let outcome = await self.runStep(
                             label: "\(spec.platform.displayName) · \(term)",
                             activity: "\(spec.activityPrefix) for \"\(term)\"…"
                         ) {
                             let posts = try await spec.scrape(term, plan.localBaseURL)
                             try Task.checkCancellation()
-                            let saved = try await dependencies.importPosts(posts, term, spec.source, .anonymous)
+                            let saved = try await dependencies.importPosts(posts, term, spec.source, sessionCtx)
                             let withViews = posts.filter { $0.views != nil }.count
                             return (saved, "Saved \(saved) video(s) (\(withViews) with views)")
                         }

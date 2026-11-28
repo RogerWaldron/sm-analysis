@@ -562,6 +562,8 @@ struct SearchTermDashboardView: View {
                 Spacer()
 
                 HStack(spacing: 8) {
+                    SessionAssignmentMenu(platform: .tiktok, target: .topic(term))
+
                     if !isArchived {
                         Button {
                             onToggleSavedNiche()

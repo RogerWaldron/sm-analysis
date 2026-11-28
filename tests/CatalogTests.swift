@@ -154,6 +154,7 @@ struct CatalogTests {
             ("BatchRefreshRunner structured Task cancellation", testBatchRefreshCancellation),
             ("NicheExplorerCoordinator cancels stale analysis race", testNicheExplorerAnalysisCancellation),
             ("Top 100 windows, Top 50 partitioning, rank history & favorite freeze rules", testTop100WindowsPartitioningAndPagination),
+            ("Account session storage, keyword routing & creator overrides", testAccountSessionRoutingAndCookieStorage),
         ]
 
         var passed = 0
@@ -1527,5 +1528,105 @@ struct CatalogTests {
             "TikTok harvester must combine search + discover pages with deduplication"
         )
         try expectEqual(ttHarvested.map(\.rank), [1, 2, 3, 4], "TikTok harvester must assign sequential ranks 1...N")
+    }
+
+    private static func testAccountSessionRoutingAndCookieStorage() async throws {
+        // 1. Backward-compatible decoding of legacy ResearchSessionProfile JSON
+        let legacyJSON = #"[{"id":"p-legacy","name":"Old Account","platform":"tiktok","authFilePath":"/tmp/old.cookie","notes":"Legacy"}]"#
+        let legacyDecoded = try JSONDecoder().decode([ResearchSessionProfile].self, from: Data(legacyJSON.utf8))
+        try expectEqual(legacyDecoded.count, 1)
+        try expectEqual(legacyDecoded[0].assignedKeywords, [])
+        try expectEqual(legacyDecoded[0].lastSignedInAt, nil)
+        try expectEqual(legacyDecoded[0].sessionExpired, false)
+
+        // 2. Secure cookie storage (0600 permissions) + isolated UserDefaults routing
+        let suiteName = "SMAnalysis.SessionRoutingTests.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            throw TestFailure(description: "Failed to create isolated UserDefaults suite")
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("sm-session-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let aslPath = try ResearchSessionStore.saveCookieHeader("sessionid=asl_secret_cookie; sid_tt=abc", forProfileID: "asl-acc", directory: tempDir)
+        let adhdPath = try ResearchSessionStore.saveCookieHeader("sessionid=adhd_secret_cookie; sid_tt=def", forProfileID: "adhd-acc", directory: tempDir)
+        let kidsPath = try ResearchSessionStore.saveCookieHeader("sessionid=kids_secret_cookie; sid_tt=ghi", forProfileID: "kids-asl-acc", directory: tempDir)
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: aslPath)
+        let perms = attrs[.posixPermissions] as? Int
+        try expectEqual(perms, 0o600, "Cookie files must be stored with 0600 permissions")
+
+        let aslProfile = ResearchSessionProfile(
+            id: "asl-acc",
+            name: "ASL Account",
+            platform: .tiktok,
+            authFilePath: aslPath,
+            assignedKeywords: ["asl", "sign language"]
+        )
+        let kidsProfile = ResearchSessionProfile(
+            id: "kids-asl-acc",
+            name: "ASL Kids Account",
+            platform: .tiktok,
+            authFilePath: kidsPath,
+            assignedKeywords: ["asl for kids"]
+        )
+        let adhdProfile = ResearchSessionProfile(
+            id: "adhd-acc",
+            name: "ADHD Account",
+            platform: .tiktok,
+            authFilePath: adhdPath,
+            assignedKeywords: ["adhd"]
+        )
+        try expectEqual(aslProfile.loadHeaderValue(), "sessionid=asl_secret_cookie; sid_tt=abc")
+        ResearchSessionStore.saveProfiles([aslProfile, kidsProfile, adhdProfile], defaults: defaults)
+
+        // 3. Whole-word keyword routing (ASL -> ASL Account, ADHD -> ADHD Account, asleep -> Anonymous)
+        let rAsl = ResearchSessionStore.resolveSession(forPlatform: .tiktok, term: "asl", defaults: defaults)
+        try expectEqual(rAsl.profile?.id, "asl-acc")
+        try expectEqual(rAsl.authHeader, "sessionid=asl_secret_cookie; sid_tt=abc")
+        try expectEqual(rAsl.context, .authenticated(label: "ASL Account"))
+        try expect(rAsl.isAssignedMatch, "ASL exact keyword should be marked as assigned match")
+
+        let rLearnAsl = ResearchSessionStore.resolveSession(forPlatform: .tiktok, term: "learn asl basics", defaults: defaults)
+        try expectEqual(rLearnAsl.profile?.id, "asl-acc")
+
+        let rLongest = ResearchSessionStore.resolveSession(forPlatform: .tiktok, term: "asl for kids songs", defaults: defaults)
+        try expectEqual(rLongest.profile?.id, "kids-asl-acc", "Longest multi-word keyword match must take precedence over shorter keyword")
+
+        let rAdhd = ResearchSessionStore.resolveSession(forPlatform: .tiktok, term: "adhd focus tips", defaults: defaults)
+        try expectEqual(rAdhd.profile?.id, "adhd-acc")
+
+        let rAsleep = ResearchSessionStore.resolveSession(forPlatform: .tiktok, term: "asleep", defaults: defaults)
+        try expectEqual(rAsleep.profile?.id, nil, "\"asleep\" must NOT match whole-word keyword \"asl\"")
+        try expectEqual(rAsleep.context, .anonymous)
+
+        // 4. Exact topic override + creator assignment override + creator topic fallback
+        ResearchSessionStore.setAssignedProfileID("adhd-acc", forTopic: "dopamine menu", platform: .tiktok, defaults: defaults)
+        let rTopic = ResearchSessionStore.resolveSession(forPlatform: .tiktok, term: "dopamine menu", defaults: defaults)
+        try expectEqual(rTopic.profile?.id, "adhd-acc")
+
+        let rCreatorTopicFallback = ResearchSessionStore.resolveSession(
+            forPlatform: .tiktok,
+            creatorID: "creator-99",
+            creatorTopics: ["learn asl"],
+            defaults: defaults
+        )
+        try expectEqual(rCreatorTopicFallback.profile?.id, "asl-acc")
+
+        ResearchSessionStore.setAssignedProfileID("adhd-acc", forCreatorID: "creator-99", platform: .tiktok, defaults: defaults)
+        let rCreatorDirect = ResearchSessionStore.resolveSession(
+            forPlatform: .tiktok,
+            creatorID: "creator-99",
+            creatorTopics: ["learn asl"],
+            defaults: defaults
+        )
+        try expectEqual(rCreatorDirect.profile?.id, "adhd-acc", "Direct creator assignment must override creator's niche keywords")
+
+        // 5. Session expiry flag persistence
+        ResearchSessionStore.markSessionExpired(profileID: "asl-acc", expired: true, defaults: defaults)
+        let reloaded = ResearchSessionStore.loadProfiles(defaults: defaults)
+        try expectEqual(reloaded.first(where: { $0.id == "asl-acc" })?.sessionExpired, true)
     }
 }

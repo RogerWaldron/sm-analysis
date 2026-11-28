@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import SwiftUI
+import WebKit
 
 enum SessionLensFilter: String, CaseIterable, Identifiable {
     case all = "All lenses"
@@ -23,6 +24,63 @@ struct ResearchSessionProfile: Codable, Identifiable, Hashable, Sendable {
     var platform: Platform
     var authFilePath: String
     var notes: String
+    var assignedKeywords: [String]
+    var lastSignedInAt: Double?
+    var sessionExpired: Bool
+
+    init(
+        id: String,
+        name: String,
+        platform: Platform,
+        authFilePath: String,
+        notes: String = "",
+        assignedKeywords: [String] = [],
+        lastSignedInAt: Double? = nil,
+        sessionExpired: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.platform = platform
+        self.authFilePath = authFilePath
+        self.notes = notes
+        self.assignedKeywords = Self.cleanKeywords(assignedKeywords)
+        self.lastSignedInAt = lastSignedInAt
+        self.sessionExpired = sessionExpired
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, platform, authFilePath, notes
+        case assignedKeywords, lastSignedInAt, sessionExpired
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        platform = try c.decode(Platform.self, forKey: .platform)
+        authFilePath = try c.decodeIfPresent(String.self, forKey: .authFilePath) ?? ""
+        notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
+        assignedKeywords = Self.cleanKeywords(try c.decodeIfPresent([String].self, forKey: .assignedKeywords) ?? [])
+        lastSignedInAt = try c.decodeIfPresent(Double.self, forKey: .lastSignedInAt)
+        sessionExpired = try c.decodeIfPresent(Bool.self, forKey: .sessionExpired) ?? false
+    }
+
+    static func cleanKeywords(_ raw: [String]) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for item in raw {
+            let clean = item
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            guard !clean.isEmpty, seen.insert(clean).inserted else { continue }
+            out.append(clean)
+        }
+        return out
+    }
+
+    static func parseKeywordsCSV(_ csv: String) -> [String] {
+        cleanKeywords(csv.split(whereSeparator: { $0 == "," || $0 == ";" || $0 == "\n" }).map(String.init))
+    }
 
     func isFileReadable(fileManager: FileManager = .default) -> Bool {
         !authFilePath.isEmpty && fileManager.isReadableFile(atPath: authFilePath)
@@ -38,9 +96,68 @@ struct ResearchSessionProfile: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
+struct ResolvedResearchSession: Equatable, Sendable {
+    let profile: ResearchSessionProfile?
+    let context: SessionContext
+    let authHeader: String?
+    let matchedReason: String
+    let isAssignedMatch: Bool
+
+    static let anonymous = ResolvedResearchSession(
+        profile: nil,
+        context: .anonymous,
+        authHeader: nil,
+        matchedReason: "Anonymous",
+        isAssignedMatch: false
+    )
+}
+
 enum ResearchSessionStore {
+    static let didChangeNotification = Notification.Name("SMAnalysis.researchSessionsDidChange")
+
     private static let profilesKey = "SMAnalysis.researchSessionProfiles"
     private static let activePrefix = "SMAnalysis.activeResearchSession."
+    private static let topicAssignmentsKey = "SMAnalysis.topicSessionAssignments"
+    private static let creatorAssignmentsKey = "SMAnalysis.creatorSessionAssignments"
+
+    private static func notifyChanged() {
+        NotificationCenter.default.post(name: didChangeNotification, object: nil)
+    }
+
+    // MARK: - Secure Cookie Storage
+
+    static func sessionsDirectoryURL(fileManager: FileManager = .default) -> URL {
+        let base = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fileManager.homeDirectoryForCurrentUser.appending(path: "Library/Application Support")
+        return base.appending(path: "SMAnalysis/sessions", directoryHint: .isDirectory)
+    }
+
+    static func sessionFileURL(forProfileID profileID: String, directory: URL? = nil, fileManager: FileManager = .default) -> URL {
+        let safeID = profileID
+            .components(separatedBy: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_")).inverted)
+            .joined()
+        let fileName = (safeID.isEmpty ? UUID().uuidString : safeID) + ".cookie"
+        let dir = directory ?? sessionsDirectoryURL(fileManager: fileManager)
+        return dir.appending(path: fileName)
+    }
+
+    @discardableResult
+    static func saveCookieHeader(
+        _ cookieHeader: String,
+        forProfileID profileID: String,
+        directory: URL? = nil,
+        fileManager: FileManager = .default
+    ) throws -> String {
+        let trimmed = cookieHeader.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fileURL = sessionFileURL(forProfileID: profileID, directory: directory, fileManager: fileManager)
+        let dir = fileURL.deletingLastPathComponent()
+        try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data(trimmed.utf8).write(to: fileURL, options: .atomic)
+        try? fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        return fileURL.path
+    }
+
+    // MARK: - Profiles
 
     static func loadProfilesResult(defaults: UserDefaults = .standard) -> Result<[ResearchSessionProfile], Error> {
         guard let data = defaults.data(forKey: profilesKey) else {
@@ -55,17 +172,27 @@ enum ResearchSessionStore {
 
     @discardableResult
     static func saveProfilesResult(_ profiles: [ResearchSessionProfile], defaults: UserDefaults = .standard) -> Result<Void, Error> {
-        Result {
+        let result = Result {
             let data = try JSONEncoder().encode(profiles)
             defaults.set(data, forKey: profilesKey)
         }
+        if case .success = result { notifyChanged() }
+        return result
     }
 
     static func saveProfiles(_ profiles: [ResearchSessionProfile], defaults: UserDefaults = .standard) {
         _ = saveProfilesResult(profiles, defaults: defaults)
     }
 
-    /// Returns the active profile ID for a platform, or nil when Anonymous (logged-out) is active.
+    static func markSessionExpired(profileID: String, expired: Bool, defaults: UserDefaults = .standard) {
+        var profiles = loadProfiles(defaults: defaults)
+        guard let idx = profiles.firstIndex(where: { $0.id == profileID }) else { return }
+        guard profiles[idx].sessionExpired != expired else { return }
+        profiles[idx].sessionExpired = expired
+        saveProfiles(profiles, defaults: defaults)
+    }
+
+    /// Returns the active default profile ID for a platform, or nil when Anonymous (logged-out) is active.
     static func activeProfileID(for platform: Platform, defaults: UserDefaults = .standard) -> String? {
         let saved = defaults.string(forKey: activePrefix + platform.rawValue)
         return (saved?.isEmpty == false) ? saved : nil
@@ -77,36 +204,494 @@ enum ResearchSessionStore {
         } else {
             defaults.removeObject(forKey: activePrefix + platform.rawValue)
         }
+        notifyChanged()
+    }
+
+    // MARK: - Per-Topic & Per-Creator Account Assignments
+
+    private static func assignmentKey(platform: Platform, rawKey: String) -> String {
+        let clean = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return "\(platform.rawValue):\(clean)"
+    }
+
+    private static func loadMap(forKey key: String, defaults: UserDefaults) -> [String: String] {
+        guard let data = defaults.data(forKey: key),
+              let dict = try? JSONDecoder().decode([String: String].self, from: data) else {
+            return [:]
+        }
+        return dict
+    }
+
+    private static func saveMap(_ map: [String: String], forKey key: String, defaults: UserDefaults) {
+        if let data = try? JSONEncoder().encode(map) {
+            defaults.set(data, forKey: key)
+            notifyChanged()
+        }
+    }
+
+    static func assignedProfileID(forTopic term: String, platform: Platform, defaults: UserDefaults = .standard) -> String? {
+        let normalized = AnalyticsCore.normalizedTerm(term)
+        guard !normalized.isEmpty else { return nil }
+        let map = loadMap(forKey: topicAssignmentsKey, defaults: defaults)
+        return map[assignmentKey(platform: platform, rawKey: normalized)]
+    }
+
+    static func setAssignedProfileID(_ profileID: String?, forTopic term: String, platform: Platform, defaults: UserDefaults = .standard) {
+        let normalized = AnalyticsCore.normalizedTerm(term)
+        guard !normalized.isEmpty else { return }
+        var map = loadMap(forKey: topicAssignmentsKey, defaults: defaults)
+        let key = assignmentKey(platform: platform, rawKey: normalized)
+        if let profileID, !profileID.isEmpty {
+            map[key] = profileID
+        } else {
+            map.removeValue(forKey: key)
+        }
+        saveMap(map, forKey: topicAssignmentsKey, defaults: defaults)
+    }
+
+    static func allTopicAssignments(for platform: Platform, defaults: UserDefaults = .standard) -> [String: String] {
+        let prefix = "\(platform.rawValue):"
+        let map = loadMap(forKey: topicAssignmentsKey, defaults: defaults)
+        var out: [String: String] = [:]
+        for (k, v) in map where k.hasPrefix(prefix) {
+            out[String(k.dropFirst(prefix.count))] = v
+        }
+        return out
+    }
+
+    static func assignedProfileID(forCreatorID creatorID: String, platform: Platform, defaults: UserDefaults = .standard) -> String? {
+        let clean = creatorID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !clean.isEmpty else { return nil }
+        let map = loadMap(forKey: creatorAssignmentsKey, defaults: defaults)
+        return map[assignmentKey(platform: platform, rawKey: clean)]
+    }
+
+    static func setAssignedProfileID(_ profileID: String?, forCreatorID creatorID: String, platform: Platform, defaults: UserDefaults = .standard) {
+        let clean = creatorID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !clean.isEmpty else { return }
+        var map = loadMap(forKey: creatorAssignmentsKey, defaults: defaults)
+        let key = assignmentKey(platform: platform, rawKey: clean)
+        if let profileID, !profileID.isEmpty {
+            map[key] = profileID
+        } else {
+            map.removeValue(forKey: key)
+        }
+        saveMap(map, forKey: creatorAssignmentsKey, defaults: defaults)
+    }
+
+    static func removeAssignments(forProfileID profileID: String, defaults: UserDefaults = .standard) {
+        var topicMap = loadMap(forKey: topicAssignmentsKey, defaults: defaults)
+        let oldTopicCount = topicMap.count
+        topicMap = topicMap.filter { $0.value != profileID }
+        if topicMap.count != oldTopicCount {
+            saveMap(topicMap, forKey: topicAssignmentsKey, defaults: defaults)
+        }
+        var creatorMap = loadMap(forKey: creatorAssignmentsKey, defaults: defaults)
+        let oldCreatorCount = creatorMap.count
+        creatorMap = creatorMap.filter { $0.value != profileID }
+        if creatorMap.count != oldCreatorCount {
+            saveMap(creatorMap, forKey: creatorAssignmentsKey, defaults: defaults)
+        }
+    }
+
+    // MARK: - Whole-Word Keyword & Context Session Routing
+
+    private static func wordTokens(of text: String) -> [String] {
+        text.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+    }
+
+    /// Returns true when every word in `keyword` appears as a whole word in `query`
+    /// (e.g. "asl" matches "learn asl basics", never "asleep" or "aslan").
+    static func query(_ query: String, matchesKeyword keyword: String) -> Bool {
+        let kwTokens = wordTokens(of: keyword)
+        guard !kwTokens.isEmpty else { return false }
+        let querySet = Set(wordTokens(of: query))
+        return kwTokens.allSatisfy { querySet.contains($0) }
+    }
+
+    static func resolveSession(
+        forPlatform platform: Platform,
+        term: String? = nil,
+        creatorID: String? = nil,
+        creatorTopics: [String] = [],
+        fallbackToActive: Bool = true,
+        defaults: UserDefaults = .standard,
+        fileManager: FileManager = .default
+    ) -> ResolvedResearchSession {
+        let profiles = loadProfiles(defaults: defaults).filter { $0.platform == platform }
+        let byID = Dictionary(profiles.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+
+        func makeResolved(_ profile: ResearchSessionProfile, reason: String, assigned: Bool) -> ResolvedResearchSession {
+            let header = profile.loadHeaderValue(fileManager: fileManager)
+            let context: SessionContext = (header != nil)
+                ? .authenticated(label: profile.name)
+                : .anonymous
+            return ResolvedResearchSession(
+                profile: profile,
+                context: context,
+                authHeader: header,
+                matchedReason: reason,
+                isAssignedMatch: assigned
+            )
+        }
+
+        // 1. Direct creator assignment
+        if let creatorID,
+           let assignedID = assignedProfileID(forCreatorID: creatorID, platform: platform, defaults: defaults),
+           let profile = byID[assignedID] {
+            return makeResolved(profile, reason: "Assigned to channel", assigned: true)
+        }
+
+        let topicMap = allTopicAssignments(for: platform, defaults: defaults)
+
+        func matchTerm(_ rawTerm: String) -> ResolvedResearchSession? {
+            let normalized = AnalyticsCore.normalizedTerm(rawTerm)
+            guard !normalized.isEmpty else { return nil }
+
+            // 2. Exact topic assignment
+            if let exactID = topicMap[normalized], let profile = byID[exactID] {
+                return makeResolved(profile, reason: "Assigned to \"\(normalized)\"", assigned: true)
+            }
+
+            // 3. Longest-first whole-word match across topic assignments and profile main keywords
+            var keywordCandidates: [(keyword: String, profile: ResearchSessionProfile, source: String)] = []
+            for (assignedTopic, pid) in topicMap {
+                if let profile = byID[pid] {
+                    keywordCandidates.append((assignedTopic, profile, "Matched niche \"\(assignedTopic)\""))
+                }
+            }
+            for profile in profiles {
+                for kw in profile.assignedKeywords {
+                    keywordCandidates.append((kw, profile, "Matched keyword \"\(kw)\""))
+                }
+            }
+            keywordCandidates.sort { lhs, rhs in
+                let lTokens = wordTokens(of: lhs.keyword).count
+                let rTokens = wordTokens(of: rhs.keyword).count
+                if lTokens != rTokens { return lTokens > rTokens }
+                if lhs.keyword.count != rhs.keyword.count { return lhs.keyword.count > rhs.keyword.count }
+                return lhs.keyword < rhs.keyword
+            }
+            for candidate in keywordCandidates {
+                if query(normalized, matchesKeyword: candidate.keyword) {
+                    return makeResolved(candidate.profile, reason: candidate.source, assigned: true)
+                }
+            }
+            return nil
+        }
+
+        if let term, let matched = matchTerm(term) {
+            return matched
+        }
+
+        // 4. For creators without a direct assignment, match any of their known niche/topic keywords
+        for topic in creatorTopics {
+            if let matched = matchTerm(topic) {
+                return matched
+            }
+        }
+
+        // 5. Fallback to platform's active session (if requested)
+        if fallbackToActive,
+           let activeID = activeProfileID(for: platform, defaults: defaults),
+           let profile = byID[activeID] {
+            return makeResolved(profile, reason: "Default session", assigned: false)
+        }
+
+        return .anonymous
+    }
+
+    static func looksLikeExpiredTikTokSession(html: String, markdown: String) -> Bool {
+        let lowerHTML = html.lowercased()
+        let lowerMD = markdown.lowercased()
+        return lowerHTML.contains("login=0")
+            || lowerHTML.contains("login-modal")
+            || lowerMD.contains("log in to tiktok")
     }
 }
+
+// MARK: - In-App WKWebView Sign-In Sheet
+
+private struct PlatformLoginWebView: NSViewRepresentable {
+    let platform: Platform
+    let profileID: String
+    let reloadToken: Int
+    let onCookiesCaptured: @MainActor (String) -> Void
+    let onPageLoaded: @MainActor (String) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(platform: platform, onCookiesCaptured: onCookiesCaptured, onPageLoaded: onPageLoaded)
+    }
+
+    func makeNSView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        if let uuid = UUID(uuidString: profileID) {
+            config.websiteDataStore = WKWebsiteDataStore(forIdentifier: uuid)
+        } else {
+            config.websiteDataStore = WKWebsiteDataStore.nonPersistent()
+        }
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = context.coordinator
+        webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+        context.coordinator.attach(webView: webView)
+        if let url = Self.loginURL(for: platform) {
+            webView.load(URLRequest(url: url))
+        }
+        return webView
+    }
+
+    func updateNSView(_ nsView: WKWebView, context: Context) {
+        if context.coordinator.lastReloadToken != reloadToken {
+            context.coordinator.lastReloadToken = reloadToken
+            context.coordinator.inspectCookies(forceCapture: true)
+        }
+    }
+
+    static func dismantledNSView(_ nsView: WKWebView, coordinator: Coordinator) {
+        coordinator.stopPolling()
+    }
+
+    private static func loginURL(for platform: Platform) -> URL? {
+        switch platform {
+        case .tiktok:
+            URL(string: "https://www.tiktok.com/login")
+        case .youtube:
+            URL(string: "https://accounts.google.com/ServiceLogin?service=youtube&continue=https://www.youtube.com/")
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        let platform: Platform
+        let onCookiesCaptured: @MainActor (String) -> Void
+        let onPageLoaded: @MainActor (String) -> Void
+        var lastReloadToken = 0
+        private weak var webView: WKWebView?
+        private var pollTimer: Timer?
+        private var didCapture = false
+
+        init(
+            platform: Platform,
+            onCookiesCaptured: @escaping @MainActor (String) -> Void,
+            onPageLoaded: @escaping @MainActor (String) -> Void
+        ) {
+            self.platform = platform
+            self.onCookiesCaptured = onCookiesCaptured
+            self.onPageLoaded = onPageLoaded
+        }
+
+        func attach(webView: WKWebView) {
+            self.webView = webView
+            stopPolling()
+            pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+                Task { @MainActor in
+                    self?.inspectCookies(forceCapture: false)
+                }
+            }
+        }
+
+        func stopPolling() {
+            pollTimer?.invalidate()
+            pollTimer = nil
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            if let urlStr = webView.url?.absoluteString {
+                onPageLoaded(urlStr)
+            }
+            inspectCookies(forceCapture: false)
+        }
+
+        func inspectCookies(forceCapture: Bool) {
+            guard let webView else { return }
+            if didCapture && !forceCapture { return }
+            webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
+                Task { @MainActor in
+                    guard let self else { return }
+                    let matching = cookies.filter { Self.domainMatches($0.domain, platform: self.platform) }
+                    guard !matching.isEmpty else { return }
+
+                    let names = Set(matching.map(\.name))
+                    let hasAuthCookie: Bool = switch self.platform {
+                    case .tiktok:
+                        !names.intersection(["sessionid", "sessionid_ss", "sid_tt", "uid_tt"]).isEmpty
+                    case .youtube:
+                        !names.intersection(["SAPISID", "SID", "__Secure-3PAPISID", "__Secure-3PSID"]).isEmpty
+                    }
+                    guard hasAuthCookie || forceCapture else { return }
+
+                    var seen = Set<String>()
+                    var pairs: [String] = []
+                    for cookie in matching {
+                        if seen.insert(cookie.name).inserted {
+                            pairs.append("\(cookie.name)=\(cookie.value)")
+                        }
+                    }
+                    let header = pairs.joined(separator: "; ")
+                    guard !header.isEmpty else { return }
+                    if hasAuthCookie {
+                        self.didCapture = true
+                        self.stopPolling()
+                    }
+                    self.onCookiesCaptured(header)
+                }
+            }
+        }
+
+        private static func domainMatches(_ domain: String, platform: Platform) -> Bool {
+            let lower = domain.lowercased()
+            switch platform {
+            case .tiktok:
+                return lower.contains("tiktok.com")
+            case .youtube:
+                return lower.contains("youtube.com") || lower.contains("google.com")
+            }
+        }
+    }
+}
+
+struct InAppPlatformLoginSheet: View {
+    let profile: ResearchSessionProfile
+    let onSaved: (String, Date) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var currentURL = ""
+    @State private var statusMessage = "Sign in below. Session cookies will be captured automatically once login finishes."
+    @State private var captured = false
+    @State private var errorMessage: String?
+    @State private var captureTrigger = 0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 3) {
+                    SwissKicker("IN-APP \(profile.platform.displayName.uppercased()) SIGN-IN")
+                    Text(profile.name)
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundStyle(SwissColor.ink)
+                    Text(statusMessage)
+                        .font(SwissFont.micro)
+                        .foregroundStyle(captured ? SwissColor.positive : SwissColor.inkSecondary)
+                        .lineLimit(2)
+                }
+                Spacer()
+                Button("Capture Session Now") {
+                    captureTrigger += 1
+                }
+                .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                .help("Manually read cookies from this browser session now")
+                if captured {
+                    Button("Done") { dismiss() }
+                        .buttonStyle(SwissPrimaryButtonStyle(compact: true))
+                } else {
+                    Button("Cancel") { dismiss() }
+                        .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 14)
+            .background(SwissColor.surface)
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(SwissFont.micro)
+                    .foregroundStyle(SwissColor.accent)
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 8)
+            }
+
+            SwissHairline()
+
+            PlatformLoginWebView(
+                platform: profile.platform,
+                profileID: profile.id,
+                reloadToken: captureTrigger,
+                onCookiesCaptured: { cookieHeader in
+                    do {
+                        let path = try ResearchSessionStore.saveCookieHeader(cookieHeader, forProfileID: profile.id)
+                        let now = Date()
+                        captured = true
+                        errorMessage = nil
+                        statusMessage = "Signed in & session saved securely (\(cookieHeader.split(separator: ";").count) cookies). Click Done to close."
+                        onSaved(path, now)
+                    } catch {
+                        errorMessage = "Could not save session cookies: \(error.localizedDescription)"
+                    }
+                },
+                onPageLoaded: { urlStr in
+                    currentURL = urlStr
+                }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if !currentURL.isEmpty {
+                SwissHairline()
+                Text(currentURL)
+                    .font(SwissFont.microTabular)
+                    .foregroundStyle(SwissColor.inkTertiary)
+                    .lineLimit(1)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 6)
+                    .background(SwissColor.surface)
+            }
+        }
+        .frame(width: 780, height: 660)
+        .background(SwissColor.surface)
+    }
+}
+
+// MARK: - Menus & Account Assignment Pickers
 
 struct ResearchSessionMenu: View {
     @State private var isHovered = false
     let platform: Platform
     let profiles: [ResearchSessionProfile]
     @Binding var activeProfileID: String?
+    var autoResolved: ResolvedResearchSession? = nil
     let onManage: () -> Void
 
     private var platformProfiles: [ResearchSessionProfile] {
         profiles.filter { $0.platform == platform }
     }
 
-    private var activeProfile: ResearchSessionProfile? {
+    private var manualProfile: ResearchSessionProfile? {
         guard let id = activeProfileID else { return nil }
         return platformProfiles.first { $0.id == id }
     }
 
+    private var effectiveProfile: ResearchSessionProfile? {
+        if let manualProfile { return manualProfile }
+        if let autoResolved, autoResolved.isAssignedMatch { return autoResolved.profile }
+        return nil
+    }
+
+    private var labelText: String {
+        if let manualProfile {
+            return "Session: \(manualProfile.name)"
+        }
+        if let autoResolved, autoResolved.isAssignedMatch, let profile = autoResolved.profile {
+            return "Auto: \(profile.name)"
+        }
+        return "Anonymous"
+    }
+
     var body: some View {
-        let isAnon = activeProfile == nil
+        let isAnon = effectiveProfile == nil
+        let isExpired = effectiveProfile?.sessionExpired == true
         Menu {
             Button {
                 activeProfileID = nil
                 ResearchSessionStore.setActiveProfileID(nil, for: platform)
             } label: {
-                if isAnon {
-                    Label("Anonymous (logged-out)", systemImage: "checkmark")
+                let autoLabel = (autoResolved?.isAssignedMatch == true)
+                    ? "Auto (\(autoResolved?.profile?.name ?? "by keyword"))"
+                    : "Anonymous (logged-out)"
+                if activeProfileID == nil {
+                    Label(autoLabel, systemImage: "checkmark")
                 } else {
-                    Text("Anonymous (logged-out)")
+                    Text(autoLabel)
                 }
             }
             if !platformProfiles.isEmpty {
@@ -116,22 +701,23 @@ struct ResearchSessionMenu: View {
                         activeProfileID = profile.id
                         ResearchSessionStore.setActiveProfileID(profile.id, for: platform)
                     } label: {
+                        let suffix = profile.sessionExpired ? " (Expired)" : ""
                         if activeProfileID == profile.id {
-                            Label("Logged in: \(profile.name)", systemImage: "checkmark")
+                            Label("Logged in: \(profile.name)\(suffix)", systemImage: "checkmark")
                         } else {
-                            Text("Logged in: \(profile.name)")
+                            Text("Logged in: \(profile.name)\(suffix)")
                         }
                     }
                 }
             }
             Divider()
-            Button("Manage \(platform.displayName) sessions…", action: onManage)
+            Button("Manage \(platform.displayName) accounts…", action: onManage)
         } label: {
             HStack(spacing: 5) {
                 Rectangle()
-                    .fill(isAnon ? SwissColor.inkTertiary : SwissColor.accent)
+                    .fill(isExpired ? SwissColor.caution : (isAnon ? SwissColor.inkTertiary : SwissColor.positive))
                     .frame(width: 5, height: 5)
-                Text(activeProfile.map { "Session: \($0.name)" } ?? "Anonymous")
+                Text(isExpired ? "\(labelText) · Expired" : labelText)
                     .font(SwissFont.microStrong)
                     .foregroundStyle(isAnon ? SwissColor.inkSecondary : SwissColor.ink)
             }
@@ -140,9 +726,11 @@ struct ResearchSessionMenu: View {
             .background(isHovered ? SwissColor.surfaceMuted.opacity(0.65) : Color.clear, in: Rectangle())
             .overlay {
                 Rectangle().strokeBorder(
-                    isAnon
-                        ? (isHovered ? SwissColor.ink.opacity(0.45) : SwissColor.hairline)
-                        : SwissColor.accent.opacity(isHovered ? 0.85 : 0.5),
+                    isExpired
+                        ? SwissColor.caution.opacity(0.8)
+                        : (isAnon
+                            ? (isHovered ? SwissColor.ink.opacity(0.45) : SwissColor.hairline)
+                            : SwissColor.positive.opacity(isHovered ? 0.85 : 0.55)),
                     lineWidth: 1
                 )
             }
@@ -154,130 +742,458 @@ struct ResearchSessionMenu: View {
     }
 }
 
+/// Compact per-niche or per-creator TikTok/YouTube account assignment menu with built-in manager sheet.
+struct SessionAssignmentMenu: View {
+    enum Target: Equatable {
+        case topic(String)
+        case creator(id: String, topics: [String])
+    }
+
+    let platform: Platform
+    let target: Target
+
+    @State private var profiles: [ResearchSessionProfile] = ResearchSessionStore.loadProfiles()
+    @State private var activeProfileID: String? = nil
+    @State private var assignedID: String? = nil
+    @State private var showManager = false
+    @State private var isHovered = false
+
+    private var platformProfiles: [ResearchSessionProfile] {
+        profiles.filter { $0.platform == platform }
+    }
+
+    private var resolved: ResolvedResearchSession {
+        switch target {
+        case .topic(let term):
+            return ResearchSessionStore.resolveSession(forPlatform: platform, term: term, fallbackToActive: false)
+        case .creator(let id, let topics):
+            return ResearchSessionStore.resolveSession(forPlatform: platform, creatorID: id, creatorTopics: topics, fallbackToActive: false)
+        }
+    }
+
+    private func reloadState() {
+        profiles = ResearchSessionStore.loadProfiles()
+        activeProfileID = ResearchSessionStore.activeProfileID(for: platform)
+        switch target {
+        case .topic(let term):
+            assignedID = ResearchSessionStore.assignedProfileID(forTopic: term, platform: platform)
+        case .creator(let id, _):
+            assignedID = ResearchSessionStore.assignedProfileID(forCreatorID: id, platform: platform)
+        }
+    }
+
+    private func assign(_ profileID: String?) {
+        switch target {
+        case .topic(let term):
+            ResearchSessionStore.setAssignedProfileID(profileID, forTopic: term, platform: platform)
+        case .creator(let id, _):
+            ResearchSessionStore.setAssignedProfileID(profileID, forCreatorID: id, platform: platform)
+        }
+        reloadState()
+    }
+
+    var body: some View {
+        let current = resolved
+        let isAssigned = current.profile != nil
+        let isExpired = current.profile?.sessionExpired == true
+        let labelText: String = {
+            if let assignedID, let profile = platformProfiles.first(where: { $0.id == assignedID }) {
+                return "\(platform.displayName): \(profile.name)"
+            }
+            if let profile = current.profile {
+                return "\(platform.displayName): \(profile.name) (auto)"
+            }
+            return "\(platform.displayName): Anonymous"
+        }()
+
+        Menu {
+            Button {
+                assign(nil)
+            } label: {
+                let autoNote = (assignedID == nil && current.profile != nil)
+                    ? "Auto (\(current.matchedReason))"
+                    : "Auto (by main keyword / Anonymous)"
+                if assignedID == nil {
+                    Label(autoNote, systemImage: "checkmark")
+                } else {
+                    Text(autoNote)
+                }
+            }
+
+            if !platformProfiles.isEmpty {
+                Divider()
+                ForEach(platformProfiles) { profile in
+                    Button {
+                        assign(profile.id)
+                    } label: {
+                        let suffix = profile.sessionExpired ? " (Expired)" : (profile.isFileReadable() ? "" : " (Not signed in)")
+                        if assignedID == profile.id {
+                            Label("\(profile.name)\(suffix)", systemImage: "checkmark")
+                        } else {
+                            Text("\(profile.name)\(suffix)")
+                        }
+                    }
+                }
+            }
+
+            Divider()
+            Button("Manage & Sign In \(platform.displayName) Accounts…") {
+                showManager = true
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Rectangle()
+                    .fill(isExpired ? SwissColor.caution : (isAssigned ? SwissColor.positive : SwissColor.inkTertiary))
+                    .frame(width: 5, height: 5)
+                Text(isExpired ? "\(labelText) · Expired" : labelText)
+                    .font(SwissFont.microStrong)
+                    .foregroundStyle(isAssigned ? SwissColor.ink : SwissColor.inkSecondary)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4.5)
+            .background(isHovered ? SwissColor.surfaceMuted.opacity(0.65) : Color.clear, in: Rectangle())
+            .overlay {
+                Rectangle().strokeBorder(
+                    isExpired
+                        ? SwissColor.caution.opacity(0.8)
+                        : (isAssigned ? SwissColor.positive.opacity(0.55) : SwissColor.hairline),
+                    lineWidth: 1
+                )
+            }
+            .animation(SwissMotion.hover, value: isHovered)
+            .onHover { isHovered = $0 }
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help(current.matchedReason)
+        .onAppear { reloadState() }
+        .onChange(of: target) { _, _ in reloadState() }
+        .onReceive(NotificationCenter.default.publisher(for: ResearchSessionStore.didChangeNotification)) { _ in
+            reloadState()
+        }
+        .sheet(isPresented: $showManager) {
+            ResearchSessionManagerSheet(
+                platform: platform,
+                profiles: $profiles,
+                activeProfileID: $activeProfileID,
+                suggestedKeyword: {
+                    if case .topic(let t) = target { return t }
+                    return ""
+                }()
+            )
+        }
+    }
+}
+
+// MARK: - Session Manager Sheet
+
 struct ResearchSessionManagerSheet: View {
     let platform: Platform
     @Binding var profiles: [ResearchSessionProfile]
     @Binding var activeProfileID: String?
+    var suggestedKeyword: String = ""
     @Environment(\.dismiss) private var dismiss
 
     @State private var name = ""
+    @State private var keywordsCSV = ""
     @State private var authFilePath = ""
     @State private var notes = ""
+    @State private var signingInProfile: ResearchSessionProfile?
+    @State private var editingKeywordsForID: String?
+    @State private var editingKeywordsDraft = ""
 
     private var platformProfiles: [ResearchSessionProfile] {
         profiles.filter { $0.platform == platform }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("\(platform.displayName) Research Sessions").font(.title2.bold())
-            Text("Keep an Anonymous (logged-out) baseline for unbiased discovery, or add named account profiles pointing to local session files to study personalized feeds and ads.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 4) {
+                    SwissKicker("\(platform.displayName.uppercased()) ACCOUNTS")
+                    Text("\(platform.displayName) Research Accounts")
+                        .font(.system(size: 20, weight: .bold))
+                        .foregroundStyle(SwissColor.ink)
+                    Text("Sign in directly inside the app and bind each account to main keywords (e.g. \"asl\", \"adhd\"). Every query, dashboard, tracked channel, and batch refresh matching that keyword automatically uses that account.")
+                        .font(SwissFont.micro)
+                        .foregroundStyle(SwissColor.inkSecondary)
+                }
+                Spacer()
+                Button("Done") { dismiss() }
+                    .buttonStyle(SwissOutlineButtonStyle(compact: true))
+            }
+            .padding(.horizontal, 22)
+            .padding(.top, 20)
+            .padding(.bottom, 14)
 
-            if !platformProfiles.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Saved \(platform.displayName) profiles").font(.headline)
-                    ForEach(platformProfiles) { profile in
-                        HStack(spacing: 10) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text(profile.name).font(.callout.weight(.semibold))
-                                    if !profile.isFileReadable() {
-                                        Text("File missing")
-                                            .font(.caption2.weight(.semibold))
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(Color.orange.opacity(0.18), in: Capsule())
-                                            .foregroundStyle(.orange)
-                                    }
-                                }
-                                Text(URL(fileURLWithPath: profile.authFilePath).lastPathComponent)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                if !profile.notes.isEmpty {
-                                    Text(profile.notes).font(.caption2).foregroundStyle(.secondary)
-                                }
+            SwissHairline(strong: true)
+                .padding(.horizontal, 22)
+
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 16) {
+                    if !platformProfiles.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            SwissKicker("Saved \(platform.displayName) Accounts (\(platformProfiles.count))")
+                            ForEach(platformProfiles) { profile in
+                                profileRow(profile)
                             }
-                            Spacer()
-                            if activeProfileID == profile.id {
-                                Text("Active")
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.green.opacity(0.18), in: Capsule())
-                                    .foregroundStyle(.green)
-                            } else {
-                                Button("Use") {
-                                    activeProfileID = profile.id
-                                    ResearchSessionStore.setActiveProfileID(profile.id, for: platform)
-                                }
-                                .controlSize(.small)
-                            }
-                            Button(role: .destructive) {
-                                profiles.removeAll { $0.id == profile.id }
-                                ResearchSessionStore.saveProfiles(profiles)
-                                if activeProfileID == profile.id {
-                                    activeProfileID = nil
-                                    ResearchSessionStore.setActiveProfileID(nil, for: platform)
-                                }
-                            } label: {
-                                Image(systemName: "trash")
-                            }
-                            .buttonStyle(.borderless)
                         }
-                        .padding(8)
-                        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 8))
+                    }
+
+                    SwissHairline()
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        SwissKicker("Add \(platform.displayName) Account")
+                        SwissTextField(
+                            placeholder: "Account name (e.g. ASL TikTok, ADHD TikTok)",
+                            text: $name
+                        )
+                        SwissTextField(
+                            placeholder: "Main keywords, comma-separated (e.g. asl, sign language)",
+                            text: $keywordsCSV
+                        )
+                        SwissTextField(
+                            placeholder: "Optional notes (e.g. Warmed on ASL learning videos)",
+                            text: $notes
+                        )
+
+                        DisclosureGroup("Advanced: Import existing cookie file instead") {
+                            HStack(spacing: 8) {
+                                SwissTextField(placeholder: "Cookie file path (optional)", text: $authFilePath)
+                                Button("Choose file…") { pickFile() }
+                                    .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                            }
+                            .padding(.top, 6)
+                        }
+                        .font(SwissFont.micro)
+                        .foregroundStyle(SwissColor.inkSecondary)
+
+                        HStack(spacing: 8) {
+                            Button("Add & Sign In to \(platform.displayName)…") {
+                                addAndSignIn()
+                            }
+                            .buttonStyle(SwissPrimaryButtonStyle())
+                            .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                            if !authFilePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                Button("Add with File") {
+                                    addWithExistingFile()
+                                }
+                                .buttonStyle(SwissOutlineButtonStyle())
+                                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            }
+                        }
+                        .padding(.top, 2)
                     }
                 }
+                .padding(.horizontal, 22)
+                .padding(.vertical, 16)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             SwissHairline()
-            SwissKicker("Add \(platform.displayName) Account Profile")
-            SwissTextField(placeholder: "Profile name (e.g. ASL Persona, App Ads Burner)", text: $name)
-            HStack(spacing: 8) {
-                SwissTextField(placeholder: "Session file path", text: $authFilePath)
-                Button("Choose file…") { pickFile() }
-                    .buttonStyle(SwissOutlineButtonStyle())
-            }
-            SwissTextField(placeholder: "Optional notes (e.g. Warmed on ASL & learning apps)", text: $notes)
+                .padding(.horizontal, 22)
 
             HStack {
-                Button("Switch to Anonymous") {
+                Button("Default to Anonymous") {
                     activeProfileID = nil
                     ResearchSessionStore.setActiveProfileID(nil, for: platform)
                 }
-                .buttonStyle(SwissOutlineButtonStyle())
+                .buttonStyle(SwissOutlineButtonStyle(compact: true))
                 .disabled(activeProfileID == nil)
                 Spacer()
-                Button("Done") { dismiss() }
-                    .buttonStyle(SwissOutlineButtonStyle())
-                Button("Add profile") {
-                    let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let trimmedPath = authFilePath.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmedName.isEmpty, !trimmedPath.isEmpty else { return }
-                    let profile = ResearchSessionProfile(
-                        id: UUID().uuidString,
-                        name: trimmedName,
-                        platform: platform,
-                        authFilePath: trimmedPath,
-                        notes: notes.trimmingCharacters(in: .whitespacesAndNewlines)
-                    )
-                    profiles.append(profile)
-                    ResearchSessionStore.saveProfiles(profiles)
-                    activeProfileID = profile.id
-                    ResearchSessionStore.setActiveProfileID(profile.id, for: platform)
-                    name = ""
-                    authFilePath = ""
-                    notes = ""
-                }
-                .buttonStyle(SwissPrimaryButtonStyle())
-                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    || authFilePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Text("Cookies saved locally with 0600 permissions")
+                    .font(SwissFont.micro)
+                    .foregroundStyle(SwissColor.inkTertiary)
+            }
+            .padding(.horizontal, 22)
+            .padding(.vertical, 14)
+        }
+        .frame(width: 600, height: 560)
+        .background(SwissColor.surface)
+        .onAppear {
+            if keywordsCSV.isEmpty && !suggestedKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                keywordsCSV = suggestedKeyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             }
         }
-        .padding(22)
-        .frame(width: 500)
+        .sheet(item: $signingInProfile) { profile in
+            InAppPlatformLoginSheet(profile: profile) { savedPath, signedInDate in
+                if let idx = profiles.firstIndex(where: { $0.id == profile.id }) {
+                    profiles[idx].authFilePath = savedPath
+                    profiles[idx].lastSignedInAt = signedInDate.timeIntervalSince1970
+                    profiles[idx].sessionExpired = false
+                    ResearchSessionStore.saveProfiles(profiles)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func profileRow(_ profile: ResearchSessionProfile) -> some View {
+        let hasCookie = profile.isFileReadable()
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(profile.name)
+                            .font(SwissFont.bodyStrong)
+                            .foregroundStyle(SwissColor.ink)
+                        if profile.sessionExpired {
+                            SwissTag("SESSION EXPIRED", tone: .caution)
+                        } else if hasCookie {
+                            SwissTag("SIGNED IN", tone: .positive)
+                        } else {
+                            SwissTag("NOT SIGNED IN", tone: .caution)
+                        }
+                        if activeProfileID == profile.id {
+                            SwissTag("DEFAULT")
+                        }
+                    }
+
+                    if !profile.assignedKeywords.isEmpty {
+                        Text("Keywords: \(profile.assignedKeywords.joined(separator: ", "))")
+                            .font(SwissFont.microStrong)
+                            .foregroundStyle(SwissColor.accent)
+                    } else {
+                        Text("No main keywords assigned yet")
+                            .font(SwissFont.micro)
+                            .foregroundStyle(SwissColor.inkTertiary)
+                    }
+
+                    HStack(spacing: 8) {
+                        if let signedAt = profile.lastSignedInAt {
+                            Text("Signed in \(Date(timeIntervalSince1970: signedAt).formatted(date: .abbreviated, time: .shortened))")
+                                .font(SwissFont.microTabular)
+                                .foregroundStyle(SwissColor.inkSecondary)
+                        } else if hasCookie {
+                            Text(URL(fileURLWithPath: profile.authFilePath).lastPathComponent)
+                                .font(SwissFont.microTabular)
+                                .foregroundStyle(SwissColor.inkSecondary)
+                        }
+                        if !profile.notes.isEmpty {
+                            Text("· \(profile.notes)")
+                                .font(SwissFont.micro)
+                                .foregroundStyle(SwissColor.inkSecondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+
+                Spacer()
+
+                Button(hasCookie && !profile.sessionExpired ? "Re-Sign In" : "Sign In…") {
+                    signingInProfile = profile
+                }
+                .buttonStyle(SwissPrimaryButtonStyle(compact: true))
+
+                Button("Keywords") {
+                    if editingKeywordsForID == profile.id {
+                        editingKeywordsForID = nil
+                    } else {
+                        editingKeywordsForID = profile.id
+                        editingKeywordsDraft = profile.assignedKeywords.joined(separator: ", ")
+                    }
+                }
+                .buttonStyle(SwissOutlineButtonStyle(compact: true))
+
+                if activeProfileID != profile.id {
+                    Button("Set Default") {
+                        activeProfileID = profile.id
+                        ResearchSessionStore.setActiveProfileID(profile.id, for: platform)
+                    }
+                    .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                }
+
+                Button(role: .destructive) {
+                    profiles.removeAll { $0.id == profile.id }
+                    ResearchSessionStore.saveProfiles(profiles)
+                    ResearchSessionStore.removeAssignments(forProfileID: profile.id)
+                    if activeProfileID == profile.id {
+                        activeProfileID = nil
+                        ResearchSessionStore.setActiveProfileID(nil, for: platform)
+                    }
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(.borderless)
+                .help("Delete account profile")
+            }
+
+            if editingKeywordsForID == profile.id {
+                HStack(spacing: 8) {
+                    SwissTextField(
+                        placeholder: "Main keywords, comma-separated (e.g. asl, sign language)",
+                        text: $editingKeywordsDraft,
+                        font: SwissFont.micro,
+                        onSubmit: { saveKeywords(for: profile.id) }
+                    )
+                    Button("Save") { saveKeywords(for: profile.id) }
+                        .buttonStyle(SwissPrimaryButtonStyle(compact: true))
+                }
+                .padding(.top, 2)
+            }
+        }
+        .padding(10)
+        .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
+    }
+
+    private func saveKeywords(for profileID: String) {
+        guard let idx = profiles.firstIndex(where: { $0.id == profileID }) else { return }
+        let parsed = ResearchSessionProfile.parseKeywordsCSV(editingKeywordsDraft)
+        profiles[idx].assignedKeywords = parsed
+        ResearchSessionStore.saveProfiles(profiles)
+        for kw in parsed {
+            ResearchSessionStore.setAssignedProfileID(profileID, forTopic: kw, platform: platform)
+        }
+        editingKeywordsForID = nil
+    }
+
+    private func addAndSignIn() {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { return }
+        let keywords = ResearchSessionProfile.parseKeywordsCSV(keywordsCSV)
+        let profile = ResearchSessionProfile(
+            id: UUID().uuidString,
+            name: trimmedName,
+            platform: platform,
+            authFilePath: "",
+            notes: notes.trimmingCharacters(in: .whitespacesAndNewlines),
+            assignedKeywords: keywords
+        )
+        profiles.append(profile)
+        ResearchSessionStore.saveProfiles(profiles)
+        for kw in keywords {
+            ResearchSessionStore.setAssignedProfileID(profile.id, forTopic: kw, platform: platform)
+        }
+        name = ""
+        keywordsCSV = ""
+        authFilePath = ""
+        notes = ""
+        signingInProfile = profile
+    }
+
+    private func addWithExistingFile() {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPath = authFilePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty, !trimmedPath.isEmpty else { return }
+        let keywords = ResearchSessionProfile.parseKeywordsCSV(keywordsCSV)
+        let profile = ResearchSessionProfile(
+            id: UUID().uuidString,
+            name: trimmedName,
+            platform: platform,
+            authFilePath: trimmedPath,
+            notes: notes.trimmingCharacters(in: .whitespacesAndNewlines),
+            assignedKeywords: keywords
+        )
+        profiles.append(profile)
+        ResearchSessionStore.saveProfiles(profiles)
+        for kw in keywords {
+            ResearchSessionStore.setAssignedProfileID(profile.id, forTopic: kw, platform: platform)
+        }
+        name = ""
+        keywordsCSV = ""
+        authFilePath = ""
+        notes = ""
     }
 
     private func pickFile() {

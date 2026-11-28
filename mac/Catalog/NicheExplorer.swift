@@ -954,13 +954,30 @@ struct NicheExplorerView: View {
         sessionProfiles.filter { $0.platform == platformFilter }
     }
 
-    private var activeSessionProfile: ResearchSessionProfile? {
-        guard let id = activeSessionID else { return nil }
-        return platformProfiles.first { $0.id == id }
+    private func resolvedSession(for platform: Platform, queryOverride: String? = nil) -> ResolvedResearchSession {
+        let term = (queryOverride ?? query).trimmingCharacters(in: .whitespacesAndNewlines)
+        if platform == platformFilter,
+           let id = activeSessionID,
+           let manual = sessionProfiles.first(where: { $0.id == id && $0.platform == platform }) {
+            let header = manual.loadHeaderValue()
+            let ctx: SessionContext = (header != nil) ? .authenticated(label: manual.name) : .anonymous
+            return ResolvedResearchSession(
+                profile: manual,
+                context: ctx,
+                authHeader: header,
+                matchedReason: "Manual override: \(manual.name)",
+                isAssignedMatch: false
+            )
+        }
+        return ResearchSessionStore.resolveSession(
+            forPlatform: platform,
+            term: term.isEmpty ? nil : term,
+            fallbackToActive: true
+        )
     }
 
     private var activeSession: SessionContext {
-        activeSessionProfile.map { .authenticated(label: $0.name) } ?? .anonymous
+        resolvedSession(for: platformFilter).context
     }
 
     private var ownDBSuggestions: [String] {
@@ -1168,8 +1185,13 @@ struct NicheExplorerView: View {
             ResearchSessionManagerSheet(
                 platform: platformFilter,
                 profiles: $sessionProfiles,
-                activeProfileID: $activeSessionID
+                activeProfileID: $activeSessionID,
+                suggestedKeyword: query
             )
+        }
+        .onReceive(NotificationCenter.default.publisher(for: ResearchSessionStore.didChangeNotification)) { _ in
+            sessionProfiles = ResearchSessionStore.loadProfiles()
+            activeSessionID = ResearchSessionStore.activeProfileID(for: platformFilter)
         }
         .sheet(item: $generatedBrief) { brief in
             CreativeBriefSheet(brief: brief)
@@ -1432,6 +1454,7 @@ struct NicheExplorerView: View {
                             platform: platformFilter,
                             profiles: sessionProfiles,
                             activeProfileID: $activeSessionID,
+                            autoResolved: resolvedSession(for: platformFilter),
                             onManage: { showSessionSheet = true }
                         )
 
@@ -2395,15 +2418,16 @@ struct NicheExplorerView: View {
         guard !q.isEmpty else { return }
         let base = localURLInput
         let platform = platformFilter
-        let session = activeSession
-        let authHeader = activeSessionProfile?.loadHeaderValue()
+        let resolved = resolvedSession(for: platform, queryOverride: q)
+        let session = resolved.context
+        let authHeader = resolved.authHeader
         coordinator.runOperation(initialStatus: .scraping("Scraping \(platform.displayName) suggested searches…")) {
             do {
                 let suggestions = platform == .youtube
                     ? try await YouTubeLocalScraper.scrapeSuggestedSearches(keyword: q, localBaseURL: base, authHeader: authHeader)
                     : try await FirecrawlLocalScraper.scrapeSuggestedSearches(keyword: q, localBaseURL: base, authHeader: authHeader)
                 try await onSaveNiche(q, platform, session, suggestions, nil)
-                return .succeeded("Saved \(suggestions.count) \(platform.displayName) suggested search(es) (\(session.modeKey)) for \"\(q)\" into SQLite.")
+                return .succeeded("Saved \(suggestions.count) \(platform.displayName) suggested search(es) (\(resolved.matchedReason)) for \"\(q)\" into SQLite.")
             } catch {
                 return .failed(message: error.localizedDescription)
             }
@@ -2415,15 +2439,16 @@ struct NicheExplorerView: View {
         guard !q.isEmpty else { return }
         let base = localURLInput
         let platform = platformFilter
-        let session = activeSession
-        let authHeader = activeSessionProfile?.loadHeaderValue()
+        let resolved = resolvedSession(for: platform, queryOverride: q)
+        let session = resolved.context
+        let authHeader = resolved.authHeader
         coordinator.runOperation(initialStatus: .scraping("Scraping top 10 \(platform.displayName) creators…")) {
             do {
                 let users = platform == .youtube
                     ? try await YouTubeLocalScraper.scrapeTopCreators(topic: q, localBaseURL: base, authHeader: authHeader)
                     : try await FirecrawlLocalScraper.scrapeTopUsers(topic: q, localBaseURL: base, authHeader: authHeader)
                 try await onSaveNiche(q, platform, session, nil, users)
-                return .succeeded("Saved \(users.count) top \(platform.displayName) creator(s) (\(session.modeKey)) for \"\(q)\" into SQLite.")
+                return .succeeded("Saved \(users.count) top \(platform.displayName) creator(s) (\(resolved.matchedReason)) for \"\(q)\" into SQLite.")
             } catch {
                 return .failed(message: error.localizedDescription)
             }
@@ -2434,8 +2459,7 @@ struct NicheExplorerView: View {
         topic: String,
         window: RankingWindow,
         baseURL: String,
-        authHeader: String?,
-        session: SessionContext
+        resolved: ResolvedResearchSession
     ) async throws -> String {
         let frozenIDs = library.frozenFavoritePostIDs(forTerm: topic, window: window)
         let posts: [NichePost] = switch window {
@@ -2444,7 +2468,8 @@ struct NicheExplorerView: View {
                 topic: topic,
                 targetCount: RankingWindow.trackedLimit,
                 localBaseURL: baseURL,
-                authHeader: authHeader,
+                authHeader: resolved.authHeader,
+                sessionProfileID: resolved.profile?.id,
                 skipEnrichmentIDs: frozenIDs
             )
         case .youtubeShorts, .youtubeLong:
@@ -2453,16 +2478,16 @@ struct NicheExplorerView: View {
                 window: window,
                 targetCount: RankingWindow.trackedLimit,
                 localBaseURL: baseURL,
-                authHeader: authHeader,
+                authHeader: resolved.authHeader,
                 skipEnrichmentIDs: frozenIDs
             )
         }
         if let onSyncWindow {
-            let report = try await onSyncWindow(posts, topic, window, "Firecrawl Local \(window.displayName) search", session)
+            let report = try await onSyncWindow(posts, topic, window, "Firecrawl Local \(window.displayName) search", resolved.context)
             let prunedPart = report.prunedCount > 0 ? ", pruned \(report.prunedCount)" : ""
             return "\(window.shortLabel): \(report.top50Count) top50 / \(report.saved) tracked\(prunedPart)"
         }
-        let saved = try await onImport(posts, topic, "Firecrawl Local \(window.displayName) search", session)
+        let saved = try await onImport(posts, topic, "Firecrawl Local \(window.displayName) search", resolved.context)
         return "\(window.shortLabel): \(saved) saved"
     }
 
@@ -2471,18 +2496,16 @@ struct NicheExplorerView: View {
         guard !q.isEmpty else { return }
         let base = localURLInput
         let window = selectedWindow
-        let session = activeSession
-        let authHeader = activeSessionProfile?.loadHeaderValue()
-        coordinator.runOperation(initialStatus: .scraping("Scraping \(window.shortLabel) Top 100…")) {
+        let resolved = resolvedSession(for: window.platform, queryOverride: q)
+        coordinator.runOperation(initialStatus: .scraping("Scraping \(window.shortLabel) Top 100 (\(resolved.matchedReason))…")) {
             do {
                 let summary = try await scrapeWindowPosts(
                     topic: q,
                     window: window,
                     baseURL: base,
-                    authHeader: authHeader,
-                    session: session
+                    resolved: resolved
                 )
-                return .succeeded("Synced \(summary) for \"\(q)\".")
+                return .succeeded("Synced \(summary) for \"\(q)\" [\(resolved.matchedReason)].")
             } catch {
                 return .failed(message: error.localizedDescription)
             }
@@ -2509,8 +2532,9 @@ struct NicheExplorerView: View {
         let base = localURLInput
         let window = selectedWindow
         let platform = window.platform
-        let session = activeSession
-        let authHeader = activeSessionProfile?.loadHeaderValue()
+        let resolved = resolvedSession(for: platform, queryOverride: q)
+        let session = resolved.context
+        let authHeader = resolved.authHeader
         coordinator.runOperation(initialStatus: .scraping("1/3 Scraping \(platform.displayName) suggested searches…")) {
             var notes: [String] = []
             var failures: [String] = []
@@ -2537,14 +2561,13 @@ struct NicheExplorerView: View {
                     topic: q,
                     window: window,
                     baseURL: base,
-                    authHeader: authHeader,
-                    session: session
+                    resolved: resolved
                 )
                 notes.append(summary)
             } catch { failures.append("Videos: \(error.localizedDescription)") }
 
             return multiStepScrapeStatus(
-                successPrefix: "Saved to SQLite (\(window.shortLabel) · \(session.modeKey)) for \"\(q)\": ",
+                successPrefix: "Saved to SQLite (\(window.shortLabel) · \(resolved.matchedReason)) for \"\(q)\": ",
                 notes: notes,
                 failures: failures
             )
@@ -2555,9 +2578,8 @@ struct NicheExplorerView: View {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
         let base = localURLInput
-        let session = activeSession
-        let ttAuth = sessionProfiles.first { $0.platform == .tiktok && $0.id == ResearchSessionStore.activeProfileID(for: .tiktok) }?.loadHeaderValue()
-        let ytAuth = sessionProfiles.first { $0.platform == .youtube && $0.id == ResearchSessionStore.activeProfileID(for: .youtube) }?.loadHeaderValue()
+        let ttResolved = resolvedSession(for: .tiktok, queryOverride: q)
+        let ytResolved = resolvedSession(for: .youtube, queryOverride: q)
 
         coordinator.runOperation(initialStatus: .scraping("Scraping Top 100 across all 3 windows for \"\(q)\"…")) {
             var notes: [String] = []
@@ -2566,15 +2588,14 @@ struct NicheExplorerView: View {
             // Run the 3 Top-100 ranking window scrapes FIRST so TikTok's anonymous rate limit
             // is never consumed by optional suggestions/users metadata scrapes beforehand.
             for win in RankingWindow.allCases {
-                coordinator.status = .scraping("Scraping \(win.shortLabel) Top 100 for \"\(q)\"…")
-                let auth = win.platform == .tiktok ? ttAuth : ytAuth
+                let resolved = win.platform == .tiktok ? ttResolved : ytResolved
+                coordinator.status = .scraping("Scraping \(win.shortLabel) Top 100 (\(resolved.matchedReason)) for \"\(q)\"…")
                 do {
                     let summary = try await scrapeWindowPosts(
                         topic: q,
                         window: win,
                         baseURL: base,
-                        authHeader: auth,
-                        session: session
+                        resolved: resolved
                     )
                     notes.append(summary)
                 } catch {
@@ -2584,20 +2605,20 @@ struct NicheExplorerView: View {
 
             coordinator.status = .scraping("Updating suggestions & top creators for \"\(q)\"…")
             do {
-                let ttSug = try await FirecrawlLocalScraper.scrapeSuggestedSearches(keyword: q, localBaseURL: base, authHeader: ttAuth)
-                let ttUsers = try? await FirecrawlLocalScraper.scrapeTopUsers(topic: q, localBaseURL: base, authHeader: ttAuth)
+                let ttSug = try await FirecrawlLocalScraper.scrapeSuggestedSearches(keyword: q, localBaseURL: base, authHeader: ttResolved.authHeader)
+                let ttUsers = try? await FirecrawlLocalScraper.scrapeTopUsers(topic: q, localBaseURL: base, authHeader: ttResolved.authHeader)
                 if !ttSug.isEmpty || (ttUsers?.isEmpty == false) {
-                    try await onSaveNiche(q, .tiktok, session, ttSug.isEmpty ? nil : ttSug, ttUsers)
+                    try await onSaveNiche(q, .tiktok, ttResolved.context, ttSug.isEmpty ? nil : ttSug, ttUsers)
                 }
             } catch {
                 failures.append("TikTok metadata: \(error.localizedDescription)")
             }
 
             do {
-                let ytSug = try await YouTubeLocalScraper.scrapeSuggestedSearches(keyword: q, localBaseURL: base, authHeader: ytAuth)
-                let ytUsers = try? await YouTubeLocalScraper.scrapeTopCreators(topic: q, localBaseURL: base, authHeader: ytAuth)
+                let ytSug = try await YouTubeLocalScraper.scrapeSuggestedSearches(keyword: q, localBaseURL: base, authHeader: ytResolved.authHeader)
+                let ytUsers = try? await YouTubeLocalScraper.scrapeTopCreators(topic: q, localBaseURL: base, authHeader: ytResolved.authHeader)
                 if !ytSug.isEmpty || (ytUsers?.isEmpty == false) {
-                    try await onSaveNiche(q, .youtube, session, ytSug.isEmpty ? nil : ytSug, ytUsers)
+                    try await onSaveNiche(q, .youtube, ytResolved.context, ytSug.isEmpty ? nil : ytSug, ytUsers)
                 }
             } catch {
                 failures.append("YouTube metadata: \(error.localizedDescription)")
@@ -3005,6 +3026,7 @@ enum FirecrawlLocalScraper {
         targetCount: Int = RankingWindow.trackedLimit,
         localBaseURL: String,
         authHeader: String? = nil,
+        sessionProfileID: String? = nil,
         skipEnrichmentIDs: Set<String> = [],
         httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async throws -> [NichePost] {
@@ -3018,6 +3040,7 @@ enum FirecrawlLocalScraper {
         var collected: [NichePost] = []
         var seenIDs = Set<String>()
         var lastError: Error?
+        var sawLoginWallWhileAuthenticated = false
 
         func merge(_ batch: [NichePost]) -> Int {
             var added = 0
@@ -3082,6 +3105,7 @@ enum FirecrawlLocalScraper {
             }
         }()
 
+        var primarySearchYield = 0
         for candidate in primaryURLs {
             if collected.count >= targetCount { break }
             do {
@@ -3092,12 +3116,29 @@ enum FirecrawlLocalScraper {
                     scrollPasses: candidate.scrollPasses,
                     httpLoader: httpLoader
                 )
-                _ = merge(parseTopicVideos(from: page))
+                let parsed = parseTopicVideos(from: page)
+                primarySearchYield += parsed.count
+                if isAuthenticated && parsed.isEmpty && ResearchSessionStore.looksLikeExpiredTikTokSession(html: page.html, markdown: page.markdown) {
+                    sawLoginWallWhileAuthenticated = true
+                }
+                _ = merge(parsed)
             } catch let fcError as FirecrawlError {
                 if case .localServerUnavailable = fcError { throw fcError }
                 lastError = fcError
             } catch {
                 lastError = error
+            }
+        }
+
+        if let sessionProfileID, isAuthenticated {
+            if primarySearchYield > 0 {
+                await MainActor.run {
+                    ResearchSessionStore.markSessionExpired(profileID: sessionProfileID, expired: false)
+                }
+            } else if sawLoginWallWhileAuthenticated {
+                await MainActor.run {
+                    ResearchSessionStore.markSessionExpired(profileID: sessionProfileID, expired: true)
+                }
             }
         }
 
@@ -3174,7 +3215,7 @@ enum FirecrawlLocalScraper {
                 adOverride: post.adOverride
             )
         }
-        return await enrichTikTokPosts(ranked, skipEnrichmentIDs: skipEnrichmentIDs, httpLoader: httpLoader)
+        return await enrichTikTokPosts(ranked, authHeader: authHeader, skipEnrichmentIDs: skipEnrichmentIDs, httpLoader: httpLoader)
     }
 
     private static func parseTopicVideos(from page: PageResult) -> [NichePost] {
@@ -3524,6 +3565,7 @@ enum FirecrawlLocalScraper {
     /// Enriches scraped TikTok search posts with exact playCount, diggCount, commentCount, shareCount, createTime, and desc.
     static func enrichTikTokPosts(
         _ posts: [NichePost],
+        authHeader: String? = nil,
         skipEnrichmentIDs: Set<String> = [],
         httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async -> [NichePost] {
@@ -3539,7 +3581,7 @@ enum FirecrawlLocalScraper {
         ) { postId in
             guard let post = needsEnrichment.first(where: { $0.postId == postId }),
                   let url = URL(string: post.postUrl) else { return nil }
-            return await fetchTikTokVideoStats(url: url, httpLoader: httpLoader)
+            return await fetchTikTokVideoStats(url: url, authHeader: authHeader, httpLoader: httpLoader)
         }
         guard !statsById.isEmpty else { return posts }
         return posts.map { post in
@@ -3571,6 +3613,7 @@ enum FirecrawlLocalScraper {
 
     private static func fetchTikTokVideoStats(
         url: URL,
+        authHeader: String? = nil,
         httpLoader: HTTPDataLoader
     ) async -> TikTokVideoStats? {
         var request = URLRequest(url: url)
@@ -3580,6 +3623,9 @@ enum FirecrawlLocalScraper {
             forHTTPHeaderField: "User-Agent"
         )
         request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+        if let authHeader = authHeader?.trimmingCharacters(in: .whitespacesAndNewlines), !authHeader.isEmpty {
+            request.setValue(authHeader, forHTTPHeaderField: "Cookie")
+        }
         guard let (data, response) = try? await httpLoader(request),
               let http = response as? HTTPURLResponse,
               (200...299).contains(http.statusCode) else {
@@ -3592,13 +3638,14 @@ enum FirecrawlLocalScraper {
 
     static func enrichTikTokVideoStats(
         for videos: [Video],
+        authHeader: String? = nil,
         httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async -> [PostKey: TikTokVideoStats] {
         let targets = videos.filter { $0.platform == .tiktok }
         return await concurrentCompactMapValues(targets.map(\.postKey), maxConcurrency: 5) { key in
             guard let video = targets.first(where: { $0.postKey == key }),
                   let url = AnalyticsCore.postURL(for: video) else { return nil }
-            return await fetchTikTokVideoStats(url: url, httpLoader: httpLoader)
+            return await fetchTikTokVideoStats(url: url, authHeader: authHeader, httpLoader: httpLoader)
         }
     }
 

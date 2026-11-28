@@ -273,27 +273,32 @@ final class CatalogStore {
         var failures: [String] = []
         for term in terms {
             if Task.isCancelled { break }
+            let ttResolved = ResearchSessionStore.resolveSession(forPlatform: .tiktok, term: term, defaults: defaults)
             do {
                 let ttPosts = try await FirecrawlLocalScraper.scrapeTopicVideos(
                     topic: term,
                     localBaseURL: baseURL,
+                    authHeader: ttResolved.authHeader,
+                    sessionProfileID: ttResolved.profile?.id,
                     httpLoader: httpLoader
                 )
                 if !ttPosts.isEmpty {
-                    _ = try await importNichePosts(ttPosts, topic: term, source: "Auto refresh TikTok", session: .anonymous)
+                    _ = try await importNichePosts(ttPosts, topic: term, source: "Auto refresh TikTok", session: ttResolved.context)
                 }
             } catch {
                 failures.append("TikTok (\(term)): \(error.localizedDescription)")
             }
             if Task.isCancelled { break }
+            let ytResolved = ResearchSessionStore.resolveSession(forPlatform: .youtube, term: term, defaults: defaults)
             do {
                 let ytPosts = try await YouTubeLocalScraper.scrapeTopicVideos(
                     topic: term,
                     localBaseURL: baseURL,
+                    authHeader: ytResolved.authHeader,
                     httpLoader: httpLoader
                 )
                 if !ytPosts.isEmpty {
-                    _ = try await importNichePosts(ytPosts, topic: term, source: "Auto refresh YouTube", session: .anonymous)
+                    _ = try await importNichePosts(ytPosts, topic: term, source: "Auto refresh YouTube", session: ytResolved.context)
                 }
             } catch {
                 failures.append("YouTube (\(term)): \(error.localizedDescription)")
@@ -506,10 +511,12 @@ final class CatalogStore {
             }
         }
 
+        let ttResolved = ResearchSessionStore.resolveSession(forPlatform: .tiktok, term: topic, defaults: defaults)
         let ttVideos = eligible.filter { $0.platform == .tiktok }
         if !ttVideos.isEmpty {
             let statsMap = await FirecrawlLocalScraper.enrichTikTokVideoStats(
                 for: ttVideos,
+                authHeader: ttResolved.authHeader,
                 httpLoader: httpLoader
             )
             for (idx, video) in ttVideos.enumerated() {
@@ -541,11 +548,12 @@ final class CatalogStore {
 
         var videosUpdated = 0
         if !updatedPosts.isEmpty {
+            let syncSession: SessionContext = ttVideos.isEmpty ? .anonymous : ttResolved.context
             videosUpdated = try await CatalogClient.recordChecks(
                 posts: updatedPosts,
                 topic: topic,
                 source: "Video stat sync",
-                session: .anonymous,
+                session: syncSession,
                 now: now(),
                 runner: cliRunner
             ).saved
@@ -560,10 +568,12 @@ final class CatalogStore {
                 .uniqued()
                 .filter { library.followerCount(platform: platform, handle: $0) == nil }
             if !handles.isEmpty {
+                let auth = platform == .tiktok ? ttResolved.authHeader : nil
                 let counts = await YouTubeLocalScraper.fetchCreatorFollowers(
                     platform: platform,
                     handles: handles,
                     localBaseURL: FirecrawlKeyStore.loadLocalURL(defaults: defaults),
+                    authHeader: auth,
                     httpLoader: httpLoader
                 )
                 followersUpdated += try await CatalogClient.setFollowersBatch(
@@ -613,13 +623,51 @@ final class CatalogStore {
     }
 
     func fetchAndSaveFollowers(platform: Platform, handles: [CreatorHandle]) async throws -> Int {
-        let counts = await YouTubeLocalScraper.fetchCreatorFollowers(
-            platform: platform,
-            handles: handles,
-            localBaseURL: FirecrawlKeyStore.loadLocalURL(defaults: defaults),
-            httpLoader: httpLoader
-        )
-        let saved = try await CatalogClient.setFollowersBatch(platform: platform, counts: counts, runner: cliRunner)
+        let baseURL = FirecrawlKeyStore.loadLocalURL(defaults: defaults)
+        var allCounts: [CreatorHandle: Int] = [:]
+        if platform == .tiktok {
+            // Group tracked handles by their resolved TikTok account (creator assignment -> keyword match -> active/anon).
+            var groups: [String: (authHeader: String?, handles: [CreatorHandle])] = [:]
+            for handle in handles {
+                let creator = library.creators.first { c in
+                    c.accounts.contains { $0.platform == .tiktok && $0.handle == handle }
+                }
+                let creatorTopics: [String] = {
+                    if let creator {
+                        return library.videos.filter { $0.creatorId == creator.id }.compactMap(\.topic).uniqued()
+                    }
+                    return library.videos.filter { $0.platform == .tiktok && $0.handle == handle }.compactMap(\.topic).uniqued()
+                }()
+                let resolved = ResearchSessionStore.resolveSession(
+                    forPlatform: .tiktok,
+                    creatorID: creator?.id,
+                    creatorTopics: creatorTopics,
+                    defaults: defaults
+                )
+                let key = resolved.authHeader ?? ""
+                var entry = groups[key] ?? (authHeader: resolved.authHeader, handles: [])
+                entry.handles.append(handle)
+                groups[key] = entry
+            }
+            for (_, group) in groups {
+                let partial = await YouTubeLocalScraper.fetchCreatorFollowers(
+                    platform: .tiktok,
+                    handles: group.handles,
+                    localBaseURL: baseURL,
+                    authHeader: group.authHeader,
+                    httpLoader: httpLoader
+                )
+                for (handle, count) in partial { allCounts[handle] = count }
+            }
+        } else {
+            allCounts = await YouTubeLocalScraper.fetchCreatorFollowers(
+                platform: platform,
+                handles: handles,
+                localBaseURL: baseURL,
+                httpLoader: httpLoader
+            )
+        }
+        let saved = try await CatalogClient.setFollowersBatch(platform: platform, counts: allCounts, runner: cliRunner)
         if saved > 0 { try await reload() }
         return saved
     }

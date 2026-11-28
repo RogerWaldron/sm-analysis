@@ -557,6 +557,7 @@ enum YouTubeLocalScraper {
         platform: Platform,
         handles: [CreatorHandle],
         localBaseURL: String,
+        authHeader: String? = nil,
         httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async -> [CreatorHandle: Int] {
         let cleaned = handles.filter { !$0.isPlaceholder }
@@ -565,7 +566,7 @@ enum YouTubeLocalScraper {
             case .youtube:
                 await fetchYouTubeSubscriberCount(handle: handle, httpLoader: httpLoader)
             case .tiktok:
-                await fetchTikTokFollowerCount(handle: handle, localBaseURL: localBaseURL, httpLoader: httpLoader)
+                await fetchTikTokFollowerCount(handle: handle, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
             }
             return count.flatMap { $0 > 0 ? $0 : nil }
         }
@@ -599,6 +600,7 @@ enum YouTubeLocalScraper {
     private static func fetchTikTokFollowerCount(
         handle: CreatorHandle,
         localBaseURL: String,
+        authHeader: String? = nil,
         httpLoader: HTTPDataLoader
     ) async -> Int? {
         let profileURL = "\(Platform.tiktok.profileBaseURL)\(handle.rawValue)"
@@ -606,6 +608,9 @@ enum YouTubeLocalScraper {
             var request = URLRequest(url: url)
             request.timeoutInterval = 7
             request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
+            if let authHeader = authHeader?.trimmingCharacters(in: .whitespacesAndNewlines), !authHeader.isEmpty {
+                request.setValue(authHeader, forHTTPHeaderField: "Cookie")
+            }
             if let (data, response) = try? await httpLoader(request),
                let http = response as? HTTPURLResponse,
                (200...299).contains(http.statusCode) {
@@ -615,7 +620,7 @@ enum YouTubeLocalScraper {
                 }
             }
         }
-        if let page = try? await FirecrawlLocalScraper.scrapePage(url: profileURL, localBaseURL: localBaseURL, httpLoader: httpLoader) {
+        if let page = try? await FirecrawlLocalScraper.scrapePage(url: profileURL, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader) {
             if let m = page.html.firstMatch(of: /"followerCount"\s*:\s*(\d+)/), let n = Int(m.1), n > 0 {
                 return n
             }
