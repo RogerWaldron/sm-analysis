@@ -56,6 +56,7 @@ struct CommandPaletteSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
+    @State private var selectedIndex = 0
     @FocusState private var searchFocused: Bool
 
     private var normalizedQuery: String {
@@ -101,6 +102,9 @@ struct CommandPaletteSheet: View {
     }
 
     var body: some View {
+        let currentItems = items
+        let clampedIndex = currentItems.isEmpty ? 0 : min(max(0, selectedIndex), currentItems.count - 1)
+
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
                 SwissKicker("⌘K")
@@ -109,11 +113,23 @@ struct CommandPaletteSheet: View {
                     .font(.system(size: 14, weight: .medium))
                     .focused($searchFocused)
                     .onSubmit {
-                        if let first = items.first {
+                        if currentItems.indices.contains(clampedIndex) {
+                            let target = currentItems[clampedIndex]
                             dismiss()
-                            onSelect(first)
+                            onSelect(target)
                         }
                     }
+                if !query.isEmpty {
+                    Button {
+                        query = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(SwissColor.inkTertiary)
+                    }
+                    .buttonStyle(SwissIconButtonStyle())
+                    .accessibilityLabel("Clear query")
+                }
                 Button("Esc") { dismiss() }
                     .buttonStyle(SwissOutlineButtonStyle(compact: true))
                     .keyboardShortcut(.cancelAction)
@@ -123,41 +139,98 @@ struct CommandPaletteSheet: View {
 
             SwissHairline(strong: true)
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(items) { item in
-                        Button {
-                            dismiss()
-                            onSelect(item)
-                        } label: {
-                            HStack(spacing: 12) {
-                                Text(item.kicker)
-                                    .font(SwissFont.kicker)
-                                    .foregroundStyle(item.kicker == "NICHE" || item.kicker == "DISCOVER" ? SwissColor.accent : SwissColor.inkTertiary)
-                                    .frame(width: 82, alignment: .leading)
-                                Text(item.title)
-                                    .font(SwissFont.bodyStrong)
-                                    .foregroundStyle(SwissColor.ink)
-                                    .lineLimit(1)
-                                Spacer()
-                                Text(item.detail)
-                                    .font(SwissFont.microTabular)
-                                    .foregroundStyle(SwissColor.inkSecondary)
-                                    .lineLimit(1)
+            // Keyboard-initiated navigation uses zero animation (instantaneous response, Raycast-style).
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(currentItems.enumerated()), id: \.element.id) { index, item in
+                            let isActive = index == clampedIndex
+                            Button {
+                                dismiss()
+                                onSelect(item)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Text(item.kicker)
+                                        .font(SwissFont.kicker)
+                                        .foregroundStyle(
+                                            item.kicker == "NICHE" || item.kicker == "DISCOVER"
+                                                ? SwissColor.accent
+                                                : (isActive ? SwissColor.inkSecondary : SwissColor.inkTertiary)
+                                        )
+                                        .frame(width: 82, alignment: .leading)
+                                    Text(item.title)
+                                        .font(SwissFont.bodyStrong)
+                                        .foregroundStyle(SwissColor.ink)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text(item.detail)
+                                        .font(SwissFont.microTabular)
+                                        .foregroundStyle(isActive ? SwissColor.ink : SwissColor.inkSecondary)
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 10)
+                                .background(isActive ? SwissColor.surfaceMuted : Color.clear)
+                                .overlay(alignment: .leading) {
+                                    if isActive {
+                                        Rectangle()
+                                            .fill(SwissColor.accent)
+                                            .frame(width: 2)
+                                    }
+                                }
+                                .contentShape(Rectangle())
                             }
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 10)
-                            .contentShape(Rectangle())
+                            .buttonStyle(.plain)
+                            .id(item.id)
+                            .onHover { hovering in
+                                if hovering {
+                                    selectedIndex = index
+                                }
+                            }
+                            SwissHairline()
                         }
-                        .buttonStyle(.plain)
-                        SwissHairline()
+                    }
+                }
+                .onChange(of: clampedIndex) { _, newIdx in
+                    if currentItems.indices.contains(newIdx) {
+                        proxy.scrollTo(currentItems[newIdx].id, anchor: .center)
                     }
                 }
             }
+
+            SwissHairline()
+            HStack(spacing: 14) {
+                Text("↑↓ Navigate")
+                Text("↵ Open")
+                Text("Esc Close")
+                Spacer()
+                Text("\(currentItems.count) result\(currentItems.count == 1 ? "" : "s")")
+            }
+            .font(SwissFont.kicker.monospacedDigit())
+            .foregroundStyle(SwissColor.inkTertiary)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 8)
+            .background(SwissColor.canvas)
         }
         .frame(minWidth: 520, idealWidth: 580, minHeight: 340, idealHeight: 420)
         .background(SwissColor.surface)
-        .onAppear { searchFocused = true }
+        .onAppear {
+            selectedIndex = 0
+            searchFocused = true
+        }
+        .onChange(of: query) { _, _ in
+            selectedIndex = 0
+        }
+        .onKeyPress(.downArrow) {
+            guard !currentItems.isEmpty else { return .ignored }
+            selectedIndex = (clampedIndex + 1) % currentItems.count
+            return .handled
+        }
+        .onKeyPress(.upArrow) {
+            guard !currentItems.isEmpty else { return .ignored }
+            selectedIndex = (clampedIndex - 1 + currentItems.count) % currentItems.count
+            return .handled
+        }
     }
 }
 

@@ -145,6 +145,7 @@ struct CatalogTests {
             ("AdExplorerCoordinator status transitions & cancellation", testAdExplorerCoordinator),
             ("GalleryFilter search, format pills, snapshots & download CLI args", testGalleryFilterSnapshotsAndDownload),
             ("FP totality, algebraic models, combinators & deterministic parsing", testFunctionalInvariantsAndCombinators),
+            ("Comment opportunity filter & 3-source analyzer", testCommentOpportunityAnalyzer),
             ("BatchRefreshRunner happy path & momentum deltas", testBatchRefreshHappyPath),
             ("BatchRefreshRunner partial failure continues cleanly", testBatchRefreshPartialFailure),
             ("BatchRefreshRunner structured Task cancellation", testBatchRefreshCancellation),
@@ -640,7 +641,7 @@ struct CatalogTests {
 
         // CommentMiner with stub HTTP transport
         let ttVideo = try decodeVideo(platform: "tiktok", postId: "999", handle: "SignStar")
-        let ttHTML = #"{"comments":[{"text":"Does this app work offline?"},{"text":"Does this app work offline?"},{"text":"short"},{"text":"https://spam.example.com"},{"text":"Love the finger spelling drills!"}]}"#
+        let ttHTML = #"{"comments":[{"text":"Does this app work offline?"},{"text":"Does this app work offline?"},{"text":"nice"},{"text":"🔥🔥🔥🔥🔥"},{"text":"https://spam.example.com"},{"text":"Love the finger spelling drills!"}]}"#
         let fcPayload = try JSONSerialization.data(withJSONObject: [
             "data": ["markdown": "", "rawHtml": ttHTML, "html": ttHTML, "links": []]
         ])
@@ -948,5 +949,78 @@ struct CatalogTests {
         let env = ["FIRECRAWL_API_KEY": "fc-secret", "FIRECRAWL_API_URL": "http://localhost:9999"]
         try expectEqual(FirecrawlKeyStore.loadBackend(defaults: defaults, environment: env), .cloud)
         try expectEqual(FirecrawlKeyStore.loadLocalURL(defaults: defaults, environment: env), "http://localhost:9999")
+    }
+
+    private static func testCommentOpportunityAnalyzer() async throws {
+        // 1. Pre-processing filter: ignore < 5 chars and emoji-only comments
+        try expectEqual(CommentOpportunityAnalyzer.evaluateFilter("hi"), .ignoredTooShort)
+        try expectEqual(CommentOpportunityAnalyzer.evaluateFilter("  ok  "), .ignoredTooShort)
+        try expectEqual(CommentOpportunityAnalyzer.evaluateFilter("nice"), .ignoredTooShort)
+        try expectEqual(CommentOpportunityAnalyzer.evaluateFilter("🔥🔥🔥🔥🔥"), .ignoredEmojiOnly)
+        try expectEqual(CommentOpportunityAnalyzer.evaluateFilter(" 😂 ❤️ 👍 🙌 ✨ "), .ignoredEmojiOnly)
+        try expectEqual(CommentOpportunityAnalyzer.evaluateFilter("12345"), .accept("12345"))
+        try expectEqual(CommentOpportunityAnalyzer.evaluateFilter("  @brand "), .accept("@brand"))
+
+        // 2. Three opportunity sources: frustration, request, mention ("i use", "@", "website", "app")
+        let videoJSON: [String: Any] = [
+            "platform": "tiktok",
+            "postId": "opp1",
+            "creatorId": "c1",
+            "handle": "SignCoach",
+            "checkedAt": 1_700_000_000.0,
+            "hashtags": ["asl"],
+            "downloaded": false,
+            "savedComments": [
+                ["commentId": "c1", "text": "nice", "likes": 1, "scrapedAt": 1.0],
+                ["commentId": "c2", "text": "🔥🔥🔥🔥🔥", "likes": 2, "scrapedAt": 1.0],
+                ["commentId": "c3", "text": "This app is so frustrating and doesn't work", "likes": 50, "scrapedAt": 1.0],
+                ["commentId": "c4", "text": "Please add offline mode for Android", "likes": 40, "scrapedAt": 1.0],
+                ["commentId": "c5", "text": "I use Duolingo every morning", "likes": 30, "scrapedAt": 1.0],
+                ["commentId": "c6", "text": "Check @aslcoach for lessons", "likes": 25, "scrapedAt": 1.0],
+                ["commentId": "c7", "text": "Visit their website for charts", "likes": 20, "scrapedAt": 1.0],
+                ["commentId": "c8", "text": "Best app for learning fast", "likes": 15, "scrapedAt": 1.0],
+                ["commentId": "c9", "text": "I am so happy with this video", "likes": 10, "scrapedAt": 1.0],
+            ],
+        ]
+        let video = try JSONDecoder().decode(Video.self, from: JSONSerialization.data(withJSONObject: videoJSON))
+        let report = CommentOpportunityAnalyzer.analyze(videos: [video])
+
+        try expectEqual(report.totalRawComments, 9)
+        try expectEqual(report.ignoredTooShortCount, 1)
+        try expectEqual(report.ignoredEmojiOnlyCount, 1)
+        try expectEqual(report.processedCommentCount, 7)
+
+        try expectEqual(report.frustrations.map(\.commentText), ["This app is so frustrating and doesn't work"])
+        try expectEqual(report.requests.map(\.commentText), ["Please add offline mode for Android"])
+
+        let mentionTriggers = Set(report.mentions.map(\.matchedTrigger))
+        try expect(mentionTriggers.contains("i use"), "Should match 'i use'")
+        try expect(mentionTriggers.contains("@"), "Should match '@'")
+        try expect(mentionTriggers.contains("website"), "Should match 'website'")
+        try expect(mentionTriggers.contains("app"), "Should match 'app'")
+        try expectEqual(report.mentions.count, 5, "Should match 5 mention comments and NOT 'happy'")
+
+        // 3. Batch scraping only scrapes the passed breakout videos & filters junk
+        let v1 = try decodeVideo(platform: "tiktok", postId: "top1", handle: "SignStar")
+        let requestedURLs = RecordingBox<String>()
+        let scrapedMap = await CommentMiner.scrapeCommentsForVideos(
+            [v1],
+            localBaseURL: "http://localhost:3002",
+            httpLoader: { req in
+                if let body = req.httpBody,
+                   let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                   let u = obj["url"] as? String {
+                    await requestedURLs.append(u)
+                }
+                let html = #"{"comments":[{"text":"ok"},{"text":"😂😂😂😂😂"},{"text":"I use Lingvano instead!"}]}"#
+                let data = try JSONSerialization.data(withJSONObject: [
+                    "data": ["markdown": "", "rawHtml": html, "html": html, "links": []]
+                ])
+                return (data, makeHTTPResponse(url: req.url!, status: 200))
+            }
+        )
+        let urls = await requestedURLs.snapshot()
+        try expectEqual(urls.count, 1)
+        try expectEqual(scrapedMap[v1.postKey]?.map(\.text), ["I use Lingvano instead!"])
     }
 }

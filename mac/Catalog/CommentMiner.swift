@@ -7,6 +7,244 @@ struct ScrapedCommentItem: Sendable {
     let likes: Int?
 }
 
+enum OpportunityCategory: String, CaseIterable, Identifiable, Sendable {
+    case frustration = "Frustration"
+    case request = "Requests"
+    case mention = "Mentions"
+
+    var id: String { rawValue }
+}
+
+struct OpportunityCommentMatch: Identifiable, Equatable, Sendable {
+    let id: String
+    let category: OpportunityCategory
+    let matchedTrigger: String
+    let commentText: String
+    let author: String?
+    let likes: Int?
+    let videoPostKey: PostKey
+    let videoHandle: CreatorHandle
+    let videoTitle: String
+}
+
+struct OpportunityAnalysisReport: Equatable, Sendable {
+    let sourceVideoCount: Int
+    let totalRawComments: Int
+    let ignoredTooShortCount: Int
+    let ignoredEmojiOnlyCount: Int
+    let processedCommentCount: Int
+    let frustrations: [OpportunityCommentMatch]
+    let requests: [OpportunityCommentMatch]
+    let mentions: [OpportunityCommentMatch]
+
+    var totalSignals: Int {
+        frustrations.count + requests.count + mentions.count
+    }
+
+    func matches(for category: OpportunityCategory) -> [OpportunityCommentMatch] {
+        switch category {
+        case .frustration: frustrations
+        case .request: requests
+        case .mention: mentions
+        }
+    }
+}
+
+/// Pure, deterministic comment filter and 3-source opportunity extractor.
+enum CommentOpportunityAnalyzer {
+    enum FilterDecision: Equatable, Sendable {
+        case accept(String)
+        case ignoredTooShort
+        case ignoredEmojiOnly
+    }
+
+    static let minimumCharacterCount = 5
+
+    private static let frustrationPhrases: [String] = [
+        "doesn't work", "doesnt work", "don't work", "dont work", "not working",
+        "stopped working", "never works", "too expensive", "waste of money", "waste of time",
+        "so frustrating", "frustrated", "frustrating", "annoying", "confusing",
+        "struggling", "struggle", "hard to ", "can't figure", "cant figure",
+        "can't find", "cant find", "can't even", "cant even", "impossible",
+        "overpriced", "paywall", "terrible", "broken", "useless", "sucks",
+        "disappointed", "hate ", "hated", "glitch", "crash", "buggy",
+        "tired of", "sick of", "problem with", "issue with", "scam",
+    ]
+
+    private static let requestPhrases: [String] = [
+        "please add", "pls add", "can you add", "could you add", "should add",
+        "would love", "wish there was", "wish it had", "i wish ", "wish ",
+        "looking for ", "is there a ", "is there an ", "anyone know a ",
+        "does anyone know", "need a ", "need an ", "needs to ", "should have",
+        "i want ", "how do i ", "does it have", "do you have", "make an app",
+        "can we get", "feature request", "support for ", "for android", "for ios",
+        "for iphone", "offline mode", "free version", "where can i ", "link?",
+    ]
+
+    /// Returns true if a trimmed string consists exclusively of emoji, whitespace, and emoji modifiers/joiners.
+    static func isEmojiOnly(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+
+        var sawEmoji = false
+        for character in trimmed {
+            if character.unicodeScalars.allSatisfy(\.properties.isWhitespace) {
+                continue
+            }
+            if isEmojiCharacter(character) {
+                sawEmoji = true
+            } else {
+                return false
+            }
+        }
+        return sawEmoji
+    }
+
+    private static func isEmojiCharacter(_ character: Character) -> Bool {
+        let scalars = character.unicodeScalars
+        // ASCII digits/symbols ('0'-'9', '#', '*') have isEmoji == true in Unicode,
+        // so require emoji presentation or a combining emoji variation/keycap selector.
+        if scalars.contains(where: { $0.properties.isEmojiPresentation }) {
+            return true
+        }
+        if scalars.contains(where: { $0.value == 0xFE0F || $0.value == 0x20E3 })
+            && scalars.contains(where: { $0.properties.isEmoji }) {
+            return true
+        }
+        return false
+    }
+
+    static func evaluateFilter(_ raw: String) -> FilterDecision {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count < minimumCharacterCount {
+            return .ignoredTooShort
+        }
+        if isEmojiOnly(trimmed) {
+            return .ignoredEmojiOnly
+        }
+        return .accept(trimmed)
+    }
+
+    static func isProcessable(_ raw: String) -> Bool {
+        if case .accept = evaluateFilter(raw) { return true }
+        return false
+    }
+
+    static func frustrationTrigger(in text: String) -> String? {
+        let lower = text.lowercased()
+        return frustrationPhrases.first { lower.contains($0) }?.trimmingCharacters(in: .whitespaces)
+    }
+
+    static func requestTrigger(in text: String) -> String? {
+        let lower = text.lowercased()
+        return requestPhrases.first { lower.contains($0) }?.trimmingCharacters(in: .whitespaces)
+    }
+
+    static func mentionTrigger(in text: String) -> String? {
+        if text.firstMatch(of: /(?i)\bi\s+use\b/) != nil {
+            return "i use"
+        }
+        if text.contains("@") {
+            return "@"
+        }
+        if text.firstMatch(of: /(?i)\bwebsites?\b/) != nil {
+            return "website"
+        }
+        if text.firstMatch(of: /(?i)\bapps?\b/) != nil {
+            return "app"
+        }
+        return nil
+    }
+
+    static func analyze(videos: [Video]) -> OpportunityAnalysisReport {
+        var totalRaw = 0
+        var ignoredShort = 0
+        var ignoredEmoji = 0
+        var processed = 0
+        var frustrations: [OpportunityCommentMatch] = []
+        var requests: [OpportunityCommentMatch] = []
+        var mentions: [OpportunityCommentMatch] = []
+
+        for video in videos {
+            for comment in video.savedComments ?? [] {
+                totalRaw += 1
+                let clean: String
+                switch evaluateFilter(comment.text) {
+                case .ignoredTooShort:
+                    ignoredShort += 1
+                    continue
+                case .ignoredEmojiOnly:
+                    ignoredEmoji += 1
+                    continue
+                case .accept(let value):
+                    clean = value
+                }
+                processed += 1
+
+                if let trigger = frustrationTrigger(in: clean) {
+                    frustrations.append(OpportunityCommentMatch(
+                        id: "frustration:\(video.postKey):\(comment.id)",
+                        category: .frustration,
+                        matchedTrigger: trigger,
+                        commentText: clean,
+                        author: comment.author,
+                        likes: comment.likes,
+                        videoPostKey: video.postKey,
+                        videoHandle: video.handle,
+                        videoTitle: video.name
+                    ))
+                }
+                if let trigger = requestTrigger(in: clean) {
+                    requests.append(OpportunityCommentMatch(
+                        id: "request:\(video.postKey):\(comment.id)",
+                        category: .request,
+                        matchedTrigger: trigger,
+                        commentText: clean,
+                        author: comment.author,
+                        likes: comment.likes,
+                        videoPostKey: video.postKey,
+                        videoHandle: video.handle,
+                        videoTitle: video.name
+                    ))
+                }
+                if let trigger = mentionTrigger(in: clean) {
+                    mentions.append(OpportunityCommentMatch(
+                        id: "mention:\(video.postKey):\(comment.id)",
+                        category: .mention,
+                        matchedTrigger: trigger,
+                        commentText: clean,
+                        author: comment.author,
+                        likes: comment.likes,
+                        videoPostKey: video.postKey,
+                        videoHandle: video.handle,
+                        videoTitle: video.name
+                    ))
+                }
+            }
+        }
+
+        let sortMatches: ([OpportunityCommentMatch]) -> [OpportunityCommentMatch] = { list in
+            list.sorted { lhs, rhs in
+                let lLikes = lhs.likes ?? -1
+                let rLikes = rhs.likes ?? -1
+                if lLikes != rLikes { return lLikes > rLikes }
+                return lhs.commentText.count > rhs.commentText.count
+            }
+        }
+
+        return OpportunityAnalysisReport(
+            sourceVideoCount: videos.count,
+            totalRawComments: totalRaw,
+            ignoredTooShortCount: ignoredShort,
+            ignoredEmojiOnlyCount: ignoredEmoji,
+            processedCommentCount: processed,
+            frustrations: sortMatches(frustrations),
+            requests: sortMatches(requests),
+            mentions: sortMatches(mentions)
+        )
+    }
+}
+
 struct VoCInsights: Sendable {
     let objections: [String]
     let featureRequests: [String]
@@ -41,19 +279,43 @@ enum CommentMiner {
         return parseComments(from: page, platform: video.platform)
     }
 
+    static func scrapeCommentsForVideos(
+        _ videos: [Video],
+        localBaseURL: String,
+        authHeader: String? = nil,
+        maxConcurrency: Int = 3,
+        httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
+    ) async -> [PostKey: [ScrapedCommentItem]] {
+        let byKey = Dictionary(videos.map { ($0.postKey, $0) }, uniquingKeysWith: { first, _ in first })
+        return await concurrentCompactMapValues(videos.map(\.postKey), maxConcurrency: maxConcurrency) { key in
+            guard let video = byKey[key] else { return nil }
+            let scraped = try? await scrapeComments(
+                for: video,
+                localBaseURL: localBaseURL,
+                authHeader: authHeader,
+                httpLoader: httpLoader
+            )
+            return scraped.flatMap { $0.isEmpty ? nil : $0 }
+        }
+    }
+
     static func parseComments(from page: FirecrawlLocalScraper.PageResult, platform: Platform) -> [ScrapedCommentItem] {
         let rawTexts: [String] = switch platform {
         case .tiktok:
-            page.html.matches(of: /"text"\s*:\s*"([^"\\]{8,240})"/).map { String($0.1) }
+            page.html.matches(of: /"text"\s*:\s*"([^"\\]{5,240})"/).map { String($0.1) }
         case .youtube:
-            page.html.matches(of: /"contentText"\s*:\s*\{"runs"\s*:\s*\[\{"text"\s*:\s*"([^"\\]{8,240})"/).map { String($0.1) }
+            page.html.matches(of: /"contentText"\s*:\s*\{"runs"\s*:\s*\[\{"text"\s*:\s*"([^"\\]{5,240})"/).map { String($0.1) }
         }
         return rawTexts
             .map {
                 $0.replacingOccurrences(of: "\\n", with: " ")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            .filter { $0.count >= 8 && $0.count <= 320 && !$0.hasPrefix("http") }
+            .filter {
+                $0.count <= 320
+                    && !$0.hasPrefix("http")
+                    && CommentOpportunityAnalyzer.isProcessable($0)
+            }
             .uniqued { $0.lowercased() }
             .prefix(30)
             .map { ScrapedCommentItem(author: nil, text: $0, likes: nil) }

@@ -85,6 +85,7 @@ final class AdExplorerCoordinator {
 }
 
 struct AdExplorerView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let library: Library
     @Binding var platformFilter: Platform
     @Binding var selectedTopic: String?
@@ -392,24 +393,31 @@ struct AdExplorerView: View {
                     .padding(.vertical, 4)
             }
 
-            switch coordinator.status {
-            case .idle:
-                EmptyView()
-            case .busy(let label):
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.mini)
-                    Text(label).font(SwissFont.micro).foregroundStyle(SwissColor.ink)
-                }
-            case .succeeded(let message):
-                Text(message).font(SwissFont.micro).foregroundStyle(SwissColor.positive)
-            case .partial(let message, let warning):
-                HStack(spacing: 12) {
+            Group {
+                switch coordinator.status {
+                case .idle:
+                    EmptyView()
+                case .busy(let label):
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini)
+                        Text(label).font(SwissFont.micro).foregroundStyle(SwissColor.ink)
+                    }
+                    .transition(SwissMotion.transition(reduceMotion: reduceMotion))
+                case .succeeded(let message):
                     Text(message).font(SwissFont.micro).foregroundStyle(SwissColor.positive)
-                    Text(warning).font(SwissFont.micro).foregroundStyle(SwissColor.accent)
+                        .transition(SwissMotion.transition(reduceMotion: reduceMotion))
+                case .partial(let message, let warning):
+                    HStack(spacing: 12) {
+                        Text(message).font(SwissFont.micro).foregroundStyle(SwissColor.positive)
+                        Text(warning).font(SwissFont.micro).foregroundStyle(SwissColor.accent)
+                    }
+                    .transition(SwissMotion.transition(reduceMotion: reduceMotion))
+                case .failed(let message):
+                    Text(message).font(SwissFont.micro).foregroundStyle(SwissColor.accent)
+                        .transition(SwissMotion.transition(reduceMotion: reduceMotion))
                 }
-            case .failed(let message):
-                Text(message).font(SwissFont.micro).foregroundStyle(SwissColor.accent)
             }
+            .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: coordinator.status)
         }
         .padding(.horizontal, 28)
         .padding(.top, 20)
@@ -438,14 +446,14 @@ struct AdExplorerView: View {
             } actions: {
                 if outliersOnly && !platformAds.isEmpty {
                     Button("Show all \(platformFilter.displayName) ads") { outliersOnly = false }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(SwissPrimaryButtonStyle())
                 } else {
                     Button("Add ad URL") {
                         directURL = ""
                         directTopic = selectedTopic ?? ""
                         showDirectURLSheet = true
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(SwissPrimaryButtonStyle())
                 }
             }
         } else {

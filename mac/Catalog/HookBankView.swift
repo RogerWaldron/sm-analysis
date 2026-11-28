@@ -16,6 +16,7 @@ struct HookBankView: View {
     @State private var selectedTopic: String? = nil
     @State private var selectedHookType: String? = nil
     @State private var searchText = ""
+    @State private var copiedCommentID: String? = nil
 
     private var hookVideos: [Video] {
         library.videos.filter {
@@ -79,14 +80,11 @@ struct HookBankView: View {
                             .foregroundStyle(SwissColor.ink)
                     }
                     Spacer()
-                    TextField("Search hooks, OCR text, CTAs, comments…", text: $searchText)
-                        .textFieldStyle(.plain)
-                        .font(SwissFont.micro)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 6)
-                        .background(SwissColor.canvas)
-                        .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
-                        .frame(width: 260)
+                    SwissSearchField(
+                        placeholder: "Search hooks, OCR text, CTAs, comments…",
+                        text: $searchText,
+                        width: 270
+                    )
                 }
 
                 HStack(alignment: .bottom, spacing: 16) {
@@ -200,6 +198,7 @@ struct HookBankView: View {
                                         .frame(width: 54, alignment: .trailing)
                                 }
                                 .padding(.vertical, 10)
+                                .swissRowHover()
                                 SwissHairline()
                             }
                         }
@@ -243,12 +242,23 @@ struct HookBankView: View {
                                         }
                                     }
                                     Spacer()
-                                    Button("Copy") {
+                                    let isCopied = copiedCommentID == entry.comment.id
+                                    Button(isCopied ? "Copied" : "Copy") {
                                         NSPasteboard.general.clearContents()
                                         NSPasteboard.general.setString(entry.comment.text, forType: .string)
+                                        let id = entry.comment.id
+                                        copiedCommentID = id
+                                        Task { @MainActor in
+                                            try? await Task.sleep(for: .milliseconds(1600))
+                                            if copiedCommentID == id {
+                                                copiedCommentID = nil
+                                            }
+                                        }
                                     }
-                                    .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                                    .buttonStyle(SwissOutlineButtonStyle(active: isCopied, compact: true))
                                 }
+                                .padding(.vertical, 4)
+                                .swissRowHover()
                                 .fixedSize(horizontal: false, vertical: true)
                                 SwissHairline()
                             }

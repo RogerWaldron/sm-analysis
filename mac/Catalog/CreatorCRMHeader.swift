@@ -94,6 +94,7 @@ struct CreatorCRMHeader: View {
 }
 
 struct CreatorTrackingMenu: View {
+    @State private var isHovered = false
     let tracksContent: Bool
     let tracksAds: Bool
     let onChange: (Bool, Bool) -> Void
@@ -150,10 +151,20 @@ struct CreatorTrackingMenu: View {
             }
             .padding(.horizontal, 7)
             .padding(.vertical, 4)
-            .background(isTracked ? SwissColor.surfaceMuted : Color.clear, in: Rectangle())
+            .background(
+                isTracked ? SwissColor.surfaceMuted : (isHovered ? SwissColor.surfaceMuted.opacity(0.65) : Color.clear),
+                in: Rectangle()
+            )
             .overlay {
-                Rectangle().strokeBorder(isTracked ? SwissColor.ink.opacity(0.35) : SwissColor.hairline, lineWidth: 1)
+                Rectangle().strokeBorder(
+                    isTracked
+                        ? SwissColor.ink.opacity(isHovered ? 0.65 : 0.35)
+                        : (isHovered ? SwissColor.ink.opacity(0.45) : SwissColor.hairline),
+                    lineWidth: 1
+                )
             }
+            .animation(SwissMotion.hover, value: isHovered)
+            .onHover { isHovered = $0 }
         }
         .menuStyle(.borderlessButton)
         .fixedSize()

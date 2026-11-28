@@ -166,6 +166,7 @@ struct VideoSnapshotTimelineCard: View {
 
 /// Shared Download + 0-3s OCR/AI Deconstruction + VoC Comment Mining section for ANY organic or ad video.
 struct VideoCreativeToolsSection: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let video: Video
     let onDownloadVideo: (Video) async throws -> String
     let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> Void
@@ -203,25 +204,31 @@ struct VideoCreativeToolsSection: View {
                 .help("Scrape comments via Firecrawl Local and extract objections & verbatim phrases")
             }
 
-            switch status {
-            case .idle:
-                EmptyView()
-            case .busy(let message):
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.mini)
+            Group {
+                switch status {
+                case .idle:
+                    EmptyView()
+                case .busy(let message):
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini)
+                        Text(message)
+                            .font(SwissFont.micro)
+                            .foregroundStyle(SwissColor.inkSecondary)
+                    }
+                    .transition(SwissMotion.transition(reduceMotion: reduceMotion))
+                case .succeeded(let message):
                     Text(message)
                         .font(SwissFont.micro)
-                        .foregroundStyle(SwissColor.inkSecondary)
+                        .foregroundStyle(SwissColor.positive)
+                        .transition(SwissMotion.transition(reduceMotion: reduceMotion))
+                case .failed(let message):
+                    Text(message)
+                        .font(SwissFont.micro)
+                        .foregroundStyle(SwissColor.accent)
+                        .transition(SwissMotion.transition(reduceMotion: reduceMotion))
                 }
-            case .succeeded(let message):
-                Text(message)
-                    .font(SwissFont.micro)
-                    .foregroundStyle(SwissColor.positive)
-            case .failed(let message):
-                Text(message)
-                    .font(SwissFont.micro)
-                    .foregroundStyle(SwissColor.accent)
             }
+            .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: status)
 
             if let decon = video.deconstruction {
                 VStack(alignment: .leading, spacing: 5) {

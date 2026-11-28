@@ -91,6 +91,33 @@ enum SwissFont {
     static let microTabular = Font.system(size: 11, weight: .medium).monospacedDigit()
 }
 
+/// Emil Kowalski-inspired restrained motion system for a crisp desktop research tool:
+/// strong custom ease-out curves under 250ms, never ease-in, never scale(0), and
+/// graceful opacity-only degradation under Reduce Motion.
+enum SwissMotion {
+    /// Strong ease-out (`cubic-bezier(0.23, 1, 0.32, 1)`) for tactile press feedback (140ms).
+    static let press = Animation.timingCurve(0.23, 1.0, 0.32, 1.0, duration: 0.14)
+    /// Crisp hover color/border response (120ms).
+    static let hover = Animation.easeOut(duration: 0.12)
+    /// Strong ease-out for discrete UI state changes & status transitions (180ms).
+    static let state = Animation.timingCurve(0.23, 1.0, 0.32, 1.0, duration: 0.18)
+    /// Strong ease-out for gliding active-tab indicators (200ms).
+    static let tabSlide = Animation.timingCurve(0.23, 1.0, 0.32, 1.0, duration: 0.20)
+    /// Gentle opacity-only fade used when Reduce Motion is enabled.
+    static let reducedFade = Animation.easeOut(duration: 0.12)
+
+    static func pressScale(isPressed: Bool, reduceMotion: Bool, amount: CGFloat = 0.97) -> CGFloat {
+        (isPressed && !reduceMotion) ? amount : 1.0
+    }
+
+    static func transition(reduceMotion: Bool) -> AnyTransition {
+        if reduceMotion {
+            return .opacity
+        }
+        return .opacity.combined(with: .scale(scale: 0.96))
+    }
+}
+
 enum SwissNumber {
     static func compact(_ value: Double) -> String {
         if value >= 1_000_000 {
@@ -270,6 +297,7 @@ struct SwissKPIItem: Identifiable {
 }
 
 struct SwissKPIStrip: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let items: [SwissKPIItem]
 
     var body: some View {
@@ -286,6 +314,8 @@ struct SwissKPIStrip: View {
                             .font(SwissFont.kpiValue)
                             .foregroundStyle(item.emphasize ? SwissColor.accent : SwissColor.ink)
                             .lineLimit(1)
+                            .contentTransition(reduceMotion ? .identity : .numericText())
+                            .animation(reduceMotion ? nil : SwissMotion.state, value: item.value)
                         Text(item.detail)
                             .font(SwissFont.micro)
                             .foregroundStyle(SwissColor.inkSecondary)
@@ -318,6 +348,9 @@ struct SwissUnderlineTabItem<Value: Hashable>: Identifiable {
 }
 
 struct SwissUnderlineTabs<Value: Hashable>: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var indicatorNamespace
+    @State private var hoveredValue: Value?
     let items: [SwissUnderlineTabItem<Value>]
     @Binding var selection: Value
     var compact: Bool = false
@@ -326,8 +359,11 @@ struct SwissUnderlineTabs<Value: Hashable>: View {
         HStack(spacing: compact ? 16 : 22) {
             ForEach(items) { item in
                 let isSelected = selection == item.value
+                let isHovered = hoveredValue == item.value
                 Button {
-                    selection = item.value
+                    withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.tabSlide) {
+                        selection = item.value
+                    }
                 } label: {
                     VStack(spacing: compact ? 5 : 7) {
                         HStack(spacing: 5) {
@@ -335,23 +371,57 @@ struct SwissUnderlineTabs<Value: Hashable>: View {
                                 .font(compact
                                     ? .system(size: 11.5, weight: isSelected ? .semibold : .regular)
                                     : .system(size: 12.5, weight: isSelected ? .semibold : .regular))
-                                .foregroundStyle(isSelected ? SwissColor.ink : SwissColor.inkSecondary)
+                                .foregroundStyle(
+                                    isSelected || isHovered ? SwissColor.ink : SwissColor.inkSecondary
+                                )
                             if let count = item.count {
                                 Text("\(count)")
                                     .font(SwissFont.kicker.monospacedDigit())
                                     .foregroundStyle(isSelected ? SwissColor.accent : SwissColor.inkTertiary)
+                                    .contentTransition(reduceMotion ? .identity : .numericText())
                             }
                         }
-                        Rectangle()
-                            .fill(isSelected ? SwissColor.ink : Color.clear)
-                            .frame(height: compact ? 1.5 : 2)
+                        ZStack {
+                            Rectangle()
+                                .fill(Color.clear)
+                                .frame(height: compact ? 1.5 : 2)
+                            if isSelected {
+                                Rectangle()
+                                    .fill(SwissColor.ink)
+                                    .frame(height: compact ? 1.5 : 2)
+                                    .matchedGeometryEffect(
+                                        id: "swiss-tab-indicator",
+                                        in: indicatorNamespace,
+                                        isSource: true
+                                    )
+                            } else if isHovered {
+                                Rectangle()
+                                    .fill(SwissColor.hairline)
+                                    .frame(height: compact ? 1.5 : 2)
+                            }
+                        }
                     }
                     .fixedSize(horizontal: true, vertical: false)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(SwissTabButtonStyle())
+                .onHover { hovering in
+                    withAnimation(SwissMotion.hover) {
+                        hoveredValue = hovering ? item.value : (hoveredValue == item.value ? nil : hoveredValue)
+                    }
+                }
             }
         }
+    }
+}
+
+private struct SwissTabButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(SwissMotion.pressScale(isPressed: configuration.isPressed, reduceMotion: reduceMotion, amount: 0.98))
+            .animation(SwissMotion.press, value: configuration.isPressed)
     }
 }
 
@@ -468,34 +538,90 @@ enum SwissLanguageFilter {
 }
 
 struct SwissPrimaryButtonStyle: ButtonStyle {
-    @Environment(\.isEnabled) private var isEnabled
     var useAccent: Bool = false
     var compact: Bool = false
 
     func makeBody(configuration: Configuration) -> some View {
-        let bg = useAccent ? SwissColor.accent : SwissColor.ink
+        SwissPrimaryButtonBody(configuration: configuration, useAccent: useAccent, compact: compact)
+    }
+}
+
+private struct SwissPrimaryButtonBody: View {
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+    let configuration: ButtonStyle.Configuration
+    let useAccent: Bool
+    let compact: Bool
+
+    var body: some View {
+        let baseBG = useAccent ? SwissColor.accent : SwissColor.ink
         let fg = useAccent ? Color.white : SwissColor.surface
-        return configuration.label
+        let bgOpacity: Double = !isEnabled ? 0.35 : (configuration.isPressed ? 0.82 : (isHovered ? 0.88 : 1.0))
+
+        configuration.label
             .font(.system(size: compact ? 11.5 : 12, weight: .semibold))
             .foregroundStyle(fg)
             .padding(.horizontal, compact ? 10 : 13)
             .padding(.vertical, compact ? 5 : 7)
-            .background(bg.opacity(isEnabled ? (configuration.isPressed ? 0.8 : 1.0) : 0.35), in: Rectangle())
+            .background(baseBG.opacity(bgOpacity), in: Rectangle())
+            .scaleEffect(SwissMotion.pressScale(isPressed: configuration.isPressed && isEnabled, reduceMotion: reduceMotion))
             .contentShape(Rectangle())
+            .animation(SwissMotion.press, value: configuration.isPressed)
+            .animation(SwissMotion.hover, value: isHovered)
+            .onHover { isHovered = $0 }
     }
 }
 
 struct SwissOutlineButtonStyle: ButtonStyle {
-    @Environment(\.isEnabled) private var isEnabled
     var active: Bool = false
     var destructive: Bool = false
     var compact: Bool = false
 
     func makeBody(configuration: Configuration) -> some View {
+        SwissOutlineButtonBody(
+            configuration: configuration,
+            active: active,
+            destructive: destructive,
+            compact: compact
+        )
+    }
+}
+
+private struct SwissOutlineButtonBody: View {
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+    let configuration: ButtonStyle.Configuration
+    let active: Bool
+    let destructive: Bool
+    let compact: Bool
+
+    var body: some View {
         let fg: Color = destructive ? SwissColor.accent : (active ? SwissColor.surface : SwissColor.ink)
-        let bg: Color = active ? SwissColor.ink : (configuration.isPressed ? SwissColor.surfaceMuted : Color.clear)
-        let border: Color = destructive ? SwissColor.accent.opacity(0.55) : (active ? SwissColor.ink : SwissColor.hairline)
-        return configuration.label
+        let bg: Color = {
+            if active {
+                return SwissColor.ink.opacity(configuration.isPressed ? 0.84 : (isHovered ? 0.90 : 1.0))
+            }
+            if configuration.isPressed {
+                return destructive ? SwissColor.accent.opacity(0.14) : SwissColor.surfaceMuted
+            }
+            if isHovered && isEnabled {
+                return destructive ? SwissColor.accent.opacity(0.08) : SwissColor.surfaceMuted.opacity(0.65)
+            }
+            return Color.clear
+        }()
+        let border: Color = {
+            if destructive {
+                return SwissColor.accent.opacity(isHovered ? 0.85 : 0.55)
+            }
+            if active {
+                return SwissColor.ink
+            }
+            return isHovered && isEnabled ? SwissColor.ink.opacity(0.45) : SwissColor.hairline
+        }()
+
+        configuration.label
             .font(.system(size: compact ? 11.5 : 12, weight: .medium))
             .foregroundStyle(fg.opacity(isEnabled ? 1.0 : 0.4))
             .padding(.horizontal, compact ? 9 : 11)
@@ -504,7 +630,127 @@ struct SwissOutlineButtonStyle: ButtonStyle {
             .overlay {
                 Rectangle().strokeBorder(border.opacity(isEnabled ? 1.0 : 0.4), lineWidth: 1)
             }
+            .scaleEffect(SwissMotion.pressScale(isPressed: configuration.isPressed && isEnabled, reduceMotion: reduceMotion))
             .contentShape(Rectangle())
+            .animation(SwissMotion.press, value: configuration.isPressed)
+            .animation(SwissMotion.hover, value: isHovered)
+            .animation(SwissMotion.state, value: active)
+            .onHover { isHovered = $0 }
+    }
+}
+
+struct SwissIconButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(SwissMotion.pressScale(isPressed: configuration.isPressed, reduceMotion: reduceMotion, amount: 0.90))
+            .opacity(configuration.isPressed ? 0.72 : 1.0)
+            .animation(SwissMotion.press, value: configuration.isPressed)
+    }
+}
+
+struct SwissCardButtonStyle: ButtonStyle {
+    let selected: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        SwissCardButtonBody(configuration: configuration, selected: selected)
+    }
+}
+
+private struct SwissCardButtonBody: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+    let configuration: ButtonStyle.Configuration
+    let selected: Bool
+
+    var body: some View {
+        let borderColor: Color = selected
+            ? SwissColor.accent
+            : (isHovered ? SwissColor.ink.opacity(0.38) : SwissColor.hairline)
+
+        configuration.label
+            .overlay {
+                Rectangle()
+                    .strokeBorder(borderColor, lineWidth: selected ? 2 : 1)
+            }
+            .scaleEffect(SwissMotion.pressScale(isPressed: configuration.isPressed, reduceMotion: reduceMotion, amount: 0.985))
+            .contentShape(Rectangle())
+            .animation(SwissMotion.press, value: configuration.isPressed)
+            .animation(SwissMotion.hover, value: isHovered)
+            .animation(SwissMotion.state, value: selected)
+            .onHover { isHovered = $0 }
+    }
+}
+
+/// Reusable Swiss search input with focus border highlight and smooth clear button (never scale(0)).
+struct SwissSearchField: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @FocusState private var isFocused: Bool
+    @State private var isHovered = false
+    let placeholder: String
+    @Binding var text: String
+    var width: CGFloat = 230
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 11))
+                .foregroundStyle(isFocused ? SwissColor.ink : SwissColor.inkTertiary)
+            TextField(placeholder, text: $text)
+                .textFieldStyle(.plain)
+                .font(SwissFont.micro)
+                .focused($isFocused)
+            if !text.isEmpty {
+                Button {
+                    text = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(SwissColor.inkTertiary)
+                }
+                .buttonStyle(SwissIconButtonStyle())
+                .transition(SwissMotion.transition(reduceMotion: reduceMotion))
+                .accessibilityLabel("Clear search")
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5.5)
+        .background(SwissColor.canvas)
+        .overlay {
+            Rectangle()
+                .strokeBorder(
+                    isFocused ? SwissColor.ink : (isHovered ? SwissColor.ink.opacity(0.35) : SwissColor.hairline),
+                    lineWidth: 1
+                )
+        }
+        .frame(width: width)
+        .animation(SwissMotion.hover, value: isFocused)
+        .animation(SwissMotion.hover, value: isHovered)
+        .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: text.isEmpty)
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct SwissRowHoverModifier: ViewModifier {
+    @State private var isHovered = false
+    var horizontalBleed: CGFloat = 8
+
+    func body(content: Content) -> some View {
+        content
+            .padding(.horizontal, horizontalBleed)
+            .background(isHovered ? SwissColor.surfaceMuted.opacity(0.55) : Color.clear)
+            .padding(.horizontal, -horizontalBleed)
+            .contentShape(Rectangle())
+            .animation(SwissMotion.hover, value: isHovered)
+            .onHover { isHovered = $0 }
+    }
+}
+
+extension View {
+    /// Subtle hover tint for wide multi-column Swiss table rows with zero layout shift.
+    func swissRowHover(bleed: CGFloat = 8) -> some View {
+        modifier(SwissRowHoverModifier(horizontalBleed: bleed))
     }
 }
 

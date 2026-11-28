@@ -81,6 +81,7 @@ enum ResearchSessionStore {
 }
 
 struct ResearchSessionMenu: View {
+    @State private var isHovered = false
     let platform: Platform
     let profiles: [ResearchSessionProfile]
     @Binding var activeProfileID: String?
@@ -136,9 +137,17 @@ struct ResearchSessionMenu: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 4.5)
+            .background(isHovered ? SwissColor.surfaceMuted.opacity(0.65) : Color.clear, in: Rectangle())
             .overlay {
-                Rectangle().strokeBorder(isAnon ? SwissColor.hairline : SwissColor.accent.opacity(0.5), lineWidth: 1)
+                Rectangle().strokeBorder(
+                    isAnon
+                        ? (isHovered ? SwissColor.ink.opacity(0.45) : SwissColor.hairline)
+                        : SwissColor.accent.opacity(isHovered ? 0.85 : 0.5),
+                    lineWidth: 1
+                )
             }
+            .animation(SwissMotion.hover, value: isHovered)
+            .onHover { isHovered = $0 }
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
@@ -262,7 +271,7 @@ struct ResearchSessionManagerSheet: View {
                     authFilePath = ""
                     notes = ""
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(SwissPrimaryButtonStyle())
                 .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     || authFilePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }

@@ -1546,7 +1546,7 @@ struct NicheExplorerView: View {
             } actions: {
                 if backend == .cloud && !hasStoredKey {
                     Button("Configure Firecrawl Connection") { showKeySheet = true }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(SwissPrimaryButtonStyle())
                 }
             }
         }

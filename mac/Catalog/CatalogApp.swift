@@ -293,11 +293,12 @@ struct CatalogView: View {
                 HStack {
                     Spacer()
                     Button("Cancel", role: .cancel) { activeSheet = nil }
+                        .buttonStyle(SwissOutlineButtonStyle())
                     Button("Link account") {
                         activeSheet = nil
                         run(["link-account", targetCreator.id, linkHandle, "--platform", linkPlatform.rawValue])
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(SwissPrimaryButtonStyle())
                     .disabled(linkHandle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
@@ -508,29 +509,11 @@ struct CatalogView: View {
                 }
 
                 SwissFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 11))
-                            .foregroundStyle(SwissColor.inkTertiary)
-                        TextField("Search title, @handle, #tag, brand…", text: $filter.searchText)
-                            .textFieldStyle(.plain)
-                            .font(SwissFont.micro)
-                        if !filter.searchText.isEmpty {
-                            Button {
-                                filter.searchText = ""
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(SwissColor.inkTertiary)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(SwissColor.canvas)
-                    .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
-                    .frame(width: 225)
+                    SwissSearchField(
+                        placeholder: "Search title, @handle, #tag, brand…",
+                        text: $filter.searchText,
+                        width: 225
+                    )
 
                     ForEach(ScorecardFormatFilter.allCases) { format in
                         Button(format.rawValue) { filter.formatFilter = format }

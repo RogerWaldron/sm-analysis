@@ -21,6 +21,7 @@ private func localPreview(image: String?, movie: String?) async -> CGImage? {
 }
 
 struct VideoCard: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let video: Video
     var selected: Bool
     var saveAvailable: Bool?
@@ -38,10 +39,12 @@ struct VideoCard: View {
                             Image(decorative: cover, scale: 1)
                                 .resizable()
                                 .scaledToFill()
+                                .transition(.opacity)
                         } else if let raw = video.thumbnailUrl, let url = URL(string: raw), url.scheme == "https" {
-                            AsyncImage(url: url) { phase in
+                            AsyncImage(url: url, transaction: Transaction(animation: reduceMotion ? SwissMotion.reducedFade : SwissMotion.state)) { phase in
                                 if let image = phase.image {
                                     image.resizable().scaledToFill()
+                                        .transition(.opacity)
                                 } else {
                                     placeholder
                                 }
@@ -50,6 +53,7 @@ struct VideoCard: View {
                             placeholder
                         }
                     }
+                    .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: cover != nil)
                     .clipped()
 
                 SwissHairline()
@@ -92,13 +96,8 @@ struct VideoCard: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(SwissColor.surface)
-            .overlay {
-                Rectangle()
-                    .strokeBorder(selected ? SwissColor.accent : SwissColor.hairline, lineWidth: selected ? 2 : 1)
-            }
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SwissCardButtonStyle(selected: selected))
         .accessibilityAddTraits(selected ? .isSelected : [])
         .task(id: [video.thumbnailPath, video.downloaded ? video.moviePath : nil, String(video.checkedAt)]) {
             cover = nil

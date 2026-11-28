@@ -66,14 +66,11 @@ struct CreatorPipelineView: View {
                             .foregroundStyle(SwissColor.ink)
                     }
                     Spacer()
-                    TextField("Filter creators or notes…", text: $searchText)
-                        .textFieldStyle(.plain)
-                        .font(SwissFont.micro)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 6)
-                        .background(SwissColor.canvas)
-                        .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
-                        .frame(width: 220)
+                    SwissSearchField(
+                        placeholder: "Filter creators or notes…",
+                        text: $searchText,
+                        width: 230
+                    )
                 }
 
                 SwissFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
@@ -217,6 +214,7 @@ struct CreatorPipelineView: View {
                                     .frame(width: 56, alignment: .trailing)
                                 }
                                 .padding(.vertical, 10)
+                                .swissRowHover()
                                 SwissHairline()
                             }
                         }

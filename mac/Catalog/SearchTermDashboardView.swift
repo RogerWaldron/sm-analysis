@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -87,6 +88,9 @@ struct SearchTermDashboardView: View {
     @State private var generatingBrief = false
     @State private var resolvingCreators = false
     @State private var fetchingFollowers = false
+    @State private var scrapingTopComments = false
+    @State private var selectedOpportunityTab: OpportunityCategory = .frustration
+    @State private var copiedOpportunityID: String? = nil
     @State private var showDeleteConfirm = false
     @State private var inspectingVideo: Video?
     @State private var statusMessage: String?
@@ -293,10 +297,14 @@ struct SearchTermDashboardView: View {
     }
 
     private var savedComments: [(handle: CreatorHandle, text: String, likes: Int?)] {
-        scopedVideos.flatMap { video in
+        topBreakoutVideos.flatMap { video in
             (video.savedComments ?? []).map { (handle: video.handle, text: $0.text, likes: $0.likes) }
         }
         .sorted { ($0.likes ?? -1) > ($1.likes ?? -1) }
+    }
+
+    private var opportunityReport: OpportunityAnalysisReport {
+        CommentOpportunityAnalyzer.analyze(videos: topBreakoutVideos)
     }
 
     private var trackedCreatorCount: Int {
@@ -364,7 +372,7 @@ struct SearchTermDashboardView: View {
                         if !organicHashtags.isEmpty || !savedSuggestions.isEmpty {
                             tagsAndSuggestionsSection
                         }
-                        if !savedComments.isEmpty {
+                        if !topBreakoutVideos.isEmpty {
                             vocSection
                         }
                     }
@@ -728,12 +736,30 @@ struct SearchTermDashboardView: View {
                 title: "Breakout & Top Videos",
                 subtitle: activeSliceLabel
             ) {
-                Button("Explore all \(scopedVideos.count) →") {
-                    onOpenNicheExplorer(term, platformFilter)
+                HStack(spacing: 10) {
+                    Button {
+                        scrapeTopBreakoutComments()
+                    } label: {
+                        if scrapingTopComments {
+                            HStack(spacing: 5) {
+                                ProgressView().controlSize(.mini)
+                                Text("Scraping comments…")
+                            }
+                        } else {
+                            Text("Scrape Top Comments (\(topBreakoutVideos.count))")
+                        }
+                    }
+                    .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                    .disabled(scrapingTopComments)
+                    .help("Scrape comment sections ONLY for these Breakout & Top Videos to mine frustration, request, and mention opportunities")
+
+                    Button("Explore all \(scopedVideos.count) →") {
+                        onOpenNicheExplorer(term, platformFilter)
+                    }
+                    .buttonStyle(.plain)
+                    .font(SwissFont.microStrong)
+                    .foregroundStyle(SwissColor.ink)
                 }
-                .buttonStyle(.plain)
-                .font(SwissFont.microStrong)
-                .foregroundStyle(SwissColor.ink)
             }
 
             if let note = sortAvailabilityNote {
@@ -1085,39 +1111,184 @@ struct SearchTermDashboardView: View {
     }
 
     private var vocSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let report = opportunityReport
+        let ignoredTotal = report.ignoredTooShortCount + report.ignoredEmojiOnlyCount
+        let activeMatches = report.matches(for: selectedOpportunityTab)
+
+        return VStack(alignment: .leading, spacing: 12) {
             SwissSectionHeader(
                 index: "07",
-                title: "Voice of Customer",
-                subtitle: "\(savedComments.count) comments"
+                title: "Opportunity Signals",
+                subtitle: "Breakout & Top Videos (\(report.sourceVideoCount))"
             ) {
-                Button("Mine more →") {
-                    onOpenAdExplorer(term, platformFilter)
+                HStack(spacing: 10) {
+                    Button {
+                        scrapeTopBreakoutComments()
+                    } label: {
+                        if scrapingTopComments {
+                            HStack(spacing: 5) {
+                                ProgressView().controlSize(.mini)
+                                Text("Scraping…")
+                            }
+                        } else {
+                            Text("Scrape Top Comments")
+                        }
+                    }
+                    .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                    .disabled(scrapingTopComments || topBreakoutVideos.isEmpty)
+
+                    Button("Ad Explorer →") {
+                        onOpenAdExplorer(term, platformFilter)
+                    }
+                    .buttonStyle(.plain)
+                    .font(SwissFont.microStrong)
+                    .foregroundStyle(SwissColor.ink)
                 }
-                .buttonStyle(.plain)
-                .font(SwissFont.microStrong)
-                .foregroundStyle(SwissColor.ink)
             }
 
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(Array(savedComments.prefix(5).enumerated()), id: \.offset) { _, comment in
-                    HStack(alignment: .top, spacing: 12) {
-                        Rectangle()
-                            .fill(SwissColor.hairline)
-                            .frame(width: 2)
-                        Text("“\(comment.text)”")
-                            .font(SwissFont.body)
-                            .foregroundStyle(SwissColor.ink)
-                        Spacer()
-                        Text("@\(comment.handle)")
-                            .font(SwissFont.micro)
-                            .foregroundStyle(SwissColor.inkSecondary)
+            if report.totalRawComments == 0 {
+                Text("No comments collected yet for the \(topBreakoutVideos.count) Breakout & Top Video(s) above. Click Scrape Top Comments to extract frustration, request, and mention opportunities (ignoring <5 chars and emoji-only comments).")
+                    .font(SwissFont.micro)
+                    .foregroundStyle(SwissColor.inkSecondary)
+            } else {
+                Text("\(report.processedCommentCount) comments processed · \(ignoredTotal) ignored (<5 chars or emoji-only) · \(report.totalSignals) opportunity signal(s)")
+                    .font(SwissFont.microTabular)
+                    .foregroundStyle(SwissColor.inkSecondary)
+
+                SwissUnderlineTabs(
+                    items: OpportunityCategory.allCases.map { category in
+                        SwissUnderlineTabItem(category, label: category.rawValue, count: report.matches(for: category).count)
+                    },
+                    selection: $selectedOpportunityTab,
+                    compact: true
+                )
+
+                if activeMatches.isEmpty {
+                    let hint: String = switch selectedOpportunityTab {
+                    case .frustration:
+                        "No frustration phrases matched yet (e.g. \"doesn't work\", \"too expensive\", \"confusing\", \"struggling\")."
+                    case .request:
+                        "No request phrases matched yet (e.g. \"wish there was\", \"please add\", \"looking for\", \"need an app\")."
+                    case .mention:
+                        "No competitor/tool mentions matched yet (\"i use\", \"@\", \"website\", \"app\")."
                     }
-                    .fixedSize(horizontal: false, vertical: true)
+                    Text(hint)
+                        .font(SwissFont.micro)
+                        .foregroundStyle(SwissColor.inkTertiary)
+                        .padding(.vertical, 4)
+                } else {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(activeMatches.prefix(30)) { match in
+                            let barColor: Color = switch match.category {
+                            case .frustration: SwissColor.accent
+                            case .request: SwissColor.caution
+                            case .mention: SwissColor.positive
+                            }
+                            let isCopied = copiedOpportunityID == match.id
+
+                            HStack(alignment: .top, spacing: 12) {
+                                Rectangle()
+                                    .fill(barColor)
+                                    .frame(width: 2)
+
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("“\(match.commentText)”")
+                                        .font(SwissFont.body)
+                                        .foregroundStyle(SwissColor.ink)
+                                        .textSelection(.enabled)
+
+                                    HStack(spacing: 8) {
+                                        SwissTag(match.matchedTrigger, tone: match.category == .frustration ? .accent : .neutral)
+                                        Button {
+                                            if let target = topBreakoutVideos.first(where: { $0.postKey == match.videoPostKey }) {
+                                                inspectingVideo = target
+                                            }
+                                        } label: {
+                                            Text("@\(match.videoHandle) · \(match.videoTitle)")
+                                                .font(SwissFont.micro)
+                                                .foregroundStyle(SwissColor.inkSecondary)
+                                                .lineLimit(1)
+                                        }
+                                        .buttonStyle(.plain)
+
+                                        if let likes = match.likes, likes > 0 {
+                                            Text("\(SwissNumber.compact(likes)) likes")
+                                                .font(SwissFont.microTabular)
+                                                .foregroundStyle(SwissColor.inkTertiary)
+                                        }
+                                    }
+                                }
+
+                                Spacer()
+
+                                Button(isCopied ? "Copied" : "Copy") {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(match.commentText, forType: .string)
+                                    let id = match.id
+                                    copiedOpportunityID = id
+                                    Task { @MainActor in
+                                        try? await Task.sleep(for: .milliseconds(1600))
+                                        if copiedOpportunityID == id {
+                                            copiedOpportunityID = nil
+                                        }
+                                    }
+                                }
+                                .buttonStyle(SwissOutlineButtonStyle(active: isCopied, compact: true))
+                            }
+                            .padding(.vertical, 8)
+                            .swissRowHover()
+                            .fixedSize(horizontal: false, vertical: true)
+                            SwissHairline()
+                        }
+                    }
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func scrapeTopBreakoutComments() {
+        let targets = topBreakoutVideos
+        guard !targets.isEmpty, !scrapingTopComments else { return }
+        scrapingTopComments = true
+        statusMessage = nil
+        errorMessage = nil
+        let baseURL = FirecrawlKeyStore.loadLocalURL()
+        let authHeader: String? = {
+            guard let id = ResearchSessionStore.activeProfileID(for: platformFilter) else { return nil }
+            return ResearchSessionStore.loadProfiles().first { $0.id == id && $0.platform == platformFilter }?.loadHeaderValue()
+        }()
+
+        Task {
+            defer { scrapingTopComments = false }
+            let scrapedMap = await CommentMiner.scrapeCommentsForVideos(
+                targets,
+                localBaseURL: baseURL,
+                authHeader: authHeader
+            )
+            var totalSaved = 0
+            var videosSaved = 0
+            var saveError: String?
+
+            for video in targets {
+                guard let items = scrapedMap[video.postKey], !items.isEmpty else { continue }
+                do {
+                    let saved = try await onSaveComments(video, items)
+                    totalSaved += saved
+                    videosSaved += 1
+                } catch {
+                    saveError = error.localizedDescription
+                }
+            }
+
+            if totalSaved > 0 {
+                statusMessage = "Scraped \(totalSaved) processable comment(s) across \(videosSaved)/\(targets.count) Breakout & Top Video(s)."
+            } else if let saveError {
+                errorMessage = saveError
+            } else {
+                errorMessage = "No processable comments extracted from top \(targets.count) video(s). Check Firecrawl Local or research session."
+            }
+        }
     }
 
     private func selectBestPlatform() {

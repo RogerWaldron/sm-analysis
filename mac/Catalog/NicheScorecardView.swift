@@ -275,7 +275,7 @@ struct NicheScorecardView: View {
                                 .foregroundStyle(row.isKeptNiche ? SwissColor.accent : SwissColor.inkTertiary)
                                 .padding(.top, 2)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(SwissIconButtonStyle())
                         .help(row.isKeptNiche ? "Remove from Niche section" : "Keep as Niche")
 
                         VStack(alignment: .leading, spacing: 3) {
@@ -354,6 +354,7 @@ struct NicheScorecardView: View {
                     .frame(width: actionW, alignment: .trailing)
                 }
                 .padding(.vertical, 10)
+                .swissRowHover()
                 SwissHairline()
             }
         }
