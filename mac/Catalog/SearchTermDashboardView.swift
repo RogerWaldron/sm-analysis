@@ -63,6 +63,7 @@ enum DashboardVideoSort: String, CaseIterable, Identifiable {
 }
 
 struct SearchTermDashboardView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let term: String
     let isSavedNiche: Bool
     let isArchived: Bool
@@ -91,6 +92,7 @@ struct SearchTermDashboardView: View {
     @State private var scrapingTopComments = false
     @State private var selectedOpportunityTab: OpportunityCategory = .frustration
     @State private var copiedOpportunityID: String? = nil
+    @State private var overflowHovered = false
     @State private var showDeleteConfirm = false
     @State private var inspectingVideo: Video?
     @State private var statusMessage: String?
@@ -527,7 +529,15 @@ struct SearchTermDashboardView: View {
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(SwissColor.ink)
                             .frame(width: 28, height: 26)
-                            .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
+                            .background(overflowHovered ? SwissColor.surfaceMuted.opacity(0.65) : Color.clear, in: Rectangle())
+                            .overlay {
+                                Rectangle().strokeBorder(
+                                    overflowHovered ? SwissColor.ink.opacity(0.45) : SwissColor.hairline,
+                                    lineWidth: 1
+                                )
+                            }
+                            .animation(SwissMotion.hover, value: overflowHovered)
+                            .onHover { overflowHovered = $0 }
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
@@ -545,18 +555,24 @@ struct SearchTermDashboardView: View {
 
                 Spacer()
 
-                if let statusMessage {
-                    Text(statusMessage)
-                        .font(SwissFont.micro)
-                        .foregroundStyle(SwissColor.positive)
-                        .padding(.bottom, 5)
+                Group {
+                    if let statusMessage {
+                        Text(statusMessage)
+                            .font(SwissFont.micro)
+                            .foregroundStyle(SwissColor.positive)
+                            .padding(.bottom, 5)
+                            .transition(SwissMotion.transition(reduceMotion: reduceMotion))
+                    }
+                    if let errorMessage {
+                        Text(errorMessage)
+                            .font(SwissFont.micro)
+                            .foregroundStyle(SwissColor.accent)
+                            .padding(.bottom, 5)
+                            .transition(SwissMotion.transition(reduceMotion: reduceMotion))
+                    }
                 }
-                if let errorMessage {
-                    Text(errorMessage)
-                        .font(SwissFont.micro)
-                        .foregroundStyle(SwissColor.accent)
-                        .padding(.bottom, 5)
-                }
+                .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: statusMessage)
+                .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: errorMessage)
             }
         }
         .padding(.horizontal, 28)
@@ -756,7 +772,7 @@ struct SearchTermDashboardView: View {
                     Button("Explore all \(scopedVideos.count) →") {
                         onOpenNicheExplorer(term, platformFilter)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(SwissLinkButtonStyle())
                     .font(SwissFont.microStrong)
                     .foregroundStyle(SwissColor.ink)
                 }
@@ -888,6 +904,7 @@ struct SearchTermDashboardView: View {
                         .frame(width: 112, alignment: .trailing)
                     }
                     .padding(.vertical, 9)
+                    .swissRowHover()
                     SwissHairline()
                 }
             }
@@ -905,7 +922,7 @@ struct SearchTermDashboardView: View {
                 Button("Compare platform search →") {
                     onOpenNicheExplorer(term, platformFilter)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(SwissLinkButtonStyle())
                 .font(SwissFont.microStrong)
                 .foregroundStyle(SwissColor.ink)
             }
@@ -990,6 +1007,7 @@ struct SearchTermDashboardView: View {
                         .frame(width: 118, alignment: .trailing)
                     }
                     .padding(.vertical, 8)
+                    .swissRowHover()
                     SwissHairline()
                 }
             }
@@ -1008,7 +1026,7 @@ struct SearchTermDashboardView: View {
                 Button("Open Ad Explorer →") {
                     onOpenAdExplorer(term, platformFilter)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(SwissLinkButtonStyle())
                 .font(SwissFont.microStrong)
                 .foregroundStyle(SwissColor.ink)
             }
@@ -1061,6 +1079,7 @@ struct SearchTermDashboardView: View {
                             .frame(width: 72, alignment: .trailing)
                     }
                     .padding(.vertical, 8)
+                    .swissRowHover()
                     SwissHairline()
                 }
             }
@@ -1140,7 +1159,7 @@ struct SearchTermDashboardView: View {
                     Button("Ad Explorer →") {
                         onOpenAdExplorer(term, platformFilter)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(SwissLinkButtonStyle())
                     .font(SwissFont.microStrong)
                     .foregroundStyle(SwissColor.ink)
                 }

@@ -71,14 +71,13 @@ struct CreatorCRMHeader: View {
                     }
                 }
 
-                TextField("UGC outreach notes, rates, email…", text: $notesDraft)
-                    .textFieldStyle(.plain)
-                    .font(SwissFont.micro)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(SwissColor.canvas)
-                    .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
-                    .frame(maxWidth: 340)
+                SwissTextField(
+                    placeholder: "UGC outreach notes, rates, email…",
+                    text: $notesDraft,
+                    font: SwissFont.micro,
+                    onSubmit: { onUpdateOutreach(selectedStatus, notesDraft) }
+                )
+                .frame(maxWidth: 340)
 
                 Button("Save CRM") {
                     onUpdateOutreach(selectedStatus, notesDraft)

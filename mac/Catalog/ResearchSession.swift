@@ -232,26 +232,26 @@ struct ResearchSessionManagerSheet: View {
                 }
             }
 
-            Divider()
-            Text("Add \(platform.displayName) account profile").font(.headline)
-            TextField("Profile name (e.g. ASL Persona, App Ads Burner)", text: $name)
-                .textFieldStyle(.roundedBorder)
-            HStack {
-                TextField("Session file path", text: $authFilePath)
-                    .textFieldStyle(.roundedBorder)
+            SwissHairline()
+            SwissKicker("Add \(platform.displayName) Account Profile")
+            SwissTextField(placeholder: "Profile name (e.g. ASL Persona, App Ads Burner)", text: $name)
+            HStack(spacing: 8) {
+                SwissTextField(placeholder: "Session file path", text: $authFilePath)
                 Button("Choose file…") { pickFile() }
+                    .buttonStyle(SwissOutlineButtonStyle())
             }
-            TextField("Optional notes (e.g. Warmed on ASL & learning apps)", text: $notes)
-                .textFieldStyle(.roundedBorder)
+            SwissTextField(placeholder: "Optional notes (e.g. Warmed on ASL & learning apps)", text: $notes)
 
             HStack {
                 Button("Switch to Anonymous") {
                     activeProfileID = nil
                     ResearchSessionStore.setActiveProfileID(nil, for: platform)
                 }
+                .buttonStyle(SwissOutlineButtonStyle())
                 .disabled(activeProfileID == nil)
                 Spacer()
                 Button("Done") { dismiss() }
+                    .buttonStyle(SwissOutlineButtonStyle())
                 Button("Add profile") {
                     let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
                     let trimmedPath = authFilePath.trimmingCharacters(in: .whitespacesAndNewlines)

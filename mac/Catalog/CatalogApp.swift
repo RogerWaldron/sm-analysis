@@ -179,7 +179,7 @@ struct CatalogView: View {
                             .foregroundStyle(SwissColor.ink)
                             .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(SwissLinkButtonStyle())
 
                         Spacer()
 
@@ -194,8 +194,9 @@ struct CatalogView: View {
                                     .font(SwissFont.kicker)
                                     .foregroundStyle(SwissColor.inkSecondary)
                             }
+                            .animation(SwissMotion.state, value: localFirecrawlOnline)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(SwissLinkButtonStyle())
                         .help("Firecrawl Local status (\(FirecrawlKeyStore.loadLocalURL())). Click to re-check.")
                     }
                     .padding(.horizontal, 14)
@@ -260,36 +261,79 @@ struct CatalogView: View {
         switch sheet {
         case .importPlaylist:
             VStack(alignment: .leading, spacing: 16) {
-                Text("Import TikTok playlist").font(.title2.bold())
-                TextField("Playlist link", text: $playlistLink, prompt: Text("Paste a TikTok creator playlist URL"))
-                    .textFieldStyle(.roundedBorder)
+                VStack(alignment: .leading, spacing: 4) {
+                    SwissKicker("TIKTOK PLAYLIST")
+                    Text("Import TikTok playlist")
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundStyle(SwissColor.ink)
+                }
+                SwissTextField(
+                    placeholder: "Paste a TikTok creator playlist URL",
+                    text: $playlistLink,
+                    onSubmit: {
+                        if !playlistLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            importPlaylist()
+                        }
+                    }
+                )
                 HStack {
                     Spacer()
                     Button("Cancel", role: .cancel) { activeSheet = nil }
-                    Button("Import playlist") { importPlaylist() }.keyboardShortcut(.defaultAction)
+                        .buttonStyle(SwissOutlineButtonStyle())
+                    Button("Import playlist") { importPlaylist() }
+                        .buttonStyle(SwissPrimaryButtonStyle())
+                        .keyboardShortcut(.defaultAction)
                         .disabled(playlistLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
-            }.padding(22).frame(width: 470)
+            }
+            .padding(22)
+            .frame(width: 470)
+            .background(SwissColor.surface)
 
         case .trackCreator:
-            Form {
-                TextField("Creator handle", text: $handle).onSubmit { track() }
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 4) {
+                    SwissKicker("CREATOR")
+                    Text("Track creator")
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundStyle(SwissColor.ink)
+                }
+                SwissTextField(
+                    placeholder: "Creator handle (e.g. @asl_for_teens)",
+                    text: $handle,
+                    onSubmit: {
+                        if !handle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            track()
+                        }
+                    }
+                )
                 HStack {
+                    Spacer()
                     Button("Cancel", role: .cancel) { activeSheet = nil }
-                    Button("Track creator") { track() }.disabled(handle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .buttonStyle(SwissOutlineButtonStyle())
+                    Button("Track creator") { track() }
+                        .buttonStyle(SwissPrimaryButtonStyle())
+                        .disabled(handle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         .keyboardShortcut(.defaultAction)
                 }
-            }.padding(22).frame(width: 340)
+            }
+            .padding(22)
+            .frame(width: 360)
+            .background(SwissColor.surface)
 
         case .linkAccount(let targetCreator):
             VStack(alignment: .leading, spacing: 14) {
-                Text("Link Platform Account to \(targetCreator.displayName)").font(.title3.bold())
+                VStack(alignment: .leading, spacing: 4) {
+                    SwissKicker("CROSS-PLATFORM")
+                    Text("Link Account to \(targetCreator.displayName)")
+                        .font(.system(size: 17, weight: .bold))
+                        .foregroundStyle(SwissColor.ink)
+                }
                 Picker("Platform", selection: $linkPlatform) {
                     ForEach(Platform.allCases) { Text($0.displayName).tag($0) }
                 }
                 .pickerStyle(.segmented)
-                TextField("Handle (e.g. @asl_for_teens)", text: $linkHandle)
-                    .textFieldStyle(.roundedBorder)
+                SwissTextField(placeholder: "Handle (e.g. @asl_for_teens)", text: $linkHandle)
                 HStack {
                     Spacer()
                     Button("Cancel", role: .cancel) { activeSheet = nil }
@@ -304,6 +348,7 @@ struct CatalogView: View {
             }
             .padding(22)
             .frame(width: 400)
+            .background(SwissColor.surface)
 
         case .observation(let video):
             ObservationForm(

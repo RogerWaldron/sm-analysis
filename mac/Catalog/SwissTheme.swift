@@ -650,6 +650,60 @@ struct SwissIconButtonStyle: ButtonStyle {
     }
 }
 
+/// Tactile inline text/action link button style with subtle hover shift and 0.97 press feedback.
+struct SwissLinkButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        SwissLinkButtonBody(configuration: configuration)
+    }
+}
+
+private struct SwissLinkButtonBody: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+    let configuration: ButtonStyle.Configuration
+
+    var body: some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.65 : (isHovered ? 0.72 : 1.0))
+            .scaleEffect(SwissMotion.pressScale(isPressed: configuration.isPressed, reduceMotion: reduceMotion))
+            .contentShape(Rectangle())
+            .animation(SwissMotion.press, value: configuration.isPressed)
+            .animation(SwissMotion.hover, value: isHovered)
+            .onHover { isHovered = $0 }
+    }
+}
+
+/// Reusable sharp-edged Swiss text input with focus ink border and hover affordance.
+struct SwissTextField: View {
+    @FocusState private var isFocused: Bool
+    @State private var isHovered = false
+    let placeholder: String
+    @Binding var text: String
+    var font: Font = SwissFont.body
+    var onSubmit: (() -> Void)? = nil
+
+    var body: some View {
+        TextField(placeholder, text: $text)
+            .textFieldStyle(.plain)
+            .font(font)
+            .focused($isFocused)
+            .onSubmit { onSubmit?() }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .background(SwissColor.canvas)
+            .overlay {
+                Rectangle()
+                    .strokeBorder(
+                        isFocused ? SwissColor.ink : (isHovered ? SwissColor.ink.opacity(0.35) : SwissColor.hairline),
+                        lineWidth: 1
+                    )
+            }
+            .animation(SwissMotion.hover, value: isFocused)
+            .animation(SwissMotion.hover, value: isHovered)
+            .onHover { isHovered = $0 }
+    }
+}
+
 struct SwissCardButtonStyle: ButtonStyle {
     let selected: Bool
 

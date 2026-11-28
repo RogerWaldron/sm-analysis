@@ -681,6 +681,7 @@ struct AdExplorerView: View {
 }
 
 private struct AdInspector: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let video: Video
     let outlierSummary: PostOutlierSummary?
     let tracksContent: Bool
@@ -873,12 +874,22 @@ private struct AdInspector: View {
                     }
                 }
 
-                if let inspectorMessage {
-                    Text(inspectorMessage).font(SwissFont.micro).foregroundStyle(SwissColor.positive)
+                Group {
+                    if let inspectorMessage {
+                        Text(inspectorMessage)
+                            .font(SwissFont.micro)
+                            .foregroundStyle(SwissColor.positive)
+                            .transition(SwissMotion.transition(reduceMotion: reduceMotion))
+                    }
+                    if let inspectorError {
+                        Text(inspectorError)
+                            .font(SwissFont.micro)
+                            .foregroundStyle(SwissColor.accent)
+                            .transition(SwissMotion.transition(reduceMotion: reduceMotion))
+                    }
                 }
-                if let inspectorError {
-                    Text(inspectorError).font(SwissFont.micro).foregroundStyle(SwissColor.accent)
-                }
+                .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: inspectorMessage)
+                .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: inspectorError)
 
                 if !video.hashtags.isEmpty {
                     SwissHairline()

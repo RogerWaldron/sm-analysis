@@ -168,6 +168,7 @@ enum HookPatternClassifier {
 }
 
 struct HookPatternBreakdownCard: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let sliceLabel: String
     let videos: [Video]
 
@@ -332,7 +333,9 @@ struct HookPatternBreakdownCard: View {
                         let isOutperformer = (bucket.multiplierVsSlice ?? 0) >= 1.5
                         VStack(alignment: .leading, spacing: 6) {
                             Button {
-                                expandedPattern = isExpanded ? nil : bucket.pattern
+                                withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
+                                    expandedPattern = isExpanded ? nil : bucket.pattern
+                                }
                             } label: {
                                 HStack(spacing: 10) {
                                     Rectangle()
@@ -367,9 +370,11 @@ struct HookPatternBreakdownCard: View {
                                     Image(systemName: isExpanded ? "minus" : "plus")
                                         .font(.system(size: 10, weight: .semibold))
                                         .foregroundStyle(SwissColor.inkSecondary)
+                                        .contentTransition(.symbolEffect(.replace))
                                         .frame(width: 14)
                                 }
                                 .padding(.vertical, 8)
+                                .swissRowHover()
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -397,6 +402,7 @@ struct HookPatternBreakdownCard: View {
                                 }
                                 .padding(.leading, 16)
                                 .padding(.bottom, 10)
+                                .transition(SwissMotion.transition(reduceMotion: reduceMotion))
                             }
                         }
                         SwissHairline()

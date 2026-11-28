@@ -68,6 +68,7 @@ private struct TrendPoint: Identifiable {
 }
 
 struct PlatformTrafficChartCard: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let term: String
     let allTermVideos: [Video]
     @Binding var selectedPlatform: Platform
@@ -277,21 +278,30 @@ struct PlatformTrafficChartCard: View {
                 }
             }
 
-            if viewMode == .compare {
-                HStack {
-                    SwissUnderlineTabs(
-                        items: TrafficCompareMetric.allCases.map { SwissUnderlineTabItem($0, label: $0.rawValue) },
-                        selection: $compareMetric,
-                        compact: true
-                    )
-                    Spacer()
+            Group {
+                if viewMode == .compare {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            SwissUnderlineTabs(
+                                items: TrafficCompareMetric.allCases.map { SwissUnderlineTabItem($0, label: $0.rawValue) },
+                                selection: $compareMetric,
+                                compact: true
+                            )
+                            Spacer()
+                        }
+                        compareChartView(summaries: summaries)
+                    }
+                    .transition(.opacity)
+                } else if viewMode == .distribution {
+                    distributionChartView(summaries: summaries)
+                        .transition(.opacity)
+                } else {
+                    trendChartView
+                        .transition(.opacity)
                 }
-                compareChartView(summaries: summaries)
-            } else if viewMode == .distribution {
-                distributionChartView(summaries: summaries)
-            } else {
-                trendChartView
             }
+            .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: viewMode)
+            .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: compareMetric)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -348,7 +358,8 @@ struct PlatformTrafficChartCard: View {
             }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SwissLinkButtonStyle())
+        .animation(SwissMotion.state, value: isSelected)
         .help("Filter dashboard below to \(summary.label)")
     }
 

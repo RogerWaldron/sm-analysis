@@ -379,6 +379,7 @@ struct BatchRefreshSheet: View {
     let latestLibrary: @MainActor () -> Library
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var scope: BatchRefreshScope = .keptNiches
     @State private var includeTikTok = true
     @State private var includeYouTube = true
@@ -468,45 +469,52 @@ struct BatchRefreshSheet: View {
                 }
             }
 
-            switch state {
-            case .idle:
-                EmptyView()
-            case .running(let step, let total, let label, let cancelling, _):
-                VStack(alignment: .leading, spacing: 6) {
-                    SwissHairline()
-                    HStack {
-                        ProgressView().controlSize(.mini)
-                        Text(cancelling ? "Stopping… \(label)" : label)
-                            .font(SwissFont.micro)
-                            .foregroundStyle(SwissColor.ink)
-                            .lineLimit(1)
-                        Spacer()
-                        Text("\(step)/\(max(1, total))")
-                            .font(SwissFont.microTabular)
-                            .foregroundStyle(SwissColor.inkSecondary)
+            Group {
+                switch state {
+                case .idle:
+                    EmptyView()
+                case .running(let step, let total, let label, let cancelling, _):
+                    VStack(alignment: .leading, spacing: 6) {
+                        SwissHairline()
+                        HStack {
+                            ProgressView().controlSize(.mini)
+                            Text(cancelling ? "Stopping… \(label)" : label)
+                                .font(SwissFont.micro)
+                                .foregroundStyle(SwissColor.ink)
+                                .lineLimit(1)
+                            Spacer()
+                            Text("\(step)/\(max(1, total))")
+                                .font(SwissFont.microTabular)
+                                .foregroundStyle(SwissColor.inkSecondary)
+                                .contentTransition(reduceMotion ? .identity : .numericText())
+                        }
+                        .padding(.top, 4)
+                        ProgressView(value: Double(step), total: Double(max(1, total)))
+                            .tint(SwissColor.ink)
+                            .animation(reduceMotion ? nil : SwissMotion.state, value: step)
                     }
-                    .padding(.top, 4)
-                    ProgressView(value: Double(step), total: Double(max(1, total)))
-                        .tint(SwissColor.ink)
-                }
-            case .finished(let completed, let total, let summary, let cancelled, _, _):
-                VStack(alignment: .leading, spacing: 6) {
-                    SwissHairline()
-                    HStack {
-                        Rectangle()
-                            .fill(cancelled ? SwissColor.caution : SwissColor.positive)
-                            .frame(width: 6, height: 6)
-                        Text(summary).font(SwissFont.microStrong).foregroundStyle(SwissColor.ink)
-                        Spacer()
-                        Text("\(completed)/\(max(1, total))")
-                            .font(SwissFont.microTabular)
-                            .foregroundStyle(SwissColor.inkSecondary)
+                    .transition(SwissMotion.transition(reduceMotion: reduceMotion))
+                case .finished(let completed, let total, let summary, let cancelled, _, _):
+                    VStack(alignment: .leading, spacing: 6) {
+                        SwissHairline()
+                        HStack {
+                            Rectangle()
+                                .fill(cancelled ? SwissColor.caution : SwissColor.positive)
+                                .frame(width: 6, height: 6)
+                            Text(summary).font(SwissFont.microStrong).foregroundStyle(SwissColor.ink)
+                            Spacer()
+                            Text("\(completed)/\(max(1, total))")
+                                .font(SwissFont.microTabular)
+                                .foregroundStyle(SwissColor.inkSecondary)
+                        }
+                        .padding(.top, 4)
+                        ProgressView(value: Double(completed), total: Double(max(1, total)))
+                            .tint(SwissColor.ink)
                     }
-                    .padding(.top, 4)
-                    ProgressView(value: Double(completed), total: Double(max(1, total)))
-                        .tint(SwissColor.ink)
+                    .transition(SwissMotion.transition(reduceMotion: reduceMotion))
                 }
             }
+            .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: state.isRunning)
 
             if !state.deltas.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
@@ -529,8 +537,11 @@ struct BatchRefreshSheet: View {
                                 .font(SwissFont.microTabular)
                                 .foregroundStyle(SwissColor.positive)
                         }
+                        .padding(.vertical, 2)
+                        .swissRowHover(bleed: 6)
                     }
                 }
+                .transition(SwissMotion.transition(reduceMotion: reduceMotion))
             }
 
             if !state.logs.isEmpty {
