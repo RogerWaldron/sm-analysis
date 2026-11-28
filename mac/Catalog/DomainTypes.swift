@@ -81,6 +81,47 @@ enum Platform: String, CaseIterable, Codable, Hashable, Identifiable, Sendable {
     }
 }
 
+/// Independent Top-50 visible / Top-100 tracked ranking window per content format.
+enum RankingWindow: String, CaseIterable, Codable, Hashable, Identifiable, Sendable {
+    case tiktok = "tiktok"
+    case youtubeShorts = "youtube_shorts"
+    case youtubeLong = "youtube_long"
+
+    static let visibleLimit = 50
+    static let trackedLimit = 100
+
+    var id: String { rawValue }
+
+    var platform: Platform {
+        switch self {
+        case .tiktok: .tiktok
+        case .youtubeShorts, .youtubeLong: .youtube
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .tiktok: "TikTok"
+        case .youtubeShorts: "YouTube Shorts"
+        case .youtubeLong: "YouTube Long-Form"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .tiktok: "TikTok"
+        case .youtubeShorts: "YT Shorts"
+        case .youtubeLong: "YT Long-Form"
+        }
+    }
+}
+
+enum WindowMembershipStatus: String, Codable, Hashable, Sendable {
+    case top50
+    case top100
+    case dropped
+}
+
 /// Normalized creator handle value object.
 /// Preserves display casing in `rawValue` (without leading `@`) while hashing and comparing case-insensitively on `canonical`.
 struct CreatorHandle: Hashable, Codable, Comparable, Sendable, CustomStringConvertible {

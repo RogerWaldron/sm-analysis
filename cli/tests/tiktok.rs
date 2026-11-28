@@ -752,3 +752,128 @@ fn marketing_crm_tagging_comments_and_ad_velocity_work_end_to_end() {
         .success()
     );
 }
+
+#[test]
+fn top_100_windows_rank_history_pruning_and_favorite_freeze_rules() {
+    let db = Catalog::new();
+    let write_sync = |name: &str, body: Value| {
+        let p = db.0.path().join(name);
+        fs::write(&p, body.to_string()).unwrap();
+        p
+    };
+
+    // Day 1 sync on youtube_long for "adhd": v1 (#1), v2 (#10), v3 (#20), v4 (#30)
+    let day1 = 1_700_000_000i64;
+    let s1 = write_sync(
+        "s1.json",
+        json!({
+            "term": "ADHD",
+            "window": "youtube_long",
+            "scrapedAt": day1,
+            "source": "sync test",
+            "entries": [
+                {"rank": 1, "creator": "@creator1", "video": {"postId": "vid1", "title": "V1", "views": 100_000}},
+                {"rank": 10, "creator": "@creator2", "video": {"postId": "vid2", "title": "V2", "views": 50_000}},
+                {"rank": 20, "creator": "@creator3", "video": {"postId": "vid3", "title": "V3", "views": 25_000}},
+                {"rank": 30, "creator": "@creator4", "video": {"postId": "vid4", "title": "V4", "views": 10_000}},
+            ]
+        }),
+    );
+    let r1: Value = serde_json::from_slice(&db.ok(&["sync-window", s1.to_str().unwrap()])).unwrap();
+    assert_eq!(r1["saved"], 4);
+    assert_eq!(r1["top50Count"], 4);
+
+    // Favorite v4 so it survives dropping out of Top 100
+    db.ok(&["set-favorite", "vid4", "--platform", "youtube", "--favorite", "true"]);
+
+    // Day 2 (+2 days): v1 drops 1 -> 5, v2 drops 10 -> 60 (Top 51-100 hidden but stats updated), v3 & v4 drop out of 100
+    let day2 = day1 + 2 * 86_400;
+    let s2 = write_sync(
+        "s2.json",
+        json!({
+            "term": "adhd",
+            "window": "youtube_long",
+            "scrapedAt": day2,
+            "source": "sync test",
+            "prune": true,
+            "entries": [
+                {"rank": 5, "creator": "@creator1", "video": {"postId": "vid1", "title": "V1", "views": 140_000}},
+                {"rank": 60, "creator": "@creator2", "video": {"postId": "vid2", "title": "V2", "views": 65_000}},
+            ]
+        }),
+    );
+    let r2: Value = serde_json::from_slice(&db.ok(&["sync-window", s2.to_str().unwrap()])).unwrap();
+    assert_eq!(r2["prunedCount"], 1, "non-favorited v3 must be purged from DB");
+    assert_eq!(r2["droppedFavorites"], 1, "favorited v4 must be marked dropped");
+    assert_eq!(r2["top50Count"], 1);
+    assert_eq!(r2["top100Count"], 1);
+
+    let lib2 = db.json(&["library"]);
+    let vids2 = lib2["videos"].as_array().unwrap();
+    assert!(!vids2.iter().any(|v| v["postId"] == "vid3"), "vid3 must be gone from DB");
+
+    let v1 = vids2.iter().find(|v| v["postId"] == "vid1").unwrap();
+    assert_eq!(v1["windowMemberships"][0]["status"], "top50");
+    assert_eq!(v1["windowMemberships"][0]["currentRank"], 5);
+    assert_eq!(v1["windowMemberships"][0]["previousRank"], 1);
+    assert_eq!(v1["windowMemberships"][0]["rankDelta"], -4);
+    assert_eq!(v1["windowMemberships"][0]["bestRank"], 1);
+    assert_eq!(v1["windowMemberships"][0]["daysSeen"], 3);
+    assert_eq!(v1["rankHistory"].as_array().unwrap().len(), 2);
+
+    let v2 = vids2.iter().find(|v| v["postId"] == "vid2").unwrap();
+    assert_eq!(v2["windowMemberships"][0]["status"], "top100");
+    assert_eq!(v2["windowMemberships"][0]["currentRank"], 60);
+    assert_eq!(v2["views"], 65_000, "rank 51-100 must still get its stats updated");
+
+    let v4 = vids2.iter().find(|v| v["postId"] == "vid4").unwrap();
+    assert_eq!(v4["favorite"], true);
+    assert_eq!(v4["windowMemberships"][0]["status"], "dropped");
+    assert!(v4["windowMemberships"][0]["currentRank"].is_null());
+    assert_eq!(v4["views"], 10_000);
+
+    // Day 3 (+3 days): dropped favorite v4 reappears at rank #65 (outside Top 50) -> MUST NOT update stats
+    let day3 = day1 + 3 * 86_400;
+    let s3 = write_sync(
+        "s3.json",
+        json!({
+            "term": "adhd",
+            "window": "youtube_long",
+            "scrapedAt": day3,
+            "source": "sync test",
+            "prune": false,
+            "entries": [
+                {"rank": 65, "creator": "@creator4", "video": {"postId": "vid4", "title": "V4", "views": 999_999}},
+            ]
+        }),
+    );
+    let r3: Value = serde_json::from_slice(&db.ok(&["sync-window", s3.to_str().unwrap()])).unwrap();
+    assert_eq!(r3["skippedFrozenFavorites"], 1);
+    let lib3 = db.json(&["library"]);
+    let v4_day3 = lib3["videos"].as_array().unwrap().iter().find(|v| v["postId"] == "vid4").unwrap();
+    assert_eq!(v4_day3["views"], 10_000, "frozen dropped favorite must NOT update stats at rank #65");
+    assert_eq!(v4_day3["windowMemberships"][0]["status"], "dropped");
+
+    // Day 4 (+4 days): dropped favorite v4 reappears at rank #12 (inside Top 50) -> resumes stat & rank updates!
+    let day4 = day1 + 4 * 86_400;
+    let s4 = write_sync(
+        "s4.json",
+        json!({
+            "term": "adhd",
+            "window": "youtube_long",
+            "scrapedAt": day4,
+            "source": "sync test",
+            "prune": false,
+            "entries": [
+                {"rank": 12, "creator": "@creator4", "video": {"postId": "vid4", "title": "V4", "views": 1_200_000}},
+            ]
+        }),
+    );
+    let r4: Value = serde_json::from_slice(&db.ok(&["sync-window", s4.to_str().unwrap()])).unwrap();
+    assert_eq!(r4["skippedFrozenFavorites"], 0);
+    let lib4 = db.json(&["library"]);
+    let v4_day4 = lib4["videos"].as_array().unwrap().iter().find(|v| v["postId"] == "vid4").unwrap();
+    assert_eq!(v4_day4["views"], 1_200_000, "reappearing in Top 50 must resume updating stats");
+    assert_eq!(v4_day4["windowMemberships"][0]["status"], "top50");
+    assert_eq!(v4_day4["windowMemberships"][0]["currentRank"], 12);
+}

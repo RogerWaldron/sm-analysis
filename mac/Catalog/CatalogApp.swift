@@ -418,6 +418,9 @@ struct CatalogView: View {
                 onImportPosts: { posts, topic, source, session in
                     try await importNichePosts(posts, topic: topic, source: source, session: session)
                 },
+                onSyncWindow: { posts, topic, window, source, session in
+                    try await store.syncWindowPosts(posts, topic: topic, window: window, source: source, session: session)
+                },
                 onFetchFollowers: { platform, handles in
                     try await fetchAndSaveFollowers(platform: platform, handles: handles)
                 },
@@ -545,6 +548,9 @@ struct CatalogView: View {
                 },
                 onSyncStats: { videos, topic in
                     try await store.enrichVideoStats(videos: videos, topic: topic)
+                },
+                onToggleFavorite: { video, favorite in
+                    try await store.setFavorite(video, favorite: favorite)
                 }
             )
         case .nicheExplorer:
@@ -554,6 +560,12 @@ struct CatalogView: View {
                 platformFilter: $nichePlatform,
                 onImport: { posts, topic, source, session in
                     try await importNichePosts(posts, topic: topic, source: source, session: session)
+                },
+                onSyncWindow: { posts, topic, window, source, session in
+                    try await store.syncWindowPosts(posts, topic: topic, window: window, source: source, session: session)
+                },
+                onToggleFavorite: { video, favorite in
+                    try await store.setFavorite(video, favorite: favorite)
                 },
                 onSaveNiche: { query, platform, session, suggestions, users in
                     try await saveNicheMetadata(query: query, platform: platform, session: session, suggestions: suggestions, users: users)
@@ -744,6 +756,9 @@ struct CatalogView: View {
                           },
                           onSaveComments: { v, comments in
                               try await saveVideoComments(v, comments: comments)
+                          },
+                          onToggleFavorite: { v, favorite in
+                              try await store.setFavorite(v, favorite: favorite)
                           })
                     .inspectorColumnWidth(min: 270, ideal: 315, max: 380)
             }
@@ -981,18 +996,34 @@ private struct Inspector: View {
     let onDownloadVideo: (Video) async throws -> String
     let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> Void
     let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
+    var onToggleFavorite: ((Video, Bool) async throws -> Void)? = nil
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                VStack(alignment: .leading, spacing: 4) {
-                    SwissKicker(video.platformLabel)
-                    Text(video.name)
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(SwissColor.ink)
-                    Text("@\(video.handle)")
-                        .font(SwissFont.micro)
-                        .foregroundStyle(SwissColor.inkSecondary)
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        SwissKicker(video.platformLabel)
+                        Text(video.name)
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundStyle(SwissColor.ink)
+                        Text("@\(video.handle)")
+                            .font(SwissFont.micro)
+                            .foregroundStyle(SwissColor.inkSecondary)
+                    }
+                    Spacer()
+                    if let onToggleFavorite {
+                        Button {
+                            let nextFav = !video.favorite
+                            Task { try? await onToggleFavorite(video, nextFav) }
+                        } label: {
+                            Image(systemName: video.favorite ? "star.fill" : "star")
+                                .font(.system(size: 13))
+                                .foregroundStyle(video.favorite ? SwissColor.accent : SwissColor.inkTertiary)
+                        }
+                        .buttonStyle(SwissIconButtonStyle())
+                        .help(video.favorite ? "Remove from Favorites" : "Favorite to preserve permanently")
+                    }
                 }
 
                 SwissHairline(strong: true)
@@ -1021,6 +1052,10 @@ private struct Inspector: View {
                         row(label, count?.formatted() ?? "—")
                     }
                 }
+
+                SwissHairline()
+
+                VideoRankHistoryCard(video: video, term: video.topic, window: video.rankingWindow)
 
                 SwissHairline()
 

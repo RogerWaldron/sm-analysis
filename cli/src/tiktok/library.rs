@@ -1,8 +1,8 @@
-use super::{OpportunityCategoryArg, OutreachStatus, Platform};
+use super::{OpportunityCategoryArg, OutreachStatus, Platform, RankingWindowArg};
 use anyhow::Result;
 use rusqlite::Connection;
 use serde::Serialize;
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::{BTreeMap, BTreeSet}, path::Path};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -52,6 +52,30 @@ pub(super) struct VideoSnapshot {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub(super) struct RankSnapshot {
+    term: String,
+    window: RankingWindowArg,
+    scraped_at: i64,
+    rank: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct WindowMembership {
+    term: String,
+    window: RankingWindowArg,
+    status: String,
+    current_rank: Option<i64>,
+    previous_rank: Option<i64>,
+    rank_delta: Option<i64>,
+    best_rank: Option<i64>,
+    first_seen_at: i64,
+    last_seen_at: i64,
+    days_seen: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct Video {
     platform: Platform,
     post_id: String,
@@ -67,6 +91,7 @@ pub(super) struct Video {
     views_delta: Option<i64>,
     views_delta_percent: Option<f64>,
     ad_override: Option<bool>,
+    favorite: bool,
     session_mode: String,
     session_label: Option<String>,
     published_at: Option<i64>,
@@ -88,6 +113,8 @@ pub(super) struct Video {
     views: Option<i64>,
     saved_comments: Vec<SavedComment>,
     snapshots: Vec<VideoSnapshot>,
+    window_memberships: Vec<WindowMembership>,
+    rank_history: Vec<RankSnapshot>,
 }
 
 #[derive(Serialize)]
@@ -246,7 +273,8 @@ pub(super) fn read(db: &Connection) -> Result<Library> {
             (SELECT checked FROM observed_video WHERE platform=v.platform AND post=v.post AND views IS NOT NULL ORDER BY checked ASC, check_id ASC LIMIT 1),
             (SELECT views FROM observed_video WHERE platform=v.platform AND post=v.post AND views IS NOT NULL ORDER BY checked DESC, check_id DESC LIMIT 1 OFFSET 1),
             (SELECT checked FROM observed_video WHERE platform=v.platform AND post=v.post AND views IS NOT NULL ORDER BY checked DESC, check_id DESC LIMIT 1 OFFSET 1),
-            v.ad_override
+            v.ad_override,
+            v.favorite
          FROM video v
          JOIN creator_account a ON a.platform=v.platform AND a.handle=v.handle
          JOIN observed_video o ON o.platform=v.platform AND o.post=v.post
@@ -274,6 +302,7 @@ pub(super) fn read(db: &Connection) -> Result<Library> {
             let previous_views: Option<i64> = r.get(27)?;
             let previous_views_at: Option<i64> = r.get(28)?;
             let ad_override: Option<bool> = r.get::<_, Option<i64>>(29)?.map(|n| n != 0);
+            let favorite: bool = r.get::<_, i64>(30)? != 0;
             let days_active = ((checked_at - first_observed_at).max(0)) / 86400;
             let views_delta = match (views, previous_views) {
                 (Some(latest_v), Some(prev_v)) => Some(latest_v - prev_v),
@@ -315,6 +344,7 @@ pub(super) fn read(db: &Connection) -> Result<Library> {
                 views_delta,
                 views_delta_percent,
                 ad_override,
+                favorite,
                 session_mode: r.get(16)?,
                 session_label: r.get(17)?,
                 published_at,
@@ -336,6 +366,8 @@ pub(super) fn read(db: &Connection) -> Result<Library> {
                 views,
                 saved_comments: Vec::new(),
                 snapshots: Vec::new(),
+                window_memberships: Vec::new(),
+                rank_history: Vec::new(),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -384,6 +416,56 @@ pub(super) fn read(db: &Connection) -> Result<Library> {
             bucket.push(comment);
         }
     }
+    let mut rank_stmt = db.prepare(
+        "SELECT platform,post,term,window,scraped_at,rank FROM rank_snapshot ORDER BY scraped_at ASC",
+    )?;
+    let mut ranks_by_video: BTreeMap<(Platform, String), Vec<RankSnapshot>> = BTreeMap::new();
+    for row in rank_stmt.query_map([], |r| {
+        let raw_win: String = r.get(3)?;
+        let win = RankingWindowArg::parse_db(&raw_win).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, e.into())
+        })?;
+        Ok((
+            parse_platform_col(r, 0)?,
+            r.get::<_, String>(1)?,
+            RankSnapshot {
+                term: r.get(2)?,
+                window: win,
+                scraped_at: r.get(4)?,
+                rank: r.get(5)?,
+            },
+        ))
+    })? {
+        let (plat, post, snap) = row?;
+        ranks_by_video.entry((plat, post)).or_default().push(snap);
+    }
+
+    let mut mem_stmt = db.prepare(
+        "SELECT platform,post,term,window,status,current_rank,first_seen_at,last_seen_at FROM window_membership ORDER BY term,window",
+    )?;
+    let mut memberships_by_video: BTreeMap<(Platform, String), Vec<(String, RankingWindowArg, String, Option<i64>, i64, i64)>> = BTreeMap::new();
+    for row in mem_stmt.query_map([], |r| {
+        let raw_win: String = r.get(3)?;
+        let win = RankingWindowArg::parse_db(&raw_win).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, e.into())
+        })?;
+        Ok((
+            parse_platform_col(r, 0)?,
+            r.get::<_, String>(1)?,
+            (
+                r.get::<_, String>(2)?,
+                win,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
+            ),
+        ))
+    })? {
+        let (plat, post, entry) = row?;
+        memberships_by_video.entry((plat, post)).or_default().push(entry);
+    }
+
     for v in &mut videos {
         let key = (v.platform, v.post_id.clone());
         if let Some(list) = comments_by_video.remove(&key) {
@@ -396,6 +478,48 @@ pub(super) fn read(db: &Connection) -> Result<Library> {
             }
             v.snapshots = history;
         }
+        let mut rank_list = ranks_by_video.remove(&key).unwrap_or_default();
+        if let Some(raw_memberships) = memberships_by_video.remove(&key) {
+            v.window_memberships = raw_memberships
+                .into_iter()
+                .map(|(term, window, status, current_rank, first_seen_at, last_seen_at)| {
+                    let slice: Vec<&RankSnapshot> = rank_list
+                        .iter()
+                        .filter(|s| s.term == term && s.window == window)
+                        .collect();
+                    let best_rank = slice.iter().map(|s| s.rank).min().or(current_rank);
+                    let previous_rank = if slice.len() >= 2 {
+                        Some(slice[slice.len() - 2].rank)
+                    } else {
+                        None
+                    };
+                    let rank_delta = match (previous_rank, current_rank) {
+                        (Some(prev), Some(curr)) => Some(prev - curr),
+                        _ => None,
+                    };
+                    let distinct_days: BTreeSet<i64> = slice.iter().map(|s| s.scraped_at / 86400).collect();
+                    let span_days = ((last_seen_at - first_seen_at).max(0) / 86400) + 1;
+                    let days_seen = (distinct_days.len() as i64).max(span_days).max(1);
+                    WindowMembership {
+                        term,
+                        window,
+                        status,
+                        current_rank,
+                        previous_rank,
+                        rank_delta,
+                        best_rank,
+                        first_seen_at,
+                        last_seen_at,
+                        days_seen,
+                    }
+                })
+                .collect();
+        }
+        if rank_list.len() > 120 {
+            let start = rank_list.len() - 120;
+            rank_list = rank_list.split_off(start);
+        }
+        v.rank_history = rank_list;
     }
 
     // Isolate filesystem existence checks and media-folder discovery in a single post-query effect phase.

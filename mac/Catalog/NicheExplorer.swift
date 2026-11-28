@@ -902,11 +902,14 @@ struct NicheExplorerView: View {
     @Binding var query: String
     @Binding var platformFilter: Platform
     let onImport: ([NichePost], String, String, SessionContext) async throws -> Int
+    var onSyncWindow: (([NichePost], String, RankingWindow, String, SessionContext) async throws -> SyncWindowReport)? = nil
+    var onToggleFavorite: ((Video, Bool) async throws -> Void)? = nil
     let onSaveNiche: (String, Platform, SessionContext, [String]?, [ScrapedNicheUser]?) async throws -> Void
     let onSetTracking: (CreatorHandle, Platform, Bool, Bool) async throws -> Void
     var onSyncStats: (([Video], String) async throws -> (videosUpdated: Int, followersUpdated: Int))? = nil
 
     @State private var sourceMode: NicheSourceMode = .ownDB
+    @State private var selectedWindow: RankingWindow = .tiktok
     @State private var apiSort: NicheSort = .views
     @State private var sessionProfiles: [ResearchSessionProfile] = ResearchSessionStore.loadProfiles()
     @State private var activeSessionID: String? = ResearchSessionStore.activeProfileID(for: .tiktok)
@@ -916,6 +919,7 @@ struct NicheExplorerView: View {
     @State private var topCreatorsMode: TopCreatorsMode = .fromWinningVideos
     @State private var activeCreatorFilter: CreatorHandle?
     @State private var outliersOnly = false
+    @State private var favoritesOnly = false
     @State private var activeHashtag: String?
     @State private var localSort: NicheLocalSort = .apiOrder
     @State private var resultLimit = 20
@@ -923,6 +927,7 @@ struct NicheExplorerView: View {
     @State private var coordinator = NicheExplorerCoordinator()
     @State private var selectedIDs = Set<PostKey>()
     @State private var generatedBrief: CreativeBrief?
+    @State private var inspectingVideo: Video?
     @State private var showKeySheet = false
 
     private var status: ExplorerStatus { coordinator.status }
@@ -976,15 +981,28 @@ struct NicheExplorerView: View {
         }
     }
 
+    private var ownDBWindowSplit: (visibleTop50: [Video], hiddenTop100Count: Int, droppedFavorites: [Video]) {
+        let q = normalizedQuery
+        guard !q.isEmpty else { return ([], 0, []) }
+        let matching = AnalyticsCore.videos(in: library, matchingTerm: q, includeHandle: true)
+            .filter { lensFilter.matches($0.session) }
+        return library.windowPartition(forTerm: q, window: selectedWindow, videos: matching)
+    }
+
     private var ownDBResponse: NicheSearchResponse? {
         let q = normalizedQuery
         guard !q.isEmpty else { return nil }
-        let matching = AnalyticsCore.videos(in: library, matchingTerm: q, includeHandle: true)
-        let sorted = matching.sorted { $0.checkedAt != $1.checkedAt ? $0.checkedAt > $1.checkedAt : $0.postId > $1.postId }
-        let posts = sorted.enumerated().map { idx, v in
+        let split = ownDBWindowSplit
+        let sourceVideos: [Video] = if favoritesOnly {
+            (split.visibleTop50 + split.droppedFavorites).filter(\.favorite).uniqued(by: \.postKey)
+        } else {
+            split.visibleTop50
+        }
+        let posts = sourceVideos.enumerated().map { idx, v in
             let url = AnalyticsCore.postURL(for: v)?.absoluteString ?? "https://www.tiktok.com/@\(v.handle)/video/\(v.postId)"
+            let rank = v.membership(forTerm: q, window: selectedWindow)?.currentRank ?? (idx + 1)
             return NichePost(
-                rank: idx + 1,
+                rank: rank,
                 platform: v.platform,
                 postId: v.postId,
                 handle: v.handle,
@@ -1156,7 +1174,63 @@ struct NicheExplorerView: View {
         .sheet(item: $generatedBrief) { brief in
             CreativeBriefSheet(brief: brief)
         }
+        .sheet(item: $inspectingVideo) { initialVideo in
+            let video = library.videos.first(where: { $0.postKey == initialVideo.postKey }) ?? initialVideo
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(alignment: .top) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            SwissKicker("\(video.platformLabel) · @\(video.handle)")
+                            Text(video.name)
+                                .font(.system(size: 16, weight: .bold))
+                                .foregroundStyle(SwissColor.ink)
+                        }
+                        Spacer()
+                        if let onToggleFavorite {
+                            Button {
+                                let nextFav = !video.favorite
+                                Task { try? await onToggleFavorite(video, nextFav) }
+                            } label: {
+                                Label(video.favorite ? "Favorited" : "Favorite", systemImage: video.favorite ? "star.fill" : "star")
+                            }
+                            .buttonStyle(SwissOutlineButtonStyle(active: video.favorite, compact: true))
+                        }
+                        Button("Close") { inspectingVideo = nil }
+                            .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                    }
+                    SwissHairline(strong: true)
+                    SwissKPIStrip(items: [
+                        SwissKPIItem(label: "Views", value: video.views.map { SwissNumber.compact($0) } ?? "—", detail: video.viewsDelta.flatMap { $0 > 0 ? "+\(SwissNumber.compact($0)) delta" : nil } ?? "Total"),
+                        SwissKPIItem(label: "Likes", value: video.likes.map { SwissNumber.compact($0) } ?? "—", detail: video.likeRate.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))% rate" } ?? "—"),
+                        SwissKPIItem(label: "Comments", value: video.comments.map { SwissNumber.compact($0) } ?? "—", detail: "\(video.savedComments?.count ?? 0) mined"),
+                        SwissKPIItem(label: "Shares", value: video.shares.map { SwissNumber.compact($0) } ?? "—", detail: video.isLikelyAd ? "Ad / Sponsored" : "Organic"),
+                    ])
+                    VideoRankHistoryCard(video: video, term: query, window: selectedWindow)
+                    SwissHairline()
+                    VideoSnapshotTimelineCard(video: video)
+                }
+                .padding(22)
+            }
+            .frame(minWidth: 500, idealWidth: 580, minHeight: 420, idealHeight: 560)
+            .background(SwissColor.surface)
+        }
+        .onAppear {
+            if selectedWindow.platform != platformFilter {
+                selectedWindow = platformFilter == .tiktok ? .tiktok : .youtubeLong
+            }
+        }
+        .onChange(of: selectedWindow) { _, newWindow in
+            if platformFilter != newWindow.platform {
+                platformFilter = newWindow.platform
+            }
+            activeHashtag = nil
+            activeCreatorFilter = nil
+            selectedIDs.removeAll()
+        }
         .onChange(of: platformFilter) { _, newPlatform in
+            if selectedWindow.platform != newPlatform {
+                selectedWindow = (newPlatform == .tiktok) ? .tiktok : .youtubeLong
+            }
             activeSessionID = ResearchSessionStore.activeProfileID(for: newPlatform)
             activeHashtag = nil
             activeCreatorFilter = nil
@@ -1274,18 +1348,18 @@ struct NicheExplorerView: View {
                     .buttonStyle(SwissPrimaryButtonStyle())
                     .disabled(status.isBusy || query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 } else {
-                    Button(status.isScraping ? "Scraping…" : "Scrape \(platformFilter.displayName)") {
+                    Button(status.isScraping ? "Scraping…" : "Scrape \(selectedWindow.shortLabel) Top 100") {
                         scrapeAllForTopic()
                     }
                     .buttonStyle(SwissPrimaryButtonStyle())
                     .disabled(status.isBusy || normalizedQuery.isEmpty)
 
-                    Button("Scrape Both") {
+                    Button("Scrape All 3 Windows") {
                         scrapeBothPlatforms()
                     }
                     .buttonStyle(SwissOutlineButtonStyle())
                     .disabled(status.isBusy || normalizedQuery.isEmpty)
-                    .help("Scrape TikTok and YouTube concurrently for this keyword")
+                    .help("Scrape Top 100 for all 3 windows (TikTok, YouTube Shorts, YouTube Long-Form) and update Top 50 rankings")
 
                     Menu {
                         Button("Scrape Suggestions") { scrapeSuggestionsOnly() }
@@ -1326,13 +1400,25 @@ struct NicheExplorerView: View {
 
             if sourceMode == .ownDB || !(baseResponse?.posts.isEmpty ?? true) {
                 HStack(alignment: .bottom, spacing: 16) {
-                    SwissUnderlineTabs(
-                        items: [
-                            SwissUnderlineTabItem(Platform.tiktok, label: "TikTok", count: baseResponse == nil ? nil : tiktokCount),
-                            SwissUnderlineTabItem(Platform.youtube, label: "YouTube", count: baseResponse == nil ? nil : youtubeCount),
-                        ],
-                        selection: $platformFilter
-                    )
+                    if sourceMode == .ownDB {
+                        let q = normalizedQuery
+                        let termVideos = q.isEmpty ? [] : AnalyticsCore.videos(in: library, matchingTerm: q, includeHandle: true)
+                        SwissUnderlineTabs(
+                            items: RankingWindow.allCases.map { win in
+                                let cnt = q.isEmpty ? nil : library.windowPartition(forTerm: q, window: win, videos: termVideos).visibleTop50.count
+                                return SwissUnderlineTabItem(win, label: "\(win.shortLabel) Top 50", count: cnt)
+                            },
+                            selection: $selectedWindow
+                        )
+                    } else {
+                        SwissUnderlineTabs(
+                            items: [
+                                SwissUnderlineTabItem(Platform.tiktok, label: "TikTok", count: baseResponse == nil ? nil : tiktokCount),
+                                SwissUnderlineTabItem(Platform.youtube, label: "YouTube", count: baseResponse == nil ? nil : youtubeCount),
+                            ],
+                            selection: $platformFilter
+                        )
+                    }
 
                     Spacer()
 
@@ -1371,6 +1457,16 @@ struct NicheExplorerView: View {
                         outliersOnly.toggle()
                     }
                     .buttonStyle(SwissOutlineButtonStyle(active: outliersOnly, compact: true))
+
+                    if sourceMode == .ownDB {
+                        let split = ownDBWindowSplit
+                        let favCount = (split.visibleTop50 + split.droppedFavorites).filter(\.favorite).uniqued(by: \.postKey).count
+                        Button("Favorites (\(favCount))") {
+                            favoritesOnly.toggle()
+                        }
+                        .buttonStyle(SwissOutlineButtonStyle(active: favoritesOnly, compact: true))
+                        .help("Show favorited videos (including dropped favorites kept frozen in DB)")
+                    }
 
                     Picker("Sort", selection: $localSort) {
                         ForEach(NicheLocalSort.allCases) { Text($0.rawValue).tag($0) }
@@ -1883,11 +1979,23 @@ struct NicheExplorerView: View {
             }
             : []
 
+        let hiddenCount = sourceMode == .ownDB ? ownDBWindowSplit.hiddenTop100Count : 0
+        let resultsSubtitle: String = {
+            if sourceMode == .ownDB {
+                if favoritesOnly {
+                    return "\(visiblePosts.count) favorited"
+                }
+                let hiddenSuffix = hiddenCount > 0 ? " · \(hiddenCount) in #51–100" : ""
+                return "Top \(min(RankingWindow.visibleLimit, visiblePosts.count))\(hiddenSuffix)"
+            }
+            return "\(visiblePosts.count) video\(visiblePosts.count == 1 ? "" : "s")"
+        }()
+
         return VStack(alignment: .leading, spacing: 0) {
             SwissSectionHeader(
                 index: "05",
-                title: "Results",
-                subtitle: "\(visiblePosts.count) video\(visiblePosts.count == 1 ? "" : "s")"
+                title: favoritesOnly ? "Favorites" : "Top 50 Results",
+                subtitle: resultsSubtitle
             ) {
                 if sourceMode == .ownDB, onSyncStats != nil, !visiblePosts.isEmpty {
                     let targetVideos = incompleteVideos.isEmpty
@@ -1905,20 +2013,24 @@ struct NicheExplorerView: View {
 
             SwissTableHeaderRow {
                 Text("").frame(width: 18)
-                Text("#").frame(width: 24, alignment: .leading)
+                Text("#").frame(width: 40, alignment: .leading)
                 Text("POST / CREATOR").frame(maxWidth: .infinity, alignment: .leading)
+                Text("SEEN").frame(width: 42, alignment: .trailing)
                 Text("VIEWS").frame(width: 62, alignment: .trailing)
                 Text("LIKES").frame(width: 56, alignment: .trailing)
                 Text("LIKE %").frame(width: 50, alignment: .trailing)
                 Text("SIGNAL").frame(width: 72, alignment: .trailing)
-                Text("").frame(width: 112, alignment: .trailing)
+                Text("").frame(width: 136, alignment: .trailing)
             }
 
             ForEach(visiblePosts) { post in
-                let inCatalog = existingPostIDs.contains(post.id)
+                let catalogVideo = library.videos.first { $0.postKey == post.postKey }
+                let inCatalog = catalogVideo != nil
                 let outlier = cohortOutliers[post.id]
                 let tracking = library.trackingState(platform: post.platform, handle: post.handle)
                 let paw = library.punchAboveWeight(views: post.views, platform: post.platform, handle: post.handle)
+                let membership = catalogVideo?.membership(forTerm: normalizedQuery, window: selectedWindow)
+                let seenDays = catalogVideo?.daysSeen(forTerm: normalizedQuery, window: selectedWindow) ?? 1
 
                 HStack(alignment: .top, spacing: 12) {
                     Toggle(isOn: Binding(
@@ -1934,22 +2046,46 @@ struct NicheExplorerView: View {
                     .frame(width: 18)
                     .padding(.top, 2)
 
-                    Text(String(format: "%02d", post.rank))
-                        .font(SwissFont.microTabular)
-                        .foregroundStyle(SwissColor.inkTertiary)
-                        .frame(width: 24, alignment: .leading)
-                        .padding(.top, 2)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(membership?.currentRank.map { String(format: "%02d", $0) } ?? String(format: "%02d", post.rank))
+                            .font(SwissFont.microTabular)
+                            .foregroundStyle(membership?.status == .dropped ? SwissColor.caution : SwissColor.inkTertiary)
+                        if let delta = membership?.rankDelta, delta != 0 {
+                            Text(delta > 0 ? "↑\(delta)" : "↓\(abs(delta))")
+                                .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(delta > 0 ? SwissColor.positive : SwissColor.accent)
+                        }
+                    }
+                    .frame(width: 40, alignment: .leading)
+                    .padding(.top, 2)
 
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(post.displayTitle)
-                            .font(SwissFont.bodyStrong)
-                            .foregroundStyle(SwissColor.ink)
-                            .lineLimit(2)
+                        if let catalogVideo {
+                            Button {
+                                inspectingVideo = catalogVideo
+                            } label: {
+                                Text(post.displayTitle)
+                                    .font(SwissFont.bodyStrong)
+                                    .foregroundStyle(SwissColor.ink)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                            }
+                            .buttonStyle(SwissLinkButtonStyle())
+                            .help("Inspect rank movement graph & days seen")
+                        } else {
+                            Text(post.displayTitle)
+                                .font(SwissFont.bodyStrong)
+                                .foregroundStyle(SwissColor.ink)
+                                .lineLimit(2)
+                        }
 
                         HStack(spacing: 6) {
                             Text("@\(post.handle)")
                                 .font(SwissFont.micro)
                                 .foregroundStyle(post.handle.isPlaceholder ? SwissColor.caution : SwissColor.inkSecondary)
+                            if catalogVideo?.favorite == true && membership?.status == .dropped {
+                                SwissTag("DROPPED · FROZEN", tone: .caution)
+                            }
                             if post.isLikelyAd {
                                 SwissTag("AD", tone: .caution)
                             } else if post.isOrganicHit {
@@ -1982,6 +2118,11 @@ struct NicheExplorerView: View {
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Text(sourceMode == .ownDB ? "\(seenDays)d" : "—")
+                        .font(SwissFont.microTabular)
+                        .foregroundStyle(seenDays > 1 ? SwissColor.ink : SwissColor.inkTertiary)
+                        .frame(width: 42, alignment: .trailing)
 
                     Text(post.views.map { SwissNumber.compact($0) } ?? "—")
                         .font(SwissFont.tabularStrong)
@@ -2017,6 +2158,18 @@ struct NicheExplorerView: View {
                     .frame(width: 72, alignment: .trailing)
 
                     HStack(spacing: 8) {
+                        if let catalogVideo, let onToggleFavorite {
+                            Button {
+                                let nextFav = !catalogVideo.favorite
+                                Task { try? await onToggleFavorite(catalogVideo, nextFav) }
+                            } label: {
+                                Image(systemName: catalogVideo.favorite ? "star.fill" : "star")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(catalogVideo.favorite ? SwissColor.accent : SwissColor.inkTertiary)
+                            }
+                            .buttonStyle(SwissIconButtonStyle())
+                            .help(catalogVideo.favorite ? "Unfavorite video" : "Favorite to preserve permanently")
+                        }
                         CreatorTrackingMenu(
                             tracksContent: tracking.content,
                             tracksAds: tracking.ads
@@ -2030,7 +2183,7 @@ struct NicheExplorerView: View {
                                 .help("Open on \(post.platformLabel)")
                         }
                     }
-                    .frame(width: 112, alignment: .trailing)
+                    .frame(width: 136, alignment: .trailing)
                 }
                 .padding(.vertical, 10)
                 SwissHairline()
@@ -2272,21 +2425,59 @@ struct NicheExplorerView: View {
         }
     }
 
+    private func scrapeWindowPosts(
+        topic: String,
+        window: RankingWindow,
+        baseURL: String,
+        authHeader: String?,
+        session: SessionContext
+    ) async throws -> String {
+        let frozenIDs = library.frozenFavoritePostIDs(forTerm: topic, window: window)
+        let posts: [NichePost] = switch window {
+        case .tiktok:
+            try await FirecrawlLocalScraper.scrapeTopicVideos(
+                topic: topic,
+                targetCount: RankingWindow.trackedLimit,
+                localBaseURL: baseURL,
+                authHeader: authHeader,
+                skipEnrichmentIDs: frozenIDs
+            )
+        case .youtubeShorts, .youtubeLong:
+            try await YouTubeLocalScraper.scrapeWindowVideos(
+                topic: topic,
+                window: window,
+                targetCount: RankingWindow.trackedLimit,
+                localBaseURL: baseURL,
+                authHeader: authHeader,
+                skipEnrichmentIDs: frozenIDs
+            )
+        }
+        if let onSyncWindow {
+            let report = try await onSyncWindow(posts, topic, window, "Firecrawl Local \(window.displayName) search", session)
+            let prunedPart = report.prunedCount > 0 ? ", pruned \(report.prunedCount)" : ""
+            return "\(window.shortLabel): \(report.top50Count) top50 / \(report.saved) tracked\(prunedPart)"
+        }
+        let saved = try await onImport(posts, topic, "Firecrawl Local \(window.displayName) search", session)
+        return "\(window.shortLabel): \(saved) saved"
+    }
+
     private func scrapeVideosOnly() {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
         let base = localURLInput
-        let platform = platformFilter
+        let window = selectedWindow
         let session = activeSession
         let authHeader = activeSessionProfile?.loadHeaderValue()
-        coordinator.runOperation(initialStatus: .scraping("Scraping \(platform.displayName) videos & tags…")) {
+        coordinator.runOperation(initialStatus: .scraping("Scraping \(window.shortLabel) Top 100…")) {
             do {
-                let posts = platform == .youtube
-                    ? try await YouTubeLocalScraper.scrapeTopicVideos(topic: q, localBaseURL: base, authHeader: authHeader)
-                    : try await FirecrawlLocalScraper.scrapeTopicVideos(topic: q, localBaseURL: base, authHeader: authHeader)
-                let withViews = posts.filter { $0.views != nil }.count
-                let saved = try await onImport(posts, q, "Firecrawl Local \(platform.displayName) search", session)
-                return .succeeded("Saved \(saved) \(platform.displayName) video(s) (\(withViews) with views) (\(session.modeKey)) for \"\(q)\" into SQLite.")
+                let summary = try await scrapeWindowPosts(
+                    topic: q,
+                    window: window,
+                    baseURL: base,
+                    authHeader: authHeader,
+                    session: session
+                )
+                return .succeeded("Synced \(summary) for \"\(q)\".")
             } catch {
                 return .failed(message: error.localizedDescription)
             }
@@ -2311,7 +2502,8 @@ struct NicheExplorerView: View {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
         let base = localURLInput
-        let platform = platformFilter
+        let window = selectedWindow
+        let platform = window.platform
         let session = activeSession
         let authHeader = activeSessionProfile?.loadHeaderValue()
         coordinator.runOperation(initialStatus: .scraping("1/3 Scraping \(platform.displayName) suggested searches…")) {
@@ -2334,18 +2526,20 @@ struct NicheExplorerView: View {
                 notes.append("\(users.count) creators")
             } catch { failures.append("Creators: \(error.localizedDescription)") }
 
-            coordinator.status = .scraping("3/3 Scraping \(platform.displayName) videos & tags…")
+            coordinator.status = .scraping("3/3 Scraping \(window.shortLabel) Top 100 window…")
             do {
-                let posts = platform == .youtube
-                    ? try await YouTubeLocalScraper.scrapeTopicVideos(topic: q, localBaseURL: base, authHeader: authHeader)
-                    : try await FirecrawlLocalScraper.scrapeTopicVideos(topic: q, localBaseURL: base, authHeader: authHeader)
-                let withViews = posts.filter { $0.views != nil }.count
-                let saved = try await onImport(posts, q, "Firecrawl Local \(platform.displayName) search", session)
-                notes.append("\(saved) videos (\(withViews) with views)")
+                let summary = try await scrapeWindowPosts(
+                    topic: q,
+                    window: window,
+                    baseURL: base,
+                    authHeader: authHeader,
+                    session: session
+                )
+                notes.append(summary)
             } catch { failures.append("Videos: \(error.localizedDescription)") }
 
             return multiStepScrapeStatus(
-                successPrefix: "Saved to SQLite (\(platform.displayName) · \(session.modeKey)) for \"\(q)\": ",
+                successPrefix: "Saved to SQLite (\(window.shortLabel) · \(session.modeKey)) for \"\(q)\": ",
                 notes: notes,
                 failures: failures
             )
@@ -2360,7 +2554,7 @@ struct NicheExplorerView: View {
         let ttAuth = sessionProfiles.first { $0.platform == .tiktok && $0.id == ResearchSessionStore.activeProfileID(for: .tiktok) }?.loadHeaderValue()
         let ytAuth = sessionProfiles.first { $0.platform == .youtube && $0.id == ResearchSessionStore.activeProfileID(for: .youtube) }?.loadHeaderValue()
 
-        coordinator.runOperation(initialStatus: .scraping("Scraping TikTok + YouTube for \"\(q)\"…")) {
+        coordinator.runOperation(initialStatus: .scraping("Scraping Top 100 across all 3 windows for \"\(q)\"…")) {
             var notes: [String] = []
             var failures: [String] = []
 
@@ -2384,25 +2578,25 @@ struct NicheExplorerView: View {
                 failures.append("YouTube metadata: \(error.localizedDescription)")
             }
 
-            coordinator.status = .scraping("Scraping TikTok + YouTube videos for \"\(q)\"…")
-            do {
-                let ttPosts = try await FirecrawlLocalScraper.scrapeTopicVideos(topic: q, localBaseURL: base, authHeader: ttAuth)
-                let savedTT = try await onImport(ttPosts, q, "Firecrawl Local TikTok search", session)
-                notes.append("TikTok: \(savedTT) videos")
-            } catch {
-                failures.append("TikTok: \(error.localizedDescription)")
-            }
-
-            do {
-                let ytPosts = try await YouTubeLocalScraper.scrapeTopicVideos(topic: q, localBaseURL: base, authHeader: ytAuth)
-                let savedYT = try await onImport(ytPosts, q, "Firecrawl Local YouTube search", session)
-                notes.append("YouTube: \(savedYT) videos")
-            } catch {
-                failures.append("YouTube: \(error.localizedDescription)")
+            for win in RankingWindow.allCases {
+                coordinator.status = .scraping("Scraping \(win.shortLabel) Top 100 for \"\(q)\"…")
+                let auth = win.platform == .tiktok ? ttAuth : ytAuth
+                do {
+                    let summary = try await scrapeWindowPosts(
+                        topic: q,
+                        window: win,
+                        baseURL: base,
+                        authHeader: auth,
+                        session: session
+                    )
+                    notes.append(summary)
+                } catch {
+                    failures.append("\(win.shortLabel): \(error.localizedDescription)")
+                }
             }
 
             return multiStepScrapeStatus(
-                successPrefix: "Cross-platform scrape saved for \"\(q)\" — ",
+                successPrefix: "All 3 windows synced for \"\(q)\" — ",
                 notes: notes,
                 failures: failures
             )
@@ -2481,6 +2675,7 @@ enum FirecrawlLocalScraper {
         url targetURL: String,
         localBaseURL: String,
         authHeader: String? = nil,
+        scrollPasses: Int = 0,
         httpLoader: HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async throws -> PageResult {
         let base = localBaseURL
@@ -2490,34 +2685,51 @@ enum FirecrawlLocalScraper {
             throw FirecrawlError.apiError("Invalid Firecrawl Local URL: \(base)")
         }
 
-        var request = URLRequest(url: endpoint)
-        request.httpMethod = "POST"
-        request.timeoutInterval = 60
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        func performScrape(withActions: Bool) async throws -> (HTTPURLResponse, Data) {
+            var request = URLRequest(url: endpoint)
+            request.httpMethod = "POST"
+            request.timeoutInterval = withActions ? 90 : 60
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        var payload: [String: Any] = [
-            "url": targetURL,
-            "formats": ["markdown", "rawHtml", "html", "links"],
-        ]
-        if let authHeader = authHeader?.trimmingCharacters(in: .whitespacesAndNewlines), !authHeader.isEmpty {
-            payload["headers"] = ["Cookie": authHeader]
-        }
-        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+            var payload: [String: Any] = [
+                "url": targetURL,
+                "formats": ["markdown", "rawHtml", "html", "links"],
+            ]
+            if let authHeader = authHeader?.trimmingCharacters(in: .whitespacesAndNewlines), !authHeader.isEmpty {
+                payload["headers"] = ["Cookie": authHeader]
+            }
+            if withActions && scrollPasses > 0 {
+                var actions: [[String: Any]] = [["type": "wait", "milliseconds": 1200]]
+                for _ in 0..<min(scrollPasses, 10) {
+                    actions.append(["type": "scroll", "direction": "down"])
+                    actions.append(["type": "wait", "milliseconds": 650])
+                }
+                payload["actions"] = actions
+            }
+            request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await httpLoader(request)
-        } catch let urlError as URLError
-            where urlError.code == .cannotConnectToHost
-                || urlError.code == .networkConnectionLost
-                || urlError.code == .cannotFindHost {
-            throw FirecrawlError.localServerUnavailable(url: base)
+            let data: Data
+            let response: URLResponse
+            do {
+                (data, response) = try await httpLoader(request)
+            } catch let urlError as URLError
+                where urlError.code == .cannotConnectToHost
+                    || urlError.code == .networkConnectionLost
+                    || urlError.code == .cannotFindHost {
+                throw FirecrawlError.localServerUnavailable(url: base)
+            }
+            guard let http = response as? HTTPURLResponse else {
+                throw FirecrawlError.invalidResponse("Unexpected network response from Firecrawl Local.")
+            }
+            return (http, data)
         }
 
-        guard let http = response as? HTTPURLResponse else {
-            throw FirecrawlError.invalidResponse("Unexpected network response from Firecrawl Local.")
+        var (http, data) = try await performScrape(withActions: scrollPasses > 0)
+        if scrollPasses > 0 && !(200...299).contains(http.statusCode) {
+            // Fall back cleanly if this local server build does not support Firecrawl scroll actions.
+            (http, data) = try await performScrape(withActions: false)
         }
+
         let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         guard (200...299).contains(http.statusCode) else {
             let message = (root?["error"] as? String)
@@ -2692,8 +2904,10 @@ enum FirecrawlLocalScraper {
 
     static func scrapeTopicVideos(
         topic: String,
+        targetCount: Int = RankingWindow.trackedLimit,
         localBaseURL: String,
         authHeader: String? = nil,
+        skipEnrichmentIDs: Set<String> = [],
         httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async throws -> [NichePost] {
         let trimmed = topic.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2701,12 +2915,19 @@ enum FirecrawlLocalScraper {
             throw FirecrawlError.apiError("Enter a topic to scrape videos and tags.")
         }
         let ts = String(Int(Date().timeIntervalSince1970 * 1000))
+        let scrollCount = targetCount > 40 ? 8 : 0
         let videoURL = tiktokURL(path: "/search/video", queryItems: [
             URLQueryItem(name: "lang", value: "en-GB"),
             URLQueryItem(name: "q", value: trimmed),
             URLQueryItem(name: "t", value: ts),
         ])
-        var page = try await scrapePage(url: videoURL, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
+        var page = try await scrapePage(
+            url: videoURL,
+            localBaseURL: localBaseURL,
+            authHeader: authHeader,
+            scrollPasses: scrollCount,
+            httpLoader: httpLoader
+        )
         var posts = parseTopicVideos(from: page)
         if posts.isEmpty {
             let generalURL = tiktokURL(path: "/search", queryItems: [
@@ -2714,11 +2935,18 @@ enum FirecrawlLocalScraper {
                 URLQueryItem(name: "q", value: trimmed),
                 URLQueryItem(name: "t", value: ts),
             ])
-            page = try await scrapePage(url: generalURL, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
+            page = try await scrapePage(
+                url: generalURL,
+                localBaseURL: localBaseURL,
+                authHeader: authHeader,
+                scrollPasses: scrollCount,
+                httpLoader: httpLoader
+            )
             posts = parseTopicVideos(from: page)
         }
         guard !posts.isEmpty else { return posts }
-        return await enrichTikTokPosts(posts, httpLoader: httpLoader)
+        let capped = Array(posts.prefix(targetCount))
+        return await enrichTikTokPosts(capped, skipEnrichmentIDs: skipEnrichmentIDs, httpLoader: httpLoader)
     }
 
     private static func parseTopicVideos(from page: PageResult) -> [NichePost] {
@@ -3068,9 +3296,14 @@ enum FirecrawlLocalScraper {
     /// Enriches scraped TikTok search posts with exact playCount, diggCount, commentCount, shareCount, createTime, and desc.
     static func enrichTikTokPosts(
         _ posts: [NichePost],
+        skipEnrichmentIDs: Set<String> = [],
         httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async -> [NichePost] {
-        let needsEnrichment = posts.filter { $0.likes == nil || $0.publishedAt == nil || $0.views == nil }
+        let needsEnrichment = posts.filter { post in
+            let frozenOut = skipEnrichmentIDs.contains(post.postId) && post.rank > RankingWindow.visibleLimit
+            guard !frozenOut else { return false }
+            return post.likes == nil || post.publishedAt == nil || post.views == nil
+        }
         guard !needsEnrichment.isEmpty else { return posts }
         let statsById: [String: TikTokVideoStats] = await concurrentCompactMapValues(
             needsEnrichment.map(\.postId).uniqued(),

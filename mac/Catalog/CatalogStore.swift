@@ -338,27 +338,7 @@ final class CatalogStore {
         // Carry forward already-known stats when a newer search-card scrape omits them
         // so re-scraping never blanks out previously synced likes, views, or publish dates.
         let existingByKey = Dictionary(library.videos.map { ($0.postKey, $0) }, uniquingKeysWith: { _, latest in latest })
-        let mergedPosts: [NichePost] = posts.map { post in
-            guard let existing = existingByKey[post.postKey] else { return post }
-            let resolvedHandle = post.handle.isPlaceholder && !existing.handle.isPlaceholder ? existing.handle : post.handle
-            return NichePost(
-                rank: post.rank,
-                platform: post.platform,
-                postId: post.postId,
-                handle: resolvedHandle,
-                session: post.session,
-                caption: post.caption.isEmpty ? (existing.title ?? "") : post.caption,
-                postUrl: post.postUrl,
-                thumbnailUrl: post.thumbnailUrl ?? existing.thumbnailUrl,
-                publishedAt: post.publishedAt ?? existing.publishedAt.map { Date(timeIntervalSince1970: $0) },
-                hashtags: post.hashtags.isEmpty ? existing.hashtags : post.hashtags,
-                views: post.views ?? existing.views,
-                likes: post.likes ?? existing.likes,
-                comments: post.comments ?? existing.comments,
-                shares: post.shares ?? existing.shares,
-                adOverride: post.adOverride ?? existing.adOverride
-            )
-        }
+        let mergedPosts: [NichePost] = mergeWithExistingStats(posts, existingByKey: existingByKey)
 
         let saved = try await mutateAndReload {
             try await CatalogClient.recordChecks(
@@ -373,9 +353,100 @@ final class CatalogStore {
 
         // Automatically backfill missing follower/subscriber counts for newly scraped creators
         // so Views ÷ Followers (V÷FOL) populates immediately without requiring a separate manual click.
-        let platforms = Set(mergedPosts.map(\.platform))
+        await backfillMissingFollowers(for: mergedPosts)
+        return saved
+    }
+
+    /// Atomically syncs a Top-100 ranking window (`tiktok`, `youtube_shorts`, `youtube_long`),
+    /// updates Top-50 visible + `#51–100` background stats & rank history,
+    /// prunes non-favorites that dropped out of Top 100 (when scrape is sufficiently large),
+    /// and preserves dropped favorites frozen unless back in Top 50.
+    func syncWindowPosts(
+        _ posts: [NichePost],
+        topic: String,
+        window: RankingWindow,
+        source: String,
+        session: SessionContext,
+        pruneIfSufficient: Bool = true
+    ) async throws -> SyncWindowReport {
+        let existingByKey = Dictionary(library.videos.map { ($0.postKey, $0) }, uniquingKeysWith: { _, latest in latest })
+        let scoped = posts.filter { $0.platform == window.platform }
+            .uniqued(by: \.postId)
+            .prefix(RankingWindow.trackedLimit)
+            .enumerated()
+            .map { idx, post in
+                NichePost(
+                    rank: idx + 1,
+                    platform: post.platform,
+                    postId: post.postId,
+                    handle: post.handle,
+                    session: post.session,
+                    caption: post.caption,
+                    postUrl: post.postUrl,
+                    thumbnailUrl: post.thumbnailUrl,
+                    publishedAt: post.publishedAt,
+                    hashtags: post.hashtags,
+                    views: post.views,
+                    likes: post.likes,
+                    comments: post.comments,
+                    shares: post.shares,
+                    adOverride: post.adOverride
+                )
+            }
+        let merged = mergeWithExistingStats(Array(scoped), existingByKey: existingByKey)
+        let shouldPrune = pruneIfSufficient && merged.count >= 10
+
+        let report = try await mutateAndReload {
+            try await CatalogClient.syncWindow(
+                term: topic,
+                window: window,
+                posts: merged,
+                source: source,
+                session: session,
+                prune: shouldPrune,
+                now: now(),
+                runner: cliRunner
+            )
+        }
+
+        await backfillMissingFollowers(for: Array(merged.prefix(RankingWindow.visibleLimit)))
+        return report
+    }
+
+    func setFavorite(_ video: Video, favorite: Bool) async throws {
+        try await mutateAndReload {
+            try await CatalogClient.setFavorite(video: video, favorite: favorite, runner: cliRunner)
+        }
+    }
+
+    private func mergeWithExistingStats(_ posts: [NichePost], existingByKey: [PostKey: Video]) -> [NichePost] {
+        posts.map { post in
+            guard let existing = existingByKey[post.postKey] else { return post }
+            let resolvedHandle = post.handle.isPlaceholder && !existing.handle.isPlaceholder ? existing.handle : post.handle
+            return NichePost(
+                rank: post.rank,
+                platform: post.platform,
+                postId: post.postId,
+                handle: resolvedHandle,
+                session: post.session,
+                caption: (post.caption.isEmpty || post.caption == "Post \(post.postId)") ? (existing.title ?? post.caption) : post.caption,
+                postUrl: post.postUrl,
+                thumbnailUrl: post.thumbnailUrl ?? existing.thumbnailUrl,
+                publishedAt: post.publishedAt ?? existing.publishedAt.map { Date(timeIntervalSince1970: $0) },
+                hashtags: post.hashtags.isEmpty ? existing.hashtags : post.hashtags,
+                views: post.views ?? existing.views,
+                likes: post.likes ?? existing.likes,
+                comments: post.comments ?? existing.comments,
+                shares: post.shares ?? existing.shares,
+                adOverride: post.adOverride ?? existing.adOverride
+            )
+        }
+    }
+
+    private func backfillMissingFollowers(for posts: [NichePost]) async {
+        let platforms = Set(posts.map(\.platform))
         for platform in platforms {
-            let missingHandles = mergedPosts
+            let missingHandles = posts
                 .filter { $0.platform == platform && !$0.handle.isPlaceholder }
                 .map(\.handle)
                 .uniqued()
@@ -385,19 +456,20 @@ final class CatalogStore {
                 _ = try? await fetchAndSaveFollowers(platform: platform, handles: Array(missingHandles))
             }
         }
-        return saved
     }
 
     /// Backfills exact views, likes, publish timestamps, real handles, and missing creator follower counts
-    /// for existing videos in a dashboard slice.
+    /// for existing videos in a dashboard slice (respecting frozen dropped favorites).
     func enrichVideoStats(
         videos: [Video],
         topic: String
     ) async throws -> (videosUpdated: Int, followersUpdated: Int) {
-        guard !videos.isEmpty else { return (0, 0) }
+        // Frozen rule: dropped favorite videos outside Top 50 must not have stats updated.
+        let eligible = videos.filter { !$0.isDroppedFavorite() }
+        guard !eligible.isEmpty else { return (0, 0) }
         var updatedPosts: [NichePost] = []
 
-        let ytVideos = videos.filter { $0.platform == .youtube }
+        let ytVideos = eligible.filter { $0.platform == .youtube }
         if !ytVideos.isEmpty {
             let detailsMap = await YouTubeLocalScraper.enrichVideoDetails(
                 for: ytVideos.map(\.postId),
@@ -434,7 +506,7 @@ final class CatalogStore {
             }
         }
 
-        let ttVideos = videos.filter { $0.platform == .tiktok }
+        let ttVideos = eligible.filter { $0.platform == .tiktok }
         if !ttVideos.isEmpty {
             let statsMap = await FirecrawlLocalScraper.enrichTikTokVideoStats(
                 for: ttVideos,
@@ -480,9 +552,9 @@ final class CatalogStore {
         }
 
         var followersUpdated = 0
-        let platforms = Set(videos.map(\.platform))
+        let platforms = Set(eligible.map(\.platform))
         for platform in platforms {
-            let handles = (videos.filter { $0.platform == platform }.map(\.handle)
+            let handles = (eligible.filter { $0.platform == platform }.map(\.handle)
                 + updatedPosts.filter { $0.platform == platform }.map(\.handle))
                 .filter { !$0.isPlaceholder }
                 .uniqued()

@@ -107,10 +107,217 @@ enum YouTubeLocalScraper {
         guard let url = components.url?.absoluteString else { return [] }
         let page = try await FirecrawlLocalScraper.scrapePage(url: url, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
         let parsed = parseVideos(from: page, now: now)
+        return await finalizeParsedPosts(parsed, skipEnrichmentIDs: [], httpLoader: httpLoader)
+    }
+
+    /// Scrapes up to `targetCount` (default 100) YouTube search results dedicated to a single window
+    /// (`.youtubeLong` or `.youtubeShorts`) using YouTube Innertube continuation pagination.
+    static func scrapeWindowVideos(
+        topic: String,
+        window: RankingWindow,
+        targetCount: Int = RankingWindow.trackedLimit,
+        localBaseURL: String,
+        authHeader: String? = nil,
+        skipEnrichmentIDs: Set<String> = [],
+        now: Date = Date(),
+        httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
+    ) async throws -> [NichePost] {
+        let trimmed = topic.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw FirecrawlError.apiError("Enter a topic to scrape YouTube videos.")
+        }
+
+        let wantShorts = (window == .youtubeShorts)
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "www.youtube.com"
+        components.path = "/results"
+        components.queryItems = wantShorts
+            ? [URLQueryItem(name: "search_query", value: "\(trimmed) #shorts")]
+            : [
+                URLQueryItem(name: "search_query", value: trimmed),
+                URLQueryItem(name: "sp", value: "EgIQAQ=="),
+            ]
+        guard let searchURL = components.url else { return [] }
+
+        // Try direct Safari-UA fetch first (fast and preserves full Innertube API key + continuation tokens);
+        // fall back to Firecrawl Local when direct HTTP fails or omits ytInitialData.
+        var html = await fetchDirectHTML(url: searchURL, httpLoader: httpLoader) ?? ""
+        var firstPagePosts: [NichePost] = []
+        if extractYTInitialData(from: html) == nil {
+            let fcPage = try await FirecrawlLocalScraper.scrapePage(
+                url: searchURL.absoluteString,
+                localBaseURL: localBaseURL,
+                authHeader: authHeader,
+                httpLoader: httpLoader
+            )
+            html = fcPage.html
+            firstPagePosts = parseVideos(from: fcPage, now: now)
+        }
+
+        var collected: [NichePost] = []
+        var seenIDs = Set<String>()
+
+        func absorb(_ batch: [NichePost]) {
+            for post in batch where seenIDs.insert(post.postId).inserted {
+                let matchesWindow = wantShorts ? post.isYouTubeShort : !post.isYouTubeShort
+                guard matchesWindow else { continue }
+                collected.append(NichePost(
+                    rank: collected.count + 1,
+                    platform: post.platform,
+                    postId: post.postId,
+                    handle: post.handle,
+                    session: post.session,
+                    caption: post.caption,
+                    postUrl: post.postUrl,
+                    thumbnailUrl: post.thumbnailUrl,
+                    publishedAt: post.publishedAt,
+                    hashtags: post.hashtags,
+                    views: post.views,
+                    likes: post.likes,
+                    comments: post.comments,
+                    shares: post.shares
+                ))
+            }
+        }
+
+        if let initial = extractYTInitialData(from: html) {
+            absorb(parseVideos(fromJSONRoot: initial, now: now))
+
+            if collected.count < targetCount,
+               let apiKey = extractInnertubeAPIKey(from: html),
+               var nextToken = extractContinuationToken(from: initial) {
+                let clientVersion = extractInnertubeClientVersion(from: html) ?? "2.20261125.00.00"
+                for _ in 0..<6 {
+                    if collected.count >= targetCount || Task.isCancelled { break }
+                    guard let contJSON = await fetchInnertubeContinuation(
+                        apiKey: apiKey,
+                        clientVersion: clientVersion,
+                        token: nextToken,
+                        httpLoader: httpLoader
+                    ) else { break }
+                    let beforeCount = collected.count
+                    absorb(parseVideos(fromJSONRoot: contJSON, now: now))
+                    guard let newToken = extractContinuationToken(from: contJSON),
+                          newToken != nextToken,
+                          collected.count > beforeCount else {
+                        break
+                    }
+                    nextToken = newToken
+                }
+            }
+        } else {
+            absorb(firstPagePosts)
+        }
+
+        // If Shorts-dedicated search yielded fewer than targetCount, also check the main search Shorts shelf.
+        if wantShorts && collected.count < targetCount {
+            var genComp = URLComponents()
+            genComp.scheme = "https"
+            genComp.host = "www.youtube.com"
+            genComp.path = "/results"
+            genComp.queryItems = [URLQueryItem(name: "search_query", value: trimmed)]
+            if let genURL = genComp.url,
+               let genHTML = await fetchDirectHTML(url: genURL, httpLoader: httpLoader),
+               let genData = extractYTInitialData(from: genHTML) {
+                absorb(parseVideos(fromJSONRoot: genData, now: now))
+            }
+        }
+
+        let capped = Array(collected.prefix(targetCount))
+        return await finalizeParsedPosts(capped, skipEnrichmentIDs: skipEnrichmentIDs, httpLoader: httpLoader)
+    }
+
+    private static func fetchDirectHTML(url: URL, httpLoader: HTTPDataLoader) async -> String? {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 10
+        req.setValue(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+            forHTTPHeaderField: "User-Agent"
+        )
+        req.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+        guard let (data, resp) = try? await httpLoader(req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode) else {
+            return nil
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private static func extractInnertubeAPIKey(from html: String) -> String? {
+        html.firstMatch(of: /"INNERTUBE_API_KEY"\s*:\s*"([^"]+)"/).map { String($0.1) }
+    }
+
+    private static func extractInnertubeClientVersion(from html: String) -> String? {
+        html.firstMatch(of: /"INNERTUBE_CLIENT_VERSION"\s*:\s*"([^"]+)"/).map { String($0.1) }
+    }
+
+    private static func extractContinuationToken(from root: Any) -> String? {
+        var renderers: [[String: Any]] = []
+        collectDictionaries(named: "continuationItemRenderer", in: root, into: &renderers)
+        for r in renderers {
+            if let endpoint = r["continuationEndpoint"] as? [String: Any],
+               let cmd = endpoint["continuationCommand"] as? [String: Any],
+               let tok = cmd["token"] as? String, !tok.isEmpty {
+                return tok
+            }
+        }
+        return nil
+    }
+
+    private static func fetchInnertubeContinuation(
+        apiKey: String,
+        clientVersion: String,
+        token: String,
+        httpLoader: HTTPDataLoader
+    ) async -> Any? {
+        guard let url = URL(string: "https://www.youtube.com/youtubei/v1/search?key=\(apiKey)") else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 10
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+            forHTTPHeaderField: "User-Agent"
+        )
+        let body: [String: Any] = [
+            "context": [
+                "client": [
+                    "clientName": "WEB",
+                    "clientVersion": clientVersion,
+                    "hl": "en",
+                    "gl": "US",
+                ]
+            ],
+            "continuation": token,
+        ]
+        guard let jsonData = try? JSONSerialization.data(withJSONObject: body) else { return nil }
+        req.httpBody = jsonData
+        guard let (data, resp) = try? await httpLoader(req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let parsed = try? JSONSerialization.jsonObject(with: data) else {
+            return nil
+        }
+        return parsed
+    }
+
+    private static func finalizeParsedPosts(
+        _ parsed: [NichePost],
+        skipEnrichmentIDs: Set<String>,
+        httpLoader: @escaping HTTPDataLoader
+    ) async -> [NichePost] {
         guard !parsed.isEmpty else { return parsed }
 
-        // Enrich parsed videos with exact watch-page stats (likes, ISO publishDate, exact views, @handle).
-        let enrichedMap = await enrichVideoDetails(for: parsed.map(\.postId), httpLoader: httpLoader)
+        // Skip fetching watch-page stats for favorited videos that already dropped out of Top 100
+        // and only appear at rank > 50 (frozen rule).
+        let idsToEnrich = parsed
+            .filter { post in
+                !(skipEnrichmentIDs.contains(post.postId) && post.rank > RankingWindow.visibleLimit)
+            }
+            .map(\.postId)
+
+        let enrichedMap = await enrichVideoDetails(for: idsToEnrich, httpLoader: httpLoader)
         let afterWatchEnrichment: [NichePost] = parsed.map { post in
             guard let details = enrichedMap[post.postId] else { return post }
             let resolvedHandle: CreatorHandle = {
@@ -145,7 +352,7 @@ enum YouTubeLocalScraper {
         }
 
         let remainingPlaceholders = afterWatchEnrichment
-            .filter { $0.handle.isPlaceholder }
+            .filter { $0.handle.isPlaceholder && !(skipEnrichmentIDs.contains($0.postId) && $0.rank > RankingWindow.visibleLimit) }
             .map(\.postId)
         guard !remainingPlaceholders.isEmpty else { return afterWatchEnrichment }
         let resolved = await resolveCreatorHandles(for: remainingPlaceholders, httpLoader: httpLoader)
@@ -516,58 +723,16 @@ enum YouTubeLocalScraper {
         }
 
         if let initial = extractYTInitialData(from: page.html) {
-            var renderers: [[String: Any]] = []
-            collectDictionaries(named: "videoRenderer", in: initial, into: &renderers)
-            for r in renderers {
-                guard let videoId = r["videoId"] as? String else { continue }
-                let title = runsText(r["title"]) ?? ((r["title"] as? [String: Any])?["simpleText"] as? String) ?? ""
-                let owner = runsText(r["ownerText"]) ?? runsText(r["longBylineText"]) ?? ""
-                let canonical = (((((r["ownerText"] as? [String: Any])?["runs"] as? [[String: Any]])?.first?["navigationEndpoint"] as? [String: Any])?["browseEndpoint"] as? [String: Any])?["canonicalBaseUrl"] as? String) ?? ""
-                let handle = canonical.hasPrefix("/@") ? String(canonical.dropFirst(2)) : owner
-                let viewsText = ((r["viewCountText"] as? [String: Any])?["simpleText"] as? String)
-                    ?? runsText(r["viewCountText"])
-                    ?? ((r["shortViewCountText"] as? [String: Any])?["simpleText"] as? String)
-                    ?? runsText(r["shortViewCountText"])
-                    ?? ""
-                let publishedText = ((r["publishedTimeText"] as? [String: Any])?["simpleText"] as? String)
-                    ?? runsText(r["publishedTimeText"])
-                    ?? ""
-                let thumb = (((r["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]])?.last?["url"] as? String)
+            for post in parseVideos(fromJSONRoot: initial, now: now) {
                 appendPost(
-                    videoId: videoId,
-                    handle: handle,
-                    title: title,
-                    isShort: false,
-                    views: parseCompactCount(viewsText),
-                    publishedAt: parseRelativeDate(publishedText, now: now),
-                    thumbnailUrl: thumb
+                    videoId: post.postId,
+                    handle: post.handle.rawValue,
+                    title: post.caption,
+                    isShort: post.isYouTubeShort,
+                    views: post.views,
+                    publishedAt: post.publishedAt,
+                    thumbnailUrl: post.thumbnailUrl
                 )
-            }
-
-            var shortRenderers: [[String: Any]] = []
-            collectDictionaries(named: "reelItemRenderer", in: initial, into: &shortRenderers)
-            for r in shortRenderers {
-                guard let videoId = r["videoId"] as? String else { continue }
-                let title = ((r["headline"] as? [String: Any])?["simpleText"] as? String) ?? runsText(r["headline"]) ?? ""
-                let viewsText = ((r["viewCountText"] as? [String: Any])?["simpleText"] as? String) ?? runsText(r["viewCountText"]) ?? ""
-                let thumb = (((r["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]])?.last?["url"] as? String)
-                appendPost(videoId: videoId, handle: "youtube_shorts", title: title, isShort: true, views: parseCompactCount(viewsText), thumbnailUrl: thumb)
-            }
-
-            var lockupShorts: [[String: Any]] = []
-            collectDictionaries(named: "shortsLockupViewModel", in: initial, into: &lockupShorts)
-            for r in lockupShorts {
-                let entityId = (r["entityId"] as? String) ?? ""
-                let videoId = entityId.replacingOccurrences(of: "shorts-shelf-item-", with: "")
-                guard videoId.count >= 8 else { continue }
-                let overlay = r["overlayMetadata"] as? [String: Any]
-                let title = ((overlay?["primaryText"] as? [String: Any])?["content"] as? String)
-                    ?? (r["accessibilityText"] as? String) ?? ""
-                let viewsText = ((overlay?["secondaryText"] as? [String: Any])?["content"] as? String)
-                    ?? (r["accessibilityText"] as? String) ?? ""
-                let views = viewsText.lowercased().firstMatch(of: /([0-9][0-9.,]*\s*[kmb]?)\s+views/)
-                    .flatMap { parseCompactCount(String($0.1)) }
-                appendPost(videoId: videoId, handle: "youtube_shorts", title: title, isShort: true, views: views)
             }
         }
 
@@ -632,6 +797,119 @@ enum YouTubeLocalScraper {
                 appendPost(videoId: String(match.2), handle: isShort ? "youtube_shorts" : "youtube_creator", title: "", isShort: isShort)
             }
         }
+        return posts
+    }
+
+    private static func parseVideos(fromJSONRoot root: Any, now: Date) -> [NichePost] {
+        var posts: [NichePost] = []
+        var seen = Set<String>()
+
+        func push(
+            videoId: String,
+            handle rawHandle: String,
+            title: String,
+            isShort: Bool,
+            views: Int?,
+            publishedAt: Date?,
+            thumbnailUrl: String?
+        ) {
+            guard !videoId.isEmpty,
+                  videoId.count >= 6 && videoId.count <= 20,
+                  videoId.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || [45, 95].contains($0) }),
+                  seen.insert(videoId).inserted else { return }
+            let clean = rawHandle
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "@/"))
+                .lowercased()
+                .replacingOccurrences(of: " ", with: "")
+            let safeHandle = clean.isEmpty
+                ? (isShort ? "youtube_shorts" : "youtube_creator")
+                : String(clean.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "." || $0 == "-") })
+            guard !safeHandle.isEmpty else { return }
+
+            let tags = Array(Set(
+                title.matches(of: /#([\p{L}\p{M}\p{N}_]+)/)
+                    .map { String($0.1).lowercased() }
+                    .filter { !$0.isEmpty }
+            )).sorted()
+            let detectedShort = isShort || tags.contains("shorts") || tags.contains("short") || title.lowercased().contains("#shorts")
+            let postUrl = detectedShort
+                ? "https://www.youtube.com/shorts/\(videoId)"
+                : "https://www.youtube.com/watch?v=\(videoId)"
+
+            posts.append(NichePost(
+                rank: posts.count + 1,
+                platform: .youtube,
+                postId: videoId,
+                handle: CreatorHandle(safeHandle),
+                session: .anonymous,
+                caption: title,
+                postUrl: postUrl,
+                thumbnailUrl: thumbnailUrl ?? "https://i.ytimg.com/vi/\(videoId)/hqdefault.jpg",
+                publishedAt: publishedAt,
+                hashtags: tags,
+                views: views,
+                likes: nil,
+                comments: nil,
+                shares: nil
+            ))
+        }
+
+        var renderers: [[String: Any]] = []
+        collectDictionaries(named: "videoRenderer", in: root, into: &renderers)
+        for r in renderers {
+            guard let videoId = r["videoId"] as? String else { continue }
+            let title = runsText(r["title"]) ?? ((r["title"] as? [String: Any])?["simpleText"] as? String) ?? ""
+            let owner = runsText(r["ownerText"]) ?? runsText(r["longBylineText"]) ?? ""
+            let canonical = (((((r["ownerText"] as? [String: Any])?["runs"] as? [[String: Any]])?.first?["navigationEndpoint"] as? [String: Any])?["browseEndpoint"] as? [String: Any])?["canonicalBaseUrl"] as? String) ?? ""
+            let handle = canonical.hasPrefix("/@") ? String(canonical.dropFirst(2)) : owner
+            let viewsText = ((r["viewCountText"] as? [String: Any])?["simpleText"] as? String)
+                ?? runsText(r["viewCountText"])
+                ?? ((r["shortViewCountText"] as? [String: Any])?["simpleText"] as? String)
+                ?? runsText(r["shortViewCountText"])
+                ?? ""
+            let publishedText = ((r["publishedTimeText"] as? [String: Any])?["simpleText"] as? String)
+                ?? runsText(r["publishedTimeText"])
+                ?? ""
+            let thumb = (((r["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]])?.last?["url"] as? String)
+            let isReel = (r["navigationEndpoint"] as? [String: Any])?["reelWatchEndpoint"] != nil
+            push(
+                videoId: videoId,
+                handle: handle,
+                title: title,
+                isShort: isReel,
+                views: parseCompactCount(viewsText),
+                publishedAt: parseRelativeDate(publishedText, now: now),
+                thumbnailUrl: thumb
+            )
+        }
+
+        var shortRenderers: [[String: Any]] = []
+        collectDictionaries(named: "reelItemRenderer", in: root, into: &shortRenderers)
+        for r in shortRenderers {
+            guard let videoId = r["videoId"] as? String else { continue }
+            let title = ((r["headline"] as? [String: Any])?["simpleText"] as? String) ?? runsText(r["headline"]) ?? ""
+            let viewsText = ((r["viewCountText"] as? [String: Any])?["simpleText"] as? String) ?? runsText(r["viewCountText"]) ?? ""
+            let thumb = (((r["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]])?.last?["url"] as? String)
+            push(videoId: videoId, handle: "youtube_shorts", title: title, isShort: true, views: parseCompactCount(viewsText), publishedAt: nil, thumbnailUrl: thumb)
+        }
+
+        var lockupShorts: [[String: Any]] = []
+        collectDictionaries(named: "shortsLockupViewModel", in: root, into: &lockupShorts)
+        for r in lockupShorts {
+            let entityId = (r["entityId"] as? String) ?? ""
+            let videoId = entityId.replacingOccurrences(of: "shorts-shelf-item-", with: "")
+            guard videoId.count >= 8 else { continue }
+            let overlay = r["overlayMetadata"] as? [String: Any]
+            let title = ((overlay?["primaryText"] as? [String: Any])?["content"] as? String)
+                ?? (r["accessibilityText"] as? String) ?? ""
+            let viewsText = ((overlay?["secondaryText"] as? [String: Any])?["content"] as? String)
+                ?? (r["accessibilityText"] as? String) ?? ""
+            let views = viewsText.lowercased().firstMatch(of: /([0-9][0-9.,]*\s*[kmb]?)\s+views/)
+                .flatMap { parseCompactCount(String($0.1)) }
+            push(videoId: videoId, handle: "youtube_shorts", title: title, isShort: true, views: views, publishedAt: nil, thumbnailUrl: nil)
+        }
+
         return posts
     }
 

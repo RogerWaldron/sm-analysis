@@ -123,6 +123,41 @@ pub(super) enum TopicStateArg {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+#[value(rename_all = "snake_case")]
+pub(super) enum RankingWindowArg {
+    Tiktok,
+    YoutubeShorts,
+    YoutubeLong,
+}
+
+impl RankingWindowArg {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Tiktok => "tiktok",
+            Self::YoutubeShorts => "youtube_shorts",
+            Self::YoutubeLong => "youtube_long",
+        }
+    }
+
+    pub(super) fn platform(self) -> Platform {
+        match self {
+            Self::Tiktok => Platform::Tiktok,
+            Self::YoutubeShorts | Self::YoutubeLong => Platform::Youtube,
+        }
+    }
+
+    pub(super) fn parse_db(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "tiktok" => Ok(Self::Tiktok),
+            "youtube_shorts" => Ok(Self::YoutubeShorts),
+            "youtube_long" => Ok(Self::YoutubeLong),
+            other => bail!("unknown ranking window in database: '{other}'"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 #[value(rename_all = "lowercase")]
 pub(super) enum OpportunityCategoryArg {
@@ -270,6 +305,18 @@ enum CatalogCommand {
         #[arg(long, value_enum)]
         state: AdOverrideArg,
     },
+    /// Mark or unmark a video as favorite (protects it from Top-100 window pruning).
+    SetFavorite {
+        post_id: String,
+        #[arg(long, value_enum, default_value_t = Platform::Tiktok)]
+        platform: Platform,
+        #[arg(long, action = clap::ArgAction::Set)]
+        favorite: bool,
+    },
+    /// Atomically sync a ranked Top-100 window (tiktok, youtube_shorts, or youtube_long):
+    /// records ranks & stats for 1..100, freezes dropped favorites unless back in Top 50,
+    /// and prunes non-favorited videos that dropped out of Top 100.
+    SyncWindow { file: PathBuf },
     /// Persist a topic's workspace state in SQLite (active, saved, or archived).
     SetTopicState {
         term: String,
@@ -660,8 +707,13 @@ fn delete_topic(db: &mut Connection, raw_term: &str) -> Result<usize> {
     tx.execute("DELETE FROM niche_suggestion WHERE LOWER(TRIM(query)) = ?1", [&term])?;
     tx.execute("DELETE FROM niche_creator WHERE LOWER(TRIM(query)) = ?1", [&term])?;
     tx.execute("DELETE FROM topic_state WHERE LOWER(TRIM(term)) = ?1", [&term])?;
+    tx.execute("DELETE FROM opportunity_keyword WHERE LOWER(TRIM(term)) = ?1", [&term])?;
+    tx.execute("DELETE FROM window_membership WHERE LOWER(TRIM(term)) = ?1", [&term])?;
+    tx.execute("DELETE FROM rank_snapshot WHERE LOWER(TRIM(term)) = ?1", [&term])?;
 
     for (platform, post) in &posts {
+        tx.execute("DELETE FROM window_membership WHERE platform = ?1 AND post = ?2", params![platform, post])?;
+        tx.execute("DELETE FROM rank_snapshot WHERE platform = ?1 AND post = ?2", params![platform, post])?;
         tx.execute("DELETE FROM video_comment WHERE platform = ?1 AND post = ?2", params![platform, post])?;
         tx.execute("DELETE FROM playlist_entry WHERE platform = ?1 AND post = ?2", params![platform, post])?;
         tx.execute("DELETE FROM hashtag WHERE platform = ?1 AND post = ?2", params![platform, post])?;
@@ -718,6 +770,339 @@ fn delete_topic(db: &mut Connection, raw_term: &str) -> Result<usize> {
     }
 
     Ok(posts.len())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SyncWindowInput {
+    term: String,
+    window: RankingWindowArg,
+    scraped_at: i64,
+    source: String,
+    #[serde(default)]
+    session_mode: SessionMode,
+    #[serde(default)]
+    session_label: Option<String>,
+    #[serde(default = "default_true")]
+    prune: bool,
+    entries: Vec<SyncWindowEntry>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SyncWindowEntry {
+    rank: i64,
+    creator: String,
+    video: Observation,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncWindowReport {
+    saved: usize,
+    skipped_frozen_favorites: usize,
+    pruned_count: usize,
+    dropped_favorites: usize,
+    top50_count: usize,
+    top100_count: usize,
+    errors: Vec<String>,
+}
+
+const TOP_VISIBLE_RANK: i64 = 50;
+const TOP_TRACKED_RANK: i64 = 100;
+
+fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
+    let file = fs::canonicalize(file).context("opening window sync file")?;
+    let input: SyncWindowInput = crate::read(&file)?;
+    let base = file.parent().context("window sync must be a file")?;
+    let term = input.term.trim().to_lowercase();
+    ensure!(!term.is_empty(), "window term cannot be blank");
+    ensure!(
+        input.scraped_at > 0 && input.scraped_at <= 253402300799,
+        "scrapedAt must be UTC Unix seconds"
+    );
+    ensure!(!input.source.trim().is_empty(), "include the source of this window sync");
+
+    let window = input.window;
+    let window_str = window.as_str();
+    let platform = window.platform();
+    let platform_str = platform.as_str();
+
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+    let mut saved = 0usize;
+    let mut skipped_frozen_favorites = 0usize;
+    let mut top50_count = 0usize;
+    let mut top100_count = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+    let mut seen_posts: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    for entry in input.entries {
+        if entry.rank < 1 || entry.rank > TOP_TRACKED_RANK {
+            continue;
+        }
+        let post_id = entry.video.post_id.trim().to_owned();
+        if post_id.is_empty() || !seen_posts.insert(post_id.clone()) {
+            continue;
+        }
+
+        // Check whether this video is a favorited post that previously dropped out of Top 100.
+        // Rule: once a favorited video drops out of Top 100, do NOT update its stats unless it reappears in Top 50.
+        let existing_favorite: bool = tx
+            .query_row(
+                "SELECT favorite FROM video WHERE platform=?1 AND post=?2",
+                params![platform_str, &post_id],
+                |r| Ok(r.get::<_, i64>(0)? != 0),
+            )
+            .optional()?
+            .unwrap_or(false);
+        let prior_membership: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT status, first_seen_at FROM window_membership WHERE term=?1 AND window=?2 AND platform=?3 AND post=?4",
+                params![&term, window_str, platform_str, &post_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        if existing_favorite
+            && prior_membership.as_ref().is_some_and(|(s, _)| s == "dropped")
+            && entry.rank > TOP_VISIBLE_RANK
+        {
+            skipped_frozen_favorites += 1;
+            continue;
+        }
+
+        let mut video = entry.video;
+        if video.topic.as_deref().map(str::trim).is_none_or(str::is_empty) {
+            video.topic = Some(term.clone());
+        }
+        if window == RankingWindowArg::YoutubeShorts && video.creative_format.is_none() {
+            video.creative_format = Some("YouTube Short".to_owned());
+        } else if window == RankingWindowArg::YoutubeLong && video.creative_format.is_none() {
+            video.creative_format = Some("YouTube Long-Form".to_owned());
+        }
+
+        let check = Check {
+            platform,
+            creator: entry.creator,
+            checked_at: input.scraped_at,
+            playlist_url: None,
+            single_post: true,
+            status: Status::Complete,
+            reason: None,
+            source: input.source.clone(),
+            session_mode: input.session_mode,
+            session_label: input.session_label.clone(),
+            videos: vec![video],
+        };
+
+        match store_check(&tx, check, base) {
+            Ok(()) => {
+                saved += 1;
+                let status = if entry.rank <= TOP_VISIBLE_RANK {
+                    top50_count += 1;
+                    "top50"
+                } else {
+                    top100_count += 1;
+                    "top100"
+                };
+                let first_seen = prior_membership.map(|(_, f)| f).unwrap_or(input.scraped_at);
+                tx.execute(
+                    "INSERT INTO rank_snapshot(term, window, platform, post, scraped_at, rank)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(term, window, platform, post, scraped_at) DO UPDATE SET rank=excluded.rank",
+                    params![&term, window_str, platform_str, &post_id, input.scraped_at, entry.rank],
+                )?;
+                tx.execute(
+                    "INSERT INTO window_membership(term, window, platform, post, status, current_rank, first_seen_at, last_seen_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(term, window, platform, post) DO UPDATE SET
+                        status=excluded.status,
+                        current_rank=excluded.current_rank,
+                        first_seen_at=MIN(window_membership.first_seen_at, excluded.first_seen_at),
+                        last_seen_at=MAX(window_membership.last_seen_at, excluded.last_seen_at)",
+                    params![&term, window_str, platform_str, &post_id, status, entry.rank, first_seen, input.scraped_at],
+                )?;
+            }
+            Err(e) => errors.push(e.to_string()),
+        }
+    }
+
+    let mut pruned_count = 0usize;
+    let mut dropped_favorites = 0usize;
+
+    if input.prune && !seen_posts.is_empty() {
+        // Collect all videos previously tracked in this (term, window):
+        // 1) existing window_membership rows for (term, window)
+        // 2) legacy observations matching this term + platform + short/long format that haven't entered window_membership yet
+        let mut prior_posts: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT post FROM window_membership WHERE term=?1 AND window=?2 AND platform=?3",
+            )?;
+            for row in stmt.query_map(params![&term, window_str, platform_str], |r| r.get::<_, String>(0))? {
+                prior_posts.insert(row?);
+            }
+        }
+        {
+            let mut stmt = tx.prepare(
+                "SELECT DISTINCT v.post, v.creative_format, v.handle,
+                    (SELECT title FROM observed_video ov WHERE ov.platform=v.platform AND ov.post=v.post AND ov.title IS NOT NULL ORDER BY ov.checked DESC, ov.check_id DESC LIMIT 1)
+                 FROM video v
+                 JOIN observation o ON o.platform=v.platform AND o.post=v.post
+                 WHERE v.platform=?1 AND LOWER(TRIM(COALESCE(o.topic, ''))) = ?2",
+            )?;
+            for row in stmt.query_map(params![platform_str, &term], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })? {
+                let (post_id, fmt, handle_str, title_opt) = row?;
+                let matches_window = match window {
+                    RankingWindowArg::Tiktok => true,
+                    RankingWindowArg::YoutubeShorts => is_youtube_short_row(fmt.as_deref(), &handle_str, title_opt.as_deref()),
+                    RankingWindowArg::YoutubeLong => !is_youtube_short_row(fmt.as_deref(), &handle_str, title_opt.as_deref()),
+                };
+                if matches_window {
+                    prior_posts.insert(post_id);
+                }
+            }
+        }
+
+        for post_id in prior_posts {
+            if seen_posts.contains(&post_id) {
+                continue;
+            }
+            let is_fav: bool = tx
+                .query_row(
+                    "SELECT favorite FROM video WHERE platform=?1 AND post=?2",
+                    params![platform_str, &post_id],
+                    |r| Ok(r.get::<_, i64>(0)? != 0),
+                )
+                .optional()?
+                .unwrap_or(false);
+
+            if is_fav {
+                let first_seen: i64 = tx
+                    .query_row(
+                        "SELECT COALESCE(
+                            (SELECT first_seen_at FROM window_membership WHERE term=?1 AND window=?2 AND platform=?3 AND post=?4),
+                            (SELECT MIN(checked) FROM observed_video WHERE platform=?3 AND post=?4),
+                            ?5
+                         )",
+                        params![&term, window_str, platform_str, &post_id, input.scraped_at],
+                        |r| r.get(0),
+                    )?;
+                let last_seen: i64 = tx
+                    .query_row(
+                        "SELECT COALESCE(
+                            (SELECT last_seen_at FROM window_membership WHERE term=?1 AND window=?2 AND platform=?3 AND post=?4),
+                            (SELECT MAX(checked) FROM observed_video WHERE platform=?3 AND post=?4),
+                            ?5
+                         )",
+                        params![&term, window_str, platform_str, &post_id, input.scraped_at],
+                        |r| r.get(0),
+                    )?;
+                tx.execute(
+                    "INSERT INTO window_membership(term, window, platform, post, status, current_rank, first_seen_at, last_seen_at)
+                     VALUES (?1, ?2, ?3, ?4, 'dropped', NULL, ?5, ?6)
+                     ON CONFLICT(term, window, platform, post) DO UPDATE SET
+                        status='dropped',
+                        current_rank=NULL",
+                    params![&term, window_str, platform_str, &post_id, first_seen, last_seen],
+                )?;
+                dropped_favorites += 1;
+            } else {
+                // Remove from this window; if not referenced by another window or playlist, purge video data from DB.
+                tx.execute(
+                    "DELETE FROM window_membership WHERE term=?1 AND window=?2 AND platform=?3 AND post=?4",
+                    params![&term, window_str, platform_str, &post_id],
+                )?;
+                tx.execute(
+                    "DELETE FROM rank_snapshot WHERE term=?1 AND window=?2 AND platform=?3 AND post=?4",
+                    params![&term, window_str, platform_str, &post_id],
+                )?;
+                let referenced_elsewhere: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM window_membership WHERE platform=?1 AND post=?2)
+                         OR EXISTS(SELECT 1 FROM playlist_entry WHERE platform=?1 AND post=?2)",
+                    params![platform_str, &post_id],
+                    |r| r.get(0),
+                )?;
+                if !referenced_elsewhere {
+                    tx.execute("DELETE FROM rank_snapshot WHERE platform=?1 AND post=?2", params![platform_str, &post_id])?;
+                    tx.execute("DELETE FROM video_comment WHERE platform=?1 AND post=?2", params![platform_str, &post_id])?;
+                    tx.execute("DELETE FROM hashtag WHERE platform=?1 AND post=?2", params![platform_str, &post_id])?;
+                    tx.execute("DELETE FROM observation WHERE platform=?1 AND post=?2", params![platform_str, &post_id])?;
+                    tx.execute("DELETE FROM video WHERE platform=?1 AND post=?2", params![platform_str, &post_id])?;
+                    pruned_count += 1;
+                }
+            }
+        }
+
+        if pruned_count > 0 {
+            tx.execute(
+                "DELETE FROM account_check WHERE scope LIKE 'post:%' AND NOT EXISTS (SELECT 1 FROM observation o WHERE o.check_id = account_check.id)",
+                [],
+            )?;
+            tx.execute(
+                "DELETE FROM creator_account WHERE creator_id IN (SELECT id FROM creator WHERE tracked = 0)
+                 AND NOT EXISTS (SELECT 1 FROM video v WHERE v.platform = creator_account.platform AND v.handle = creator_account.handle)
+                 AND NOT EXISTS (SELECT 1 FROM account_check c WHERE c.platform = creator_account.platform AND c.handle = creator_account.handle)
+                 AND NOT EXISTS (SELECT 1 FROM playlist p WHERE p.platform = creator_account.platform AND p.handle = creator_account.handle)",
+                [],
+            )?;
+            tx.execute(
+                "DELETE FROM creator WHERE tracked = 0 AND NOT EXISTS (SELECT 1 FROM creator_account a WHERE a.creator_id = creator.id)",
+                [],
+            )?;
+        }
+    }
+
+    tx.commit()?;
+    if let Some(root) = media::configured(db)?
+        && root.is_dir()
+    {
+        playlist::write_all_hashtag_metrics_for_topic(db, &root, &term, platform_str)?;
+    }
+
+    Ok(SyncWindowReport {
+        saved,
+        skipped_frozen_favorites,
+        pruned_count,
+        dropped_favorites,
+        top50_count,
+        top100_count,
+        errors,
+    })
+}
+
+fn is_youtube_short_row(creative_format: Option<&str>, handle: &str, title: Option<&str>) -> bool {
+    if let Some(fmt) = creative_format {
+        let lower = fmt.to_ascii_lowercase();
+        if lower.contains("short") {
+            return true;
+        }
+        if lower.contains("long") {
+            return false;
+        }
+    }
+    if handle.eq_ignore_ascii_case("youtube_shorts") {
+        return true;
+    }
+    if let Some(t) = title {
+        let lower = t.to_ascii_lowercase();
+        if lower.contains("#shorts") || lower.contains("#short") {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Serialize)]
@@ -1069,7 +1454,7 @@ fn connect(path: &Path) -> Result<Connection> {
         )?;
         ensure!(empty, "selected database already contains other tables");
         tx.execute_batch(include_str!("schema.sql"))?;
-    } else if app == CREATOR_DB_APP_ID && (1..=8).contains(&version) {
+    } else if app == CREATOR_DB_APP_ID && (1..=9).contains(&version) {
         if version < 2 {
             tx.execute_batch(
                 "ALTER TABLE account_check ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated'));
@@ -1189,6 +1574,37 @@ fn connect(path: &Path) -> Result<Connection> {
                      PRIMARY KEY(term, category, phrase)
                  );
                  PRAGMA user_version = 8;",
+            )?;
+        }
+        if version < 9 {
+            tx.execute_batch(
+                "ALTER TABLE video ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0 CHECK(favorite IN (0, 1));
+                 CREATE TABLE IF NOT EXISTS rank_snapshot (
+                     term TEXT NOT NULL,
+                     window TEXT NOT NULL CHECK(window IN ('tiktok', 'youtube_shorts', 'youtube_long')),
+                     platform TEXT NOT NULL CHECK(platform IN ('tiktok', 'youtube')),
+                     post TEXT NOT NULL,
+                     scraped_at INTEGER NOT NULL,
+                     rank INTEGER NOT NULL CHECK(rank >= 1 AND rank <= 100),
+                     PRIMARY KEY(term, window, platform, post, scraped_at),
+                     FOREIGN KEY(platform, post) REFERENCES video(platform, post)
+                 );
+                 CREATE INDEX IF NOT EXISTS rank_snapshot_by_post ON rank_snapshot(platform, post, scraped_at);
+                 CREATE INDEX IF NOT EXISTS rank_snapshot_by_window ON rank_snapshot(term, window, scraped_at DESC);
+                 CREATE TABLE IF NOT EXISTS window_membership (
+                     term TEXT NOT NULL,
+                     window TEXT NOT NULL CHECK(window IN ('tiktok', 'youtube_shorts', 'youtube_long')),
+                     platform TEXT NOT NULL CHECK(platform IN ('tiktok', 'youtube')),
+                     post TEXT NOT NULL,
+                     status TEXT NOT NULL CHECK(status IN ('top50', 'top100', 'dropped')),
+                     current_rank INTEGER CHECK(current_rank >= 1 AND current_rank <= 100),
+                     first_seen_at INTEGER NOT NULL,
+                     last_seen_at INTEGER NOT NULL,
+                     PRIMARY KEY(term, window, platform, post),
+                     FOREIGN KEY(platform, post) REFERENCES video(platform, post)
+                 );
+                 CREATE INDEX IF NOT EXISTS window_membership_lookup ON window_membership(term, window, status, current_rank);
+                 PRAGMA user_version = 9;",
             )?;
         }
     } else {
@@ -1342,6 +1758,22 @@ pub fn run(args: CatalogArgs) -> Result<()> {
                 params![state.to_db_value(), platform.as_str(), &post_id],
             )?;
             ensure!(updated == 1, "unknown post ID {post_id} on {}", platform.as_str());
+        }
+        CatalogCommand::SetFavorite {
+            post_id,
+            platform,
+            favorite,
+        } => {
+            let flag: i64 = if favorite { 1 } else { 0 };
+            let updated = db.execute(
+                "UPDATE video SET favorite = ?1 WHERE platform = ?2 AND post = ?3",
+                params![flag, platform.as_str(), &post_id],
+            )?;
+            ensure!(updated == 1, "unknown post ID {post_id} on {}", platform.as_str());
+        }
+        CatalogCommand::SyncWindow { file } => {
+            let report = sync_window(&mut db, &file)?;
+            println!("{}", serde_json::to_string(&report)?);
         }
         CatalogCommand::SetTopicState { term, state } => {
             let clean = term.trim().to_lowercase();

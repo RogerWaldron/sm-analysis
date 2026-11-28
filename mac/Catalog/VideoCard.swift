@@ -73,6 +73,11 @@ struct VideoCard: View {
                         Text(video.platform == .youtube ? (video.isYouTubeShort ? "YT SH" : "YT") : video.platform.shortBadge)
                             .font(SwissFont.kicker)
                             .foregroundStyle(SwissColor.inkTertiary)
+                        if video.favorite {
+                            Image(systemName: "star.fill")
+                                .font(.system(size: 9))
+                                .foregroundStyle(SwissColor.accent)
+                        }
                     }
 
                     SwissHairline()

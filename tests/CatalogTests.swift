@@ -153,6 +153,7 @@ struct CatalogTests {
             ("BatchRefreshRunner partial failure continues cleanly", testBatchRefreshPartialFailure),
             ("BatchRefreshRunner structured Task cancellation", testBatchRefreshCancellation),
             ("NicheExplorerCoordinator cancels stale analysis race", testNicheExplorerAnalysisCancellation),
+            ("Top 100 windows, Top 50 partitioning, rank history & favorite freeze rules", testTop100WindowsPartitioningAndPagination),
         ]
 
         var passed = 0
@@ -1341,5 +1342,127 @@ struct CatalogTests {
         let ran = await cliArgs.snapshot()
         try expect(ran.contains { $0.first == "record-checks" }, "Must save enriched video snapshot")
         try expect(ran.contains { $0.first == "set-followers-batch" }, "Must save resolved creator subscriber count")
+    }
+
+    private static func testTop100WindowsPartitioningAndPagination() async throws {
+        try expectEqual(RankingWindow.allCases.count, 3)
+        try expectEqual(RankingWindow.visibleLimit, 50)
+        try expectEqual(RankingWindow.trackedLimit, 100)
+
+        // 1. Decode videos with windowMemberships & rankHistory and verify partitioning (Top 50 visible, #51-100 hidden, dropped favorite frozen)
+        let makeMemVideo: (String, Bool, String, Int?, Int) throws -> Video = { postId, fav, status, rank, views in
+            var membership: [String: Any] = [
+                "term": "adhd",
+                "window": "tiktok",
+                "status": status,
+                "firstSeenAt": 1_700_000_000.0,
+                "lastSeenAt": 1_700_259_200.0,
+                "daysSeen": 4,
+            ]
+            if let rank { membership["currentRank"] = rank }
+            let obj: [String: Any] = [
+                "platform": "tiktok",
+                "postId": postId,
+                "creatorId": "c-\(postId)",
+                "handle": "creator_\(postId)",
+                "title": "Video \(postId)",
+                "topic": "adhd",
+                "checkedAt": 1_700_259_200.0,
+                "hashtags": ["adhd"],
+                "downloaded": false,
+                "favorite": fav,
+                "views": views,
+                "windowMemberships": [membership],
+                "rankHistory": [
+                    ["term": "adhd", "window": "tiktok", "scrapedAt": 1_700_000_000.0, "rank": (rank ?? 65) + 4],
+                    ["term": "adhd", "window": "tiktok", "scrapedAt": 1_700_259_200.0, "rank": rank ?? 65],
+                ],
+            ]
+            return try JSONDecoder().decode(Video.self, from: JSONSerialization.data(withJSONObject: obj))
+        }
+
+        let topVid = try makeMemVideo("v1", false, "top50", 3, 250_000)
+        let hiddenVid = try makeMemVideo("v2", false, "top100", 68, 90_000)
+        let droppedFav = try makeMemVideo("v3", true, "dropped", nil, 500_000)
+        let lib = Library(videos: [topVid, hiddenVid, droppedFav])
+
+        let split = lib.windowPartition(forTerm: "adhd", window: .tiktok, videos: lib.videos)
+        try expectEqual(split.visibleTop50.map(\.postId), ["v1"], "Only status=top50 must be shown in Top 50 window")
+        try expectEqual(split.hiddenTop100Count, 1, "Rank #51-100 must be hidden from view but counted")
+        try expectEqual(split.droppedFavorites.map(\.postId), ["v3"], "Dropped favorites must be preserved separately")
+        try expectEqual(lib.frozenFavoritePostIDs(forTerm: "adhd", window: .tiktok), ["v3"])
+        try expectEqual(topVid.daysSeen(forTerm: "adhd", window: .tiktok), 4)
+        try expectEqual(topVid.rankHistory(forTerm: "adhd", window: .tiktok).count, 2)
+
+        // 2. CatalogClient.setFavorite & syncWindow CLI invocation + report decoding
+        let cliCalls = RecordingBox<[String]>()
+        try await CatalogClient.setFavorite(video: topVid, favorite: true) { args in
+            await cliCalls.append(args)
+            return Data()
+        }
+        let samplePost = NichePost(
+            rank: 1,
+            platform: .youtube,
+            postId: "abcdefghijk",
+            handle: CreatorHandle("adhdcoach"),
+            session: .anonymous,
+            caption: "ADHD Tips #shorts",
+            postUrl: "https://www.youtube.com/shorts/abcdefghijk",
+            thumbnailUrl: nil,
+            publishedAt: nil,
+            hashtags: ["adhd", "shorts"],
+            views: 50_000,
+            likes: 2_000,
+            comments: nil,
+            shares: nil
+        )
+        let syncReport = try await CatalogClient.syncWindow(
+            term: "adhd",
+            window: .youtubeShorts,
+            posts: [samplePost],
+            source: "test",
+            session: .anonymous
+        ) { args in
+            await cliCalls.append(args)
+            return Data(#"{"saved":1,"skippedFrozenFavorites":0,"prunedCount":0,"droppedFavorites":0,"top50Count":1,"top100Count":0,"errors":[]}"#.utf8)
+        }
+        try expectEqual(syncReport.saved, 1)
+        try expectEqual(syncReport.top50Count, 1)
+        let recordedCLI = await cliCalls.snapshot()
+        try expect(recordedCLI.contains(["set-favorite", "v1", "--platform", "tiktok", "--favorite", "true"]), "Must invoke set-favorite CLI command")
+        try expect(recordedCLI.contains { $0.first == "sync-window" }, "Must invoke sync-window CLI command")
+
+        // 3. YouTube Innertube continuation pagination across pages
+        let page1JSON: [String: Any] = [
+            "contents": [
+                ["videoRenderer": ["videoId": "longvid0001", "title": ["simpleText": "ADHD Focus"], "viewCountText": ["simpleText": "10K views"], "ownerText": ["runs": [["text": "@c1"]]]]],
+                ["continuationItemRenderer": ["continuationEndpoint": ["continuationCommand": ["token": "TOK_PAGE_2"]]]],
+            ]
+        ]
+        let page1Data = try JSONSerialization.data(withJSONObject: page1JSON)
+        let page1HTML = #"<html><script>"INNERTUBE_API_KEY":"TESTKEY","INNERTUBE_CLIENT_VERSION":"2.0";var ytInitialData = "# + String(decoding: page1Data, as: UTF8.self) + #";</script></html>"#
+        let page2JSON: [String: Any] = [
+            "onResponseReceivedCommands": [
+                ["videoRenderer": ["videoId": "longvid0002", "title": ["simpleText": "ADHD Habits"], "viewCountText": ["simpleText": "20K views"], "ownerText": ["runs": [["text": "@c2"]]]]],
+            ]
+        ]
+        let page2Data = try JSONSerialization.data(withJSONObject: page2JSON)
+        let ytWindowPosts = try await YouTubeLocalScraper.scrapeWindowVideos(
+            topic: "adhd",
+            window: .youtubeLong,
+            targetCount: 100,
+            localBaseURL: "http://localhost:3002",
+            httpLoader: { req in
+                let url = req.url!.absoluteString
+                if url.contains("youtube.com/results") {
+                    return (Data(page1HTML.utf8), makeHTTPResponse(url: req.url!, status: 200))
+                }
+                if url.contains("youtubei/v1/search") {
+                    return (page2Data, makeHTTPResponse(url: req.url!, status: 200))
+                }
+                return (Data(), makeHTTPResponse(url: req.url!, status: 404))
+            }
+        )
+        try expectEqual(ytWindowPosts.map(\.postId), ["longvid0001", "longvid0002"], "Pagination must collect results across continuation pages")
     }
 }

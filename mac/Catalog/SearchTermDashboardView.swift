@@ -52,6 +52,7 @@ enum DashboardRecencyFilter: String, CaseIterable, Identifiable {
 }
 
 enum DashboardVideoSort: String, CaseIterable, Identifiable {
+    case windowRank = "Rank (#1–50)"
     case outlier = "Outlier"
     case rising = "Rising (+Views)"
     case viewsPerDay = "Views / Day"
@@ -83,11 +84,13 @@ struct SearchTermDashboardView: View {
     var onAddOpportunityKeyword: ((String, OpportunityCategory, String) async throws -> Void)? = nil
     var onRemoveOpportunityKeyword: ((String, OpportunityCategory, String) async throws -> Void)? = nil
     var onSyncStats: (([Video], String) async throws -> (videosUpdated: Int, followersUpdated: Int))? = nil
+    var onToggleFavorite: ((Video, Bool) async throws -> Void)? = nil
 
     @State private var platformFilter: Platform = .tiktok
     @State private var youtubeFormatTab: YouTubeFormatTab = .longForm
     @State private var recencyFilter: DashboardRecencyFilter = .allTime
     @State private var videoSort: DashboardVideoSort = .outlier
+    @State private var favoritesOnly = false
     @State private var generatedBrief: CreativeBrief?
     @State private var generatingBrief = false
     @State private var resolvingCreators = false
@@ -136,9 +139,41 @@ struct SearchTermDashboardView: View {
         }
     }
 
+    private var activeRankingWindow: RankingWindow? {
+        switch platformFilter {
+        case .tiktok: .tiktok
+        case .youtube:
+            switch youtubeFormatTab {
+            case .shorts: .youtubeShorts
+            case .longForm: .youtubeLong
+            case .all: nil
+            }
+        }
+    }
+
+    private var windowSplit: (visibleTop50: [Video], hiddenTop100Count: Int, droppedFavorites: [Video]) {
+        let formatScoped = formatScopedVideos
+        if let win = activeRankingWindow {
+            return library.windowPartition(forTerm: term, window: win, videos: formatScoped)
+        }
+        let shorts = library.windowPartition(forTerm: term, window: .youtubeShorts, videos: formatScoped)
+        let long = library.windowPartition(forTerm: term, window: .youtubeLong, videos: formatScoped)
+        return (
+            visibleTop50: Array((shorts.visibleTop50 + long.visibleTop50).uniqued(by: \.postKey).prefix(RankingWindow.visibleLimit)),
+            hiddenTop100Count: shorts.hiddenTop100Count + long.hiddenTop100Count,
+            droppedFavorites: (shorts.droppedFavorites + long.droppedFavorites).uniqued(by: \.postKey)
+        )
+    }
+
     private var scopedVideos: [Video] {
         let now = Date()
-        return formatScopedVideos.filter {
+        let split = windowSplit
+        let baseVideos: [Video] = if favoritesOnly {
+            (split.visibleTop50 + split.droppedFavorites).filter(\.favorite).uniqued(by: \.postKey)
+        } else {
+            split.visibleTop50
+        }
+        return baseVideos.filter {
             AnalyticsCore.isWithinRecency($0.publishedAt, maxAgeSeconds: recencyFilter.maxAgeSeconds, now: now)
         }
     }
@@ -176,6 +211,8 @@ struct SearchTermDashboardView: View {
 
     private var sortAvailabilityNote: String? {
         switch videoSort {
+        case .windowRank:
+            return nil
         case .outlier:
             return outliers.isEmpty ? "Need ≥5 peers with metrics for outliers — showing Total Views." : nil
         case .rising:
@@ -205,6 +242,21 @@ struct SearchTermDashboardView: View {
         let map = outliers
         let sorted: [Video]
         switch videoSort {
+        case .windowRank:
+            let targetWin = activeRankingWindow
+            sorted = scopedVideos.sorted { lhs, rhs in
+                let lw = targetWin ?? lhs.rankingWindow
+                let rw = targetWin ?? rhs.rankingWindow
+                let lRank = lhs.membership(forTerm: term, window: lw)?.currentRank
+                let rRank = rhs.membership(forTerm: term, window: rw)?.currentRank
+                switch (lRank, rRank) {
+                case let (l?, r?): if l != r { return l < r }
+                case (.some, .none): return true
+                case (.none, .some): return false
+                case (.none, .none): break
+                }
+                return (lhs.views ?? -1) > (rhs.views ?? -1)
+            }
         case .outlier:
             sorted = scopedVideos.sorted { lhs, rhs in
                 let lMult = map[lhs.id]?.maxMultiplier ?? 0
@@ -244,7 +296,7 @@ struct SearchTermDashboardView: View {
         case .totalViews:
             sorted = scopedVideos.sorted { ($0.views ?? -1) > ($1.views ?? -1) }
         }
-        return Array(sorted.prefix(8))
+        return Array(sorted.prefix(RankingWindow.visibleLimit))
     }
 
     private var topWinningCreators: [DerivedTopicCreator] {
@@ -426,6 +478,22 @@ struct SearchTermDashboardView: View {
                                 .foregroundStyle(SwissColor.ink)
                         }
                         Spacer()
+                        if let onToggleFavorite {
+                            Button {
+                                let nextFav = !video.favorite
+                                Task {
+                                    do {
+                                        try await onToggleFavorite(video, nextFav)
+                                    } catch {
+                                        errorMessage = error.localizedDescription
+                                    }
+                                }
+                            } label: {
+                                Label(video.favorite ? "Favorited" : "Favorite", systemImage: video.favorite ? "star.fill" : "star")
+                            }
+                            .buttonStyle(SwissOutlineButtonStyle(active: video.favorite, compact: true))
+                            .help(video.favorite ? "Keep permanently even if it drops out of Top 100" : "Favorite to preserve in DB if dropped from Top 100")
+                        }
                         Button("Close") { inspectingVideo = nil }
                             .buttonStyle(SwissOutlineButtonStyle(compact: true))
                     }
@@ -439,6 +507,7 @@ struct SearchTermDashboardView: View {
                         SwissKPIItem(label: "Comments", value: video.comments.map { SwissNumber.compact($0) } ?? "—", detail: "\(video.savedComments?.count ?? 0) mined"),
                         SwissKPIItem(label: "Shares", value: video.shares.map { SwissNumber.compact($0) } ?? "—", detail: video.isLikelyAd ? "Ad / Sponsored" : "Organic"),
                     ])
+                    VideoRankHistoryCard(video: video, term: term, window: activeRankingWindow ?? video.rankingWindow)
                     SwissHairline()
                     VideoSnapshotTimelineCard(video: video)
                     SwissHairline()
@@ -673,6 +742,13 @@ struct SearchTermDashboardView: View {
                     }
                 }
 
+                let favCount = (windowSplit.visibleTop50 + windowSplit.droppedFavorites).filter(\.favorite).uniqued(by: \.postKey).count
+                Button("Favorites (\(favCount))") {
+                    favoritesOnly.toggle()
+                }
+                .buttonStyle(SwissOutlineButtonStyle(active: favoritesOnly, compact: true))
+                .help("Show favorited videos (including dropped favorites kept frozen in DB)")
+
                 HStack(spacing: 6) {
                     SwissKicker("Sort")
                     Picker("Sort", selection: $videoSort) {
@@ -762,11 +838,16 @@ struct SearchTermDashboardView: View {
     }
 
     private var topVideosSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let split = windowSplit
+        let windowSubtitle = split.hiddenTop100Count > 0
+            ? "\(activeSliceLabel) · Top \(min(RankingWindow.visibleLimit, topBreakoutVideos.count)) · \(split.hiddenTop100Count) tracked in #51–100"
+            : "\(activeSliceLabel) · Top \(min(RankingWindow.visibleLimit, topBreakoutVideos.count))"
+
+        return VStack(alignment: .leading, spacing: 10) {
             SwissSectionHeader(
                 index: "02",
-                title: "Breakout & Top Videos",
-                subtitle: activeSliceLabel
+                title: favoritesOnly ? "Favorited Videos" : "Top 50 Window",
+                subtitle: windowSubtitle
             ) {
                 HStack(spacing: 8) {
                     if onSyncStats != nil {
@@ -867,15 +948,16 @@ struct SearchTermDashboardView: View {
 
             VStack(spacing: 0) {
                 SwissTableHeaderRow {
-                    Text("#").frame(width: 22, alignment: .leading)
+                    Text("#").frame(width: 44, alignment: .leading)
                     Text("VIDEO / CREATOR").frame(maxWidth: .infinity, alignment: .leading)
+                    Text("SEEN").frame(width: 44, alignment: .trailing)
                     Text("VIEWS").frame(width: 62, alignment: .trailing)
                     Text("VEL/D").frame(width: 60, alignment: .trailing)
                     Text("OUTLIER").frame(width: 68, alignment: .trailing)
                     Text("V÷FOL").frame(width: 54, alignment: .trailing)
                     Text("LIKE").frame(width: 48, alignment: .trailing)
                     Text("AGE").frame(width: 34, alignment: .trailing)
-                    Text("").frame(width: 112, alignment: .trailing)
+                    Text("").frame(width: 138, alignment: .trailing)
                 }
 
                 ForEach(Array(topBreakoutVideos.enumerated()), id: \.element.id) { idx, video in
@@ -883,12 +965,22 @@ struct SearchTermDashboardView: View {
                     let tracking = library.trackingState(platform: video.platform, handle: video.handle)
                     let paw = library.punchAboveWeight(views: video.views, platform: video.platform, handle: video.handle)
                     let vpd = effectiveViewsPerDay(for: video)
+                    let win = activeRankingWindow ?? video.rankingWindow
+                    let membership = video.membership(forTerm: term, window: win)
+                    let seenDays = video.daysSeen(forTerm: term, window: win)
 
                     HStack(alignment: .center, spacing: 12) {
-                        Text(String(format: "%02d", idx + 1))
-                            .font(SwissFont.microTabular)
-                            .foregroundStyle(SwissColor.inkTertiary)
-                            .frame(width: 22, alignment: .leading)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(membership?.currentRank.map { String(format: "%02d", $0) } ?? String(format: "%02d", idx + 1))
+                                .font(SwissFont.microTabular)
+                                .foregroundStyle(membership?.status == .dropped ? SwissColor.caution : SwissColor.inkTertiary)
+                            if let delta = membership?.rankDelta, delta != 0 {
+                                Text(delta > 0 ? "↑\(delta)" : "↓\(abs(delta))")
+                                    .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(delta > 0 ? SwissColor.positive : SwissColor.accent)
+                            }
+                        }
+                        .frame(width: 44, alignment: .leading)
 
                         VStack(alignment: .leading, spacing: 2) {
                             Button {
@@ -904,6 +996,9 @@ struct SearchTermDashboardView: View {
                                 Text("@\(video.handle)")
                                     .font(SwissFont.micro)
                                     .foregroundStyle(SwissColor.inkSecondary)
+                                if video.favorite && membership?.status == .dropped {
+                                    SwissTag("DROPPED · FROZEN", tone: .caution)
+                                }
                                 if platformFilter == .youtube && youtubeFormatTab == .all {
                                     SwissTag(video.isYouTubeShort ? "SHORT" : "LONG")
                                 }
@@ -922,6 +1017,12 @@ struct SearchTermDashboardView: View {
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
+
+                        Text("\(seenDays)d")
+                            .font(SwissFont.microTabular)
+                            .foregroundStyle(seenDays > 1 ? SwissColor.ink : SwissColor.inkTertiary)
+                            .help("Seen for \(seenDays) day(s) — click title to view rank movement graph")
+                            .frame(width: 44, alignment: .trailing)
 
                         Text(video.views.map { SwissNumber.compact($0) } ?? "—")
                             .font(SwissFont.tabularStrong)
@@ -972,6 +1073,24 @@ struct SearchTermDashboardView: View {
                             .frame(width: 34, alignment: .trailing)
 
                         HStack(spacing: 8) {
+                            if let onToggleFavorite {
+                                Button {
+                                    let nextFav = !video.favorite
+                                    Task {
+                                        do {
+                                            try await onToggleFavorite(video, nextFav)
+                                        } catch {
+                                            errorMessage = error.localizedDescription
+                                        }
+                                    }
+                                } label: {
+                                    Image(systemName: video.favorite ? "star.fill" : "star")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(video.favorite ? SwissColor.accent : SwissColor.inkTertiary)
+                                }
+                                .buttonStyle(SwissIconButtonStyle())
+                                .help(video.favorite ? "Unfavorite video" : "Favorite to keep in DB even if dropped from Top 100")
+                            }
                             CreatorTrackingMenu(tracksContent: tracking.content, tracksAds: tracking.ads) { content, ads in
                                 updateTracking(handle: video.handle, platform: video.platform, content: content, ads: ads)
                             }
@@ -982,7 +1101,7 @@ struct SearchTermDashboardView: View {
                                     .help("Open video in browser")
                             }
                         }
-                        .frame(width: 112, alignment: .trailing)
+                        .frame(width: 138, alignment: .trailing)
                     }
                     .padding(.vertical, 9)
                     .swissRowHover()

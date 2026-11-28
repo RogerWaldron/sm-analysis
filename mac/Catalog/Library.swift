@@ -130,6 +130,71 @@ struct Library: Decodable, Sendable {
     static func parseCompactFollowerCount(_ raw: String) -> Int? {
         AnalyticsCore.parseCompactCount(raw)
     }
+
+    func frozenFavoritePostIDs(forTerm term: String, window: RankingWindow) -> Set<String> {
+        let normalized = AnalyticsCore.normalizedTerm(term)
+        guard !normalized.isEmpty else { return [] }
+        return Set(videos.compactMap { video in
+            guard video.favorite,
+                  video.platform == window.platform,
+                  let membership = video.membership(forTerm: normalized, window: window),
+                  membership.status == .dropped else {
+                return nil
+            }
+            return video.postId
+        })
+    }
+
+    func windowPartition(
+        forTerm term: String,
+        window: RankingWindow,
+        videos: [Video]
+    ) -> (visibleTop50: [Video], hiddenTop100Count: Int, droppedFavorites: [Video]) {
+        let normalized = AnalyticsCore.normalizedTerm(term)
+        var visible: [Video] = []
+        var hiddenCount = 0
+        var droppedFavs: [Video] = []
+
+        for video in videos {
+            if let membership = video.membership(forTerm: normalized, window: window) {
+                switch membership.status {
+                case .top50:
+                    visible.append(video)
+                case .top100:
+                    hiddenCount += 1
+                case .dropped:
+                    if video.favorite {
+                        droppedFavs.append(video)
+                    }
+                }
+            } else if video.rankingWindow == window {
+                // Legacy observations before first Top-100 window sync still appear up to 50.
+                visible.append(video)
+            }
+        }
+
+        visible.sort { lhs, rhs in
+            let lRank = lhs.membership(forTerm: normalized, window: window)?.currentRank
+            let rRank = rhs.membership(forTerm: normalized, window: window)?.currentRank
+            switch (lRank, rRank) {
+            case let (l?, r?):
+                if l != r { return l < r }
+            case (.some, .none):
+                return true
+            case (.none, .some):
+                return false
+            case (.none, .none):
+                break
+            }
+            return (lhs.views ?? -1) > (rhs.views ?? -1)
+        }
+
+        return (
+            visibleTop50: Array(visible.prefix(RankingWindow.visibleLimit)),
+            hiddenTop100Count: hiddenCount,
+            droppedFavorites: droppedFavs
+        )
+    }
 }
 
 struct SavedNicheSuggestion: Decodable, Identifiable, Sendable {
@@ -250,6 +315,31 @@ struct VideoSnapshot: Decodable, Equatable, Identifiable, Sendable {
     var date: Date { Date(timeIntervalSince1970: checkedAt) }
 }
 
+struct RankSnapshot: Decodable, Equatable, Identifiable, Sendable {
+    let term: String
+    let window: RankingWindow
+    let scrapedAt: Double
+    let rank: Int
+
+    var id: String { "\(term):\(window.rawValue):\(Int(scrapedAt)):\(rank)" }
+    var date: Date { Date(timeIntervalSince1970: scrapedAt) }
+}
+
+struct WindowMembership: Decodable, Equatable, Identifiable, Sendable {
+    let term: String
+    let window: RankingWindow
+    let status: WindowMembershipStatus
+    let currentRank: Int?
+    let previousRank: Int?
+    let rankDelta: Int?
+    let bestRank: Int?
+    let firstSeenAt: Double
+    let lastSeenAt: Double
+    let daysSeen: Int
+
+    var id: String { "\(term):\(window.rawValue)" }
+}
+
 struct Creator: Decodable, Identifiable, Sendable {
     let id, displayName: String
     let tracksContent: Bool
@@ -309,11 +399,14 @@ struct Video: Decodable, Identifiable, Sendable {
     let viewsPerDay: Double?
     let momentum: ViewMomentum?
     let adOverrideState: AdOverrideState
+    let favorite: Bool
     let publishedAt: Double?
     let hashtags: [String]
     let metrics: EngagementMetrics
     let savedComments: [SavedComment]?
     let snapshots: [VideoSnapshot]?
+    let windowMemberships: [WindowMembership]
+    let rankHistory: [RankSnapshot]
 
     private enum CodingKeys: String, CodingKey {
         case platform, postId, creatorId, handle
@@ -322,9 +415,9 @@ struct Video: Decodable, Identifiable, Sendable {
         case brand, creativeFormat, hookType, ctaText, deconstructionJson
         case checkedAt, firstObservedAt, daysActive, observationCount, viewsPerDay
         case previousViews, previousViewsAt, viewsDelta, viewsDeltaPercent
-        case adOverride, publishedAt, hashtags
+        case adOverride, favorite, publishedAt, hashtags
         case likes, comments, shares, views
-        case savedComments, snapshots
+        case savedComments, snapshots, windowMemberships, rankHistory
     }
 
     init(from decoder: Decoder) throws {
@@ -372,6 +465,7 @@ struct Video: Decodable, Identifiable, Sendable {
         case .some(false): adOverrideState = .organic
         case .none: adOverrideState = .auto
         }
+        favorite = try c.decodeIfPresent(Bool.self, forKey: .favorite) ?? false
         publishedAt = try c.decodeIfPresent(Double.self, forKey: .publishedAt)
         hashtags = try c.decodeIfPresent([String].self, forKey: .hashtags) ?? []
         metrics = EngagementMetrics(
@@ -382,6 +476,8 @@ struct Video: Decodable, Identifiable, Sendable {
         )
         savedComments = try c.decodeIfPresent([SavedComment].self, forKey: .savedComments)
         snapshots = try c.decodeIfPresent([VideoSnapshot].self, forKey: .snapshots)
+        windowMemberships = try c.decodeIfPresent([WindowMembership].self, forKey: .windowMemberships) ?? []
+        rankHistory = try c.decodeIfPresent([RankSnapshot].self, forKey: .rankHistory) ?? []
     }
 
     var postKey: PostKey { PostKey(platform: platform, postId: postId) }
@@ -419,6 +515,43 @@ struct Video: Decodable, Identifiable, Sendable {
             hashtags: hashtags,
             title: title
         )
+    }
+
+    var rankingWindow: RankingWindow {
+        switch platform {
+        case .tiktok: .tiktok
+        case .youtube: isYouTubeShort ? .youtubeShorts : .youtubeLong
+        }
+    }
+
+    func membership(forTerm term: String, window: RankingWindow) -> WindowMembership? {
+        let normalized = AnalyticsCore.normalizedTerm(term)
+        return windowMemberships.first {
+            AnalyticsCore.normalizedTerm($0.term) == normalized && $0.window == window
+        }
+    }
+
+    func rankHistory(forTerm term: String, window: RankingWindow) -> [RankSnapshot] {
+        let normalized = AnalyticsCore.normalizedTerm(term)
+        return rankHistory.filter {
+            AnalyticsCore.normalizedTerm($0.term) == normalized && $0.window == window
+        }
+        .sorted { $0.scrapedAt < $1.scrapedAt }
+    }
+
+    func daysSeen(forTerm term: String, window: RankingWindow) -> Int {
+        if let m = membership(forTerm: term, window: window) {
+            return max(1, m.daysSeen)
+        }
+        return max(1, (daysActive ?? 0) + 1)
+    }
+
+    func isDroppedFavorite(forTerm term: String? = nil, window: RankingWindow? = nil) -> Bool {
+        guard favorite else { return false }
+        if let term, let window {
+            return membership(forTerm: term, window: window)?.status == .dropped
+        }
+        return !windowMemberships.isEmpty && windowMemberships.allSatisfy { $0.status == .dropped }
     }
 }
 

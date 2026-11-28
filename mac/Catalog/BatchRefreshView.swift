@@ -195,12 +195,15 @@ struct BatchRefreshDependencies {
     var scrapeTikTok: @Sendable (String, String) async throws -> [NichePost]
     var scrapeYouTube: @Sendable (String, String) async throws -> [NichePost]
     var importPosts: @MainActor ([NichePost], String, String, SessionContext) async throws -> Int
+    var syncWindow: (@MainActor ([NichePost], String, RankingWindow, String, SessionContext) async throws -> SyncWindowReport)? = nil
+    var scrapeWindow: (@Sendable (String, RankingWindow, String, Set<String>) async throws -> [NichePost])? = nil
     var fetchFollowers: @MainActor (Platform, [CreatorHandle]) async throws -> Int
     var latestLibrary: @MainActor () -> Library
     var recordRefreshNow: @MainActor () -> Void
 
     static func live(
         onImportPosts: @escaping @MainActor ([NichePost], String, String, SessionContext) async throws -> Int,
+        onSyncWindow: (@MainActor ([NichePost], String, RankingWindow, String, SessionContext) async throws -> SyncWindowReport)? = nil,
         onFetchFollowers: @escaping @MainActor (Platform, [CreatorHandle]) async throws -> Int,
         latestLibrary: @escaping @MainActor () -> Library,
         recordRefreshNow: @escaping @MainActor () -> Void = { BatchRefreshStore.recordRefreshNow() }
@@ -213,6 +216,26 @@ struct BatchRefreshDependencies {
                 try await YouTubeLocalScraper.scrapeTopicVideos(topic: term, localBaseURL: baseURL)
             },
             importPosts: onImportPosts,
+            syncWindow: onSyncWindow,
+            scrapeWindow: { term, window, baseURL, skipIDs in
+                switch window {
+                case .tiktok:
+                    return try await FirecrawlLocalScraper.scrapeTopicVideos(
+                        topic: term,
+                        targetCount: RankingWindow.trackedLimit,
+                        localBaseURL: baseURL,
+                        skipEnrichmentIDs: skipIDs
+                    )
+                case .youtubeShorts, .youtubeLong:
+                    return try await YouTubeLocalScraper.scrapeWindowVideos(
+                        topic: term,
+                        window: window,
+                        targetCount: RankingWindow.trackedLimit,
+                        localBaseURL: baseURL,
+                        skipEnrichmentIDs: skipIDs
+                    )
+                }
+            },
             fetchFollowers: onFetchFollowers,
             latestLibrary: latestLibrary,
             recordRefreshNow: recordRefreshNow
@@ -290,20 +313,49 @@ final class BatchRefreshRunner {
             outerLoop: for term in plan.terms {
                 for spec in topicPlatforms where spec.enabled {
                     if Task.isCancelled || self.state.isCancelling { break outerLoop }
-                    let outcome = await self.runStep(
-                        label: "\(spec.platform.displayName) · \(term)",
-                        activity: "\(spec.activityPrefix) for \"\(term)\"…"
-                    ) {
-                        let posts = try await spec.scrape(term, plan.localBaseURL)
-                        try Task.checkCancellation()
-                        let saved = try await dependencies.importPosts(posts, term, spec.source, .anonymous)
-                        let withViews = posts.filter { $0.views != nil }.count
-                        return (saved, "Saved \(saved) video(s) (\(withViews) with views)")
-                    }
-                    switch outcome {
-                    case .succeeded(let saved): totalVideosSaved += saved
-                    case .failed: failedCount += 1
-                    case .cancelled: break outerLoop
+                    if let syncWindow = dependencies.syncWindow, let scrapeWindow = dependencies.scrapeWindow {
+                        let windows: [RankingWindow] = spec.platform == .tiktok ? [.tiktok] : [.youtubeLong, .youtubeShorts]
+                        let outcome = await self.runStep(
+                            label: "\(spec.platform.displayName) · \(term)",
+                            activity: "\(spec.activityPrefix) (Top 100) for \"\(term)\"…"
+                        ) {
+                            var savedInStep = 0
+                            var top50Total = 0
+                            var prunedTotal = 0
+                            let snapshotLib = dependencies.latestLibrary()
+                            for win in windows {
+                                try Task.checkCancellation()
+                                let frozen = snapshotLib.frozenFavoritePostIDs(forTerm: term, window: win)
+                                let posts = try await scrapeWindow(term, win, plan.localBaseURL, frozen)
+                                try Task.checkCancellation()
+                                let report = try await syncWindow(posts, term, win, "\(spec.source) [\(win.shortLabel)]", .anonymous)
+                                savedInStep += report.saved
+                                top50Total += report.top50Count
+                                prunedTotal += report.prunedCount
+                            }
+                            return (savedInStep, "Top 50: \(top50Total) · Tracked: \(savedInStep) · Pruned: \(prunedTotal)")
+                        }
+                        switch outcome {
+                        case .succeeded(let saved): totalVideosSaved += saved
+                        case .failed: failedCount += 1
+                        case .cancelled: break outerLoop
+                        }
+                    } else {
+                        let outcome = await self.runStep(
+                            label: "\(spec.platform.displayName) · \(term)",
+                            activity: "\(spec.activityPrefix) for \"\(term)\"…"
+                        ) {
+                            let posts = try await spec.scrape(term, plan.localBaseURL)
+                            try Task.checkCancellation()
+                            let saved = try await dependencies.importPosts(posts, term, spec.source, .anonymous)
+                            let withViews = posts.filter { $0.views != nil }.count
+                            return (saved, "Saved \(saved) video(s) (\(withViews) with views)")
+                        }
+                        switch outcome {
+                        case .succeeded(let saved): totalVideosSaved += saved
+                        case .failed: failedCount += 1
+                        case .cancelled: break outerLoop
+                        }
                     }
                 }
             }
@@ -375,6 +427,7 @@ struct BatchRefreshSheet: View {
     let trackedCreators: [Creator]
     let librarySnapshot: Library
     let onImportPosts: @MainActor ([NichePost], String, String, SessionContext) async throws -> Int
+    var onSyncWindow: (@MainActor ([NichePost], String, RankingWindow, String, SessionContext) async throws -> SyncWindowReport)? = nil
     let onFetchFollowers: @MainActor (Platform, [CreatorHandle]) async throws -> Int
     let latestLibrary: @MainActor () -> Library
 
@@ -610,6 +663,7 @@ struct BatchRefreshSheet: View {
     private func runBatchRefresh() {
         let deps = BatchRefreshDependencies.live(
             onImportPosts: onImportPosts,
+            onSyncWindow: onSyncWindow,
             onFetchFollowers: onFetchFollowers,
             latestLibrary: latestLibrary,
             recordRefreshNow: {

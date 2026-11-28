@@ -69,6 +69,33 @@ struct BatchRecordReport: Decodable, Sendable {
     let errors: [String]
 }
 
+struct SyncWindowEntryPayload: Encodable, Sendable {
+    let rank: Int
+    let creator: String
+    let video: VideoCheckPayload
+}
+
+struct SyncWindowPayload: Encodable, Sendable {
+    let term: String
+    let window: RankingWindow
+    let scrapedAt: Int64
+    let source: String
+    let sessionMode: String
+    let sessionLabel: String?
+    let prune: Bool
+    let entries: [SyncWindowEntryPayload]
+}
+
+struct SyncWindowReport: Decodable, Equatable, Sendable {
+    let saved: Int
+    let skippedFrozenFavorites: Int
+    let prunedCount: Int
+    let droppedFavorites: Int
+    let top50Count: Int
+    let top100Count: Int
+    let errors: [String]
+}
+
 enum MediaDownloadBucket: Sendable {
     case auto
     case ad
@@ -254,6 +281,80 @@ enum CatalogClient {
             "--platform", video.platform.rawValue,
             "--state", state.rawValue,
         ])
+    }
+
+    static func setFavorite(
+        video: Video,
+        favorite: Bool,
+        runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
+    ) async throws {
+        _ = try await runner([
+            "set-favorite", video.postId,
+            "--platform", video.platform.rawValue,
+            "--favorite", favorite ? "true" : "false",
+        ])
+    }
+
+    static func syncWindow(
+        term: String,
+        window: RankingWindow,
+        posts: [NichePost],
+        source: String,
+        session: SessionContext,
+        prune: Bool = true,
+        now: Date = Date(),
+        runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
+    ) async throws -> SyncWindowReport {
+        let tsNow = Int64(now.timeIntervalSince1970)
+        let formatDefault: String? = switch window {
+        case .tiktok: nil
+        case .youtubeShorts: "YouTube Short"
+        case .youtubeLong: "YouTube Long-Form"
+        }
+        let entries: [SyncWindowEntryPayload] = posts
+            .filter { $0.platform == window.platform }
+            .prefix(RankingWindow.trackedLimit)
+            .enumerated()
+            .map { idx, post in
+                let pubTs: Int64? = post.publishedAt.flatMap { date in
+                    let ts = Int64(date.timeIntervalSince1970)
+                    return (ts > 0 && ts <= tsNow) ? ts : nil
+                }
+                let thumb: String? = post.thumbnailUrl.flatMap { $0.hasPrefix("https://") ? $0 : nil }
+                let rankValue = (1...RankingWindow.trackedLimit).contains(post.rank) ? post.rank : (idx + 1)
+                let videoPayload = VideoCheckPayload(
+                    postId: post.postId,
+                    publishedAt: pubTs,
+                    title: post.displayTitle,
+                    topic: term,
+                    creativeFormat: formatDefault,
+                    thumbnailUrl: thumb,
+                    hashtags: post.hashtags,
+                    likes: post.likes.flatMap { $0 >= 0 ? $0 : nil },
+                    comments: post.comments.flatMap { $0 >= 0 ? $0 : nil },
+                    shares: post.shares.flatMap { $0 >= 0 ? $0 : nil },
+                    views: post.views.flatMap { $0 >= 0 ? $0 : nil }
+                )
+                return SyncWindowEntryPayload(
+                    rank: rankValue,
+                    creator: post.handle.rawValue,
+                    video: videoPayload
+                )
+            }
+        let payload = SyncWindowPayload(
+            term: term,
+            window: window,
+            scrapedAt: tsNow,
+            source: source,
+            sessionMode: session.modeKey,
+            sessionLabel: session.label,
+            prune: prune && !entries.isEmpty,
+            entries: entries
+        )
+        return try await withTempJSONFile(payload) { file in
+            let data = try await runner(["sync-window", file.path])
+            return try JSONDecoder().decode(SyncWindowReport.self, from: data)
+        }
     }
 
     static func setTopicState(

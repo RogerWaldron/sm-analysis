@@ -67,6 +67,123 @@ enum MediaDownloadAuthHelper {
     }
 }
 
+/// Persistent rank-position movement timeline & days-seen badge rendered from SQLite `rank_snapshot` & `window_membership`.
+struct VideoRankHistoryCard: View {
+    let video: Video
+    var term: String? = nil
+    var window: RankingWindow? = nil
+
+    private var activeMembership: WindowMembership? {
+        if let term, let window, let m = video.membership(forTerm: term, window: window) {
+            return m
+        }
+        return video.windowMemberships.first
+    }
+
+    private var points: [RankSnapshot] {
+        if let m = activeMembership {
+            return video.rankHistory(forTerm: m.term, window: m.window)
+        }
+        return video.rankHistory.sorted { $0.scrapedAt < $1.scrapedAt }
+    }
+
+    var body: some View {
+        if let m = activeMembership {
+            let maxRank = max(RankingWindow.visibleLimit, points.map(\.rank).max() ?? RankingWindow.visibleLimit)
+            let days = max(1, m.daysSeen)
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    SwissKicker("Rank Movement · \(m.window.shortLabel)")
+                    SwissTag("\(days)d seen", tone: .ink)
+                    if let current = m.currentRank {
+                        SwissTag("#\(current)", tone: current <= RankingWindow.visibleLimit ? .positive : .neutral)
+                    } else if video.favorite {
+                        SwissTag("DROPPED · FROZEN", tone: .caution)
+                    }
+                    Spacer()
+                    if let best = m.bestRank {
+                        Text("Best #\(best)")
+                            .font(SwissFont.microTabular)
+                            .foregroundStyle(SwissColor.inkSecondary)
+                    }
+                    if let delta = m.rankDelta, delta != 0 {
+                        Text(delta > 0 ? "↑\(delta)" : "↓\(abs(delta))")
+                            .font(SwissFont.microTabular)
+                            .foregroundStyle(delta > 0 ? SwissColor.positive : SwissColor.accent)
+                    }
+                }
+
+                if points.count >= 2 {
+                    Chart {
+                        RuleMark(y: .value("Top 50", RankingWindow.visibleLimit))
+                            .foregroundStyle(SwissColor.hairline)
+                            .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
+
+                        ForEach(points) { pt in
+                            LineMark(
+                                x: .value("Date", pt.date),
+                                y: .value("Rank", pt.rank)
+                            )
+                            .foregroundStyle(SwissColor.ink)
+                            .lineStyle(StrokeStyle(lineWidth: 1.75))
+
+                            PointMark(
+                                x: .value("Date", pt.date),
+                                y: .value("Rank", pt.rank)
+                            )
+                            .foregroundStyle(pt.rank <= RankingWindow.visibleLimit ? SwissColor.accent : SwissColor.inkTertiary)
+                            .symbolSize(26)
+                        }
+                    }
+                    .chartYScale(domain: .automatic(includesZero: false, reversed: true))
+                    .chartXAxis {
+                        AxisMarks(values: .automatic(desiredCount: 4)) { _ in
+                            AxisValueLabel(format: .dateTime.month(.abbreviated).day())
+                                .font(.system(size: 9))
+                        }
+                    }
+                    .chartYAxis {
+                        AxisMarks(position: .leading, values: [1, 25, 50, maxRank].uniqued()) { value in
+                            AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                                .foregroundStyle(SwissColor.hairlineSubtle)
+                            if let r = value.as(Int.self) {
+                                AxisValueLabel {
+                                    Text("#\(r)")
+                                        .font(.system(size: 9).monospacedDigit())
+                                }
+                            }
+                        }
+                    }
+                    .frame(height: 118)
+
+                    VStack(spacing: 3) {
+                        ForEach(Array(points.suffix(4).reversed().enumerated()), id: \.offset) { _, pt in
+                            HStack {
+                                Text(pt.date.formatted(date: .abbreviated, time: .shortened))
+                                    .font(SwissFont.microTabular)
+                                    .foregroundStyle(SwissColor.inkSecondary)
+                                Spacer()
+                                Text("Rank #\(pt.rank)")
+                                    .font(SwissFont.microTabular)
+                                    .foregroundStyle(pt.rank <= RankingWindow.visibleLimit ? SwissColor.ink : SwissColor.inkTertiary)
+                            }
+                        }
+                    }
+                } else if let only = points.first {
+                    Text("Ranked #\(only.rank) on \(only.date.formatted(date: .abbreviated, time: .shortened)) (\(days)d seen). Run another scrape to graph rank movement over time.")
+                        .font(SwissFont.micro)
+                        .foregroundStyle(SwissColor.inkTertiary)
+                } else {
+                    Text("Seen for \(days)d in \(m.window.displayName). Currently paused outside Top 100.")
+                        .font(SwissFont.micro)
+                        .foregroundStyle(SwissColor.inkTertiary)
+                }
+            }
+        }
+    }
+}
+
 /// Persistent view-growth timeline chart rendered from SQLite `observed_video` snapshots.
 struct VideoSnapshotTimelineCard: View {
     let video: Video
