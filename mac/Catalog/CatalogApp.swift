@@ -678,7 +678,7 @@ struct CatalogView: View {
             .padding(28)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         } else {
-            let availability = Dictionary(uniqueKeysWithValues: (playlist?.entries ?? []).map { ($0.postId, $0.saveAvailable) })
+            let availability = Dictionary((playlist?.entries ?? []).map { ($0.postId, $0.saveAvailable) }, uniquingKeysWith: { _, latest in latest })
             ScrollView {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 205, maximum: 290), spacing: 18)], spacing: 18) {
                     ForEach(visible) { video in

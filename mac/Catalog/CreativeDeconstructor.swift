@@ -54,20 +54,23 @@ enum CreativeDeconstructor {
         "Other",
     ]
 
-    static func deconstruct(video: Video) async throws -> CreativeDeconstruction {
-        guard let moviePath = video.moviePath, FileManager.default.isReadableFile(atPath: moviePath) else {
+    /// Deconstructs a downloaded local video into a `CreativeDeconstruction` value without mutating disk files.
+    /// Call `persistIntoLessonJSON(for:deconstruction:)` explicitly in the imperative shell if needed.
+    static func deconstruct(
+        video: Video,
+        fileManager: FileManager = .default
+    ) async throws -> CreativeDeconstruction {
+        guard let movieURL = video.localMedia.fileURL,
+              fileManager.isReadableFile(atPath: movieURL.path) else {
             throw NSError(
                 domain: "CreativeDeconstructor",
                 code: 1,
                 userInfo: [NSLocalizedDescriptionKey: "Download or link the local video file before running deconstruction."]
             )
         }
-        let movieURL = URL(fileURLWithPath: moviePath)
         let ocrLines = await extractOpeningOCR(from: movieURL)
         let transcript = await transcribeAudio(from: movieURL)
-        let result = await synthesize(video: video, ocrLines: ocrLines, transcript: transcript)
-        persistIntoLessonJSON(movieURL: movieURL, deconstruction: result)
-        return result
+        return await synthesize(video: video, ocrLines: ocrLines, transcript: transcript)
     }
 
     private static func extractOpeningOCR(from url: URL) async -> [String] {
@@ -77,19 +80,13 @@ enum CreativeDeconstructor {
         generator.maximumSize = CGSize(width: 960, height: 960)
         let sampleTimes = [0.2, 1.2, 2.2, 3.2].map { CMTime(seconds: $0, preferredTimescale: 600) }
 
-        var found: [String] = []
-        var seen = Set<String>()
+        var allLines: [String] = []
         for time in sampleTimes {
+            if Task.isCancelled { break }
             guard let cgImage = try? await generator.image(at: time).image else { continue }
-            let lines = recognizeText(in: cgImage)
-            for line in lines {
-                let key = line.lowercased()
-                if seen.insert(key).inserted {
-                    found.append(line)
-                }
-            }
+            allLines.append(contentsOf: recognizeText(in: cgImage))
         }
-        return Array(found.prefix(12))
+        return Array(allLines.uniqued { $0.lowercased() }.prefix(12))
     }
 
     private static func recognizeText(in image: CGImage) -> [String] {
@@ -124,18 +121,24 @@ enum CreativeDeconstructor {
         if recognizer.supportsOnDeviceRecognition {
             request.requiresOnDeviceRecognition = true
         }
-        return await withCheckedContinuation { continuation in
-            var resumed = false
-            recognizer.recognitionTask(with: request) { result, error in
-                guard !resumed else { return }
-                if let result, result.isFinal {
-                    resumed = true
-                    continuation.resume(returning: result.bestTranscription.formattedString)
-                } else if error != nil {
-                    resumed = true
-                    continuation.resume(returning: "")
+        let holder = SpeechRecognitionBox()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let recognitionTask = recognizer.recognitionTask(with: request) { result, error in
+                    if let result, result.isFinal {
+                        holder.resume(continuation, with: result.bestTranscription.formattedString)
+                    } else if error != nil {
+                        holder.resume(continuation, with: "")
+                    }
+                }
+                holder.store(recognitionTask)
+                if Task.isCancelled {
+                    holder.cancel()
+                    holder.resume(continuation, with: "")
                 }
             }
+        } onCancel: {
+            holder.cancel()
         }
     }
 
@@ -243,17 +246,48 @@ enum CreativeDeconstructor {
         )
     }
 
-    private static func persistIntoLessonJSON(movieURL: URL, deconstruction: CreativeDeconstruction) {
+    /// Explicitly merges a deconstruction into a video's sidecar `lesson.json` if one exists.
+    static func persistIntoLessonJSON(for video: Video, deconstruction: CreativeDeconstruction) throws {
+        guard let movieURL = video.localMedia.fileURL else { return }
         let lessonURL = movieURL.deletingLastPathComponent().appending(path: "lesson.json")
-        guard let data = try? Data(contentsOf: lessonURL),
-              var json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let encoded = try? JSONEncoder().encode(deconstruction),
-              let deconObj = try? JSONSerialization.jsonObject(with: encoded) else {
-            return
+        guard FileManager.default.isReadableFile(atPath: lessonURL.path) else { return }
+        let data = try Data(contentsOf: lessonURL)
+        guard var json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        let encoded = try JSONEncoder().encode(deconstruction)
+        json["deconstruction"] = try JSONSerialization.jsonObject(with: encoded)
+        let updated = try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys])
+        try updated.write(to: lessonURL, options: .atomic)
+    }
+}
+
+/// Thread-safe bridge for Speech framework's non-Sendable `SFSpeechRecognitionTask` and single-shot continuation resume.
+private final class SpeechRecognitionBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: SFSpeechRecognitionTask?
+    private var resumed = false
+
+    func store(_ recognitionTask: SFSpeechRecognitionTask) {
+        lock.lock()
+        task = recognitionTask
+        lock.unlock()
+    }
+
+    func cancel() {
+        lock.lock()
+        let active = task
+        lock.unlock()
+        active?.cancel()
+    }
+
+    func resume(_ continuation: CheckedContinuation<String, Never>, with value: String) {
+        lock.lock()
+        let shouldResume = !resumed
+        if shouldResume {
+            resumed = true
         }
-        json["deconstruction"] = deconObj
-        if let updated = try? JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys]) {
-            try? updated.write(to: lessonURL, options: .atomic)
+        lock.unlock()
+        if shouldResume {
+            continuation.resume(returning: value)
         }
     }
 }

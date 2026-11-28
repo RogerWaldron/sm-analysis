@@ -693,4 +693,15 @@ fn marketing_crm_tagging_comments_and_ad_velocity_work_end_to_end() {
     assert_eq!(snapshots[1]["checkedAt"], 100_000 + 2 * 86400);
     assert_eq!(snapshots[1]["views"], 30000);
     assert_eq!(snapshots[1]["likes"], 900);
+
+    // Typed ValueEnum CLI validation for set-ad-override and set-topic-state
+    db.ok(&["set-ad-override", "501", "--platform", "tiktok", "--state", "ad"]);
+    assert_eq!(db.json(&["library"])["videos"][0]["adOverride"], true);
+    db.ok(&["set-ad-override", "501", "--platform", "tiktok", "--state", "auto"]);
+    assert!(db.json(&["library"])["videos"][0]["adOverride"].is_null());
+    assert!(!db.cmd(&["set-ad-override", "501", "--platform", "tiktok", "--state", "bogus"]).status.success());
+
+    db.ok(&["set-topic-state", "asl", "--state", "saved"]);
+    assert_eq!(db.json(&["library"])["savedNiches"], json!(["asl"]));
+    assert!(!db.cmd(&["set-topic-state", "asl", "--state", "bogus"]).status.success());
 }

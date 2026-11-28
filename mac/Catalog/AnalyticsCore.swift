@@ -284,24 +284,23 @@ enum AnalyticsCore {
         }
     }
 
-    static func median(_ values: [Int]) -> Double? {
-        let sorted = values.filter { $0 > 0 }.sorted()
-        guard !sorted.isEmpty else { return nil }
-        let mid = sorted.count / 2
-        if sorted.count.isMultiple(of: 2) {
-            return Double(sorted[mid - 1] + sorted[mid]) / 2.0
-        }
-        return Double(sorted[mid])
+    /// Total linear-interpolated quantile over an ascending indexable sequence.
+    static func quantile(count: Int, fraction: Double, valueAt: (Int) -> Double) -> Double? {
+        guard count > 0 else { return nil }
+        let clamped = min(1.0, max(0.0, fraction))
+        let index = Double(count - 1) * clamped
+        let lower = valueAt(Int(floor(index)))
+        let upper = valueAt(Int(ceil(index)))
+        return lower + (upper - lower) * (index - floor(index))
     }
 
     static func median(_ values: [Double]) -> Double? {
         let sorted = values.filter { $0 > 0 }.sorted()
-        guard !sorted.isEmpty else { return nil }
-        let mid = sorted.count / 2
-        if sorted.count.isMultiple(of: 2) {
-            return (sorted[mid - 1] + sorted[mid]) / 2.0
-        }
-        return sorted[mid]
+        return quantile(count: sorted.count, fraction: 0.5) { sorted[$0] }
+    }
+
+    static func median(_ values: [Int]) -> Double? {
+        median(values.map(Double.init))
     }
 
     static func video(_ video: Video, matchesTerm term: String, includeHandle: Bool = false) -> Bool {

@@ -288,7 +288,7 @@ struct SearchTermDashboardView: View {
         let rows = library.nicheSuggestions.filter {
             $0.platform == platformFilter && $0.query.caseInsensitiveCompare(term) == .orderedSame
         }
-        let unique = Array(NSOrderedSet(array: rows.map(\.suggestion))).compactMap { $0 as? String }
+        let unique = rows.map(\.suggestion).uniqued()
         return unique.filter { SwissLanguageFilter.isEnglishSuggestion($0) }
     }
 

@@ -233,6 +233,33 @@ final class BatchRefreshRunner {
         return false
     }
 
+    private enum StepOutcome {
+        case succeeded(Int)
+        case failed
+        case cancelled
+    }
+
+    private func runStep(
+        label: String,
+        activity: String,
+        operation: () async throws -> (count: Int, detail: String)
+    ) async -> StepOutcome {
+        state.setStepLabel(activity)
+        do {
+            let result = try await operation()
+            try Task.checkCancellation()
+            state.recordStep(BatchRefreshLogItem(label: label, detail: result.detail, succeeded: true))
+            return .succeeded(result.count)
+        } catch {
+            if Self.isCancellationError(error) || Task.isCancelled || state.isCancelling {
+                state.requestCancel()
+                return .cancelled
+            }
+            state.recordStep(BatchRefreshLogItem(label: label, detail: error.localizedDescription, succeeded: false))
+            return .failed
+        }
+    }
+
     @discardableResult
     func start(
         plan: BatchRefreshPlan,
@@ -241,9 +268,8 @@ final class BatchRefreshRunner {
     ) -> Task<Void, Never>? {
         guard !state.isRunning, plan.plannedStepsCount > 0 else { return nil }
         let beforeViews: [PostKey: Int] = Dictionary(
-            uniqueKeysWithValues: librarySnapshot.videos.compactMap { v in
-                v.views.map { (v.postKey, $0) }
-            }
+            librarySnapshot.videos.compactMap { v in v.views.map { (v.postKey, $0) } },
+            uniquingKeysWith: { _, latest in latest }
         )
 
         state.start(total: plan.plannedStepsCount)
@@ -256,126 +282,54 @@ final class BatchRefreshRunner {
             var totalCreatorsUpdated = 0
             var failedCount = 0
 
-            for term in plan.terms {
-                if Task.isCancelled || self.state.isCancelling { break }
-                if plan.includeTikTok {
-                    self.state.setStepLabel("Scraping TikTok for \"\(term)\"…")
-                    do {
-                        let posts = try await dependencies.scrapeTikTok(term, plan.localBaseURL)
-                        try Task.checkCancellation()
-                        let saved = try await dependencies.importPosts(
-                            posts,
-                            term,
-                            "Batch refresh (TikTok)",
-                            .anonymous
-                        )
-                        totalVideosSaved += saved
-                        let withViews = posts.filter { $0.views != nil }.count
-                        self.state.recordStep(BatchRefreshLogItem(
-                            label: "TikTok · \(term)",
-                            detail: "Saved \(saved) video(s) (\(withViews) with views)",
-                            succeeded: true
-                        ))
-                    } catch {
-                        if Self.isCancellationError(error) || Task.isCancelled || self.state.isCancelling {
-                            self.state.requestCancel()
-                            break
-                        }
-                        failedCount += 1
-                        self.state.recordStep(BatchRefreshLogItem(
-                            label: "TikTok · \(term)",
-                            detail: error.localizedDescription,
-                            succeeded: false
-                        ))
-                    }
-                }
+            let topicPlatforms: [(platform: Platform, enabled: Bool, activityPrefix: String, source: String, scrape: @Sendable (String, String) async throws -> [NichePost])] = [
+                (.tiktok, plan.includeTikTok, "Scraping TikTok", "Batch refresh (TikTok)", dependencies.scrapeTikTok),
+                (.youtube, plan.includeYouTube, "Scraping YouTube Shorts & Long-Form", "Batch refresh (YouTube)", dependencies.scrapeYouTube),
+            ]
 
-                if Task.isCancelled || self.state.isCancelling { break }
-                if plan.includeYouTube {
-                    self.state.setStepLabel("Scraping YouTube Shorts & Long-Form for \"\(term)\"…")
-                    do {
-                        let posts = try await dependencies.scrapeYouTube(term, plan.localBaseURL)
+            outerLoop: for term in plan.terms {
+                for spec in topicPlatforms where spec.enabled {
+                    if Task.isCancelled || self.state.isCancelling { break outerLoop }
+                    let outcome = await self.runStep(
+                        label: "\(spec.platform.displayName) · \(term)",
+                        activity: "\(spec.activityPrefix) for \"\(term)\"…"
+                    ) {
+                        let posts = try await spec.scrape(term, plan.localBaseURL)
                         try Task.checkCancellation()
-                        let saved = try await dependencies.importPosts(
-                            posts,
-                            term,
-                            "Batch refresh (YouTube)",
-                            .anonymous
-                        )
-                        totalVideosSaved += saved
+                        let saved = try await dependencies.importPosts(posts, term, spec.source, .anonymous)
                         let withViews = posts.filter { $0.views != nil }.count
-                        self.state.recordStep(BatchRefreshLogItem(
-                            label: "YouTube · \(term)",
-                            detail: "Saved \(saved) video(s) (\(withViews) with views)",
-                            succeeded: true
-                        ))
-                    } catch {
-                        if Self.isCancellationError(error) || Task.isCancelled || self.state.isCancelling {
-                            self.state.requestCancel()
-                            break
-                        }
-                        failedCount += 1
-                        self.state.recordStep(BatchRefreshLogItem(
-                            label: "YouTube · \(term)",
-                            detail: error.localizedDescription,
-                            succeeded: false
-                        ))
+                        return (saved, "Saved \(saved) video(s) (\(withViews) with views)")
+                    }
+                    switch outcome {
+                    case .succeeded(let saved): totalVideosSaved += saved
+                    case .failed: failedCount += 1
+                    case .cancelled: break outerLoop
                     }
                 }
             }
 
             if !Task.isCancelled && !self.state.isCancelling && plan.includeTrackedCreators && !plan.trackedCreators.isEmpty {
-                let ttHandles = plan.trackedCreators.flatMap { $0.accounts.filter { $0.platform == .tiktok }.map(\.handle) }
-                if !ttHandles.isEmpty {
-                    self.state.setStepLabel("Refreshing follower counts for \(ttHandles.count) tracked TikTok creator(s)…")
-                    do {
-                        let updated = try await dependencies.fetchFollowers(.tiktok, ttHandles)
-                        try Task.checkCancellation()
-                        totalCreatorsUpdated += updated
-                        self.state.recordStep(BatchRefreshLogItem(
-                            label: "Tracked TikTok creators",
-                            detail: "Updated follower counts for \(updated) creator(s)",
-                            succeeded: true
-                        ))
-                    } catch {
-                        if Self.isCancellationError(error) || Task.isCancelled || self.state.isCancelling {
-                            self.state.requestCancel()
-                        } else {
-                            failedCount += 1
-                            self.state.recordStep(BatchRefreshLogItem(
-                                label: "Tracked TikTok creators",
-                                detail: error.localizedDescription,
-                                succeeded: false
-                            ))
-                        }
+                let followerSpecs: [(platform: Platform, unit: String)] = [
+                    (.tiktok, "follower"),
+                    (.youtube, "subscriber"),
+                ]
+                for spec in followerSpecs {
+                    if Task.isCancelled || self.state.isCancelling { break }
+                    let handles = plan.trackedCreators.flatMap {
+                        $0.accounts.filter { $0.platform == spec.platform }.map(\.handle)
                     }
-                }
-
-                if !Task.isCancelled && !self.state.isCancelling {
-                    let ytHandles = plan.trackedCreators.flatMap { $0.accounts.filter { $0.platform == .youtube }.map(\.handle) }
-                    if !ytHandles.isEmpty {
-                        self.state.setStepLabel("Refreshing subscriber counts for \(ytHandles.count) tracked YouTube creator(s)…")
-                        do {
-                            let updated = try await dependencies.fetchFollowers(.youtube, ytHandles)
-                            try Task.checkCancellation()
-                            totalCreatorsUpdated += updated
-                            self.state.recordStep(BatchRefreshLogItem(
-                                label: "Tracked YouTube creators",
-                                detail: "Updated subscriber counts for \(updated) creator(s)",
-                                succeeded: true
-                            ))
-                        } catch {
-                            if Self.isCancellationError(error) || Task.isCancelled || self.state.isCancelling {
-                                self.state.requestCancel()
-                            } else {
-                                failedCount += 1
-                                self.state.recordStep(BatchRefreshLogItem(
-                                    label: "Tracked YouTube creators",
-                                    detail: error.localizedDescription,
-                                    succeeded: false
-                                ))
-                            }
-                        }
+                    guard !handles.isEmpty else { continue }
+                    let outcome = await self.runStep(
+                        label: "Tracked \(spec.platform.displayName) creators",
+                        activity: "Refreshing \(spec.unit) counts for \(handles.count) tracked \(spec.platform.displayName) creator(s)…"
+                    ) {
+                        let updated = try await dependencies.fetchFollowers(spec.platform, handles)
+                        return (updated, "Updated \(spec.unit) counts for \(updated) creator(s)")
+                    }
+                    switch outcome {
+                    case .succeeded(let updated): totalCreatorsUpdated += updated
+                    case .failed: failedCount += 1
+                    case .cancelled: break
                     }
                 }
             }

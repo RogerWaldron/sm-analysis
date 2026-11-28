@@ -16,7 +16,7 @@ use std::{
 
 const CREATOR_DB_APP_ID: i64 = 1397576780;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, ValueEnum)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Platform {
     #[default]
@@ -29,6 +29,14 @@ impl Platform {
         match self {
             Self::Tiktok => "tiktok",
             Self::Youtube => "youtube",
+        }
+    }
+
+    pub(super) fn parse_db(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "tiktok" => Ok(Self::Tiktok),
+            "youtube" | "yt" => Ok(Self::Youtube),
+            other => bail!("unknown platform in database: '{other}'"),
         }
     }
 }
@@ -69,6 +77,72 @@ impl OutreachStatus {
             Self::Negotiating => "negotiating",
             Self::Active => "active",
             Self::Passed => "passed",
+        }
+    }
+
+    pub(super) fn parse_db(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "prospect" => Ok(Self::Prospect),
+            "contacted" => Ok(Self::Contacted),
+            "negotiating" => Ok(Self::Negotiating),
+            "active" => Ok(Self::Active),
+            "passed" => Ok(Self::Passed),
+            other => bail!("unknown outreach status in database: '{other}'"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "lowercase")]
+pub(super) enum AdOverrideArg {
+    #[value(alias = "clear", alias = "none")]
+    Auto,
+    #[value(alias = "true", alias = "1")]
+    Ad,
+    #[value(alias = "false", alias = "0")]
+    Organic,
+}
+
+impl AdOverrideArg {
+    fn to_db_value(self) -> Option<i64> {
+        match self {
+            Self::Auto => None,
+            Self::Ad => Some(1),
+            Self::Organic => Some(0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "lowercase")]
+pub(super) enum TopicStateArg {
+    #[value(alias = "clear", alias = "none")]
+    Active,
+    Saved,
+    Archived,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MediaBucket {
+    Auto,
+    Ad,
+    Content,
+}
+
+impl MediaBucket {
+    fn from_flags(ad: bool, content: bool) -> Self {
+        match (ad, content) {
+            (true, false) => Self::Ad,
+            (false, true) => Self::Content,
+            _ => Self::Auto,
+        }
+    }
+
+    fn as_ad_override(self) -> Option<bool> {
+        match self {
+            Self::Auto => None,
+            Self::Ad => Some(true),
+            Self::Content => Some(false),
         }
     }
 }
@@ -165,14 +239,14 @@ enum CatalogCommand {
         post_id: String,
         #[arg(long, value_enum, default_value_t = Platform::Tiktok)]
         platform: Platform,
-        #[arg(long)]
-        state: String,
+        #[arg(long, value_enum)]
+        state: AdOverrideArg,
     },
     /// Persist a topic's workspace state in SQLite (active, saved, or archived).
     SetTopicState {
         term: String,
-        #[arg(long)]
-        state: String,
+        #[arg(long, value_enum)]
+        state: TopicStateArg,
     },
     /// Save scraped niche search suggestions and top creators into the catalog.
     NicheSave { file: PathBuf },
@@ -1098,13 +1172,8 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             ad,
             content,
         } => {
-            let ad_override = if ad {
-                Some(true)
-            } else if content {
-                Some(false)
-            } else {
-                None
-            };
+            let bucket = MediaBucket::from_flags(ad, content);
+            let ad_override = bucket.as_ad_override();
             let saved = if playlist::is_youtube_url(&url) {
                 playlist::download_youtube_url(
                     &mut db,
@@ -1212,15 +1281,9 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             platform,
             state,
         } => {
-            let value: Option<i64> = match state.trim().to_ascii_lowercase().as_str() {
-                "ad" | "true" | "1" => Some(1),
-                "organic" | "false" | "0" => Some(0),
-                "auto" | "clear" | "none" => None,
-                other => bail!("invalid ad override state '{other}' (expected auto, ad, or organic)"),
-            };
             let updated = db.execute(
                 "UPDATE video SET ad_override = ?1 WHERE platform = ?2 AND post = ?3",
-                params![value, platform.as_str(), &post_id],
+                params![state.to_db_value(), platform.as_str(), &post_id],
             )?;
             ensure!(updated == 1, "unknown post ID {post_id} on {}", platform.as_str());
         }
@@ -1228,19 +1291,24 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             let clean = term.trim().to_lowercase();
             ensure!(!clean.is_empty(), "topic term cannot be blank");
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            match state.trim().to_ascii_lowercase().as_str() {
-                "saved" | "archived" => {
-                    let s = state.trim().to_ascii_lowercase();
+            match state {
+                TopicStateArg::Saved => {
                     tx.execute(
-                        "INSERT INTO topic_state(term, status, updated_at) VALUES (?1, ?2, unixepoch())
+                        "INSERT INTO topic_state(term, status, updated_at) VALUES (?1, 'saved', unixepoch())
                          ON CONFLICT(term) DO UPDATE SET status=excluded.status, updated_at=excluded.updated_at",
-                        params![&clean, &s],
+                        [&clean],
                     )?;
                 }
-                "active" | "clear" | "none" => {
+                TopicStateArg::Archived => {
+                    tx.execute(
+                        "INSERT INTO topic_state(term, status, updated_at) VALUES (?1, 'archived', unixepoch())
+                         ON CONFLICT(term) DO UPDATE SET status=excluded.status, updated_at=excluded.updated_at",
+                        [&clean],
+                    )?;
+                }
+                TopicStateArg::Active => {
                     tx.execute("DELETE FROM topic_state WHERE term = ?1", [&clean])?;
                 }
-                other => bail!("invalid topic state '{other}' (expected active, saved, or archived)"),
             }
             tx.commit()?;
         }

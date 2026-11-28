@@ -73,17 +73,14 @@ final class CatalogStore {
     }
 
     var allSearchTerms: [String] {
-        var seen = Set<String>()
-        var terms: [String] = []
         let candidates = GalleryFilter().searchTerms(in: library)
             + library.nicheSuggestions.map(\.query)
             + library.nicheCreators.map(\.query)
-        for raw in candidates {
-            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !clean.isEmpty, seen.insert(clean.lowercased()).inserted else { continue }
-            terms.append(clean)
-        }
-        return terms.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        return candidates
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .uniqued { $0.lowercased() }
+            .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
     }
 
     var keptNiches: [String] {
@@ -308,6 +305,12 @@ final class CatalogStore {
         }
     }
 
+    private func mutateAndReload<T>(_ mutation: () async throws -> T) async throws -> T {
+        let result = try await mutation()
+        try await reload()
+        return result
+    }
+
     func downloadVideo(
         url: String,
         topic: String?,
@@ -315,16 +318,16 @@ final class CatalogStore {
         cookieFile: String? = nil,
         bucket: MediaDownloadBucket = .auto
     ) async throws -> String {
-        let path = try await CatalogClient.downloadVideo(
-            url: url,
-            topic: topic,
-            handle: handle,
-            cookieFile: cookieFile,
-            bucket: bucket,
-            runner: cliRunner
-        )
-        try await reload()
-        return path
+        try await mutateAndReload {
+            try await CatalogClient.downloadVideo(
+                url: url,
+                topic: topic,
+                handle: handle,
+                cookieFile: cookieFile,
+                bucket: bucket,
+                runner: cliRunner
+            )
+        }
     }
 
     func downloadAd(url: String, topic: String?, cookieFile: String?, handle: CreatorHandle? = nil) async throws -> String {
@@ -332,16 +335,16 @@ final class CatalogStore {
     }
 
     func importNichePosts(_ posts: [NichePost], topic: String, source: String, session: SessionContext) async throws -> Int {
-        let report = try await CatalogClient.recordChecks(
-            posts: posts,
-            topic: topic,
-            source: source,
-            session: session,
-            now: now(),
-            runner: cliRunner
-        )
-        try await reload()
-        return report.saved
+        try await mutateAndReload {
+            try await CatalogClient.recordChecks(
+                posts: posts,
+                topic: topic,
+                source: source,
+                session: session,
+                now: now(),
+                runner: cliRunner
+            ).saved
+        }
     }
 
     func resolveYouTubeCreators(_ videos: [Video], topic: String) async throws -> Int {
@@ -389,8 +392,9 @@ final class CatalogStore {
     }
 
     func setAdOverride(_ video: Video, state: AdOverrideState) async throws {
-        try await CatalogClient.setAdOverride(video: video, state: state, runner: cliRunner)
-        try await reload()
+        try await mutateAndReload {
+            try await CatalogClient.setAdOverride(video: video, state: state, runner: cliRunner)
+        }
     }
 
     func saveNicheMetadata(
@@ -400,20 +404,22 @@ final class CatalogStore {
         suggestions: [String]?,
         users: [ScrapedNicheUser]?
     ) async throws {
-        try await CatalogClient.saveNicheMetadata(
-            query: query,
-            platform: platform,
-            session: session,
-            suggestions: suggestions,
-            users: users,
-            runner: cliRunner
-        )
-        try await reload()
+        try await mutateAndReload {
+            try await CatalogClient.saveNicheMetadata(
+                query: query,
+                platform: platform,
+                session: session,
+                suggestions: suggestions,
+                users: users,
+                runner: cliRunner
+            )
+        }
     }
 
     func setTracking(handle: CreatorHandle, platform: Platform, content: Bool, ads: Bool) async throws {
-        try await CatalogClient.setTracking(handle: handle, platform: platform, content: content, ads: ads, runner: cliRunner)
-        try await reload()
+        try await mutateAndReload {
+            try await CatalogClient.setTracking(handle: handle, platform: platform, content: content, ads: ads, runner: cliRunner)
+        }
     }
 
     func tagVideo(
@@ -424,26 +430,28 @@ final class CatalogStore {
         cta: String?,
         deconstruction: CreativeDeconstruction?
     ) async throws {
-        try await CatalogClient.tagVideo(
-            video,
-            brand: brand,
-            format: format,
-            hook: hook,
-            cta: cta,
-            deconstruction: deconstruction,
-            runner: cliRunner
-        )
-        try await reload()
+        try await mutateAndReload {
+            try await CatalogClient.tagVideo(
+                video,
+                brand: brand,
+                format: format,
+                hook: hook,
+                cta: cta,
+                deconstruction: deconstruction,
+                runner: cliRunner
+            )
+        }
     }
 
     func saveVideoComments(_ video: Video, comments: [ScrapedCommentItem]) async throws -> Int {
-        let count = try await CatalogClient.saveComments(video: video, comments: comments, runner: cliRunner)
-        try await reload()
-        return count
+        try await mutateAndReload {
+            try await CatalogClient.saveComments(video: video, comments: comments, runner: cliRunner)
+        }
     }
 
     func recordRawCheck(_ data: Data) async throws {
-        try await CatalogClient.recordRawCheck(data, runner: cliRunner)
-        try await reload()
+        try await mutateAndReload {
+            try await CatalogClient.recordRawCheck(data, runner: cliRunner)
+        }
     }
 }

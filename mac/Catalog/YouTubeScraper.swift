@@ -80,6 +80,7 @@ enum YouTubeLocalScraper {
         topic: String,
         localBaseURL: String,
         authHeader: String? = nil,
+        now: Date = Date(),
         httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async throws -> [NichePost] {
         let trimmed = topic.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -93,7 +94,7 @@ enum YouTubeLocalScraper {
         components.queryItems = [URLQueryItem(name: "search_query", value: trimmed)]
         guard let url = components.url?.absoluteString else { return [] }
         let page = try await FirecrawlLocalScraper.scrapePage(url: url, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
-        let parsed = parseVideos(from: page)
+        let parsed = parseVideos(from: page, now: now)
         let placeholderIds = parsed
             .filter { $0.handle.isPlaceholder }
             .map(\.postId)
@@ -127,29 +128,13 @@ enum YouTubeLocalScraper {
         for videoIds: [String],
         httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async -> [String: CreatorHandle] {
-        let uniqueIds = Array(NSOrderedSet(array: videoIds)).compactMap { $0 as? String }
-        guard !uniqueIds.isEmpty else { return [:] }
-        var resolved: [String: CreatorHandle] = [:]
-        let batchSize = 8
-        var idx = 0
-        while idx < uniqueIds.count {
-            let batch = Array(uniqueIds[idx..<min(idx + batchSize, uniqueIds.count)])
-            await withTaskGroup(of: (String, CreatorHandle?).self) { group in
-                for videoId in batch {
-                    group.addTask {
-                        let handle = await fetchOEmbedHandle(videoId: videoId, httpLoader: httpLoader)
-                        return (videoId, handle)
-                    }
-                }
-                for await (videoId, handle) in group {
-                    if let handle, !handle.isPlaceholder {
-                        resolved[videoId] = handle
-                    }
-                }
+        await concurrentCompactMapValues(videoIds, maxConcurrency: 8) { videoId in
+            guard let handle = await fetchOEmbedHandle(videoId: videoId, httpLoader: httpLoader),
+                  !handle.isPlaceholder else {
+                return nil
             }
-            idx += batchSize
+            return handle
         }
-        return resolved
     }
 
     private static func fetchOEmbedHandle(
@@ -199,36 +184,16 @@ enum YouTubeLocalScraper {
         localBaseURL: String,
         httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async -> [CreatorHandle: Int] {
-        var seen = Set<CreatorHandle>()
-        let cleaned = handles.filter { !$0.isPlaceholder && seen.insert($0).inserted }
-        guard !cleaned.isEmpty else { return [:] }
-
-        var results: [CreatorHandle: Int] = [:]
-        let batchSize = 6
-        var idx = 0
-        while idx < cleaned.count {
-            let batch = Array(cleaned[idx..<min(idx + batchSize, cleaned.count)])
-            await withTaskGroup(of: (CreatorHandle, Int?).self) { group in
-                for handle in batch {
-                    group.addTask {
-                        let count: Int? = switch platform {
-                        case .youtube:
-                            await fetchYouTubeSubscriberCount(handle: handle, httpLoader: httpLoader)
-                        case .tiktok:
-                            await fetchTikTokFollowerCount(handle: handle, localBaseURL: localBaseURL, httpLoader: httpLoader)
-                        }
-                        return (handle, count)
-                    }
-                }
-                for await (handle, count) in group {
-                    if let count, count > 0 {
-                        results[handle] = count
-                    }
-                }
+        let cleaned = handles.filter { !$0.isPlaceholder }
+        return await concurrentCompactMapValues(cleaned, maxConcurrency: 6) { handle in
+            let count: Int? = switch platform {
+            case .youtube:
+                await fetchYouTubeSubscriberCount(handle: handle, httpLoader: httpLoader)
+            case .tiktok:
+                await fetchTikTokFollowerCount(handle: handle, localBaseURL: localBaseURL, httpLoader: httpLoader)
             }
-            idx += batchSize
+            return count.flatMap { $0 > 0 ? $0 : nil }
         }
-        return results
     }
 
     private static func fetchYouTubeSubscriberCount(
@@ -329,7 +294,7 @@ enum YouTubeLocalScraper {
         return users
     }
 
-    private static func parseVideos(from page: FirecrawlLocalScraper.PageResult) -> [NichePost] {
+    static func parseVideos(from page: FirecrawlLocalScraper.PageResult, now: Date = Date()) -> [NichePost] {
         var posts: [NichePost] = []
         var seen = Set<String>()
 
@@ -406,7 +371,7 @@ enum YouTubeLocalScraper {
                     title: title,
                     isShort: false,
                     views: parseCompactCount(viewsText),
-                    publishedAt: parseRelativeDate(publishedText),
+                    publishedAt: parseRelativeDate(publishedText, now: now),
                     thumbnailUrl: thumb
                 )
             }
@@ -448,7 +413,7 @@ enum YouTubeLocalScraper {
             let lowerSlice = slice.lowercased()
             let views = lowerSlice.firstMatch(of: /([0-9][0-9.,]*\s*[kmb]?)\s+views/)
                 .flatMap { parseCompactCount(String($0.1)) }
-            let published = parseRelativeDate(lowerSlice)
+            let published = parseRelativeDate(lowerSlice, now: now)
             let handle = slice.firstMatch(of: /\/@([A-Za-z0-9._-]{2,50})/)
                 .map { String($0.1) } ?? (isShort ? "youtube_shorts" : "youtube_creator")
             let title: String = {
@@ -481,7 +446,7 @@ enum YouTubeLocalScraper {
                 let window = mdLines[max(0, idx - 1)..<min(mdLines.count, idx + 5)].joined(separator: " ")
                 let views = window.lowercased().firstMatch(of: /([0-9]+(?:[.,][0-9]+)?\s*[kmb]?)\s+views/)
                     .flatMap { parseCompactCount(String($0.1)) }
-                let published = parseRelativeDate(window)
+                let published = parseRelativeDate(window, now: now)
                 let handle = window.firstMatch(of: /(?:youtube\.com)?\/@([A-Za-z0-9._-]{2,50})/)
                     .map { String($0.1) } ?? (isShort ? "youtube_shorts" : "youtube_creator")
                 let cleanTitle = line
@@ -564,14 +529,13 @@ enum YouTubeLocalScraper {
     }
 
     private static func dedupe(_ items: [String], excluding: String, limit: Int) -> [String] {
-        var out: [String] = []
-        var seen = Set<String>([excluding.lowercased()])
-        for item in items {
-            let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, seen.insert(trimmed.lowercased()).inserted else { continue }
-            out.append(trimmed)
-            if out.count >= limit { break }
-        }
-        return out
+        let excluded = excluding.lowercased()
+        return Array(
+            items
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && $0.lowercased() != excluded }
+                .uniqued { $0.lowercased() }
+                .prefix(limit)
+        )
     }
 }

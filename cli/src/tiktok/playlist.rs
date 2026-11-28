@@ -511,40 +511,36 @@ fn detect_is_ad(
     if let Some(explicit) = ad_override {
         return Ok(explicit);
     }
-    let row: Option<(Option<String>, Option<i64>, Option<i64>)> = db
+    // Respect persisted SQLite manual override when the caller did not force --ad / --content.
+    let saved_override: Option<Option<i64>> = db
         .query_row(
-            "SELECT
-                (SELECT title FROM observed_video WHERE platform=?1 AND post=?2 AND title IS NOT NULL ORDER BY checked DESC, check_id DESC LIMIT 1),
-                likes,
-                views
-             FROM observed_video
-             WHERE platform=?1 AND post=?2
-             ORDER BY checked DESC, check_id DESC
-             LIMIT 1",
+            "SELECT ad_override FROM video WHERE platform=?1 AND post=?2",
             params![platform, post_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| r.get(0),
         )
         .optional()?;
-    if let Some((title, likes, views)) = row {
-        if let Some(title) = title {
-            let lower = title.to_lowercase();
-            let markers = [
-                "#ad",
-                "#sponsored",
-                "#partner",
-                "paid partnership",
-                "sponsored by",
-                "tiktok shop",
-                "gifted",
-            ];
-            if markers.iter().any(|m| lower.contains(m)) {
-                return Ok(true);
-            }
-        }
-        if let (Some(v), Some(l)) = (views, likes)
-            && v >= 100_000
-            && (l as f64 / v as f64) < 0.005
-        {
+    if let Some(Some(flag)) = saved_override {
+        return Ok(flag != 0);
+    }
+    let title: Option<String> = db
+        .query_row(
+            "SELECT title FROM observed_video WHERE platform=?1 AND post=?2 AND title IS NOT NULL ORDER BY checked DESC, check_id DESC LIMIT 1",
+            params![platform, post_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(title) = title {
+        let lower = title.to_lowercase();
+        let markers = [
+            "#ad",
+            "#sponsored",
+            "#partner",
+            "paid partnership",
+            "sponsored by",
+            "tiktok shop",
+            "gifted",
+        ];
+        if markers.iter().any(|m| lower.contains(m)) {
             return Ok(true);
         }
     }

@@ -42,32 +42,21 @@ enum CommentMiner {
     }
 
     static func parseComments(from page: FirecrawlLocalScraper.PageResult, platform: Platform) -> [ScrapedCommentItem] {
-        var items: [ScrapedCommentItem] = []
-        var seen = Set<String>()
-
-        func add(author: String? = nil, text: String, likes: Int? = nil) {
-            let clean = text
-                .replacingOccurrences(of: "\\n", with: " ")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard clean.count >= 8, clean.count <= 320,
-                  !clean.hasPrefix("http"),
-                  seen.insert(clean.lowercased()).inserted else { return }
-            items.append(ScrapedCommentItem(author: author, text: clean, likes: likes))
-        }
-
-        switch platform {
+        let rawTexts: [String] = switch platform {
         case .tiktok:
-            for match in page.html.matches(of: /"text"\s*:\s*"([^"\\]{8,240})"/) {
-                add(text: String(match.1))
-                if items.count >= 30 { break }
-            }
+            page.html.matches(of: /"text"\s*:\s*"([^"\\]{8,240})"/).map { String($0.1) }
         case .youtube:
-            for match in page.html.matches(of: /"contentText"\s*:\s*\{"runs"\s*:\s*\[\{"text"\s*:\s*"([^"\\]{8,240})"/) {
-                add(text: String(match.1))
-                if items.count >= 30 { break }
-            }
+            page.html.matches(of: /"contentText"\s*:\s*\{"runs"\s*:\s*\[\{"text"\s*:\s*"([^"\\]{8,240})"/).map { String($0.1) }
         }
-        return items
+        return rawTexts
+            .map {
+                $0.replacingOccurrences(of: "\\n", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            .filter { $0.count >= 8 && $0.count <= 320 && !$0.hasPrefix("http") }
+            .uniqued { $0.lowercased() }
+            .prefix(30)
+            .map { ScrapedCommentItem(author: nil, text: $0, likes: nil) }
     }
 
     static func analyzeVoC(comments: [String], topic: String?) async -> VoCInsights {

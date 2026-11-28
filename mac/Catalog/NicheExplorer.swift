@@ -26,30 +26,32 @@ struct NichePost: Identifiable, Sendable {
     var metrics: EngagementMetrics { EngagementMetrics(views: views, likes: likes, comments: comments, shares: shares) }
 
     var isYouTubeShort: Bool {
-        guard platform == .youtube else { return false }
-        if postUrl.lowercased().contains("/shorts/") { return true }
-        if handle.canonical == "youtube_shorts" { return true }
-        if hashtags.contains("shorts") || hashtags.contains("short") { return true }
-        if caption.lowercased().contains("#shorts") { return true }
-        return false
+        ContentClassifier.isYouTubeShort(
+            platform: platform,
+            handle: handle,
+            hashtags: hashtags,
+            title: caption,
+            postUrl: postUrl
+        )
     }
 
     var likeRate: Double? { metrics.likeRate }
     var shareRate: Double? { metrics.shareRate }
 
     var isConfirmedAd: Bool {
-        let lower = caption.lowercased()
-        let adMarkers = ["#ad", "#sponsored", "#partner", "paid partnership", "sponsored by", "tiktok shop", "gifted"]
-        if adMarkers.contains(where: { lower.contains($0) }) { return true }
-        if hashtags.contains(where: { Self.adHashtags.contains($0) }) {
-            return true
+        ContentClassifier.isConfirmedAd(title: caption, hashtags: hashtags)
+    }
+
+    var adOverrideState: AdOverrideState {
+        switch adOverride {
+        case .some(true): .ad
+        case .some(false): .organic
+        case .none: .auto
         }
-        return false
     }
 
     var isLikelyAd: Bool {
-        if let adOverride { return adOverride }
-        return isConfirmedAd
+        ContentClassifier.isLikelyAd(adOverride: adOverrideState, isConfirmedAd: isConfirmedAd)
     }
 
     var isOrganicHit: Bool {
@@ -63,14 +65,8 @@ struct NichePost: Identifiable, Sendable {
         return firstLine.count > 90 ? String(firstLine.prefix(87)) + "…" : firstLine
     }
 
-    static let adHashtags: Set<String> = [
-        "ad", "ads", "sponsored", "partner", "paidpartnership",
-        "tiktokshop", "tiktokmademebuyit", "gifted", "promo", "affiliate",
-    ]
-
-    static let genericHashtags: Set<String> = [
-        "fyp", "foryou", "foryoupage", "viral", "trending", "tiktok", "xyzbca",
-    ]
+    static var adHashtags: Set<String> { ContentClassifier.adHashtags }
+    static var genericHashtags: Set<String> { ContentClassifier.genericHashtags }
 }
 
 struct NicheSearchResponse: Sendable {
@@ -198,12 +194,15 @@ enum FirecrawlKeyStore {
     private static let localURLDefaultsKey = "SMAnalysis.firecrawlLocalURL"
     static let defaultLocalURL = "http://localhost:3002"
 
-    static func loadBackend(defaults: UserDefaults = .standard) -> FirecrawlBackend {
+    static func loadBackend(
+        defaults: UserDefaults = .standard,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> FirecrawlBackend {
         if let raw = defaults.string(forKey: backendDefaultsKey),
            let backend = FirecrawlBackend(rawValue: raw) {
             return backend
         }
-        if isFromEnvironment { return .cloud }
+        if hasEnvironmentAPIKey(environment: environment) { return .cloud }
         return .local
     }
 
@@ -211,8 +210,11 @@ enum FirecrawlKeyStore {
         defaults.set(backend.rawValue, forKey: backendDefaultsKey)
     }
 
-    static func loadLocalURL(defaults: UserDefaults = .standard) -> String {
-        if let env = ProcessInfo.processInfo.environment["FIRECRAWL_API_URL"]?
+    static func loadLocalURL(
+        defaults: UserDefaults = .standard,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String {
+        if let env = environment["FIRECRAWL_API_URL"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !env.isEmpty {
             return env
@@ -235,8 +237,8 @@ enum FirecrawlKeyStore {
         return base.appending(path: "SMAnalysis/firecrawl.key")
     }
 
-    static func load() -> String? {
-        if let env = ProcessInfo.processInfo.environment["FIRECRAWL_API_KEY"]?
+    static func load(environment: [String: String] = ProcessInfo.processInfo.environment) -> String? {
+        if let env = environment["FIRECRAWL_API_KEY"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !env.isEmpty {
             return env
@@ -246,13 +248,17 @@ enum FirecrawlKeyStore {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    static var isFromEnvironment: Bool {
-        if let env = ProcessInfo.processInfo.environment["FIRECRAWL_API_KEY"]?
+    static func hasEnvironmentAPIKey(environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
+        if let env = environment["FIRECRAWL_API_KEY"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !env.isEmpty {
             return true
         }
         return false
+    }
+
+    static var isFromEnvironment: Bool {
+        hasEnvironmentAPIKey()
     }
 
     static func save(_ key: String) throws {
@@ -276,6 +282,7 @@ enum FirecrawlAlexandriaClient {
         backend: FirecrawlBackend,
         localBaseURL: String,
         apiKey: String?,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
         httpLoader: HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async throws -> NicheSearchResponse {
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -289,7 +296,7 @@ enum FirecrawlAlexandriaClient {
         case .local:
             baseURLString = localBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
                 .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            let localToken = ProcessInfo.processInfo.environment["FIRECRAWL_LOCAL_TOKEN"]?
+            let localToken = environment["FIRECRAWL_LOCAL_TOKEN"]?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             authToken = (localToken?.isEmpty == false) ? localToken : nil
         case .cloud:
@@ -956,7 +963,7 @@ struct NicheExplorerView: View {
         let rows = library.nicheSuggestions.filter {
             $0.platform == platformFilter && lensFilter.matches($0.session) && $0.query == q
         }
-        let unique = Array(NSOrderedSet(array: rows.map(\.suggestion))).compactMap { $0 as? String }
+        let unique = rows.map(\.suggestion).uniqued()
         return unique.filter { SwissLanguageFilter.isEnglishSuggestion($0) }
     }
 
@@ -1575,7 +1582,7 @@ struct NicheExplorerView: View {
             }
             return topCreatorsMode
         }()
-        let derivedByHandle = Dictionary(uniqueKeysWithValues: derivedCreators.map { ($0.handle, $0) })
+        let derivedByHandle = Dictionary(derivedCreators.map { ($0.handle, $0) }, uniquingKeysWith: { first, _ in first })
 
         return VStack(alignment: .leading, spacing: 10) {
             SwissSectionHeader(

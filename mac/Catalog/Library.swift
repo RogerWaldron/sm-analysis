@@ -1,43 +1,103 @@
 import Foundation
 
 struct Library: Decodable, Sendable {
-    var mediaFolder: String?
-    var playlists: [CatalogPlaylist] = []
-    var creators: [Creator] = []
-    var videos: [Video] = []
-    var outliers: [Outlier] = []
-    var nicheSuggestions: [SavedNicheSuggestion] = []
-    var nicheCreators: [SavedNicheCreator] = []
-    var savedNiches: [String]?
-    var archivedTopics: [String]?
+    let mediaFolder: String?
+    let playlists: [CatalogPlaylist]
+    let creators: [Creator]
+    let videos: [Video]
+    let outliers: [Outlier]
+    let nicheSuggestions: [SavedNicheSuggestion]
+    let nicheCreators: [SavedNicheCreator]
+    let savedNiches: [String]?
+    let archivedTopics: [String]?
+
+    private let trackingByAccount: [AccountKey: (content: Bool, ads: Bool)]
+    private let followersByAccount: [AccountKey: Int]
+
+    private enum CodingKeys: String, CodingKey {
+        case mediaFolder, playlists, creators, videos, outliers
+        case nicheSuggestions, nicheCreators, savedNiches, archivedTopics
+    }
+
+    init(
+        mediaFolder: String? = nil,
+        playlists: [CatalogPlaylist] = [],
+        creators: [Creator] = [],
+        videos: [Video] = [],
+        outliers: [Outlier] = [],
+        nicheSuggestions: [SavedNicheSuggestion] = [],
+        nicheCreators: [SavedNicheCreator] = [],
+        savedNiches: [String]? = nil,
+        archivedTopics: [String]? = nil
+    ) {
+        self.mediaFolder = mediaFolder
+        self.playlists = playlists
+        self.creators = creators
+        self.videos = videos
+        self.outliers = outliers
+        self.nicheSuggestions = nicheSuggestions
+        self.nicheCreators = nicheCreators
+        self.savedNiches = savedNiches
+        self.archivedTopics = archivedTopics
+        let indices = Self.buildIndices(creators: creators, nicheCreators: nicheCreators)
+        self.trackingByAccount = indices.tracking
+        self.followersByAccount = indices.followers
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            mediaFolder: try c.decodeIfPresent(String.self, forKey: .mediaFolder),
+            playlists: try c.decodeIfPresent([CatalogPlaylist].self, forKey: .playlists) ?? [],
+            creators: try c.decodeIfPresent([Creator].self, forKey: .creators) ?? [],
+            videos: try c.decodeIfPresent([Video].self, forKey: .videos) ?? [],
+            outliers: try c.decodeIfPresent([Outlier].self, forKey: .outliers) ?? [],
+            nicheSuggestions: try c.decodeIfPresent([SavedNicheSuggestion].self, forKey: .nicheSuggestions) ?? [],
+            nicheCreators: try c.decodeIfPresent([SavedNicheCreator].self, forKey: .nicheCreators) ?? [],
+            savedNiches: try c.decodeIfPresent([String].self, forKey: .savedNiches),
+            archivedTopics: try c.decodeIfPresent([String].self, forKey: .archivedTopics)
+        )
+    }
+
+    private static func buildIndices(
+        creators: [Creator],
+        nicheCreators: [SavedNicheCreator]
+    ) -> (tracking: [AccountKey: (content: Bool, ads: Bool)], followers: [AccountKey: Int]) {
+        var tracking: [AccountKey: (content: Bool, ads: Bool)] = [:]
+        var followers: [AccountKey: Int] = [:]
+
+        // First populate from scraped niche creators, then let authoritative tracked accounts override.
+        for niche in nicheCreators {
+            if let raw = niche.followers,
+               let parsed = Self.parseCompactFollowerCount(raw),
+               parsed > 0,
+               followers[niche.accountKey] == nil {
+                followers[niche.accountKey] = parsed
+            }
+        }
+        for creator in creators {
+            let state = (content: creator.tracksContent, ads: creator.tracksAds)
+            for account in creator.accounts {
+                if tracking[account.accountKey] == nil {
+                    tracking[account.accountKey] = state
+                }
+                if let count = account.followerCount, count > 0 {
+                    followers[account.accountKey] = count
+                }
+            }
+        }
+        return (tracking, followers)
+    }
 
     func trackingState(platform: Platform, handle: CreatorHandle) -> (content: Bool, ads: Bool) {
-        let key = AccountKey(platform: platform, handle: handle)
-        guard let creator = creators.first(where: {
-            $0.accounts.contains { $0.accountKey == key }
-        }) else {
-            return (false, false)
-        }
-        return (creator.tracksContent, creator.tracksAds)
+        trackingByAccount[AccountKey(platform: platform, handle: handle)] ?? (false, false)
     }
 
     static let punchAboveWeightThreshold: Double = 5.0
 
     func followerCount(platform: Platform, handle: CreatorHandle) -> Int? {
         guard !handle.isPlaceholder else { return nil }
-        let key = AccountKey(platform: platform, handle: handle)
-        for creator in creators {
-            if let account = creator.accounts.first(where: { $0.accountKey == key }),
-               let count = account.followerCount, count > 0 {
-                return count
-            }
-        }
-        if let niche = nicheCreators.first(where: {
-            $0.accountKey == key && $0.followers != nil
-        }), let raw = niche.followers, let parsed = Self.parseCompactFollowerCount(raw), parsed > 0 {
-            return parsed
-        }
-        return nil
+        return followersByAccount[AccountKey(platform: platform, handle: handle)]
     }
 
     func punchAboveWeight(views: Int?, platform: Platform, handle: CreatorHandle) -> (ratio: Double, followers: Int)? {
@@ -55,24 +115,60 @@ struct Library: Decodable, Sendable {
 struct SavedNicheSuggestion: Decodable, Identifiable, Sendable {
     let platform: Platform
     let query, suggestion: String
-    let sessionMode, sessionLabel: String?
+    let session: SessionContext
     let position: Int
     let scrapedAt: Double
-    var session: SessionContext { SessionContext(mode: sessionMode, label: sessionLabel) }
     var id: String { "\(platform.rawValue):\(query):\(session.modeKey):\(suggestion)" }
+
+    private enum CodingKeys: String, CodingKey {
+        case platform, query, suggestion, sessionMode, sessionLabel, position, scrapedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        platform = try c.decode(Platform.self, forKey: .platform)
+        query = try c.decode(String.self, forKey: .query)
+        suggestion = try c.decode(String.self, forKey: .suggestion)
+        session = SessionContext(
+            mode: try c.decodeIfPresent(String.self, forKey: .sessionMode),
+            label: try c.decodeIfPresent(String.self, forKey: .sessionLabel)
+        )
+        position = try c.decode(Int.self, forKey: .position)
+        scrapedAt = try c.decode(Double.self, forKey: .scrapedAt)
+    }
 }
 
 struct SavedNicheCreator: Decodable, Identifiable, Sendable {
     let platform: Platform
     let query: String
     let handle: CreatorHandle
-    let sessionMode, sessionLabel: String?
+    let session: SessionContext
     let displayName, followers, bio: String?
     let position: Int
     let scrapedAt: Double
-    var session: SessionContext { SessionContext(mode: sessionMode, label: sessionLabel) }
     var accountKey: AccountKey { AccountKey(platform: platform, handle: handle) }
     var id: String { "\(platform.rawValue):\(query):\(session.modeKey):\(handle.canonical)" }
+
+    private enum CodingKeys: String, CodingKey {
+        case platform, query, handle, sessionMode, sessionLabel
+        case displayName, followers, bio, position, scrapedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        platform = try c.decode(Platform.self, forKey: .platform)
+        query = try c.decode(String.self, forKey: .query)
+        handle = try c.decode(CreatorHandle.self, forKey: .handle)
+        session = SessionContext(
+            mode: try c.decodeIfPresent(String.self, forKey: .sessionMode),
+            label: try c.decodeIfPresent(String.self, forKey: .sessionLabel)
+        )
+        displayName = try c.decodeIfPresent(String.self, forKey: .displayName)
+        followers = try c.decodeIfPresent(String.self, forKey: .followers)
+        bio = try c.decodeIfPresent(String.self, forKey: .bio)
+        position = try c.decode(Int.self, forKey: .position)
+        scrapedAt = try c.decode(Double.self, forKey: .scrapedAt)
+    }
 }
 
 struct CatalogPlaylist: Decodable, Identifiable, Sendable {
@@ -136,15 +232,30 @@ struct VideoSnapshot: Decodable, Equatable, Identifiable, Sendable {
 
 struct Creator: Decodable, Identifiable, Sendable {
     let id, displayName: String
-    let tracked: Bool?
-    let trackContent: Bool?
-    let trackAds: Bool?
-    let outreachStatus: String?
+    let tracksContent: Bool
+    let tracksAds: Bool
+    let effectiveOutreach: CreatorOutreachStatus
     let outreachNotes: String?
     let accounts: [CreatorAccount]
 
-    var tracksContent: Bool { trackContent ?? (tracked ?? true) }
-    var tracksAds: Bool { trackAds ?? (tracked ?? true) }
+    private enum CodingKeys: String, CodingKey {
+        case id, displayName, tracked, trackContent, trackAds
+        case outreachStatus, outreachNotes, accounts
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        displayName = try c.decode(String.self, forKey: .displayName)
+        let legacyTracked = try c.decodeIfPresent(Bool.self, forKey: .tracked) ?? true
+        tracksContent = try c.decodeIfPresent(Bool.self, forKey: .trackContent) ?? legacyTracked
+        tracksAds = try c.decodeIfPresent(Bool.self, forKey: .trackAds) ?? legacyTracked
+        let rawOutreach = try c.decodeIfPresent(String.self, forKey: .outreachStatus) ?? CreatorOutreachStatus.prospect.rawValue
+        effectiveOutreach = CreatorOutreachStatus(rawValue: rawOutreach) ?? .prospect
+        outreachNotes = try c.decodeIfPresent(String.self, forKey: .outreachNotes)
+        accounts = try c.decodeIfPresent([CreatorAccount].self, forKey: .accounts) ?? []
+    }
+
     var isTracked: Bool { tracksContent || tracksAds }
     var trackingSummary: String? {
         switch (tracksContent, tracksAds) {
@@ -156,12 +267,9 @@ struct Creator: Decodable, Identifiable, Sendable {
     }
     var primaryAccount: CreatorAccount? { accounts.first }
     var lastCheck: Double? { accounts.compactMap(\.lastAccountCheck).max() }
-    var effectiveOutreach: CreatorOutreachStatus {
-        CreatorOutreachStatus(rawValue: outreachStatus ?? "prospect") ?? .prospect
-    }
     var platformSummary: String {
-        let names = accounts.map(\.platformLabel)
-        return names.isEmpty ? "TikTok" : Array(NSOrderedSet(array: names)).compactMap { $0 as? String }.joined(separator: " · ")
+        let names = accounts.map(\.platformLabel).uniqued()
+        return names.isEmpty ? "TikTok" : names.joined(separator: " · ")
     }
 }
 
@@ -169,45 +277,128 @@ struct Video: Decodable, Identifiable, Sendable {
     let platform: Platform
     let postId, creatorId: String
     let handle: CreatorHandle
-    let sessionMode, sessionLabel: String?
-    let title, topic, thumbnailPath, thumbnailUrl, moviePath: String?
-    let brand, creativeFormat, hookType, ctaText, deconstructionJson: String?
+    let session: SessionContext
+    let title, topic, thumbnailPath, thumbnailUrl: String?
+    let localMedia: LocalMedia
+    let brand, creativeFormat, hookType, ctaText: String?
+    let deconstruction: CreativeDeconstruction?
     let checkedAt: Double
     let firstObservedAt: Double?
     let daysActive: Int?
     let observationCount: Int?
     let viewsPerDay: Double?
-    let previousViews: Int?
-    let previousViewsAt: Double?
-    let viewsDelta: Int?
-    let viewsDeltaPercent: Double?
-    let adOverride: Bool?
+    let momentum: ViewMomentum?
+    let adOverrideState: AdOverrideState
     let publishedAt: Double?
     let hashtags: [String]
-    let downloaded: Bool
-    let likes, comments, shares, views: Int?
+    let metrics: EngagementMetrics
     let savedComments: [SavedComment]?
     let snapshots: [VideoSnapshot]?
+
+    private enum CodingKeys: String, CodingKey {
+        case platform, postId, creatorId, handle
+        case sessionMode, sessionLabel
+        case title, topic, thumbnailPath, thumbnailUrl, moviePath, downloaded
+        case brand, creativeFormat, hookType, ctaText, deconstructionJson
+        case checkedAt, firstObservedAt, daysActive, observationCount, viewsPerDay
+        case previousViews, previousViewsAt, viewsDelta, viewsDeltaPercent
+        case adOverride, publishedAt, hashtags
+        case likes, comments, shares, views
+        case savedComments, snapshots
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        platform = try c.decode(Platform.self, forKey: .platform)
+        postId = try c.decode(String.self, forKey: .postId)
+        creatorId = try c.decode(String.self, forKey: .creatorId)
+        handle = try c.decode(CreatorHandle.self, forKey: .handle)
+        session = SessionContext(
+            mode: try c.decodeIfPresent(String.self, forKey: .sessionMode),
+            label: try c.decodeIfPresent(String.self, forKey: .sessionLabel)
+        )
+        title = try c.decodeIfPresent(String.self, forKey: .title)
+        topic = try c.decodeIfPresent(String.self, forKey: .topic)
+        thumbnailPath = try c.decodeIfPresent(String.self, forKey: .thumbnailPath)
+        thumbnailUrl = try c.decodeIfPresent(String.self, forKey: .thumbnailUrl)
+        let isDownloaded = try c.decodeIfPresent(Bool.self, forKey: .downloaded) ?? false
+        let rawMoviePath = try c.decodeIfPresent(String.self, forKey: .moviePath)
+        localMedia = LocalMedia(downloaded: isDownloaded, moviePath: rawMoviePath)
+
+        brand = try c.decodeIfPresent(String.self, forKey: .brand)
+        creativeFormat = try c.decodeIfPresent(String.self, forKey: .creativeFormat)
+        hookType = try c.decodeIfPresent(String.self, forKey: .hookType)
+        ctaText = try c.decodeIfPresent(String.self, forKey: .ctaText)
+        if let rawJson = try c.decodeIfPresent(String.self, forKey: .deconstructionJson),
+           let data = rawJson.data(using: .utf8) {
+            deconstruction = try? JSONDecoder().decode(CreativeDeconstruction.self, from: data)
+        } else {
+            deconstruction = nil
+        }
+
+        checkedAt = try c.decode(Double.self, forKey: .checkedAt)
+        firstObservedAt = try c.decodeIfPresent(Double.self, forKey: .firstObservedAt)
+        daysActive = try c.decodeIfPresent(Int.self, forKey: .daysActive)
+        observationCount = try c.decodeIfPresent(Int.self, forKey: .observationCount)
+        viewsPerDay = try c.decodeIfPresent(Double.self, forKey: .viewsPerDay)
+        momentum = ViewMomentum(
+            previousViews: try c.decodeIfPresent(Int.self, forKey: .previousViews),
+            previousViewsAt: try c.decodeIfPresent(Double.self, forKey: .previousViewsAt),
+            viewsDelta: try c.decodeIfPresent(Int.self, forKey: .viewsDelta),
+            viewsDeltaPercent: try c.decodeIfPresent(Double.self, forKey: .viewsDeltaPercent)
+        )
+        switch try c.decodeIfPresent(Bool.self, forKey: .adOverride) {
+        case .some(true): adOverrideState = .ad
+        case .some(false): adOverrideState = .organic
+        case .none: adOverrideState = .auto
+        }
+        publishedAt = try c.decodeIfPresent(Double.self, forKey: .publishedAt)
+        hashtags = try c.decodeIfPresent([String].self, forKey: .hashtags) ?? []
+        metrics = EngagementMetrics(
+            views: try c.decodeIfPresent(Int.self, forKey: .views),
+            likes: try c.decodeIfPresent(Int.self, forKey: .likes),
+            comments: try c.decodeIfPresent(Int.self, forKey: .comments),
+            shares: try c.decodeIfPresent(Int.self, forKey: .shares)
+        )
+        savedComments = try c.decodeIfPresent([SavedComment].self, forKey: .savedComments)
+        snapshots = try c.decodeIfPresent([VideoSnapshot].self, forKey: .snapshots)
+    }
+
     var postKey: PostKey { PostKey(platform: platform, postId: postId) }
     var accountKey: AccountKey { AccountKey(platform: platform, handle: handle) }
     var id: PostKey { postKey }
     var name: String { title ?? topic ?? "Post \(postId)" }
-    var session: SessionContext { SessionContext(mode: sessionMode, label: sessionLabel) }
     var sessionBadgeLabel: String { session.badgeLabel }
-    var metrics: EngagementMetrics { EngagementMetrics(views: views, likes: likes, comments: comments, shares: shares) }
+
+    var views: Int? { metrics.views }
+    var likes: Int? { metrics.likes }
+    var comments: Int? { metrics.comments }
+    var shares: Int? { metrics.shares }
     var likeRate: Double? { metrics.likeRate }
-    var parsedDeconstruction: CreativeDeconstruction? {
-        guard let raw = deconstructionJson, let data = raw.data(using: .utf8) else { return nil }
-        return try? JSONDecoder().decode(CreativeDeconstruction.self, from: data)
+
+    var downloaded: Bool { localMedia.isDownloaded }
+    var moviePath: String? { localMedia.path }
+    var parsedDeconstruction: CreativeDeconstruction? { deconstruction }
+    var previousViews: Int? { momentum?.previousViews }
+    var viewsDelta: Int? { momentum?.viewsDelta }
+    var viewsDeltaPercent: Double? { momentum?.viewsDeltaPercent }
+    var adOverride: Bool? {
+        switch adOverrideState {
+        case .auto: nil
+        case .ad: true
+        case .organic: false
+        }
     }
+
     var platformLabel: String { platform.displayName }
     var isYouTubeShort: Bool {
-        guard platform == .youtube else { return false }
-        if let fmt = creativeFormat?.lowercased(), fmt.contains("short") { return true }
-        if handle.canonical == "youtube_shorts" { return true }
-        if hashtags.contains("shorts") || hashtags.contains("short") { return true }
-        if let title = title?.lowercased(), title.contains("#shorts") { return true }
-        return false
+        ContentClassifier.isYouTubeShort(
+            platform: platform,
+            creativeFormat: creativeFormat,
+            handle: handle,
+            hashtags: hashtags,
+            title: title
+        )
     }
 }
 
@@ -238,7 +429,10 @@ struct GalleryFilter {
 
     func scope(_ library: Library) -> [Video] {
         if let playlistID {
-            let byPostID = Dictionary(uniqueKeysWithValues: library.videos.filter { $0.platform == .tiktok }.map { ($0.postId, $0) })
+            let byPostID = Dictionary(
+                library.videos.filter { $0.platform == .tiktok }.map { ($0.postId, $0) },
+                uniquingKeysWith: { _, latest in latest }
+            )
             return library.playlists.first { $0.id == playlistID }?.entries.compactMap { byPostID[$0.postId] } ?? []
         }
         return library.videos.filter { video in
@@ -248,15 +442,11 @@ struct GalleryFilter {
     }
 
     func searchTerms(in library: Library) -> [String] {
-        var seen = Set<String>()
-        var terms: [String] = []
-        for video in scope(library) {
-            guard let raw = video.topic?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !raw.isEmpty,
-                  seen.insert(raw.lowercased()).inserted else { continue }
-            terms.append(raw)
-        }
-        return terms.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        scope(library)
+            .compactMap { $0.topic?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .uniqued { $0.lowercased() }
+            .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
     }
 
     func apply(to library: Library) -> [Video] {

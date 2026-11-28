@@ -144,6 +144,7 @@ struct CatalogTests {
             ("CatalogStore load state, legacy migration & background refresh", testCatalogStore),
             ("AdExplorerCoordinator status transitions & cancellation", testAdExplorerCoordinator),
             ("GalleryFilter search, format pills, snapshots & download CLI args", testGalleryFilterSnapshotsAndDownload),
+            ("FP totality, algebraic models, combinators & deterministic parsing", testFunctionalInvariantsAndCombinators),
             ("BatchRefreshRunner happy path & momentum deltas", testBatchRefreshHappyPath),
             ("BatchRefreshRunner partial failure continues cleanly", testBatchRefreshPartialFailure),
             ("BatchRefreshRunner structured Task cancellation", testBatchRefreshCancellation),
@@ -862,5 +863,90 @@ struct CatalogTests {
             allArgs.first,
             ["download-url", "https://www.youtube.com/shorts/abc12345", "--handle", "DeafAcademy", "--topic", "asl", "--content"]
         )
+    }
+
+    private static func testFunctionalInvariantsAndCombinators() async throws {
+        // 1. Strict Platform decoding rejects unknown values rather than silently fabricating .tiktok
+        var rejectedUnknownPlatform = false
+        do {
+            _ = try JSONDecoder().decode(Platform.self, from: Data("\"instagram\"".utf8))
+        } catch {
+            rejectedUnknownPlatform = true
+        }
+        try expect(rejectedUnknownPlatform, "Unknown platform string must fail decoding instead of defaulting to .tiktok")
+
+        // 2. Algebraic LocalMedia, ViewMomentum, AdOverrideState, and pre-decoded deconstruction on Video
+        let richJSON: [String: Any] = [
+            "platform": "tiktok",
+            "postId": "alg1",
+            "creatorId": "c1",
+            "handle": "SignLab",
+            "checkedAt": 1_700_100_000.0,
+            "hashtags": ["asl"],
+            "downloaded": true,
+            "moviePath": "/tmp/asl/Ads/alg1/source.mp4",
+            "previousViews": 10_000,
+            "previousViewsAt": 1_700_000_000.0,
+            "viewsDelta": 5_000,
+            "viewsDeltaPercent": 0.5,
+            "adOverride": false,
+            "deconstructionJson": #"{"hookType":"POV","hookSummary":"Starts mid-sign","creativeFormat":"UGC talking head","marketingAngle":"Fast daily practice","appRevealTiming":"0-3s","cta":"Try free","onScreenHookText":["Learn ASL"],"transcriptExcerpt":"Watch this","generatedByModel":false}"#,
+        ]
+        let richVideo = try JSONDecoder().decode(Video.self, from: JSONSerialization.data(withJSONObject: richJSON))
+        try expectEqual(richVideo.localMedia, .downloaded(URL(fileURLWithPath: "/tmp/asl/Ads/alg1/source.mp4")))
+        try expectEqual(richVideo.adOverrideState, .organic)
+        try expect(richVideo.isConfirmedAd, "/Ads/ path should mark video as confirmed ad")
+        try expect(!richVideo.isLikelyAd, "Explicit .organic override must win over confirmed ad markers")
+        try expectEqual(richVideo.momentum?.viewsDelta, 5_000)
+        try expectEqual(richVideo.deconstruction?.hookType, "POV")
+
+        // Contradictory wire payload (downloaded=true, moviePath=nil) normalizes safely to .remote
+        let badMedia = LocalMedia(downloaded: true, moviePath: nil)
+        try expectEqual(badMedia, .remote)
+
+        // 3. Host-validated YouTube URL classifier rejects spoofed query params
+        try expect(ContentClassifier.isYouTubeURL("https://www.youtube.com/watch?v=dQw4w9WgXcQ"), "Standard watch URL")
+        try expect(ContentClassifier.isYouTubeURL("https://m.youtube.com/shorts/AbCdEf12345"), "Mobile Shorts URL")
+        try expect(ContentClassifier.isYouTubeURL("https://youtu.be/dQw4w9WgXcQ"), "Short youtu.be URL")
+        try expect(!ContentClassifier.isYouTubeURL("https://evil.example/?r=youtube.com/watch?v=123"), "Must reject spoofed query host")
+        try expect(!ContentClassifier.isYouTubeURL("javascript:youtube.com/"), "Must reject non-HTTP scheme")
+
+        // 4. Pure combinators: Sequence.uniqued(by:), concurrentCompactMapValues, total quantile
+        let deduped = ["ASL", "asl", "Signing", "signing", "Deaf"].uniqued { $0.lowercased() }
+        try expectEqual(deduped, ["ASL", "Signing", "Deaf"])
+        let mapped = await concurrentCompactMapValues(["a", "b", "a", "c"], maxConcurrency: 2) { key in
+            key == "b" ? nil : key.uppercased()
+        }
+        try expectEqual(mapped, ["a": "A", "c": "C"])
+        try expectEqual(AnalyticsCore.quantile(count: 0, fraction: 0.5) { _ in 0 }, nil)
+        try expectEqual(AnalyticsCore.quantile(count: 4, fraction: -1.0) { Double(($0 + 1) * 10) }, 10.0)
+        try expectEqual(AnalyticsCore.quantile(count: 4, fraction: 2.0) { Double(($0 + 1) * 10) }, 40.0)
+
+        // 5. Deterministic YouTubeLocalScraper.parseVideos with explicit `now`
+        let fixedNow = Date(timeIntervalSince1970: 1_700_000_000)
+        let fakePage = FirecrawlLocalScraper.PageResult(
+            markdown: "[Learn ASL Fast](https://www.youtube.com/watch?v=abcDEF12345) 12K views 4 days ago /@SignTeacher",
+            html: "",
+            links: []
+        )
+        let parsedPosts = YouTubeLocalScraper.parseVideos(from: fakePage, now: fixedNow)
+        try expectEqual(parsedPosts.count, 1)
+        try expectEqual(parsedPosts[0].postId, "abcDEF12345")
+        try expectEqual(parsedPosts[0].publishedAt, fixedNow.addingTimeInterval(-4 * 86_400))
+
+        // 6. ResearchSessionStore surfaces corrupt JSON via Result & FirecrawlKeyStore honors injected environment
+        let suiteName = "SMAnalysis.FPTests.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            throw TestFailure(description: "Failed to create isolated UserDefaults suite")
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(Data("not valid json".utf8), forKey: "SMAnalysis.researchSessionProfiles")
+        if case .success = ResearchSessionStore.loadProfilesResult(defaults: defaults) {
+            throw TestFailure(description: "Corrupt profile JSON must return .failure from loadProfilesResult")
+        }
+
+        let env = ["FIRECRAWL_API_KEY": "fc-secret", "FIRECRAWL_API_URL": "http://localhost:9999"]
+        try expectEqual(FirecrawlKeyStore.loadBackend(defaults: defaults, environment: env), .cloud)
+        try expectEqual(FirecrawlKeyStore.loadLocalURL(defaults: defaults, environment: env), "http://localhost:9999")
     }
 }

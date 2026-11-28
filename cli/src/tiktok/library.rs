@@ -1,3 +1,4 @@
+use super::{OutreachStatus, Platform};
 use anyhow::Result;
 use rusqlite::Connection;
 use serde::Serialize;
@@ -6,7 +7,7 @@ use std::{collections::BTreeMap, path::Path};
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct CreatorAccount {
-    platform: String,
+    platform: Platform,
     handle: String,
     follower_count: Option<i64>,
     last_attempt: Option<i64>,
@@ -24,7 +25,7 @@ pub(super) struct Creator {
     tracked: bool,
     track_content: bool,
     track_ads: bool,
-    outreach_status: String,
+    outreach_status: OutreachStatus,
     outreach_notes: Option<String>,
     accounts: Vec<CreatorAccount>,
 }
@@ -52,7 +53,7 @@ pub(super) struct VideoSnapshot {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Video {
-    platform: String,
+    platform: Platform,
     post_id: String,
     creator_id: String,
     handle: String,
@@ -92,7 +93,7 @@ pub(super) struct Video {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Outlier {
-    platform: String,
+    platform: Platform,
     creator_id: String,
     handle: String,
     topic: String,
@@ -108,7 +109,7 @@ pub(super) struct Outlier {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct NicheSuggestion {
-    platform: String,
+    platform: Platform,
     query: String,
     session_mode: String,
     session_label: Option<String>,
@@ -120,7 +121,7 @@ pub(super) struct NicheSuggestion {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct NicheCreator {
-    platform: String,
+    platform: Platform,
     query: String,
     session_mode: String,
     session_label: Option<String>,
@@ -146,6 +147,20 @@ pub(super) struct Library {
     archived_topics: Vec<String>,
 }
 
+fn parse_platform_col(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Platform> {
+    let raw: String = row.get(idx)?;
+    Platform::parse_db(&raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, e.into())
+    })
+}
+
+fn parse_outreach_col(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<OutreachStatus> {
+    let raw: String = row.get(idx)?;
+    OutreachStatus::parse_db(&raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, e.into())
+    })
+}
+
 pub(super) fn read(db: &Connection) -> Result<Library> {
     let mut creator_stmt = db.prepare(
         "SELECT id, display_name, tracked, track_content, track_ads, outreach_status, outreach_notes FROM creator ORDER BY display_name, id",
@@ -158,7 +173,7 @@ pub(super) fn read(db: &Connection) -> Result<Library> {
                 tracked: r.get::<_, i64>(2)? != 0,
                 track_content: r.get::<_, i64>(3)? != 0,
                 track_ads: r.get::<_, i64>(4)? != 0,
-                outreach_status: r.get(5)?,
+                outreach_status: parse_outreach_col(r, 5)?,
                 outreach_notes: r.get(6)?,
                 accounts: Vec::new(),
             })
@@ -181,7 +196,7 @@ pub(super) fn read(db: &Connection) -> Result<Library> {
             Ok((
                 r.get::<_, String>(0)?,
                 CreatorAccount {
-                    platform: r.get(1)?,
+                    platform: parse_platform_col(r, 1)?,
                     handle: r.get(2)?,
                     follower_count: r.get(3)?,
                     last_attempt: r.get(4)?,
@@ -277,7 +292,7 @@ pub(super) fn read(db: &Connection) -> Result<Library> {
                 )
             })?;
             Ok(Video {
-                platform: r.get(0)?,
+                platform: parse_platform_col(r, 0)?,
                 post_id: r.get(1)?,
                 creator_id: r.get(2)?,
                 handle: r.get(3)?,
@@ -303,9 +318,7 @@ pub(super) fn read(db: &Connection) -> Result<Library> {
                 deconstruction_json: r.get(22)?,
                 thumbnail_path: r.get(8)?,
                 thumbnail_url: r.get(15)?,
-                downloaded: movie_path
-                    .as_deref()
-                    .is_some_and(|p| Path::new(p).is_file()),
+                downloaded: false,
                 movie_path,
                 hashtags,
                 likes: r.get(11)?,
@@ -321,10 +334,10 @@ pub(super) fn read(db: &Connection) -> Result<Library> {
     let mut snap_stmt = db.prepare(
         "SELECT platform,post,checked,views,likes,comments,shares FROM observed_video ORDER BY checked ASC, check_id ASC",
     )?;
-    let mut snapshots_by_video: BTreeMap<(String, String), Vec<VideoSnapshot>> = BTreeMap::new();
+    let mut snapshots_by_video: BTreeMap<(Platform, String), Vec<VideoSnapshot>> = BTreeMap::new();
     for row in snap_stmt.query_map([], |r| {
         Ok((
-            r.get::<_, String>(0)?,
+            parse_platform_col(r, 0)?,
             r.get::<_, String>(1)?,
             VideoSnapshot {
                 checked_at: r.get(2)?,
@@ -342,10 +355,10 @@ pub(super) fn read(db: &Connection) -> Result<Library> {
     let mut comment_stmt = db.prepare(
         "SELECT platform,post,comment_id,author,text,likes,scraped_at FROM video_comment ORDER BY likes DESC, scraped_at DESC",
     )?;
-    let mut comments_by_video: BTreeMap<(String, String), Vec<SavedComment>> = BTreeMap::new();
+    let mut comments_by_video: BTreeMap<(Platform, String), Vec<SavedComment>> = BTreeMap::new();
     for row in comment_stmt.query_map([], |r| {
         Ok((
-            r.get::<_, String>(0)?,
+            parse_platform_col(r, 0)?,
             r.get::<_, String>(1)?,
             SavedComment {
                 comment_id: r.get(2)?,
@@ -363,7 +376,7 @@ pub(super) fn read(db: &Connection) -> Result<Library> {
         }
     }
     for v in &mut videos {
-        let key = (v.platform.clone(), v.post_id.clone());
+        let key = (v.platform, v.post_id.clone());
         if let Some(list) = comments_by_video.remove(&key) {
             v.saved_comments = list;
         }
@@ -376,6 +389,13 @@ pub(super) fn read(db: &Connection) -> Result<Library> {
         }
     }
 
+    // Isolate filesystem existence checks and media-folder discovery in a single post-query effect phase.
+    for v in &mut videos {
+        v.downloaded = v
+            .movie_path
+            .as_deref()
+            .is_some_and(|p| Path::new(p).is_file());
+    }
     let media_folder = super::media::configured(db)?;
     if let Some(folder) = &media_folder {
         let ids = videos.iter().map(|v| v.post_id.as_str()).collect();
@@ -395,7 +415,7 @@ pub(super) fn read(db: &Connection) -> Result<Library> {
     let niche_suggestions = sug_stmt
         .query_map([], |r| {
             Ok(NicheSuggestion {
-                platform: r.get(0)?,
+                platform: parse_platform_col(r, 0)?,
                 query: r.get(1)?,
                 session_mode: r.get(2)?,
                 session_label: r.get(3)?,
@@ -411,7 +431,7 @@ pub(super) fn read(db: &Connection) -> Result<Library> {
     let niche_creators = creator_niche_stmt
         .query_map([], |r| {
             Ok(NicheCreator {
-                platform: r.get(0)?,
+                platform: parse_platform_col(r, 0)?,
                 query: r.get(1)?,
                 session_mode: r.get(2)?,
                 session_label: r.get(3)?,
@@ -454,10 +474,17 @@ pub(super) fn read(db: &Connection) -> Result<Library> {
     })
 }
 
-fn quantile(sorted: &[i64], fraction: f64) -> f64 {
-    let index = (sorted.len() - 1) as f64 * fraction;
+/// Total linear-interpolated quantile over a sorted slice.
+/// Returns `None` for empty inputs and clamps `fraction` to `[0.0, 1.0]`.
+fn quantile(sorted: &[i64], fraction: f64) -> Option<f64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let clamped = fraction.clamp(0.0, 1.0);
+    let index = (sorted.len() - 1) as f64 * clamped;
     let lower = sorted[index.floor() as usize] as f64;
-    lower + (sorted[index.ceil() as usize] as f64 - lower) * index.fract()
+    let upper = sorted[index.ceil() as usize] as f64;
+    Some(lower + (upper - lower) * index.fract())
 }
 
 fn outliers(videos: &[Video]) -> Vec<Outlier> {
@@ -495,7 +522,7 @@ fn outliers(videos: &[Video]) -> Vec<Outlier> {
         ] {
             if let Some(count) = count {
                 cohorts
-                    .entry((&video.platform, &video.creator_id, &video.handle, age, metric))
+                    .entry((video.platform, &video.creator_id, &video.handle, age, metric))
                     .or_insert_with(Vec::new)
                     .push((labels.clone(), &video.post_id, count));
             }
@@ -523,11 +550,17 @@ fn outliers(videos: &[Video]) -> Vec<Outlier> {
                 continue;
             }
             let counts: Vec<_> = group.iter().map(|row| row.1).collect();
-            let median = quantile(&counts, 0.5);
-            let q3 = quantile(&peers, 0.75);
-            if median > q3 + 1.5 * (q3 - quantile(&peers, 0.25)) {
+            let (Some(median), Some(q1), Some(peer_median), Some(q3)) = (
+                quantile(&counts, 0.5),
+                quantile(&peers, 0.25),
+                quantile(&peers, 0.5),
+                quantile(&peers, 0.75),
+            ) else {
+                continue;
+            };
+            if median > q3 + 1.5 * (q3 - q1) {
                 results.push(Outlier {
-                    platform: platform.clone(),
+                    platform,
                     creator_id: creator_id.clone(),
                     handle: handle.clone(),
                     topic: label.1.clone(),
@@ -535,7 +568,7 @@ fn outliers(videos: &[Video]) -> Vec<Outlier> {
                     metric,
                     age,
                     median,
-                    peer_median: quantile(&peers, 0.5),
+                    peer_median,
                     peer_count: peers.len(),
                     posts: group.into_iter().map(|row| row.0.clone()).collect(),
                 });
@@ -543,4 +576,18 @@ fn outliers(videos: &[Video]) -> Vec<Outlier> {
         }
     }
     results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quantile_is_total_for_empty_single_and_clamped_fractions() {
+        assert_eq!(quantile(&[], 0.5), None);
+        assert_eq!(quantile(&[42], 0.5), Some(42.0));
+        assert_eq!(quantile(&[10, 20, 30, 40], 0.5), Some(25.0));
+        assert_eq!(quantile(&[10, 20, 30, 40], -1.0), Some(10.0));
+        assert_eq!(quantile(&[10, 20, 30, 40], 2.0), Some(40.0));
+    }
 }

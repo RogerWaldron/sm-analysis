@@ -93,23 +93,27 @@ enum CohortOutlierDetector {
         }
     }
 
+    /// O(N log N) leave-one-out Tukey upper-fence evaluation: sorts once up front and
+    /// computes leave-one-out quantiles in O(1) via index skipping.
     private static func evaluate<ID: Hashable & Sendable>(
         metric: String,
         isRate: Bool,
         entries: [(ID, Double)]
     ) -> [(id: ID, signal: OutlierSignal)] {
-        let valid = entries.filter { $0.1 > 0 }
-        guard valid.count >= minimumCohortSize else { return [] }
+        let sortedValid = entries.filter { $0.1 > 0 }.sorted { $0.1 < $1.1 }
+        guard sortedValid.count >= minimumCohortSize else { return [] }
+        let peerCount = sortedValid.count - 1
 
-        return valid.enumerated().compactMap { index, candidate in
-            let peers = valid.enumerated()
-                .filter { $0.offset != index }
-                .map(\.element.1)
-                .sorted()
-            let median = quantile(sorted: peers, fraction: 0.5)
-            guard median > 0 else { return nil }
-            let q1 = quantile(sorted: peers, fraction: 0.25)
-            let q3 = quantile(sorted: peers, fraction: 0.75)
+        return sortedValid.enumerated().compactMap { skipIndex, candidate in
+            let peerAt: (Int) -> Double = { k in
+                sortedValid[k < skipIndex ? k : k + 1].1
+            }
+            guard let median = AnalyticsCore.quantile(count: peerCount, fraction: 0.5, valueAt: peerAt),
+                  median > 0,
+                  let q1 = AnalyticsCore.quantile(count: peerCount, fraction: 0.25, valueAt: peerAt),
+                  let q3 = AnalyticsCore.quantile(count: peerCount, fraction: 0.75, valueAt: peerAt) else {
+                return nil
+            }
             let fence = q3 + 1.5 * (q3 - q1)
             let multiplier = candidate.1 / median
             guard candidate.1 > fence && multiplier >= minimumMultiplier else { return nil }
@@ -120,18 +124,10 @@ enum CohortOutlierDetector {
                     value: candidate.1,
                     peerMedian: median,
                     multiplier: multiplier,
-                    peerCount: peers.count,
+                    peerCount: peerCount,
                     isRate: isRate
                 )
             )
         }
-    }
-
-    private static func quantile(sorted: [Double], fraction: Double) -> Double {
-        guard !sorted.isEmpty else { return 0 }
-        let index = Double(sorted.count - 1) * fraction
-        let lower = sorted[Int(floor(index))]
-        let upper = sorted[Int(ceil(index))]
-        return lower + (upper - lower) * (index - floor(index))
     }
 }

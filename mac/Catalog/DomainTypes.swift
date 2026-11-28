@@ -8,18 +8,27 @@ enum Platform: String, CaseIterable, Codable, Hashable, Identifiable, Sendable {
 
     var id: String { rawValue }
 
-    init(rawPlatform: String) {
-        switch rawPlatform.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    init?(strictRawPlatform: String) {
+        switch strictRawPlatform.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "tiktok":
+            self = .tiktok
         case "youtube", "yt":
             self = .youtube
         default:
-            self = .tiktok
+            return nil
         }
     }
 
     init(from decoder: Decoder) throws {
-        let raw = try decoder.singleValueContainer().decode(String.self)
-        self = Platform(rawPlatform: raw)
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        guard let parsed = Platform(strictRawPlatform: raw) else {
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Unsupported platform value: '\(raw)'"
+            )
+        }
+        self = parsed
     }
 
     func encode(to encoder: Encoder) throws {
@@ -210,6 +219,188 @@ struct EngagementMetrics: Hashable, Sendable {
         let total = (likes ?? 0) + (comments ?? 0) + (shares ?? 0)
         return Double(total) / Double(views)
     }
+}
+
+/// Explicit sum type replacing the separate `(downloaded: Bool, moviePath: String?)` product.
+enum LocalMedia: Equatable, Hashable, Sendable {
+    case remote
+    case downloaded(URL)
+
+    init(downloaded: Bool, moviePath: String?) {
+        let trimmed = moviePath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if downloaded, !trimmed.isEmpty {
+            self = .downloaded(URL(fileURLWithPath: trimmed))
+        } else {
+            self = .remote
+        }
+    }
+
+    var isDownloaded: Bool {
+        if case .downloaded = self { true } else { false }
+    }
+
+    var fileURL: URL? {
+        if case .downloaded(let url) = self { url } else { nil }
+    }
+
+    var path: String? {
+        fileURL?.path
+    }
+}
+
+/// Correlated view-delta snapshot stats bundled into a single value instead of four loose optionals.
+struct ViewMomentum: Equatable, Sendable {
+    let previousViews: Int
+    let previousViewsAt: Double?
+    let viewsDelta: Int
+    let viewsDeltaPercent: Double?
+
+    init?(previousViews: Int?, previousViewsAt: Double?, viewsDelta: Int?, viewsDeltaPercent: Double?) {
+        guard let previousViews, let viewsDelta else { return nil }
+        self.previousViews = previousViews
+        self.previousViewsAt = previousViewsAt
+        self.viewsDelta = viewsDelta
+        self.viewsDeltaPercent = viewsDeltaPercent
+    }
+}
+
+/// Canonical, pure content classification rules shared across `Video`, `NichePost`, and media download flows.
+enum ContentClassifier {
+    static let adTitleMarkers: [String] = [
+        "#ad", "#sponsored", "#partner", "paid partnership",
+        "sponsored by", "tiktok shop", "gifted",
+    ]
+
+    static let adHashtags: Set<String> = [
+        "ad", "ads", "sponsored", "partner", "paidpartnership",
+        "tiktokshop", "tiktokmademebuyit", "gifted", "promo", "affiliate",
+    ]
+
+    static let genericHashtags: Set<String> = [
+        "fyp", "foryou", "foryoupage", "viral", "trending", "tiktok", "xyzbca",
+    ]
+
+    static func isConfirmedAd(
+        title: String?,
+        hashtags: [String],
+        localMedia: LocalMedia = .remote
+    ) -> Bool {
+        if let path = localMedia.path, path.contains("/Ads/") {
+            return true
+        }
+        if let title {
+            let lower = title.lowercased()
+            if adTitleMarkers.contains(where: { lower.contains($0) }) {
+                return true
+            }
+        }
+        return hashtags.contains { adHashtags.contains($0) }
+    }
+
+    static func isSuspectLowEngagement(
+        metrics: EngagementMetrics,
+        isConfirmedAd: Bool,
+        adOverride: AdOverrideState
+    ) -> Bool {
+        guard !isConfirmedAd, adOverride == .auto else { return false }
+        if let views = metrics.views, views >= 100_000, let rate = metrics.likeRate, rate < 0.005 {
+            return true
+        }
+        return false
+    }
+
+    static func isLikelyAd(adOverride: AdOverrideState, isConfirmedAd: Bool) -> Bool {
+        switch adOverride {
+        case .ad: true
+        case .organic: false
+        case .auto: isConfirmedAd
+        }
+    }
+
+    static func isYouTubeShort(
+        platform: Platform,
+        creativeFormat: String? = nil,
+        handle: CreatorHandle,
+        hashtags: [String],
+        title: String? = nil,
+        postUrl: String? = nil
+    ) -> Bool {
+        guard platform == .youtube else { return false }
+        if let postUrl, postUrl.lowercased().contains("/shorts/") { return true }
+        if let fmt = creativeFormat?.lowercased(), fmt.contains("short") { return true }
+        if handle.canonical == "youtube_shorts" { return true }
+        if hashtags.contains("shorts") || hashtags.contains("short") { return true }
+        if let title = title?.lowercased(), title.contains("#shorts") { return true }
+        return false
+    }
+
+    /// Host-validated YouTube URL detection matching the Rust CLI's `parse_youtube_url`.
+    static func isYouTubeURL(_ rawURL: String) -> Bool {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = components.host?.lowercased() else {
+            return false
+        }
+        return host == "youtu.be"
+            || host == "youtube.com"
+            || host.hasSuffix(".youtube.com")
+            || host == "youtube-nocookie.com"
+            || host.hasSuffix(".youtube-nocookie.com")
+    }
+}
+
+extension Sequence {
+    /// Order-preserving pure deduplication by a hashable projection key.
+    func uniqued<Key: Hashable>(by keyForElement: (Element) -> Key) -> [Element] {
+        var seen = Set<Key>()
+        var result: [Element] = []
+        for element in self {
+            if seen.insert(keyForElement(element)).inserted {
+                result.append(element)
+            }
+        }
+        return result
+    }
+}
+
+extension Sequence where Element: Hashable {
+    func uniqued() -> [Element] {
+        uniqued { $0 }
+    }
+}
+
+/// Bounded-concurrency async map returning key/value pairs for non-nil results.
+func concurrentCompactMapValues<Key: Hashable & Sendable, Value: Sendable>(
+    _ keys: [Key],
+    maxConcurrency: Int,
+    transform: @escaping @Sendable (Key) async -> Value?
+) async -> [Key: Value] {
+    let uniqueKeys = keys.uniqued()
+    guard !uniqueKeys.isEmpty else { return [:] }
+    let limit = max(1, maxConcurrency)
+    var results: [Key: Value] = [:]
+    var index = 0
+    while index < uniqueKeys.count {
+        if Task.isCancelled { break }
+        let end = min(index + limit, uniqueKeys.count)
+        let batch = Array(uniqueKeys[index..<end])
+        await withTaskGroup(of: (Key, Value?).self) { group in
+            for key in batch {
+                group.addTask {
+                    (key, await transform(key))
+                }
+            }
+            for await (key, value) in group {
+                if let value {
+                    results[key] = value
+                }
+            }
+        }
+        index = end
+    }
+    return results
 }
 
 extension LocalizedStringKey.StringInterpolation {

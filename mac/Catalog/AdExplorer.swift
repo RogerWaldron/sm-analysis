@@ -4,34 +4,19 @@ import UniformTypeIdentifiers
 
 extension Video {
     var isConfirmedAd: Bool {
-        if let moviePath, moviePath.contains("/Ads/") {
-            return true
-        }
-        if let title {
-            let lower = title.lowercased()
-            let markers = [
-                "#ad", "#sponsored", "#partner", "paid partnership",
-                "sponsored by", "tiktok shop", "gifted",
-            ]
-            if markers.contains(where: { lower.contains($0) }) { return true }
-        }
-        if hashtags.contains(where: { NichePost.adHashtags.contains($0) }) {
-            return true
-        }
-        return false
+        ContentClassifier.isConfirmedAd(title: title, hashtags: hashtags, localMedia: localMedia)
     }
 
     var isSuspectLowEngagement: Bool {
-        guard !isConfirmedAd, adOverride == nil else { return false }
-        if let views, views >= 100_000, let rate = likeRate, rate < 0.005 {
-            return true
-        }
-        return false
+        ContentClassifier.isSuspectLowEngagement(
+            metrics: metrics,
+            isConfirmedAd: isConfirmedAd,
+            adOverride: adOverrideState
+        )
     }
 
     var isLikelyAd: Bool {
-        if let adOverride { return adOverride }
-        return isConfirmedAd
+        ContentClassifier.isLikelyAd(adOverride: adOverrideState, isConfirmedAd: isConfirmedAd)
     }
 }
 
@@ -205,7 +190,7 @@ struct AdExplorerView: View {
     }
 
     private var activeDownloadAuthPath: String? {
-        if let profile = activeSessionProfile, profile.isReadable {
+        if let profile = activeSessionProfile, profile.isFileReadable() {
             return profile.authFilePath
         }
         if !cookieFilePath.isEmpty && FileManager.default.isReadableFile(atPath: cookieFilePath) {
@@ -570,7 +555,7 @@ struct AdExplorerView: View {
         let url = AnalyticsCore.postURL(for: ad)?.absoluteString ?? "https://www.tiktok.com/@\(ad.handle)/video/\(ad.postId)"
         let cookiePath: String?
         if ad.platform == .youtube {
-            cookiePath = activeSessionProfile?.isReadable == true ? activeSessionProfile?.authFilePath : nil
+            cookiePath = activeSessionProfile?.isFileReadable() == true ? activeSessionProfile?.authFilePath : nil
         } else {
             guard let ensured = ensureCookieFile() else { return }
             cookiePath = ensured
@@ -596,7 +581,7 @@ struct AdExplorerView: View {
             guard let ensured = ensureCookieFile() else { return }
             tiktokCookiePath = ensured
         }
-        let ytCookiePath = activeSessionProfile?.isReadable == true ? activeSessionProfile?.authFilePath : nil
+        let ytCookiePath = activeSessionProfile?.isFileReadable() == true ? activeSessionProfile?.authFilePath : nil
         coordinator.runOperation(activity: "Starting ad downloads…") {
             var errors: [String] = []
             var savedCount = 0
@@ -630,7 +615,7 @@ struct AdExplorerView: View {
         guard !url.isEmpty, !busy else { return }
         let cookiePath: String?
         if MediaDownloadAuthHelper.isYouTubeURL(url) {
-            cookiePath = activeSessionProfile?.isReadable == true ? activeSessionProfile?.authFilePath : nil
+            cookiePath = activeSessionProfile?.isFileReadable() == true ? activeSessionProfile?.authFilePath : nil
         } else {
             guard let ensured = ensureCookieFile() else { return }
             cookiePath = ensured
@@ -1012,6 +997,7 @@ private struct AdInspector: View {
             defer { localBusy = false }
             do {
                 let decon = try await CreativeDeconstructor.deconstruct(video: video)
+                try? CreativeDeconstructor.persistIntoLessonJSON(for: video, deconstruction: decon)
                 formatDraft = decon.creativeFormat
                 hookDraft = decon.hookType
                 ctaDraft = decon.cta

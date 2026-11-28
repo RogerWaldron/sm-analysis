@@ -24,12 +24,12 @@ struct ResearchSessionProfile: Codable, Identifiable, Hashable, Sendable {
     var authFilePath: String
     var notes: String
 
-    var isReadable: Bool {
-        !authFilePath.isEmpty && FileManager.default.isReadableFile(atPath: authFilePath)
+    func isFileReadable(fileManager: FileManager = .default) -> Bool {
+        !authFilePath.isEmpty && fileManager.isReadableFile(atPath: authFilePath)
     }
 
-    func loadHeaderValue() -> String? {
-        guard isReadable,
+    func loadHeaderValue(fileManager: FileManager = .default) -> String? {
+        guard isFileReadable(fileManager: fileManager),
               let raw = try? String(contentsOfFile: authFilePath, encoding: .utf8) else {
             return nil
         }
@@ -42,18 +42,27 @@ enum ResearchSessionStore {
     private static let profilesKey = "SMAnalysis.researchSessionProfiles"
     private static let activePrefix = "SMAnalysis.activeResearchSession."
 
-    static func loadProfiles(defaults: UserDefaults = .standard) -> [ResearchSessionProfile] {
-        guard let data = defaults.data(forKey: profilesKey),
-              let decoded = try? JSONDecoder().decode([ResearchSessionProfile].self, from: data) else {
-            return []
+    static func loadProfilesResult(defaults: UserDefaults = .standard) -> Result<[ResearchSessionProfile], Error> {
+        guard let data = defaults.data(forKey: profilesKey) else {
+            return .success([])
         }
-        return decoded
+        return Result { try JSONDecoder().decode([ResearchSessionProfile].self, from: data) }
+    }
+
+    static func loadProfiles(defaults: UserDefaults = .standard) -> [ResearchSessionProfile] {
+        (try? loadProfilesResult(defaults: defaults).get()) ?? []
+    }
+
+    @discardableResult
+    static func saveProfilesResult(_ profiles: [ResearchSessionProfile], defaults: UserDefaults = .standard) -> Result<Void, Error> {
+        Result {
+            let data = try JSONEncoder().encode(profiles)
+            defaults.set(data, forKey: profilesKey)
+        }
     }
 
     static func saveProfiles(_ profiles: [ResearchSessionProfile], defaults: UserDefaults = .standard) {
-        if let data = try? JSONEncoder().encode(profiles) {
-            defaults.set(data, forKey: profilesKey)
-        }
+        _ = saveProfilesResult(profiles, defaults: defaults)
     }
 
     /// Returns the active profile ID for a platform, or nil when Anonymous (logged-out) is active.
@@ -165,7 +174,7 @@ struct ResearchSessionManagerSheet: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 6) {
                                     Text(profile.name).font(.callout.weight(.semibold))
-                                    if !profile.isReadable {
+                                    if !profile.isFileReadable() {
                                         Text("File missing")
                                             .font(.caption2.weight(.semibold))
                                             .padding(.horizontal, 6)

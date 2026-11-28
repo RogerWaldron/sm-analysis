@@ -2,35 +2,59 @@ import AppKit
 import Charts
 import SwiftUI
 
+enum CreativeToolStatus: Equatable, Sendable {
+    case idle
+    case busy(String)
+    case succeeded(String)
+    case failed(String)
+
+    var isBusy: Bool {
+        if case .busy = self { true } else { false }
+    }
+}
+
 enum MediaDownloadAuthHelper {
     private static let tiktokAuthKey = "SMAnalysis.tiktokAuthFile"
 
     static func isYouTubeURL(_ rawURL: String) -> Bool {
-        let lower = rawURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return lower.contains("youtube.com/") || lower.contains("youtu.be/")
+        ContentClassifier.isYouTubeURL(rawURL)
     }
 
-    static func savedTikTokCookiePath(defaults: UserDefaults = .standard) -> String? {
+    static func savedTikTokCookiePath(
+        defaults: UserDefaults = .standard,
+        fileManager: FileManager = .default
+    ) -> String? {
         if let activeID = ResearchSessionStore.activeProfileID(for: .tiktok, defaults: defaults),
-           let profile = ResearchSessionStore.loadProfiles(defaults: defaults).first(where: { $0.id == activeID && $0.platform == .tiktok && $0.isReadable }) {
+           let profile = ResearchSessionStore.loadProfiles(defaults: defaults).first(where: {
+               $0.id == activeID && $0.platform == .tiktok && $0.isFileReadable(fileManager: fileManager)
+           }) {
             return profile.authFilePath
         }
         if let saved = defaults.string(forKey: tiktokAuthKey),
            !saved.isEmpty,
-           FileManager.default.isReadableFile(atPath: saved) {
+           fileManager.isReadableFile(atPath: saved) {
             return saved
         }
         return nil
     }
 
     @MainActor
-    static func resolveCookiePathIfNeeded(for url: String, defaults: UserDefaults = .standard) -> String? {
+    static func resolveCookiePathIfNeeded(
+        for url: String,
+        defaults: UserDefaults = .standard,
+        fileManager: FileManager = .default
+    ) -> String? {
         if isYouTubeURL(url) {
             return nil
         }
-        if let existing = savedTikTokCookiePath(defaults: defaults) {
+        if let existing = savedTikTokCookiePath(defaults: defaults, fileManager: fileManager) {
             return existing
         }
+        return pickAndStoreCookieFile(defaults: defaults)
+    }
+
+    @MainActor
+    private static func pickAndStoreCookieFile(defaults: UserDefaults) -> String? {
         let panel = NSOpenPanel()
         panel.title = "Select TikTok Cookie File"
         panel.canChooseDirectories = false
@@ -147,10 +171,10 @@ struct VideoCreativeToolsSection: View {
     let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> Void
     let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
 
-    @State private var busy = false
-    @State private var statusMessage: String?
-    @State private var errorMessage: String?
+    @State private var status: CreativeToolStatus = .idle
     @State private var vocInsights: VoCInsights?
+
+    private var busy: Bool { status.isBusy }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -179,26 +203,27 @@ struct VideoCreativeToolsSection: View {
                 .help("Scrape comments via Firecrawl Local and extract objections & verbatim phrases")
             }
 
-            if busy {
+            switch status {
+            case .idle:
+                EmptyView()
+            case .busy(let message):
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.mini)
-                    Text(statusMessage ?? "Working…")
+                    Text(message)
                         .font(SwissFont.micro)
                         .foregroundStyle(SwissColor.inkSecondary)
                 }
-            } else if let statusMessage {
-                Text(statusMessage)
+            case .succeeded(let message):
+                Text(message)
                     .font(SwissFont.micro)
                     .foregroundStyle(SwissColor.positive)
-            }
-
-            if let errorMessage {
-                Text(errorMessage)
+            case .failed(let message):
+                Text(message)
                     .font(SwissFont.micro)
                     .foregroundStyle(SwissColor.accent)
             }
 
-            if let decon = video.parsedDeconstruction {
+            if let decon = video.deconstruction {
                 VStack(alignment: .leading, spacing: 5) {
                     SwissKicker(decon.generatedByModel ? "Deconstruction (AI)" : "Deconstruction")
                     Text(decon.hookSummary)
@@ -264,94 +289,78 @@ struct VideoCreativeToolsSection: View {
             }
         }
         .onChange(of: video.id) { _, _ in
-            statusMessage = nil
-            errorMessage = nil
+            status = .idle
             vocInsights = nil
         }
     }
 
-    private func runDownload() {
-        busy = true
-        statusMessage = "Downloading \(video.platformLabel) video…"
-        errorMessage = nil
+    private func runAction(activity: String, work: @escaping () async throws -> CreativeToolStatus) {
+        guard !status.isBusy else { return }
+        status = .busy(activity)
         Task {
-            defer { busy = false }
             do {
-                let path = try await onDownloadVideo(video)
-                statusMessage = "Saved to \(URL(fileURLWithPath: path).lastPathComponent)."
+                status = try await work()
             } catch {
-                statusMessage = nil
-                errorMessage = error.localizedDescription
+                status = .failed(error.localizedDescription)
             }
+        }
+    }
+
+    private func runDownload() {
+        runAction(activity: "Downloading \(video.platformLabel) video…") {
+            let path = try await onDownloadVideo(video)
+            return .succeeded("Saved to \(URL(fileURLWithPath: path).lastPathComponent).")
         }
     }
 
     private func runDeconstruction() {
-        busy = true
-        statusMessage = "Running 0–3s OCR & transcript analysis…"
-        errorMessage = nil
-        Task {
-            defer { busy = false }
-            do {
-                let decon = try await CreativeDeconstructor.deconstruct(video: video)
-                try await onTagVideo(
-                    video,
-                    video.brand,
-                    decon.creativeFormat,
-                    decon.hookType,
-                    decon.cta,
-                    decon
-                )
-                statusMessage = decon.generatedByModel
+        runAction(activity: "Running 0–3s OCR & transcript analysis…") {
+            let decon = try await CreativeDeconstructor.deconstruct(video: video)
+            try? CreativeDeconstructor.persistIntoLessonJSON(for: video, deconstruction: decon)
+            try await onTagVideo(
+                video,
+                video.brand,
+                decon.creativeFormat,
+                decon.hookType,
+                decon.cta,
+                decon
+            )
+            return .succeeded(
+                decon.generatedByModel
                     ? "Deconstructed with Apple Intelligence."
                     : "Deconstructed locally."
-            } catch {
-                statusMessage = nil
-                errorMessage = error.localizedDescription
-            }
+            )
         }
     }
 
     private func runMineVoC() {
-        busy = true
-        statusMessage = "Mining comments & VoC…"
-        errorMessage = nil
         let baseURL = FirecrawlKeyStore.loadLocalURL()
         let authHeader: String? = {
             guard let id = ResearchSessionStore.activeProfileID(for: video.platform) else { return nil }
             return ResearchSessionStore.loadProfiles().first { $0.id == id && $0.platform == video.platform }?.loadHeaderValue()
         }()
-        Task {
-            defer { busy = false }
-            do {
-                var texts = (video.savedComments ?? []).map(\.text)
-                var savedCount: Int?
-                if texts.isEmpty {
-                    let scraped = try await CommentMiner.scrapeComments(
-                        for: video,
-                        localBaseURL: baseURL,
-                        authHeader: authHeader
-                    )
-                    if !scraped.isEmpty {
-                        savedCount = try await onSaveComments(video, scraped)
-                        texts = scraped.map(\.text)
-                    }
+        runAction(activity: "Mining comments & VoC…") {
+            var texts = (video.savedComments ?? []).map(\.text)
+            var savedCount: Int?
+            if texts.isEmpty {
+                let scraped = try await CommentMiner.scrapeComments(
+                    for: video,
+                    localBaseURL: baseURL,
+                    authHeader: authHeader
+                )
+                if !scraped.isEmpty {
+                    savedCount = try await onSaveComments(video, scraped)
+                    texts = scraped.map(\.text)
                 }
-                if texts.isEmpty {
-                    statusMessage = nil
-                    errorMessage = "No comments extracted. Try a logged-in session or verify Firecrawl Local is running."
-                } else {
-                    vocInsights = await CommentMiner.analyzeVoC(comments: texts, topic: video.topic)
-                    if let savedCount {
-                        statusMessage = "Saved \(savedCount) comment(s) and extracted VoC."
-                    } else {
-                        statusMessage = "Extracted VoC from \(texts.count) saved comment(s)."
-                    }
-                }
-            } catch {
-                statusMessage = nil
-                errorMessage = error.localizedDescription
             }
+            if texts.isEmpty {
+                return .failed("No comments extracted. Try a logged-in session or verify Firecrawl Local is running.")
+            }
+            vocInsights = await CommentMiner.analyzeVoC(comments: texts, topic: video.topic)
+            if let savedCount {
+                return .succeeded("Saved \(savedCount) comment(s) and extracted VoC.")
+            }
+            return .succeeded("Extracted VoC from \(texts.count) saved comment(s).")
         }
     }
 }
