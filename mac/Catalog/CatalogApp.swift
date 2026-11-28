@@ -542,6 +542,9 @@ struct CatalogView: View {
                 },
                 onRemoveOpportunityKeyword: { term, category, phrase in
                     try await store.removeOpportunityKeyword(term: term, category: category, phrase: phrase)
+                },
+                onSyncStats: { videos, topic in
+                    try await store.enrichVideoStats(videos: videos, topic: topic)
                 }
             )
         case .nicheExplorer:

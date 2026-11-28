@@ -2805,8 +2805,19 @@ enum FirecrawlLocalScraper {
                 return ""
             }()
 
-            if views != nil || likes != nil || !caption.isEmpty {
-                appendPost(postId: postId, handle: handle, caption: caption, views: views, likes: likes)
+            let publishedAt: Date? = {
+                if let m = slice.firstMatch(of: /"createTime"\s*:\s*"?(\d{9,11})"?/),
+                   let ts = Double(m.1), ts > 0 {
+                    return Date(timeIntervalSince1970: ts)
+                }
+                if let m = slice.firstMatch(of: /data-e2e="(?:search-card-time|video-time)"[^>]*>([^<]{2,30})</) {
+                    return parseTikTokDate(String(m.1))
+                }
+                return parseTikTokDate(slice)
+            }()
+
+            if views != nil || likes != nil || publishedAt != nil || !caption.isEmpty {
+                appendPost(postId: postId, handle: handle, caption: caption, views: views, likes: likes, publishedAt: publishedAt)
             }
         }
 
@@ -2907,6 +2918,93 @@ enum FirecrawlLocalScraper {
         if let n = value as? NSNumber { return n.intValue }
         if let s = value as? String { return Int(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
         return nil
+    }
+
+    struct TikTokVideoStats: Equatable, Sendable {
+        let views: Int?
+        let likes: Int?
+        let comments: Int?
+        let shares: Int?
+        let publishedAt: Date?
+
+        var hasAnyValue: Bool {
+            views != nil || likes != nil || comments != nil || shares != nil || publishedAt != nil
+        }
+    }
+
+    /// Parses TikTok relative (`3d ago`, `2w ago`) or calendar (`2025-4-12`, `4-12`) dates.
+    static func parseTikTokDate(_ raw: String, now: Date = Date()) -> Date? {
+        if let rel = YouTubeLocalScraper.parseRelativeDate(raw, now: now) {
+            return rel
+        }
+        if let m = raw.firstMatch(of: /\b(\d{4})-(\d{1,2})-(\d{1,2})\b/),
+           let year = Int(m.1), let month = Int(m.2), let day = Int(m.3),
+           (2016...2035).contains(year), (1...12).contains(month), (1...31).contains(day) {
+            var comps = DateComponents()
+            comps.calendar = Calendar(identifier: .gregorian)
+            comps.timeZone = TimeZone(secondsFromGMT: 0)
+            comps.year = year
+            comps.month = month
+            comps.day = day
+            if let date = comps.date, date <= now {
+                return date
+            }
+        }
+        return nil
+    }
+
+    /// Pure parser for embedded stats JSON in a public TikTok video HTML response.
+    static func parseTikTokVideoStats(html: String) -> TikTokVideoStats {
+        for blob in extractEmbeddedJSONBlobs(from: html) {
+            guard let data = blob.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) else { continue }
+            var found: [[String: Any]] = []
+            collectVideoItems(in: obj, into: &found)
+            if let item = found.first {
+                let stats = (item["statsV2"] as? [String: Any]) ?? (item["stats"] as? [String: Any])
+                let created = anyInt(item["createTime"]).flatMap { $0 > 0 ? Date(timeIntervalSince1970: Double($0)) : nil }
+                let parsed = TikTokVideoStats(
+                    views: anyInt(stats?["playCount"]),
+                    likes: anyInt(stats?["diggCount"]),
+                    comments: anyInt(stats?["commentCount"]),
+                    shares: anyInt(stats?["shareCount"]),
+                    publishedAt: created
+                )
+                if parsed.hasAnyValue { return parsed }
+            }
+        }
+        let views = html.firstMatch(of: /"playCount"\s*:\s*"?(\d+)"?/).flatMap { Int($0.1) }
+        let likes = html.firstMatch(of: /"diggCount"\s*:\s*"?(\d+)"?/).flatMap { Int($0.1) }
+        let comments = html.firstMatch(of: /"commentCount"\s*:\s*"?(\d+)"?/).flatMap { Int($0.1) }
+        let shares = html.firstMatch(of: /"shareCount"\s*:\s*"?(\d+)"?/).flatMap { Int($0.1) }
+        let created = html.firstMatch(of: /"createTime"\s*:\s*"?(\d{9,11})"?/).flatMap { Double($0.1) }.map { Date(timeIntervalSince1970: $0) }
+        return TikTokVideoStats(views: views, likes: likes, comments: comments, shares: shares, publishedAt: created)
+    }
+
+    static func enrichTikTokVideoStats(
+        for videos: [Video],
+        httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
+    ) async -> [PostKey: TikTokVideoStats] {
+        let targets = videos.filter { $0.platform == .tiktok }
+        return await concurrentCompactMapValues(targets.map(\.postKey), maxConcurrency: 4) { key in
+            guard let video = targets.first(where: { $0.postKey == key }),
+                  let url = AnalyticsCore.postURL(for: video) else { return nil }
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 8
+            request.setValue(
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+                forHTTPHeaderField: "User-Agent"
+            )
+            request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+            guard let (data, response) = try? await httpLoader(request),
+                  let http = response as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode) else {
+                return nil
+            }
+            let html = String(decoding: data, as: UTF8.self)
+            let stats = parseTikTokVideoStats(html: html)
+            return stats.hasAnyValue ? stats : nil
+        }
     }
 
     private static func dedupeStrings(_ items: [String], excluding: String, limit: Int) -> [String] {

@@ -138,6 +138,7 @@ struct CatalogTests {
             ("AnalyticsCore & CohortOutlierDetector generics", testAnalyticsAndOutliers),
             ("AnalyticsCore scorecard opportunity scoring & creator aggregation", testScorecardAndCreatorAggregation),
             ("Unified parsers & CommentMiner with stub HTTP", testParsersAndCommentMiner),
+            ("Video stat enrichment, abbreviated dates & merge preservation", testVideoStatEnrichmentAndMerge),
             ("Persistence stores with isolated UserDefaults & injected Date", testPersistenceStores),
             ("FirecrawlHealthChecker & scrapers with stub HTTP", testScrapersAndHealthChecker),
             ("CatalogClient with stub CLICommandRunner", testCatalogClient),
@@ -634,11 +635,18 @@ struct CatalogTests {
         try expectEqual(AnalyticsCore.parseCompactCount("0"), nil)
         try expectEqual(AnalyticsCore.parseCompactCount("none"), nil)
 
-        // Relative date parser with deterministic `now`
+        // Relative date parser with deterministic `now` (full + abbreviated units)
         let anchor = Date(timeIntervalSince1970: 1_700_000_000)
         try expectEqual(YouTubeLocalScraper.parseRelativeDate("3 days ago", now: anchor), anchor.addingTimeInterval(-3 * 86_400))
         try expectEqual(YouTubeLocalScraper.parseRelativeDate("2 weeks ago", now: anchor), anchor.addingTimeInterval(-14 * 86_400))
         try expectEqual(YouTubeLocalScraper.parseRelativeDate("1 year ago", now: anchor), anchor.addingTimeInterval(-365 * 86_400))
+        try expectEqual(YouTubeLocalScraper.parseRelativeDate("4 yr ago", now: anchor), anchor.addingTimeInterval(-4 * 365 * 86_400))
+        try expectEqual(YouTubeLocalScraper.parseRelativeDate("3 mo ago", now: anchor), anchor.addingTimeInterval(-3 * 30 * 86_400))
+        try expectEqual(YouTubeLocalScraper.parseRelativeDate("2 wk ago", now: anchor), anchor.addingTimeInterval(-14 * 86_400))
+        try expectEqual(YouTubeLocalScraper.parseRelativeDate("5 d ago", now: anchor), anchor.addingTimeInterval(-5 * 86_400))
+        try expectEqual(YouTubeLocalScraper.parseRelativeDate("12 hr ago", now: anchor), anchor.addingTimeInterval(-12 * 3600))
+        try expectEqual(YouTubeLocalScraper.parseRelativeDate("30 min ago", now: anchor), anchor.addingTimeInterval(-30 * 60))
+        try expectEqual(YouTubeLocalScraper.parseRelativeDate("yesterday", now: anchor), anchor.addingTimeInterval(-86_400))
         try expectEqual(YouTubeLocalScraper.parseRelativeDate("just now", now: anchor), nil)
 
         // CommentMiner with stub HTTP transport
@@ -1229,5 +1237,82 @@ struct CatalogTests {
         try expect(dm.message.contains("12.0×"), "DM must mention 12.0× Views ÷ Followers ratio")
         try expect(dm.message.contains("problem / agitation"), "DM must reference creator's hook style")
         try expect(dm.message.contains("SignFlow ASL app"), "DM must include product context")
+    }
+
+    @MainActor
+    private static func testVideoStatEnrichmentAndMerge() async throws {
+        // 1. YouTube watch-page HTML parser extracts exact views, likes, publishDate, and canonical @handle
+        let ytHTML = """
+        {"videoDetails":{"viewCount":"166788"},"microformat":{"playerMicroformatRenderer":{"publishDate":"2026-11-23T05:02:51-08:00"}},"likeCount":"6713","canonicalBaseUrl":"/@lifeactuator"}
+        """
+        let ytDetails = YouTubeLocalScraper.parseWatchPageDetails(html: ytHTML)
+        try expectEqual(ytDetails.views, 166_788)
+        try expectEqual(ytDetails.likes, 6_713)
+        try expectEqual(ytDetails.handle, CreatorHandle("lifeactuator"))
+        try expect(ytDetails.publishedAt != nil, "Must parse ISO-8601 publishDate")
+
+        let ytFallbackHTML = #"like this video along with 5,029 other people "uploadDate":"2025-05-01""#
+        let ytFallback = YouTubeLocalScraper.parseWatchPageDetails(html: ytFallbackHTML)
+        try expectEqual(ytFallback.likes, 5_029)
+        try expect(ytFallback.publishedAt != nil, "Must parse YYYY-MM-DD uploadDate")
+
+        // 2. TikTok date & stats parser
+        let anchor = Date(timeIntervalSince1970: 1_760_000_000)
+        try expect(FirecrawlLocalScraper.parseTikTokDate("2025-4-12", now: anchor) != nil, "Should parse YYYY-M-D")
+        try expectEqual(FirecrawlLocalScraper.parseTikTokDate("3d ago", now: anchor), anchor.addingTimeInterval(-3 * 86_400))
+        let ttHTML = #"{"playCount":"425000","diggCount":"18200","commentCount":"410","shareCount":"920","createTime":"1750000000"}"#
+        let ttStats = FirecrawlLocalScraper.parseTikTokVideoStats(html: ttHTML)
+        try expectEqual(ttStats.views, 425_000)
+        try expectEqual(ttStats.likes, 18_200)
+        try expectEqual(ttStats.comments, 410)
+        try expectEqual(ttStats.shares, 920)
+        try expectEqual(ttStats.publishedAt, Date(timeIntervalSince1970: 1_750_000_000))
+
+        // 3. CatalogStore.enrichVideoStats updates YouTube video stats + creator subscriber counts
+        let suiteName = "SMAnalysis.EnrichStatsTests.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            throw TestFailure(description: "Failed to create isolated UserDefaults")
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let cliArgs = RecordingBox<[String]>()
+        let store = CatalogStore(
+            cliRunner: { args in
+                await cliArgs.append(args)
+                if args == ["library"] {
+                    return Data(#"{"playlists":[],"creators":[],"videos":[],"outliers":[],"nicheSuggestions":[],"nicheCreators":[]}"#.utf8)
+                }
+                if args.first == "set-followers-batch" {
+                    return Data("1\n".utf8)
+                }
+                return Data(#"{"saved":1,"errors":[]}"#.utf8)
+            },
+            httpLoader: { req in
+                let url = req.url!.absoluteString
+                if url.contains("/watch?v=-hMAISUQPag") {
+                    return (Data(ytHTML.utf8), makeHTTPResponse(url: req.url!, status: 200))
+                }
+                if url.contains("/@lifeactuator") {
+                    let chHTML = #"{"subscriberCountText":{"simpleText":"84.2K subscribers"}}"#
+                    return (Data(chHTML.utf8), makeHTTPResponse(url: req.url!, status: 200))
+                }
+                return (Data(), makeHTTPResponse(url: req.url!, status: 404))
+            },
+            defaults: defaults
+        )
+
+        let existingVideo = try decodeVideo(
+            platform: "youtube",
+            postId: "-hMAISUQPag",
+            handle: "youtube_shorts",
+            title: "Things people with ADHD have a hard time with",
+            views: 166_000
+        )
+        let result = try await store.enrichVideoStats(videos: [existingVideo], topic: "adhd")
+        try expectEqual(result.videosUpdated, 1)
+        try expectEqual(result.followersUpdated, 1)
+        let ran = await cliArgs.snapshot()
+        try expect(ran.contains { $0.first == "record-checks" }, "Must save enriched video snapshot")
+        try expect(ran.contains { $0.first == "set-followers-batch" }, "Must save resolved creator subscriber count")
     }
 }

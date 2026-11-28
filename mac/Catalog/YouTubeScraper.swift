@@ -1,5 +1,16 @@
 import Foundation
 
+struct YouTubeVideoDetails: Equatable, Sendable {
+    let views: Int?
+    let likes: Int?
+    let publishedAt: Date?
+    let handle: CreatorHandle?
+
+    var hasAnyValue: Bool {
+        views != nil || likes != nil || publishedAt != nil || handle != nil
+    }
+}
+
 enum YouTubeLocalScraper {
     static func scrapeSuggestedSearches(
         keyword: String,
@@ -95,13 +106,43 @@ enum YouTubeLocalScraper {
         guard let url = components.url?.absoluteString else { return [] }
         let page = try await FirecrawlLocalScraper.scrapePage(url: url, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
         let parsed = parseVideos(from: page, now: now)
-        let placeholderIds = parsed
+        guard !parsed.isEmpty else { return parsed }
+
+        // Enrich parsed videos with exact watch-page stats (likes, ISO publishDate, exact views, @handle).
+        let enrichedMap = await enrichVideoDetails(for: parsed.map(\.postId), httpLoader: httpLoader)
+        let afterWatchEnrichment: [NichePost] = parsed.map { post in
+            guard let details = enrichedMap[post.postId] else { return post }
+            let resolvedHandle: CreatorHandle = {
+                if post.handle.isPlaceholder, let h = details.handle, !h.isPlaceholder {
+                    return h
+                }
+                return post.handle
+            }()
+            return NichePost(
+                rank: post.rank,
+                platform: post.platform,
+                postId: post.postId,
+                handle: resolvedHandle,
+                session: post.session,
+                caption: post.caption,
+                postUrl: post.postUrl,
+                thumbnailUrl: post.thumbnailUrl,
+                publishedAt: details.publishedAt ?? post.publishedAt,
+                hashtags: post.hashtags,
+                views: details.views ?? post.views,
+                likes: details.likes ?? post.likes,
+                comments: post.comments,
+                shares: post.shares
+            )
+        }
+
+        let remainingPlaceholders = afterWatchEnrichment
             .filter { $0.handle.isPlaceholder }
             .map(\.postId)
-        guard !placeholderIds.isEmpty else { return parsed }
-        let resolved = await resolveCreatorHandles(for: placeholderIds, httpLoader: httpLoader)
-        guard !resolved.isEmpty else { return parsed }
-        return parsed.map { post in
+        guard !remainingPlaceholders.isEmpty else { return afterWatchEnrichment }
+        let resolved = await resolveCreatorHandles(for: remainingPlaceholders, httpLoader: httpLoader)
+        guard !resolved.isEmpty else { return afterWatchEnrichment }
+        return afterWatchEnrichment.map { post in
             guard let realHandle = resolved[post.postId] else { return post }
             return NichePost(
                 rank: post.rank,
@@ -120,6 +161,98 @@ enum YouTubeLocalScraper {
                 shares: post.shares
             )
         }
+    }
+
+    /// Fetches exact views, likes, publish timestamp, and canonical `@handle` from YouTube watch pages in parallel.
+    static func enrichVideoDetails(
+        for videoIds: [String],
+        httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
+    ) async -> [String: YouTubeVideoDetails] {
+        let uniqueIds = videoIds.uniqued()
+        return await concurrentCompactMapValues(uniqueIds, maxConcurrency: 8) { videoId in
+            await fetchVideoDetails(videoId: videoId, httpLoader: httpLoader)
+        }
+    }
+
+    private static func fetchVideoDetails(
+        videoId: String,
+        httpLoader: HTTPDataLoader
+    ) async -> YouTubeVideoDetails? {
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "www.youtube.com"
+        components.path = "/watch"
+        components.queryItems = [URLQueryItem(name: "v", value: videoId)]
+        guard let url = components.url else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 8
+        request.setValue(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+            forHTTPHeaderField: "User-Agent"
+        )
+        request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+        guard let (data, response) = try? await httpLoader(request),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode) else {
+            return nil
+        }
+        let html = String(decoding: data, as: UTF8.self)
+        let details = parseWatchPageDetails(html: html)
+        return details.hasAnyValue ? details : nil
+    }
+
+    /// Pure parser for exact YouTube watch-page HTML stats (works for both Long-Form and Shorts).
+    static func parseWatchPageDetails(html: String) -> YouTubeVideoDetails {
+        let views: Int? = {
+            if let m = html.firstMatch(of: /"viewCount"\s*:\s*"(\d+)"/),
+               let n = Int(m.1), n > 0 {
+                return n
+            }
+            return nil
+        }()
+
+        let likes: Int? = {
+            if let m = html.firstMatch(of: /"likeCount"\s*:\s*"?(\d+)"?/),
+               let n = Int(m.1), n >= 0 {
+                return n
+            }
+            if let m = html.firstMatch(of: /(?i)like this video along with ([0-9,]+) other/),
+               let n = Int(String(m.1).replacingOccurrences(of: ",", with: "")), n >= 0 {
+                return n
+            }
+            return nil
+        }()
+
+        let publishedAt: Date? = {
+            let rawDate: String? =
+                html.firstMatch(of: /"publishDate"\s*:\s*"([^"]{8,40})"/).map { String($0.1) }
+                ?? html.firstMatch(of: /"uploadDate"\s*:\s*"([^"]{8,40})"/).map { String($0.1) }
+            guard let rawDate else { return nil }
+            return parseISODate(rawDate)
+        }()
+
+        let handle: CreatorHandle? = {
+            if let m = html.firstMatch(of: /"canonicalBaseUrl"\s*:\s*"\/@([A-Za-z0-9._-]{2,50})"/) {
+                let candidate = CreatorHandle(String(m.1))
+                if !candidate.isPlaceholder { return candidate }
+            }
+            return nil
+        }()
+
+        return YouTubeVideoDetails(views: views, likes: likes, publishedAt: publishedAt, handle: handle)
+    }
+
+    private static func parseISODate(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isoFractional = ISO8601DateFormatter()
+        isoFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = isoFractional.date(from: trimmed) { return d }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+        if let d = iso.date(from: trimmed) { return d }
+        let dayOnly = ISO8601DateFormatter()
+        dayOnly.formatOptions = [.withFullDate]
+        return dayOnly.date(from: trimmed)
     }
 
     /// Resolves real YouTube channel handles for Shorts/videos whose search shelf omitted the author.
@@ -486,18 +619,33 @@ enum YouTubeLocalScraper {
 
     static func parseRelativeDate(_ raw: String, now: Date = Date()) -> Date? {
         let lower = raw.lowercased()
-        guard let match = lower.firstMatch(of: /(\d+)\s+(minute|hour|day|week|month|year)s?\s+ago/) else {
+        if lower.contains("yesterday") {
+            return now.addingTimeInterval(-86_400)
+        }
+        guard let match = lower.firstMatch(
+            of: /(\d+)\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|weeks?|wks?|months?|mos?|mo|years?|yrs?|yr|d|w|h|y)\s+ago/
+        ) else {
             return nil
         }
         guard let count = Int(match.1) else { return nil }
-        let secondsPerUnit: Double = switch String(match.2) {
-        case "minute": 60
-        case "hour": 3600
-        case "day": 86_400
-        case "week": 86_400 * 7
-        case "month": 86_400 * 30
-        case "year": 86_400 * 365
-        default: 86_400
+        let unit = String(match.2)
+        let secondsPerUnit: Double
+        if unit.hasPrefix("sec") {
+            secondsPerUnit = 1
+        } else if unit.hasPrefix("min") {
+            secondsPerUnit = 60
+        } else if unit.hasPrefix("h") {
+            secondsPerUnit = 3600
+        } else if unit.hasPrefix("d") {
+            secondsPerUnit = 86_400
+        } else if unit.hasPrefix("w") {
+            secondsPerUnit = 86_400 * 7
+        } else if unit.hasPrefix("mo") {
+            secondsPerUnit = 86_400 * 30
+        } else if unit.hasPrefix("y") {
+            secondsPerUnit = 86_400 * 365
+        } else {
+            return nil
         }
         return now.addingTimeInterval(-Double(count) * secondsPerUnit)
     }

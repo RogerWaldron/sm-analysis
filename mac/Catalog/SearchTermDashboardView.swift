@@ -82,6 +82,7 @@ struct SearchTermDashboardView: View {
     let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
     var onAddOpportunityKeyword: ((String, OpportunityCategory, String) async throws -> Void)? = nil
     var onRemoveOpportunityKeyword: ((String, OpportunityCategory, String) async throws -> Void)? = nil
+    var onSyncStats: (([Video], String) async throws -> (videosUpdated: Int, followersUpdated: Int))? = nil
 
     @State private var platformFilter: Platform = .tiktok
     @State private var youtubeFormatTab: YouTubeFormatTab = .longForm
@@ -91,6 +92,7 @@ struct SearchTermDashboardView: View {
     @State private var generatingBrief = false
     @State private var resolvingCreators = false
     @State private var fetchingFollowers = false
+    @State private var syncingStats = false
     @State private var scrapingTopComments = false
     @State private var deconstructionRunner = BatchDeconstructionRunner()
     @State private var selectedOpportunityTab: OpportunityCategory = .frustration
@@ -767,6 +769,28 @@ struct SearchTermDashboardView: View {
                 subtitle: activeSliceLabel
             ) {
                 HStack(spacing: 8) {
+                    if onSyncStats != nil {
+                        let missingCount = topBreakoutVideos.filter {
+                            $0.likes == nil || $0.publishedAt == nil || $0.views == nil
+                                || (!$0.handle.isPlaceholder && library.followerCount(platform: $0.platform, handle: $0.handle) == nil)
+                        }.count
+                        Button {
+                            syncBreakoutStats()
+                        } label: {
+                            if syncingStats {
+                                HStack(spacing: 5) {
+                                    ProgressView().controlSize(.mini)
+                                    Text("Syncing stats…")
+                                }
+                            } else {
+                                Text(missingCount > 0 ? "Sync Stats (\(missingCount))" : "Sync Stats")
+                            }
+                        }
+                        .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                        .disabled(syncingStats || deconstructionRunner.state.isRunning)
+                        .help("Fetch exact views, likes, publish dates, velocity, and missing follower counts for Breakout & Top Videos")
+                    }
+
                     if deconstructionRunner.state.isRunning {
                         Button("Stop Deconstruct") {
                             deconstructionRunner.cancel()
@@ -1583,6 +1607,41 @@ struct SearchTermDashboardView: View {
         Task {
             do {
                 try await onRemoveOpportunityKeyword(keyword.term, keyword.category, keyword.phrase)
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func syncBreakoutStats() {
+        guard let onSyncStats, !syncingStats else { return }
+        // Prioritize all visible Breakout & Top Videos plus any other slice videos missing likes/publish dates (up to 24).
+        let incompleteOthers = scopedVideos.filter { v in
+            !topBreakoutVideos.contains(where: { $0.postKey == v.postKey })
+                && (v.likes == nil || v.publishedAt == nil || v.views == nil)
+        }
+        let targets = Array((topBreakoutVideos + incompleteOthers).prefix(24))
+        guard !targets.isEmpty else { return }
+        syncingStats = true
+        statusMessage = nil
+        errorMessage = nil
+        let currentTerm = term
+        Task {
+            defer { syncingStats = false }
+            do {
+                let result = try await onSyncStats(targets, currentTerm)
+                if result.videosUpdated > 0 || result.followersUpdated > 0 {
+                    var parts: [String] = []
+                    if result.videosUpdated > 0 {
+                        parts.append("\(result.videosUpdated) video(s) updated with views/likes/dates")
+                    }
+                    if result.followersUpdated > 0 {
+                        parts.append("\(result.followersUpdated) creator follower count(s) saved")
+                    }
+                    statusMessage = "Synced stats: \(parts.joined(separator: ", "))."
+                } else {
+                    errorMessage = "No additional stats could be extracted right now."
+                }
             } catch {
                 errorMessage = error.localizedDescription
             }

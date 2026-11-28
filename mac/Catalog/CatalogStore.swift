@@ -335,9 +335,34 @@ final class CatalogStore {
     }
 
     func importNichePosts(_ posts: [NichePost], topic: String, source: String, session: SessionContext) async throws -> Int {
-        try await mutateAndReload {
+        // Carry forward already-known stats when a newer search-card scrape omits them
+        // so re-scraping never blanks out previously synced likes, views, or publish dates.
+        let existingByKey = Dictionary(library.videos.map { ($0.postKey, $0) }, uniquingKeysWith: { _, latest in latest })
+        let mergedPosts: [NichePost] = posts.map { post in
+            guard let existing = existingByKey[post.postKey] else { return post }
+            let resolvedHandle = post.handle.isPlaceholder && !existing.handle.isPlaceholder ? existing.handle : post.handle
+            return NichePost(
+                rank: post.rank,
+                platform: post.platform,
+                postId: post.postId,
+                handle: resolvedHandle,
+                session: post.session,
+                caption: post.caption.isEmpty ? (existing.title ?? "") : post.caption,
+                postUrl: post.postUrl,
+                thumbnailUrl: post.thumbnailUrl ?? existing.thumbnailUrl,
+                publishedAt: post.publishedAt ?? existing.publishedAt.map { Date(timeIntervalSince1970: $0) },
+                hashtags: post.hashtags.isEmpty ? existing.hashtags : post.hashtags,
+                views: post.views ?? existing.views,
+                likes: post.likes ?? existing.likes,
+                comments: post.comments ?? existing.comments,
+                shares: post.shares ?? existing.shares,
+                adOverride: post.adOverride ?? existing.adOverride
+            )
+        }
+
+        let saved = try await mutateAndReload {
             try await CatalogClient.recordChecks(
-                posts: posts,
+                posts: mergedPosts,
                 topic: topic,
                 source: source,
                 session: session,
@@ -345,6 +370,130 @@ final class CatalogStore {
                 runner: cliRunner
             ).saved
         }
+
+        // Automatically backfill missing follower/subscriber counts for newly scraped creators
+        // so Views ÷ Followers (V÷FOL) populates immediately without requiring a separate manual click.
+        let platforms = Set(mergedPosts.map(\.platform))
+        for platform in platforms {
+            let missingHandles = mergedPosts
+                .filter { $0.platform == platform && !$0.handle.isPlaceholder }
+                .map(\.handle)
+                .uniqued()
+                .filter { library.followerCount(platform: platform, handle: $0) == nil }
+                .prefix(12)
+            if !missingHandles.isEmpty {
+                _ = try? await fetchAndSaveFollowers(platform: platform, handles: Array(missingHandles))
+            }
+        }
+        return saved
+    }
+
+    /// Backfills exact views, likes, publish timestamps, real handles, and missing creator follower counts
+    /// for existing videos in a dashboard slice.
+    func enrichVideoStats(
+        videos: [Video],
+        topic: String
+    ) async throws -> (videosUpdated: Int, followersUpdated: Int) {
+        guard !videos.isEmpty else { return (0, 0) }
+        var updatedPosts: [NichePost] = []
+
+        let ytVideos = videos.filter { $0.platform == .youtube }
+        if !ytVideos.isEmpty {
+            let detailsMap = await YouTubeLocalScraper.enrichVideoDetails(
+                for: ytVideos.map(\.postId),
+                httpLoader: httpLoader
+            )
+            for (idx, video) in ytVideos.enumerated() {
+                guard let details = detailsMap[video.postId], details.hasAnyValue else { continue }
+                let resolvedHandle = (video.handle.isPlaceholder && details.handle != nil) ? (details.handle ?? video.handle) : video.handle
+                let url = AnalyticsCore.postURL(for: video)?.absoluteString
+                    ?? (video.isYouTubeShort ? "https://www.youtube.com/shorts/\(video.postId)" : "https://www.youtube.com/watch?v=\(video.postId)")
+                updatedPosts.append(NichePost(
+                    rank: idx + 1,
+                    platform: .youtube,
+                    postId: video.postId,
+                    handle: resolvedHandle,
+                    session: video.session,
+                    caption: video.title ?? video.name,
+                    postUrl: url,
+                    thumbnailUrl: video.thumbnailUrl,
+                    publishedAt: details.publishedAt ?? video.publishedAt.map { Date(timeIntervalSince1970: $0) },
+                    hashtags: video.hashtags,
+                    views: details.views ?? video.views,
+                    likes: details.likes ?? video.likes,
+                    comments: video.comments,
+                    shares: video.shares
+                ))
+            }
+        }
+
+        let ttVideos = videos.filter { $0.platform == .tiktok }
+        if !ttVideos.isEmpty {
+            let statsMap = await FirecrawlLocalScraper.enrichTikTokVideoStats(
+                for: ttVideos,
+                httpLoader: httpLoader
+            )
+            for (idx, video) in ttVideos.enumerated() {
+                guard let stats = statsMap[video.postKey], stats.hasAnyValue else { continue }
+                let url = AnalyticsCore.postURL(for: video)?.absoluteString ?? "https://www.tiktok.com/@\(video.handle)/video/\(video.postId)"
+                updatedPosts.append(NichePost(
+                    rank: idx + 1,
+                    platform: .tiktok,
+                    postId: video.postId,
+                    handle: video.handle,
+                    session: video.session,
+                    caption: video.title ?? video.name,
+                    postUrl: url,
+                    thumbnailUrl: video.thumbnailUrl,
+                    publishedAt: stats.publishedAt ?? video.publishedAt.map { Date(timeIntervalSince1970: $0) },
+                    hashtags: video.hashtags,
+                    views: stats.views ?? video.views,
+                    likes: stats.likes ?? video.likes,
+                    comments: stats.comments ?? video.comments,
+                    shares: stats.shares ?? video.shares
+                ))
+            }
+        }
+
+        var videosUpdated = 0
+        if !updatedPosts.isEmpty {
+            videosUpdated = try await CatalogClient.recordChecks(
+                posts: updatedPosts,
+                topic: topic,
+                source: "Video stat sync",
+                session: .anonymous,
+                now: now(),
+                runner: cliRunner
+            ).saved
+        }
+
+        var followersUpdated = 0
+        let platforms = Set(videos.map(\.platform))
+        for platform in platforms {
+            let handles = (videos.filter { $0.platform == platform }.map(\.handle)
+                + updatedPosts.filter { $0.platform == platform }.map(\.handle))
+                .filter { !$0.isPlaceholder }
+                .uniqued()
+                .filter { library.followerCount(platform: platform, handle: $0) == nil }
+            if !handles.isEmpty {
+                let counts = await YouTubeLocalScraper.fetchCreatorFollowers(
+                    platform: platform,
+                    handles: handles,
+                    localBaseURL: FirecrawlKeyStore.loadLocalURL(defaults: defaults),
+                    httpLoader: httpLoader
+                )
+                followersUpdated += try await CatalogClient.setFollowersBatch(
+                    platform: platform,
+                    counts: counts,
+                    runner: cliRunner
+                )
+            }
+        }
+
+        if videosUpdated > 0 || followersUpdated > 0 {
+            try await reload()
+        }
+        return (videosUpdated, followersUpdated)
     }
 
     func resolveYouTubeCreators(_ videos: [Video], topic: String) async throws -> Int {
