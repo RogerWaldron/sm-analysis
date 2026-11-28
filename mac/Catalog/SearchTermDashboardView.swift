@@ -506,6 +506,11 @@ struct SearchTermDashboardView: View {
                         SwissKPIItem(label: "Likes", value: video.likes.map { SwissNumber.compact($0) } ?? "—", detail: video.likeRate.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))% rate" } ?? "—"),
                         SwissKPIItem(label: "Comments", value: video.comments.map { SwissNumber.compact($0) } ?? "—", detail: "\(video.savedComments?.count ?? 0) mined"),
                         SwissKPIItem(label: "Shares", value: video.shares.map { SwissNumber.compact($0) } ?? "—", detail: video.isLikelyAd ? "Ad / Sponsored" : "Organic"),
+                        SwissKPIItem(
+                            label: "Weighted Eng.",
+                            value: video.metrics.weightedEngagementRate.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))%" } ?? "—",
+                            detail: video.metrics.engagementRate.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))% std" } ?? "1×L 3×C 5×S"
+                        ),
                     ])
                     VideoRankHistoryCard(video: video, term: term, window: activeRankingWindow ?? video.rankingWindow)
                     SwissHairline()

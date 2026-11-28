@@ -27,6 +27,18 @@ struct RisingFeedItem: Identifiable, Sendable {
     let isUnread: Bool
 
     var id: PostKey { video.postKey }
+    var engagementRate: Double? { video.metrics.engagementRate }
+
+    var engagementHelpText: String {
+        guard let views = video.views, views > 0 else { return "Engagement rate unavailable (no views)" }
+        let parts: [String] = [
+            video.likes.map { "\($0.formatted()) likes" },
+            video.comments.map { "\($0.formatted()) comments" },
+            video.shares.map { "\($0.formatted()) shares" },
+        ].compactMap { $0 }
+        guard !parts.isEmpty else { return "Engagement rate unavailable (no likes, comments, or shares)" }
+        return "(\(parts.joined(separator: " + "))) ÷ \(views.formatted()) views"
+    }
 
     var primaryRankScore: Double {
         let deltaScore = Double(deltaViews ?? 0)
@@ -242,10 +254,11 @@ struct RisingFeedView: View {
                         VStack(spacing: 0) {
                             SwissTableHeaderRow {
                                 Text("VIDEO / SIGNALS").frame(maxWidth: .infinity, alignment: .leading)
-                                Text("TOPIC").frame(width: 120, alignment: .leading)
-                                Text("DELTA").frame(width: 96, alignment: .trailing)
-                                Text("OUTLIER").frame(width: 68, alignment: .trailing)
-                                Text("VIEWS").frame(width: 68, alignment: .trailing)
+                                Text("TOPIC").frame(width: 112, alignment: .leading)
+                                Text("DELTA").frame(width: 94, alignment: .trailing)
+                                Text("OUTLIER").frame(width: 64, alignment: .trailing)
+                                Text("ENGAGEMENT").frame(width: 82, alignment: .trailing)
+                                Text("VIEWS").frame(width: 66, alignment: .trailing)
                                 Text("").frame(width: 68, alignment: .trailing)
                             }
 
@@ -294,7 +307,7 @@ struct RisingFeedView: View {
                                             Text("—").font(SwissFont.micro).foregroundStyle(SwissColor.inkTertiary)
                                         }
                                     }
-                                    .frame(width: 120, alignment: .leading)
+                                    .frame(width: 112, alignment: .leading)
 
                                     Group {
                                         if let delta = item.deltaViews {
@@ -306,7 +319,7 @@ struct RisingFeedView: View {
                                             Text("—").font(SwissFont.microTabular).foregroundStyle(SwissColor.inkTertiary)
                                         }
                                     }
-                                    .frame(width: 96, alignment: .trailing)
+                                    .frame(width: 94, alignment: .trailing)
 
                                     Group {
                                         if let mult = item.outlierMultiplier {
@@ -317,12 +330,24 @@ struct RisingFeedView: View {
                                             Text("—").font(SwissFont.tabular).foregroundStyle(SwissColor.inkTertiary)
                                         }
                                     }
-                                    .frame(width: 68, alignment: .trailing)
+                                    .frame(width: 64, alignment: .trailing)
+
+                                    Group {
+                                        if let rate = item.engagementRate {
+                                            Text("\((rate * 100).formatted(.number.precision(.fractionLength(1))))%")
+                                                .font(SwissFont.tabularStrong)
+                                                .foregroundStyle(rate >= 0.05 ? SwissColor.positive : SwissColor.ink)
+                                        } else {
+                                            Text("—").font(SwissFont.tabular).foregroundStyle(SwissColor.inkTertiary)
+                                        }
+                                    }
+                                    .frame(width: 82, alignment: .trailing)
+                                    .help(item.engagementHelpText)
 
                                     Text(item.video.views.map { SwissNumber.compact($0) } ?? "—")
                                         .font(SwissFont.tabularStrong)
                                         .foregroundStyle(SwissColor.ink)
-                                        .frame(width: 68, alignment: .trailing)
+                                        .frame(width: 66, alignment: .trailing)
 
                                     Button("Inspect") { onOpenVideo(item.video) }
                                         .buttonStyle(SwissOutlineButtonStyle(compact: true))

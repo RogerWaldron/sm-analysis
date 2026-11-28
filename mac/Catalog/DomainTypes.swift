@@ -260,6 +260,13 @@ struct EngagementMetrics: Hashable, Sendable {
         let total = (likes ?? 0) + (comments ?? 0) + (shares ?? 0)
         return Double(total) / Double(views)
     }
+
+    var weightedEngagementRate: Double? {
+        guard let views, views > 0 else { return nil }
+        guard likes != nil || comments != nil || shares != nil else { return nil }
+        let weighted = (likes ?? 0) + 3 * (comments ?? 0) + 5 * (shares ?? 0)
+        return Double(weighted) / Double(views)
+    }
 }
 
 /// Explicit sum type replacing the separate `(downloaded: Bool, moviePath: String?)` product.

@@ -754,7 +754,7 @@ private struct AdInspector: View {
                     if let days = video.daysActive {
                         adRow("Active", "\(days)d (\(video.observationCount ?? 1) checks)")
                     }
-                    if let velocity = video.viewsPerDay {
+                    if let velocity = AnalyticsCore.effectiveViewsPerDay(for: video, now: Date()) {
                         adRow("Velocity", "\(SwissNumber.compact(velocity))/day")
                     }
                 }
@@ -784,6 +784,13 @@ private struct AdInspector: View {
                     }
                     if let rate = video.likeRate {
                         adRow("Like rate", "\((rate * 100).formatted(.number.precision(.fractionLength(2))))%")
+                    }
+                    if let eng = video.metrics.engagementRate {
+                        adRow("Engagement", "\((eng * 100).formatted(.number.precision(.fractionLength(2))))%")
+                    }
+                    if let weighted = video.metrics.weightedEngagementRate {
+                        adRow("Weighted Eng.", "\((weighted * 100).formatted(.number.precision(.fractionLength(2))))%")
+                            .help("(likes + 3×comments + 5×shares) ÷ views × 100%")
                     }
                 }
 

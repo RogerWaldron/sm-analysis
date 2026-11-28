@@ -102,10 +102,13 @@ struct HelpView: View {
                 }
 
                 helpCard(
-                    title: "4. Like Rate & Share Rate",
+                    title: "4. Standard vs. Weighted Engagement Rate, Like Rate & Share Rate",
                     icon: "hand.thumbsup",
                     tint: .green
                 ) {
+                    bullet("Standard Engagement Rate (Rising Feed & Inspector)", "(likes + comments + shares) ÷ views × 100%. Treats every interaction equally (1×) and counts missing comments/shares as 0 so YouTube rows with likes + views still compute cleanly; ≥5.0% highlights in green in Rising Feed.")
+                    bullet("Weighted Engagement Rate (Video Inspector)", "(likes + 3×comments + 5×shares) ÷ views × 100%. Gives comments 3× weight (active viewer discussion) and shares 5× weight (strongest viral distribution signal), while still treating missing comments/shares as 0.")
+                    bullet("Key Difference Between Both Formulas", "Standard Engagement Rate measures overall interaction volume per viewer (and stays consistent even when only likes are available). Weighted Engagement Rate separates passive double-tap likes from high-intent discussion and sharing—so two videos with identical 5.0% standard engagement will diverge sharply when one sparks heavy comments or shares (for example, 100K views with 4,000 likes, 500 comments, and 500 shares has 5.0% standard engagement vs. 8.0% weighted engagement). When comments and shares are unavailable, both formulas produce the exact same percentage.")
                     bullet("Like Rate", "likes ÷ views. Organic (non-ad) videos with a like rate ≥3.0% are tagged as HIT.")
                     bullet("Share Rate", "shares ÷ views. Useful for spotting save/send-worthy educational or relatable hooks.")
                 }

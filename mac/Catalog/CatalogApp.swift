@@ -1051,6 +1051,13 @@ private struct Inspector: View {
                     ForEach([("Views", video.views), ("Likes", video.likes), ("Comments", video.comments), ("Shares", video.shares)], id: \.0) { label, count in
                         row(label, count?.formatted() ?? "—")
                     }
+                    if let rate = video.metrics.engagementRate {
+                        row("Engagement", "\((rate * 100).formatted(.number.precision(.fractionLength(2))))%")
+                    }
+                    if let weighted = video.metrics.weightedEngagementRate {
+                        row("Weighted Eng.", "\((weighted * 100).formatted(.number.precision(.fractionLength(2))))%")
+                            .help("(likes + 3×comments + 5×shares) ÷ views × 100%")
+                    }
                 }
 
                 SwissHairline()

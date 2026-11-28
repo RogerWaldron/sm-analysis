@@ -1162,6 +1162,13 @@ struct CatalogTests {
         try expectEqual(feedItems.first?.id, risingVideo.postKey)
         try expect(feedItems.first?.kinds.contains(.momentum) == true, "Must flag positive viewsDelta as momentum")
         try expect(feedItems.first?.kinds.contains(.newAd) == true, "Must flag recent ad")
+        let expectedEng = 5_000.0 / 95_000.0
+        try expect(abs((feedItems.first?.engagementRate ?? -1) - expectedEng) < 0.0001, "RisingFeedItem.engagementRate must compute (likes + comments + shares) / views")
+        let weightedMetrics = EngagementMetrics(views: 100_000, likes: 4_000, comments: 500, shares: 500)
+        try expect(abs((weightedMetrics.engagementRate ?? -1) - 0.05) < 0.0001, "Standard engagement must equal 5.0%")
+        try expect(abs((weightedMetrics.weightedEngagementRate ?? -1) - 0.08) < 0.0001, "Weighted engagement must equal (4000 + 1500 + 2500) / 100000 = 8.0%")
+        let likesOnlyMetrics = EngagementMetrics(views: 100_000, likes: 4_000, comments: nil, shares: nil)
+        try expectEqual(likesOnlyMetrics.engagementRate, likesOnlyMetrics.weightedEngagementRate, "Likes-only videos must match across standard and weighted engagement")
 
         RisingFeedStore.markAllSeen(now: now, defaults: defaults)
         try expectEqual(RisingFeedBuilder.unreadCount(library: lib, lastSeenAt: RisingFeedStore.lastSeenAt(defaults: defaults), now: now), 0)
