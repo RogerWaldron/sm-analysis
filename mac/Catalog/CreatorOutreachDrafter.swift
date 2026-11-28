@@ -205,6 +205,9 @@ struct CreatorOutreachSheet: View {
     let onMarkContacted: ((String) -> Void)?
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @FocusState private var messageFocused: Bool
+    @State private var messageHovered = false
     @State private var tone: OutreachPitchTone = .paidUGC
     @State private var productContext = ""
     @State private var draft: CreatorOutreachDraft
@@ -239,7 +242,7 @@ struct CreatorOutreachSheet: View {
 
             SwissHairline(strong: true)
 
-            HStack(spacing: 8) {
+            SwissFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
                 if let best = draft.bestVideoTitle {
                     SwissTag("Top: \(String(best.prefix(34)))")
                 }
@@ -289,21 +292,40 @@ struct CreatorOutreachSheet: View {
                 }
             }
 
-            VStack(alignment: .leading, spacing: 4) {
-                SwissKicker("Subject: \(draft.subject)")
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    SwissKicker("Subject")
+                    Text(draft.subject)
+                        .font(SwissFont.microStrong)
+                        .foregroundStyle(SwissColor.ink)
+                        .textSelection(.enabled)
+                        .lineLimit(1)
+                }
                 TextEditor(text: $editableMessage)
                     .font(SwissFont.body)
                     .scrollContentBackground(.hidden)
+                    .focused($messageFocused)
                     .padding(10)
                     .background(SwissColor.canvas)
-                    .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
+                    .overlay {
+                        Rectangle().strokeBorder(
+                            messageFocused
+                                ? SwissColor.ink
+                                : (messageHovered ? SwissColor.ink.opacity(0.35) : SwissColor.hairline),
+                            lineWidth: 1
+                        )
+                    }
                     .frame(minHeight: 170)
+                    .animation(SwissMotion.hover, value: messageFocused)
+                    .animation(SwissMotion.hover, value: messageHovered)
+                    .onHover { messageHovered = $0 }
             }
 
             if let statusNote {
                 Text(statusNote)
                     .font(SwissFont.micro)
                     .foregroundStyle(SwissColor.inkSecondary)
+                    .transition(SwissMotion.transition(reduceMotion: reduceMotion))
             }
 
             SwissHairline()
@@ -318,8 +340,12 @@ struct CreatorOutreachSheet: View {
                     .buttonStyle(SwissOutlineButtonStyle())
                 }
                 Spacer()
-                Button(copied ? "Copied" : "Copy DM") {
+                Button {
                     copyMessage()
+                } label: {
+                    Text(copied ? "Copied" : "Copy DM")
+                        .frame(minWidth: 66)
+                        .contentTransition(.opacity)
                 }
                 .buttonStyle(SwissPrimaryButtonStyle())
             }
@@ -327,6 +353,8 @@ struct CreatorOutreachSheet: View {
         .padding(22)
         .frame(minWidth: 520, idealWidth: 600, minHeight: 430, idealHeight: 480)
         .background(SwissColor.surface)
+        .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: statusNote)
+        .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: copied)
     }
 
     private func rebuildInstantDraft() {

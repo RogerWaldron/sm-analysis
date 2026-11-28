@@ -875,7 +875,7 @@ struct SearchTermDashboardView: View {
                                     .foregroundStyle(SwissColor.ink)
                                     .lineLimit(1)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(SwissLinkButtonStyle())
                             HStack(spacing: 6) {
                                 Text("@\(video.handle)")
                                     .font(SwissFont.micro)
@@ -967,6 +967,7 @@ struct SearchTermDashboardView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: deconstructionRunner.state)
     }
 
     private var topCreatorsSection: some View {
@@ -1275,13 +1276,17 @@ struct SearchTermDashboardView: View {
                                             .foregroundStyle(SwissColor.inkSecondary)
                                     }
                                     .buttonStyle(SwissIconButtonStyle())
+                                    .accessibilityLabel("Remove \(kw.phrase)")
+                                    .help("Remove custom trigger")
                                 }
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 3.5)
                                 .background(SwissColor.surface, in: Rectangle())
                                 .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
+                                .transition(SwissMotion.transition(reduceMotion: reduceMotion))
                             }
                         }
+                        .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: customKWs.map(\.id))
                     }
                 }
                 .padding(10)
@@ -1304,19 +1309,27 @@ struct SearchTermDashboardView: View {
                         HStack(spacing: 8) {
                             SwissKicker("Competitor & Product Mentions")
                             if selectedMentionEntity != nil {
-                                Button("Clear entity filter") { selectedMentionEntity = nil }
-                                    .buttonStyle(SwissLinkButtonStyle())
-                                    .font(SwissFont.microStrong)
-                                    .foregroundStyle(SwissColor.accent)
+                                Button("Clear entity filter") {
+                                    withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
+                                        selectedMentionEntity = nil
+                                    }
+                                }
+                                .buttonStyle(SwissLinkButtonStyle())
+                                .font(SwissFont.microStrong)
+                                .foregroundStyle(SwissColor.accent)
+                                .transition(SwissMotion.transition(reduceMotion: reduceMotion))
                             }
                         }
+                        .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: selectedMentionEntity)
                         SwissFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
                             ForEach(report.mentionRollup.prefix(12)) { entity in
                                 let isSelected = selectedMentionEntity == entity.id
                                 let pain = entity.frustrationCount > 0 ? " · \(entity.frustrationCount) pain" : ""
                                 let req = entity.requestCount > 0 ? " · \(entity.requestCount) req" : ""
                                 Button("\(entity.displayName) · \(entity.mentionCount)\(pain)\(req)") {
-                                    selectedMentionEntity = isSelected ? nil : entity.id
+                                    withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
+                                        selectedMentionEntity = isSelected ? nil : entity.id
+                                    }
                                 }
                                 .buttonStyle(SwissOutlineButtonStyle(active: isSelected, compact: true))
                             }
@@ -1378,7 +1391,7 @@ struct SearchTermDashboardView: View {
                                                 .foregroundStyle(SwissColor.inkSecondary)
                                                 .lineLimit(1)
                                         }
-                                        .buttonStyle(.plain)
+                                        .buttonStyle(SwissLinkButtonStyle())
 
                                         if let likes = match.likes, likes > 0 {
                                             Text("\(SwissNumber.compact(likes)) likes")
@@ -1390,17 +1403,25 @@ struct SearchTermDashboardView: View {
 
                                 Spacer()
 
-                                Button(isCopied ? "Copied" : "Copy") {
+                                Button {
                                     NSPasteboard.general.clearContents()
                                     NSPasteboard.general.setString(match.commentText, forType: .string)
                                     let id = match.id
-                                    copiedOpportunityID = id
+                                    withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
+                                        copiedOpportunityID = id
+                                    }
                                     Task { @MainActor in
                                         try? await Task.sleep(for: .milliseconds(1600))
                                         if copiedOpportunityID == id {
-                                            copiedOpportunityID = nil
+                                            withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
+                                                copiedOpportunityID = nil
+                                            }
                                         }
                                     }
+                                } label: {
+                                    Text(isCopied ? "Copied" : "Copy")
+                                        .frame(minWidth: 42)
+                                        .contentTransition(.opacity)
                                 }
                                 .buttonStyle(SwissOutlineButtonStyle(active: isCopied, compact: true))
                             }

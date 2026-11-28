@@ -14,6 +14,7 @@ struct HookBankView: View {
     let library: Library
     let onOpenVideo: (Video) -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var activeTab: HookBankTab = .hooks
     @State private var selectedTopic: String? = nil
     @State private var selectedHookType: String? = nil
@@ -115,24 +116,27 @@ struct HookBankView: View {
                     }
                     Spacer()
                     if activeTab == .opportunities && globalOpportunityReport.totalSignals > 0 {
-                        Button("Export CSV") {
-                            let csv = ResearchExporter.opportunityReportCSV(globalOpportunityReport)
-                            if let name = ResearchExporter.saveText(csv, defaultFilename: "opportunities.csv", fileType: .commaSeparatedText) {
-                                exportStatus = "Exported \(name)."
+                        HStack(spacing: 6) {
+                            Button("Export CSV") {
+                                let csv = ResearchExporter.opportunityReportCSV(globalOpportunityReport)
+                                if let name = ResearchExporter.saveText(csv, defaultFilename: "opportunities.csv", fileType: .commaSeparatedText) {
+                                    flashExportStatus("Exported \(name).")
+                                }
                             }
-                        }
-                        .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                            .buttonStyle(SwissOutlineButtonStyle(compact: true))
 
-                        Button("Export .md") {
-                            let md = ResearchExporter.opportunityReportMarkdown(
-                                globalOpportunityReport,
-                                scopeLabel: selectedTopic ?? "All Niches"
-                            )
-                            if let name = ResearchExporter.saveText(md, defaultFilename: "opportunities.md", fileType: .plainText) {
-                                exportStatus = "Exported \(name)."
+                            Button("Export .md") {
+                                let md = ResearchExporter.opportunityReportMarkdown(
+                                    globalOpportunityReport,
+                                    scopeLabel: selectedTopic ?? "All Niches"
+                                )
+                                if let name = ResearchExporter.saveText(md, defaultFilename: "opportunities.md", fileType: .plainText) {
+                                    flashExportStatus("Exported \(name).")
+                                }
                             }
+                            .buttonStyle(SwissOutlineButtonStyle(compact: true))
                         }
-                        .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                        .transition(SwissMotion.transition(reduceMotion: reduceMotion))
                     }
                     SwissSearchField(
                         placeholder: "Search hooks, opportunities, mentions…",
@@ -140,6 +144,7 @@ struct HookBankView: View {
                         width: 260
                     )
                 }
+                .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: activeTab)
 
                 HStack(alignment: .bottom, spacing: 16) {
                     SwissUnderlineTabs(
@@ -156,6 +161,7 @@ struct HookBankView: View {
                             .font(SwissFont.micro)
                             .foregroundStyle(SwissColor.positive)
                             .padding(.bottom, 5)
+                            .transition(SwissMotion.transition(reduceMotion: reduceMotion))
                     }
                     HStack(spacing: 8) {
                         if !allTopics.isEmpty {
@@ -306,17 +312,25 @@ struct HookBankView: View {
                                     }
                                     Spacer()
                                     let isCopied = copiedCommentID == entry.comment.id
-                                    Button(isCopied ? "Copied" : "Copy") {
+                                    Button {
                                         NSPasteboard.general.clearContents()
                                         NSPasteboard.general.setString(entry.comment.text, forType: .string)
                                         let id = entry.comment.id
-                                        copiedCommentID = id
+                                        withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
+                                            copiedCommentID = id
+                                        }
                                         Task { @MainActor in
                                             try? await Task.sleep(for: .milliseconds(1600))
                                             if copiedCommentID == id {
-                                                copiedCommentID = nil
+                                                withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
+                                                    copiedCommentID = nil
+                                                }
                                             }
                                         }
+                                    } label: {
+                                        Text(isCopied ? "Copied" : "Copy")
+                                            .frame(minWidth: 42)
+                                            .contentTransition(.opacity)
                                     }
                                     .buttonStyle(SwissOutlineButtonStyle(active: isCopied, compact: true))
                                 }
@@ -335,7 +349,18 @@ struct HookBankView: View {
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         .background(SwissColor.canvas)
-        .navigationTitle("Hook & VoC Bank")
+        .navigationTitle("Hook & Opportunity Bank")
+        .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: exportStatus)
+    }
+
+    private func flashExportStatus(_ message: String) {
+        exportStatus = message
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(3000))
+            if exportStatus == message {
+                exportStatus = nil
+            }
+        }
     }
 
     private var opportunitiesTabBody: some View {
@@ -353,11 +378,17 @@ struct HookBankView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
                         SwissFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-                            Button("All (\(report.totalSignals))") { selectedOpportunityCategory = nil }
-                                .buttonStyle(SwissOutlineButtonStyle(active: selectedOpportunityCategory == nil, compact: true))
+                            Button("All (\(report.totalSignals))") {
+                                withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
+                                    selectedOpportunityCategory = nil
+                                }
+                            }
+                            .buttonStyle(SwissOutlineButtonStyle(active: selectedOpportunityCategory == nil, compact: true))
                             ForEach(OpportunityCategory.allCases) { category in
                                 Button("\(category.rawValue) (\(report.matches(for: category).count))") {
-                                    selectedOpportunityCategory = (selectedOpportunityCategory == category) ? nil : category
+                                    withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
+                                        selectedOpportunityCategory = (selectedOpportunityCategory == category) ? nil : category
+                                    }
                                 }
                                 .buttonStyle(SwissOutlineButtonStyle(active: selectedOpportunityCategory == category, compact: true))
                             }
@@ -365,22 +396,31 @@ struct HookBankView: View {
 
                         if !report.mentionRollup.isEmpty {
                             VStack(alignment: .leading, spacing: 8) {
-                                HStack {
+                                HStack(spacing: 8) {
                                     SwissKicker("Competitor & Product Mentions Leaderboard")
                                     if selectedEntityFilter != nil {
-                                        Button("Clear filter") { selectedEntityFilter = nil }
-                                            .buttonStyle(SwissLinkButtonStyle())
-                                            .font(SwissFont.microStrong)
-                                            .foregroundStyle(SwissColor.accent)
+                                        Button("Clear filter") {
+                                            withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
+                                                selectedEntityFilter = nil
+                                            }
+                                        }
+                                        .buttonStyle(SwissLinkButtonStyle())
+                                        .font(SwissFont.microStrong)
+                                        .foregroundStyle(SwissColor.accent)
+                                        .transition(SwissMotion.transition(reduceMotion: reduceMotion))
                                     }
                                 }
+                                .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: selectedEntityFilter)
+
                                 SwissFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
                                     ForEach(report.mentionRollup.prefix(16)) { entity in
                                         let isSelected = selectedEntityFilter == entity.id
                                         let painTag = entity.frustrationCount > 0 ? " · \(entity.frustrationCount) pain" : ""
                                         let reqTag = entity.requestCount > 0 ? " · \(entity.requestCount) req" : ""
                                         Button("\(entity.displayName) · \(entity.mentionCount)\(painTag)\(reqTag)") {
-                                            selectedEntityFilter = isSelected ? nil : entity.id
+                                            withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
+                                                selectedEntityFilter = isSelected ? nil : entity.id
+                                            }
                                         }
                                         .buttonStyle(SwissOutlineButtonStyle(active: isSelected, compact: true))
                                     }
@@ -388,63 +428,92 @@ struct HookBankView: View {
                             }
                         }
 
-                        VStack(alignment: .leading, spacing: 0) {
-                            ForEach(matches.prefix(120)) { match in
-                                let barColor: Color = switch match.category {
-                                case .frustration: SwissColor.accent
-                                case .request: SwissColor.caution
-                                case .mention: SwissColor.positive
+                        if matches.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                SwissKicker("NO MATCHES")
+                                Text("No opportunity signals match the active filters")
+                                    .font(SwissFont.bodyStrong)
+                                    .foregroundStyle(SwissColor.ink)
+                                Button("Reset filters") {
+                                    withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
+                                        selectedOpportunityCategory = nil
+                                        selectedEntityFilter = nil
+                                        searchText = ""
+                                    }
                                 }
-                                let isCopied = copiedCommentID == match.id
+                                .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                            }
+                            .padding(.vertical, 12)
+                            .transition(SwissMotion.transition(reduceMotion: reduceMotion))
+                        } else {
+                            VStack(alignment: .leading, spacing: 0) {
+                                ForEach(matches.prefix(120)) { match in
+                                    let barColor: Color = switch match.category {
+                                    case .frustration: SwissColor.accent
+                                    case .request: SwissColor.caution
+                                    case .mention: SwissColor.positive
+                                    }
+                                    let isCopied = copiedCommentID == match.id
 
-                                HStack(alignment: .top, spacing: 12) {
-                                    Rectangle()
-                                        .fill(barColor)
-                                        .frame(width: 2)
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text("“\(match.commentText)”")
-                                            .font(SwissFont.body)
-                                            .foregroundStyle(SwissColor.ink)
-                                            .textSelection(.enabled)
+                                    HStack(alignment: .top, spacing: 12) {
+                                        Rectangle()
+                                            .fill(barColor)
+                                            .frame(width: 2)
+                                        VStack(alignment: .leading, spacing: 5) {
+                                            Text("“\(match.commentText)”")
+                                                .font(SwissFont.body)
+                                                .foregroundStyle(SwissColor.ink)
+                                                .textSelection(.enabled)
+                                            SwissFlowLayout(horizontalSpacing: 6, verticalSpacing: 4) {
+                                                SwissTag(match.category.rawValue, tone: match.category == .frustration ? .accent : (match.category == .request ? .caution : .positive))
+                                                SwissTag(match.matchedTrigger)
+                                                if let topic = match.videoTopic, !topic.isEmpty {
+                                                    SwissTag(topic, tone: .ink)
+                                                }
+                                                Text("on @\(match.videoHandle)")
+                                                    .font(SwissFont.micro)
+                                                    .foregroundStyle(SwissColor.inkSecondary)
+                                                if let likes = match.likes, likes > 0 {
+                                                    Text("\(SwissNumber.compact(likes)) likes")
+                                                        .font(SwissFont.microTabular)
+                                                        .foregroundStyle(SwissColor.inkTertiary)
+                                                }
+                                            }
+                                        }
+                                        Spacer()
                                         HStack(spacing: 6) {
-                                            SwissTag(match.category.rawValue, tone: match.category == .frustration ? .accent : (match.category == .request ? .caution : .positive))
-                                            SwissTag(match.matchedTrigger)
-                                            if let topic = match.videoTopic, !topic.isEmpty {
-                                                SwissTag(topic, tone: .ink)
+                                            if let video = library.videos.first(where: { $0.postKey == match.videoPostKey }) {
+                                                Button("View") { onOpenVideo(video) }
+                                                    .buttonStyle(SwissOutlineButtonStyle(compact: true))
                                             }
-                                            Text("on @\(match.videoHandle)")
-                                                .font(SwissFont.micro)
-                                                .foregroundStyle(SwissColor.inkSecondary)
-                                            if let likes = match.likes, likes > 0 {
-                                                Text("\(SwissNumber.compact(likes)) likes")
-                                                    .font(SwissFont.microTabular)
-                                                    .foregroundStyle(SwissColor.inkTertiary)
+                                            Button {
+                                                NSPasteboard.general.clearContents()
+                                                NSPasteboard.general.setString(match.commentText, forType: .string)
+                                                let id = match.id
+                                                withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
+                                                    copiedCommentID = id
+                                                }
+                                                Task { @MainActor in
+                                                    try? await Task.sleep(for: .milliseconds(1600))
+                                                    if copiedCommentID == id {
+                                                        withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
+                                                            copiedCommentID = nil
+                                                        }
+                                                    }
+                                                }
+                                            } label: {
+                                                Text(isCopied ? "Copied" : "Copy")
+                                                    .frame(minWidth: 42)
+                                                    .contentTransition(.opacity)
                                             }
+                                            .buttonStyle(SwissOutlineButtonStyle(active: isCopied, compact: true))
                                         }
                                     }
-                                    Spacer()
-                                    HStack(spacing: 6) {
-                                        if let video = library.videos.first(where: { $0.postKey == match.videoPostKey }) {
-                                            Button("View") { onOpenVideo(video) }
-                                                .buttonStyle(SwissOutlineButtonStyle(compact: true))
-                                        }
-                                        Button(isCopied ? "Copied" : "Copy") {
-                                            NSPasteboard.general.clearContents()
-                                            NSPasteboard.general.setString(match.commentText, forType: .string)
-                                            let id = match.id
-                                            copiedCommentID = id
-                                            Task { @MainActor in
-                                                try? await Task.sleep(for: .milliseconds(1600))
-                                                if copiedCommentID == id { copiedCommentID = nil }
-                                            }
-                                        }
-                                        .buttonStyle(SwissOutlineButtonStyle(active: isCopied, compact: true))
-                                    }
+                                    .padding(.vertical, 8)
+                                    .swissRowHover()
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    SwissHairline()
                                 }
-                                .padding(.vertical, 8)
-                                .swissRowHover()
-                                .fixedSize(horizontal: false, vertical: true)
-                                SwissHairline()
                             }
                         }
                     }

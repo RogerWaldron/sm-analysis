@@ -6,6 +6,7 @@ struct CreatorPipelineView: View {
     let onUpdateOutreach: (String, CreatorOutreachStatus, String?) -> Void
     let onSetTracking: (CreatorHandle, Platform, Bool, Bool) async throws -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var statusFilter: CreatorOutreachStatus? = nil
     @State private var searchText = ""
     @State private var draftingCreator: Creator? = nil
@@ -75,12 +76,18 @@ struct CreatorPipelineView: View {
                 }
 
                 SwissFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-                    Button("All (\(trackedCreators.count))") { statusFilter = nil }
-                        .buttonStyle(SwissOutlineButtonStyle(active: statusFilter == nil, compact: true))
+                    Button("All (\(trackedCreators.count))") {
+                        withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
+                            statusFilter = nil
+                        }
+                    }
+                    .buttonStyle(SwissOutlineButtonStyle(active: statusFilter == nil, compact: true))
                     ForEach(CreatorOutreachStatus.allCases) { status in
                         let count = trackedCreators.filter { $0.effectiveOutreach == status }.count
                         Button("\(status.label) (\(count))") {
-                            statusFilter = (statusFilter == status) ? nil : status
+                            withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
+                                statusFilter = (statusFilter == status) ? nil : status
+                            }
                         }
                         .buttonStyle(SwissOutlineButtonStyle(active: statusFilter == status, compact: true))
                     }
@@ -140,7 +147,7 @@ struct CreatorPipelineView: View {
                                 Text("BEST V÷FOL").frame(width: 78, alignment: .trailing)
                                 Text("STAGE").frame(width: 132, alignment: .leading)
                                 Text("NOTES").frame(width: 170, alignment: .leading)
-                                Text("").frame(width: 126, alignment: .trailing)
+                                Text("").frame(width: 142, alignment: .trailing)
                             }
 
                             ForEach(filteredCreators) { creator in
@@ -156,7 +163,7 @@ struct CreatorPipelineView: View {
                                                 .foregroundStyle(SwissColor.ink)
                                                 .lineLimit(1)
                                         }
-                                        .buttonStyle(.plain)
+                                        .buttonStyle(SwissLinkButtonStyle())
                                         Text(creator.accounts.map { "\($0.platformLabel) @\($0.handle)" }.joined(separator: " · "))
                                             .font(SwissFont.micro)
                                             .foregroundStyle(SwissColor.inkSecondary)
@@ -212,13 +219,13 @@ struct CreatorPipelineView: View {
                                         Button("Draft DM") {
                                             draftingCreator = creator
                                         }
-                                        .buttonStyle(SwissPrimaryButtonStyle(compact: true))
+                                        .buttonStyle(SwissOutlineButtonStyle(compact: true))
                                         Button("Open") {
                                             onOpenCreator(creator.id)
                                         }
                                         .buttonStyle(SwissOutlineButtonStyle(compact: true))
                                     }
-                                    .frame(width: 126, alignment: .trailing)
+                                    .frame(width: 142, alignment: .trailing)
                                 }
                                 .padding(.vertical, 10)
                                 .swissRowHover()

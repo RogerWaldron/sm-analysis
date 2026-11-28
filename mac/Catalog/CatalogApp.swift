@@ -33,6 +33,7 @@ struct CatalogView: View {
         }
     }
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var store = CatalogStore()
     @State private var route: WorkspaceRoute = .allVideos
     @State private var filter = GalleryFilter()
@@ -90,11 +91,15 @@ struct CatalogView: View {
                             Text("\(unread)")
                                 .font(SwissFont.kicker.monospacedDigit())
                                 .foregroundStyle(.white)
+                                .contentTransition(reduceMotion ? .identity : .numericText())
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 1)
                                 .background(SwissColor.accent, in: Rectangle())
+                                .transition(SwissMotion.transition(reduceMotion: reduceMotion))
+                                .accessibilityLabel("\(unread) unread rising signals")
                         }
                     }
+                    .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: risingLastSeenAt)
                     .tag(WorkspaceRoute.risingFeed)
                     Label("Niche Explorer", systemImage: "magnifyingglass").tag(WorkspaceRoute.nicheExplorer)
                     Label("Ad Explorer", systemImage: "megaphone").tag(WorkspaceRoute.adExplorer)

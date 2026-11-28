@@ -125,6 +125,7 @@ struct RisingFeedView: View {
     let onOpenTopic: (String) -> Void
     let onBatchRefresh: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var filter: RisingFeedFilter = .all
 
     private var allItems: [RisingFeedItem] {
@@ -158,15 +159,19 @@ struct RisingFeedView: View {
                     Spacer()
                     if unread > 0 {
                         Button("Mark all read (\(unread))") {
-                            onMarkAllSeen()
+                            withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
+                                onMarkAllSeen()
+                            }
                         }
                         .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                        .transition(SwissMotion.transition(reduceMotion: reduceMotion))
                     }
                     Button("Refresh All") {
                         onBatchRefresh()
                     }
                     .buttonStyle(SwissPrimaryButtonStyle(compact: true))
                 }
+                .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: unread > 0)
 
                 SwissFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
                     ForEach(RisingFeedFilter.allCases) { option in
@@ -176,8 +181,12 @@ struct RisingFeedView: View {
                         case .breakouts: items.filter { $0.kinds.contains(.breakout) }.count
                         case .ads: items.filter { $0.kinds.contains(.newAd) }.count
                         }
-                        Button("\(option.rawValue) (\(count))") { filter = option }
-                            .buttonStyle(SwissOutlineButtonStyle(active: filter == option, compact: true))
+                        Button("\(option.rawValue) (\(count))") {
+                            withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
+                                filter = option
+                            }
+                        }
+                        .buttonStyle(SwissOutlineButtonStyle(active: filter == option, compact: true))
                     }
                 }
             }
@@ -237,7 +246,7 @@ struct RisingFeedView: View {
                                 Text("DELTA").frame(width: 96, alignment: .trailing)
                                 Text("OUTLIER").frame(width: 68, alignment: .trailing)
                                 Text("VIEWS").frame(width: 68, alignment: .trailing)
-                                Text("").frame(width: 56, alignment: .trailing)
+                                Text("").frame(width: 68, alignment: .trailing)
                             }
 
                             ForEach(visible.prefix(60)) { item in
@@ -247,6 +256,7 @@ struct RisingFeedView: View {
                                             .fill(item.isUnread ? SwissColor.accent : Color.clear)
                                             .frame(width: 5, height: 5)
                                             .padding(.top, 5)
+                                            .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: item.isUnread)
                                         VStack(alignment: .leading, spacing: 3) {
                                             Button {
                                                 onOpenVideo(item.video)
@@ -316,7 +326,7 @@ struct RisingFeedView: View {
 
                                     Button("Inspect") { onOpenVideo(item.video) }
                                         .buttonStyle(SwissOutlineButtonStyle(compact: true))
-                                        .frame(width: 56, alignment: .trailing)
+                                        .frame(width: 68, alignment: .trailing)
                                 }
                                 .padding(.vertical, 9)
                                 .swissRowHover()

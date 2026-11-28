@@ -103,6 +103,10 @@ enum SwissMotion {
     static let state = Animation.timingCurve(0.23, 1.0, 0.32, 1.0, duration: 0.18)
     /// Strong ease-out for gliding active-tab indicators (200ms).
     static let tabSlide = Animation.timingCurve(0.23, 1.0, 0.32, 1.0, duration: 0.20)
+    /// Strong ease-out for entering UI elements (200ms).
+    static let enter = Animation.timingCurve(0.23, 1.0, 0.32, 1.0, duration: 0.20)
+    /// Faster strong ease-out for exiting UI elements (140ms — asymmetric enter/exit).
+    static let exit = Animation.timingCurve(0.23, 1.0, 0.32, 1.0, duration: 0.14)
     /// Gentle opacity-only fade used when Reduce Motion is enabled.
     static let reducedFade = Animation.easeOut(duration: 0.12)
 
@@ -114,7 +118,10 @@ enum SwissMotion {
         if reduceMotion {
             return .opacity
         }
-        return .opacity.combined(with: .scale(scale: 0.96))
+        return .asymmetric(
+            insertion: .opacity.combined(with: .scale(scale: 0.96)).animation(enter),
+            removal: .opacity.combined(with: .scale(scale: 0.97)).animation(exit)
+        )
     }
 }
 
@@ -640,13 +647,24 @@ private struct SwissOutlineButtonBody: View {
 }
 
 struct SwissIconButtonStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
     func makeBody(configuration: Configuration) -> some View {
+        SwissIconButtonBody(configuration: configuration)
+    }
+}
+
+private struct SwissIconButtonBody: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+    let configuration: ButtonStyle.Configuration
+
+    var body: some View {
         configuration.label
             .scaleEffect(SwissMotion.pressScale(isPressed: configuration.isPressed, reduceMotion: reduceMotion, amount: 0.90))
-            .opacity(configuration.isPressed ? 0.72 : 1.0)
+            .opacity(configuration.isPressed ? 0.65 : (isHovered ? 0.80 : 1.0))
+            .contentShape(Rectangle())
             .animation(SwissMotion.press, value: configuration.isPressed)
+            .animation(SwissMotion.hover, value: isHovered)
+            .onHover { isHovered = $0 }
     }
 }
 

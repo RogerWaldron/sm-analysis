@@ -481,11 +481,13 @@ enum CreativeBriefGenerator {
 struct CreativeBriefSheet: View {
     let initialBrief: CreativeBrief
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var brief: CreativeBrief
     @State private var enhancing = false
     @State private var statusNote: String?
     @State private var copied = false
     @State private var exportMessage: String?
+    @State private var exportFailed = false
 
     init(brief: CreativeBrief) {
         self.initialBrief = brief
@@ -493,60 +495,90 @@ struct CreativeBriefSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(brief.title).font(.title2.bold())
-                    HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    SwissKicker("CREATIVE BRIEF · \(brief.format.rawValue)")
+                    Text(brief.title)
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundStyle(SwissColor.ink)
+                    HStack(spacing: 6) {
                         if enhancing {
-                            ProgressView().controlSize(.small)
-                            Text("Enhancing \(brief.format.rawValue) brief with Apple Intelligence… · \(brief.references.count) reference(s)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            ProgressView().controlSize(.mini)
+                            Text("Enhancing with Apple Intelligence… · \(brief.references.count) reference(s)")
+                                .font(SwissFont.micro)
+                                .foregroundStyle(SwissColor.inkSecondary)
                         } else {
                             Text(brief.generatedByModel
-                                ? "Enhanced with Apple Intelligence · \(brief.format.rawValue) · \(brief.references.count) reference(s)"
-                                : "Structured \(brief.format.rawValue) brief · \(brief.references.count) reference(s)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                                ? "Enhanced with Apple Intelligence · \(brief.references.count) reference(s)"
+                                : "Structured brief · \(brief.references.count) reference(s)")
+                                .font(SwissFont.micro)
+                                .foregroundStyle(SwissColor.inkSecondary)
                         }
                     }
                     if let statusNote, !enhancing {
                         Text(statusNote)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .font(SwissFont.micro)
+                            .foregroundStyle(SwissColor.inkTertiary)
+                            .transition(SwissMotion.transition(reduceMotion: reduceMotion))
                     }
                 }
                 Spacer()
-                Button(copied ? "Copied" : "Copy Markdown") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(brief.markdown, forType: .string)
-                    copied = true
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(1600))
-                        copied = false
+                HStack(spacing: 6) {
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(brief.markdown, forType: .string)
+                        withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
+                            copied = true
+                        }
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(1600))
+                            withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
+                                copied = false
+                            }
+                        }
+                    } label: {
+                        Text(copied ? "Copied" : "Copy Markdown")
+                            .frame(minWidth: 92)
+                            .contentTransition(.opacity)
                     }
+                    .buttonStyle(SwissOutlineButtonStyle(active: copied, compact: true))
+
+                    Button("Export .md") { exportMarkdown() }
+                        .buttonStyle(SwissOutlineButtonStyle(compact: true))
+
+                    Button("Done") { dismiss() }
+                        .buttonStyle(SwissPrimaryButtonStyle(compact: true))
+                        .keyboardShortcut(.cancelAction)
                 }
-                .buttonStyle(SwissOutlineButtonStyle(active: copied, compact: true))
-                Button("Export .md") { exportMarkdown() }
-                    .buttonStyle(SwissOutlineButtonStyle(compact: true))
-                Button("Done") { dismiss() }
-                    .buttonStyle(SwissPrimaryButtonStyle(compact: true))
-                    .keyboardShortcut(.defaultAction)
             }
+
             if let exportMessage {
-                Text(exportMessage).font(.caption).foregroundStyle(.green)
+                Text(exportMessage)
+                    .font(SwissFont.micro)
+                    .foregroundStyle(exportFailed ? SwissColor.accent : SwissColor.positive)
+                    .transition(SwissMotion.transition(reduceMotion: reduceMotion))
             }
-            Divider()
+
+            SwissHairline(strong: true)
+
             ScrollView {
                 Text(brief.markdown)
-                    .font(.system(.callout, design: .monospaced))
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(SwissColor.ink)
                     .textSelection(.enabled)
+                    .padding(14)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .background(SwissColor.canvas)
+            .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
         }
-        .padding(20)
+        .padding(22)
         .frame(minWidth: 540, idealWidth: 680, minHeight: 420, idealHeight: 560)
+        .background(SwissColor.surface)
+        .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: exportMessage)
+        .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: statusNote)
+        .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: enhancing)
         .task(id: initialBrief.id) {
             guard !brief.generatedByModel else { return }
             enhancing = true
@@ -572,8 +604,15 @@ struct CreativeBriefSheet: View {
         if panel.runModal() == .OK, let url = panel.url {
             do {
                 try Data(brief.markdown.utf8).write(to: url, options: .atomic)
+                exportFailed = false
                 exportMessage = "Saved brief to \(url.lastPathComponent)"
+                let msg = exportMessage
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(3000))
+                    if exportMessage == msg { exportMessage = nil }
+                }
             } catch {
+                exportFailed = true
                 exportMessage = "Export failed: \(error.localizedDescription)"
             }
         }
