@@ -14,11 +14,12 @@ app: catalog-app
 
 catalog-app: target/debug/sm-analysis-playlist
 	cargo build
-	mkdir -p "$(APP_BUNDLE)/MacOS" target/swift-modules
+	mkdir -p "$(APP_BUNDLE)/MacOS" "$(APP_BUNDLE)/Resources" target/swift-modules
 	cp mac/Catalog/Info.plist "$(APP_BUNDLE)/Info.plist"
+	cp mac/Catalog/AppIcon.icns "$(APP_BUNDLE)/Resources/AppIcon.icns"
 	cp target/debug/sm-analysis "$(APP_BUNDLE)/MacOS/sm-analysis"
 	cp target/debug/sm-analysis-playlist "$(APP_BUNDLE)/MacOS/sm-analysis-playlist"
-	xcrun --sdk macosx swiftc -swift-version 6 -target arm64-apple-macosx26.0 -module-cache-path target/swift-modules -parse-as-library -o "$(APP_BUNDLE)/MacOS/SMAnalysis" mac/Catalog/*.swift
+	xcrun --sdk macosx swiftc -swift-version 6 -target arm64-apple-macosx26.0 -module-cache-path target/swift-modules -parse-as-library -o "$(APP_BUNDLE)/MacOS/SMAnalysis" $(filter-out mac/Catalog/generate_icon.swift,$(wildcard mac/Catalog/*.swift))
 	codesign --force --sign - "target/SM Analysis.app"
 
 check: check-playlist test-swift
@@ -30,7 +31,7 @@ check-playlist: target/debug/playlist-probe
 test-swift: target/debug/catalog-tests
 	target/debug/catalog-tests
 
-CATALOG_LIB_SOURCES = $(filter-out mac/Catalog/CatalogApp.swift,$(wildcard mac/Catalog/*.swift))
+CATALOG_LIB_SOURCES = $(filter-out mac/Catalog/CatalogApp.swift mac/Catalog/generate_icon.swift,$(wildcard mac/Catalog/*.swift))
 
 target/debug/catalog-tests: tests/CatalogTests.swift $(CATALOG_LIB_SOURCES)
 	mkdir -p target/debug target/swift-modules
