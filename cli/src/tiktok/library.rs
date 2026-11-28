@@ -312,14 +312,22 @@ pub(super) fn read(db: &Connection) -> Result<Library> {
                 (Some(delta), Some(prev_v)) if prev_v > 0 => Some(delta as f64 / prev_v as f64),
                 _ => None,
             };
-            let views_per_day = match (views, first_views, first_views_at) {
-                (Some(latest_v), Some(first_v), Some(first_t)) if checked_at - first_t >= 3600 => {
-                    let elapsed_days = (checked_at - first_t) as f64 / 86400.0;
-                    Some(((latest_v - first_v).max(0) as f64) / elapsed_days)
+            let now_ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(checked_at);
+            let views_per_day = match (views, published_at) {
+                (Some(latest_v), Some(pub_t)) if now_ts >= pub_t => {
+                    let age_days = ((now_ts - pub_t) as f64 / 86400.0).max(1.0);
+                    Some((latest_v as f64) / age_days)
                 }
-                (Some(latest_v), _, _) => published_at
-                    .filter(|&pub_t| checked_at - pub_t >= 3600)
-                    .map(|pub_t| (latest_v as f64) / ((checked_at - pub_t) as f64 / 86400.0)),
+                (Some(latest_v), None) => match (first_views, first_views_at) {
+                    (Some(first_v), Some(first_t)) if checked_at - first_t >= 3600 => {
+                        let elapsed_days = (checked_at - first_t) as f64 / 86400.0;
+                        Some(((latest_v - first_v).max(0) as f64) / elapsed_days)
+                    }
+                    _ => None,
+                },
                 _ => None,
             };
             let hashtags = serde_json::from_str(&tags).map_err(|e| {

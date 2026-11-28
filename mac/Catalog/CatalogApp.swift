@@ -1037,7 +1037,7 @@ private struct Inspector: View {
                     if let brand = video.brand { row("Brand", brand) }
                     if let format = video.creativeFormat { row("Format", format) }
                     if let hook = video.hookType { row("Hook", hook) }
-                    if let velocity = video.viewsPerDay { row("Velocity", "\(SwissNumber.compact(velocity))/day") }
+                    if let velocity = AnalyticsCore.effectiveViewsPerDay(for: video, now: Date()) { row("Velocity", "\(SwissNumber.compact(velocity))/day") }
                     if let days = video.daysActive, days > 0 { row("Tracked", "\(days)d") }
                     row("Session", video.sessionBadgeLabel)
                     row("Observed", checkDate(video.checkedAt))

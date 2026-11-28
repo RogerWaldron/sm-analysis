@@ -319,10 +319,12 @@ enum AnalyticsCore {
     }
 
     static func effectiveViewsPerDay(for video: Video, now: Date) -> Double? {
+        if let views = video.views, views > 0, let published = video.publishedAt {
+            let ageDays = max(1.0, (now.timeIntervalSince1970 - published) / 86_400.0)
+            return Double(views) / ageDays
+        }
         if let vpd = video.viewsPerDay, vpd > 0 { return vpd }
-        guard let views = video.views, views > 0, let published = video.publishedAt else { return nil }
-        let ageDays = max(1.0, (now.timeIntervalSince1970 - published) / 86_400.0)
-        return Double(views) / ageDays
+        return nil
     }
 
     static func compactAgeText(for publishedAt: Double?, now: Date) -> String? {

@@ -220,7 +220,7 @@ struct AnalyticsHelpView: View {
                 ) {
                     bullet("Why Raw Views Mislead", "A 6-year-old video with 300M views will always sit at #1 by total views even if the algorithm stopped pushing it years ago.")
                     bullet("Recency Windows (All time · 90d · 30d)", "Filters KPIs, peer medians, Breakout Videos, and Top Creators strictly to videos published within the selected window so you see what is winning right now.")
-                    bullet("Views / Day Velocity", "Computed from multi-check growth when available, or age-normalized as views ÷ days since publish date. Sort by Views / Day to spot fast-rising recent breakouts immediately.")
+                    bullet("Views / Day Velocity", "Age-normalized as views ÷ days since publish date (current date − posted date), falling back to multi-check growth only when publish date is unavailable. Sort by Views / Day to spot fast-rising recent breakouts immediately.")
                 }
 
                 card(
