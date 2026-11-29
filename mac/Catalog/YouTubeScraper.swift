@@ -170,9 +170,9 @@ enum YouTubeLocalScraper {
         var seenIDs = Set<String>()
 
         func absorb(_ batch: [NichePost]) {
-            for post in batch where seenIDs.insert(post.postId).inserted {
+            for post in batch {
                 let matchesWindow = wantShorts ? post.isYouTubeShort : !post.isYouTubeShort
-                guard matchesWindow else { continue }
+                guard matchesWindow, seenIDs.insert(post.postId).inserted else { continue }
                 collected.append(post.withRank(collected.count + 1))
             }
         }
@@ -189,14 +189,15 @@ enum YouTubeLocalScraper {
                 }
             }
             absorb(firstPage)
-            verifiedPrimaryResults = primary.ordered && (decoded.identifiedAll || collected.count >= targetCount)
+            verifiedPrimaryResults = decoded.identifiedAll || collected.count >= targetCount
 
             if decoded.identifiedAll, collected.count < targetCount,
                let apiKey = extractInnertubeAPIKey(from: html),
                var nextToken = primary.nextToken {
                 let clientVersion = extractInnertubeClientVersion(from: html) ?? "2.20261125.00.00"
+                var visitedTokens = Set<String>()
                 for _ in 0..<6 {
-                    if collected.count >= targetCount || Task.isCancelled { break }
+                    if collected.count >= targetCount || Task.isCancelled || !visitedTokens.insert(nextToken).inserted { break }
                     guard let contJSON = await fetchInnertubeContinuation(
                         apiKey: apiKey,
                         clientVersion: clientVersion,
@@ -207,14 +208,11 @@ enum YouTubeLocalScraper {
                         paginationFailed = true
                         break
                     }
-                    let beforeCount = collected.count
                     let page = searchResults(in: contJSON, targets: primary.targets)
                     let decoded = parseVideos(fromItems: page.items, now: now, stopAtMissingID: true)
                     absorb(decoded.posts)
-                    verifiedPrimaryResults = verifiedPrimaryResults && page.ordered && (decoded.identifiedAll || collected.count >= targetCount)
-                    guard decoded.identifiedAll, let newToken = page.nextToken,
-                          newToken != nextToken,
-                          collected.count > beforeCount else {
+                    verifiedPrimaryResults = verifiedPrimaryResults && (decoded.identifiedAll || collected.count >= targetCount)
+                    guard decoded.identifiedAll, let newToken = page.nextToken else {
                         break
                     }
                     nextToken = newToken
@@ -797,7 +795,6 @@ enum YouTubeLocalScraper {
     private struct SearchResults {
         var items: [[String: Any]] = []
         var nextToken: String?
-        var ordered = true
         var targets: Set<String>
     }
 
@@ -805,7 +802,7 @@ enum YouTubeLocalScraper {
     /// videos, but their own continuations paginate only that shelf.
     private static func searchResults(in root: Any, targets: Set<String> = ["search-feed"]) -> SearchResults {
         var page = SearchResults(targets: targets)
-        let videoTypes = ["videoRenderer", "reelItemRenderer", "shortsLockupViewModel"]
+        let videoTypes = ["videoRenderer", "reelItemRenderer", "shortsLockupViewModel", "lockupViewModel"]
         func containsVideo(_ value: Any) -> Bool {
             if let rows = value as? [Any] { return rows.contains(where: containsVideo) }
             guard let object = value as? [String: Any] else { return false }
@@ -851,7 +848,7 @@ enum YouTubeLocalScraper {
                 if let child = object[key] { visit(child, inShelf: inShelf); return }
             }
             // An unfamiliar container with video results leaves their rank uncertain.
-            if containsVideo(object) { page.ordered = false }
+            if containsVideo(object) { page.items.append([:]) }
         }
         visit(root)
         return page
@@ -868,7 +865,6 @@ enum YouTubeLocalScraper {
     ) -> (posts: [NichePost], identifiedAll: Bool) {
         var identifiedAll = true
         var posts: [NichePost] = []
-        var seen = Set<String>()
 
         func push(
             videoId: String,
@@ -883,7 +879,6 @@ enum YouTubeLocalScraper {
                 identifiedAll = false
                 return
             }
-            guard seen.insert(videoId).inserted else { return }
             let safeHandle = validatedHandle(rawHandle) ?? (isShort ? "youtube_shorts" : "youtube_creator")
             let tags = Array(Set(
                 title.matches(of: /#([\p{L}\p{M}\p{N}_]+)/)
@@ -946,6 +941,24 @@ enum YouTubeLocalScraper {
                 let viewsText = ((r["viewCountText"] as? [String: Any])?["simpleText"] as? String) ?? runsText(r["viewCountText"]) ?? ""
                 let thumb = (((r["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]])?.last?["url"] as? String)
                 push(videoId: videoId, handle: "youtube_shorts", title: title, isShort: true, views: parseCompactCount(viewsText), publishedAt: nil, thumbnailUrl: thumb)
+            } else if let lockup = item["lockupViewModel"] as? [String: Any] {
+                let context = lockup["rendererContext"] as? [String: Any]
+                let commands = context?["commandContext"] as? [String: Any]
+                let tap = commands?["onTap"] as? [String: Any]
+                let command = tap?["innertubeCommand"] as? [String: Any]
+                let reel = command?["reelWatchEndpoint"] as? [String: Any]
+                let watch = command?["watchEndpoint"] as? [String: Any]
+                let type = lockup["contentType"] as? String
+                if reel == nil && watch == nil {
+                    if type == nil || type == "LOCKUP_CONTENT_TYPE_VIDEO" { identifiedAll = false }
+                    continue
+                }
+                let endpointID = (reel ?? watch)?["videoId"] as? String ?? ""
+                let id = validVideoID(endpointID) ? endpointID : lockup["contentId"] as? String ?? ""
+                let metadata = (lockup["metadata"] as? [String: Any])?["lockupMetadataViewModel"] as? [String: Any]
+                let title = (metadata?["title"] as? [String: Any])?["content"] as? String ?? ""
+                push(videoId: id, handle: "", title: title, isShort: reel != nil,
+                     views: nil, publishedAt: nil, thumbnailUrl: nil)
             } else if let r = item["shortsLockupViewModel"] as? [String: Any] {
                 let entityId = (r["entityId"] as? String) ?? ""
                 let prefix = "shorts-shelf-item-"

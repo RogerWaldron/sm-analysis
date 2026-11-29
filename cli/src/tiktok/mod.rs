@@ -405,7 +405,7 @@ enum CatalogCommand {
     DeleteTopic { term: String },
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Check {
     #[serde(default)]
@@ -427,7 +427,7 @@ struct Check {
     videos: Vec<Observation>,
 }
 
-#[derive(Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 enum Status {
     Complete,
@@ -445,7 +445,7 @@ impl Status {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Observation {
     post_id: String,
@@ -738,7 +738,7 @@ fn delete_topic(db: &mut Connection, raw_term: &str) -> Result<usize> {
         UNION SELECT ?1,platform FROM window_membership WHERE term=?1
         UNION SELECT ?1,platform FROM observation WHERE catalog_term(topic)=?1", [&term])?;
     for (platform, ids) in &changed { queue_post_exports(&tx, platform, ids)?; }
-    let mut media_paths = Vec::new();
+    let selected_root = playlist::selected_root(&tx)?;
     let mut removed_posts = 0;
 
     tx.execute(
@@ -761,6 +761,8 @@ fn delete_topic(db: &mut Connection, raw_term: &str) -> Result<usize> {
         "DELETE FROM window_membership WHERE catalog_term(term) = ?1",
         [&term],
     )?;
+    tx.execute("DELETE FROM unverifiable_window_entry WHERE term=?1", [&term])?;
+    tx.execute("DELETE FROM window_recovery WHERE term=?1", [&term])?;
     tx.execute("DELETE FROM favorite_drop WHERE term = ?1", [&term])?;
     tx.execute("DELETE FROM window_removal WHERE term = ?1", [&term])?;
     tx.execute("DELETE FROM window_sync_time WHERE term = ?1", [&term])?;
@@ -795,7 +797,8 @@ fn delete_topic(db: &mut Connection, raw_term: &str) -> Result<usize> {
                  UNION SELECT thumbnail FROM observation WHERE platform=?1 AND post=?2 AND thumbnail IS NOT NULL
                  UNION SELECT attached_movie FROM video WHERE platform=?1 AND post=?2 AND attached_movie IS NOT NULL")?;
             for path in paths.query_map(key, |r| r.get::<_, String>(0))? {
-                media_paths.push((PathBuf::from(path?), format!("{platform}:{post}")));
+                tx.execute("INSERT OR IGNORE INTO pending_media_cleanup VALUES (?1,?2,?3)",
+                    params![selected_root.to_str(),path?,format!("{platform}:{post}")])?;
             }
         } else {
             // Preserve a movie supplied only by a retiring observation on a surviving post.
@@ -842,12 +845,7 @@ fn delete_topic(db: &mut Connection, raw_term: &str) -> Result<usize> {
         [],
     )?;
     for (platform, ids) in &changed { queue_post_exports(&tx, platform, ids)?; }
-    let root = playlist::export_root(&tx).ok().flatten().and_then(|p| fs::canonicalize(p).ok());
     tx.commit()?;
-    if let Some(root) = root {
-        media::remove_unreferenced_files(db, &root, media_paths)?;
-    }
-    publish_pending_exports(db)?;
     Ok(removed_posts)
 }
 
@@ -939,6 +937,20 @@ fn queue_post_exports(db: &Connection, platform: &str, ids: &[String]) -> Result
 fn publish_when_connected(db: &mut Connection) -> Result<()> {
     if media::configured(db)?.is_some_and(|path| !path.is_dir()) { return Ok(()); }
     publish_pending_exports(db)
+}
+
+fn finish_catalog_publication(db: &mut Connection) -> Result<()> {
+    // Both effects can make progress independently after the database commit.
+    let cleanup = media::finish_pending_cleanup(db);
+    let exports = publish_pending_exports(db);
+    let mut errors: Vec<_> = [cleanup, exports]
+        .into_iter()
+        .filter_map(|result| result.err())
+        .map(|e| e.to_string())
+        .collect();
+    errors.dedup();
+    ensure!(errors.is_empty(), "{}", errors.join("; "));
+    Ok(())
 }
 
 fn publish_pending_exports(db: &mut Connection) -> Result<()> {
@@ -1586,6 +1598,77 @@ fn store_window_check(tx: &Connection, check: Check, base: &Path, term: &str, wi
     store_check_with_window(tx, check, base, Some((term, window)))
 }
 
+// Schema 17 can leave a sealed rank with only its original check digest.
+fn validate_recovery(
+    db: &Connection,
+    check: &Check,
+    term: &str,
+    scope: &str,
+    session_key: &str,
+) -> Result<()> {
+    let key = params![
+        check.platform.as_str(),
+        scope,
+        check.checked_at,
+        check.session_mode.as_str(),
+        session_key
+    ];
+    let records = db
+        .prepare(
+            "SELECT handle,session_label,digest FROM window_recovery
+        WHERE (platform,scope,checked,session_mode,session_key)=(?1,?2,?3,?4,?5)",
+        )?
+        .query_map(key, |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if records.is_empty() {
+        let missing = db
+            .prepare(
+                "SELECT 1 FROM unverifiable_window_entry
+            WHERE (scope,checked,session_mode,session_key)=(?1,?2,?3,?4)",
+            )?
+            .exists(params![
+                scope,
+                check.checked_at,
+                check.session_mode.as_str(),
+                session_key
+            ])?;
+        ensure!(
+            !missing,
+            "original window check digest is unavailable; restore the catalog from a backup to recover this observation"
+        );
+        return Ok(());
+    }
+    let mut candidate = check.clone();
+    let mut spellings = vec![check.videos[0].topic.clone()];
+    if let Some(raw) = &check.videos[0].topic {
+        let canonical = topic_key(raw);
+        let mut stmt = db.prepare("SELECT alias FROM topic_export_alias WHERE term=?1")?;
+        for alias in stmt.query_map([&canonical], |r| r.get::<_, String>(0))? {
+            spellings.push(Some(alias?));
+        }
+        spellings.push(Some(canonical));
+    }
+    for (owner, label, digest) in records {
+        if owner != check.creator {
+            continue;
+        }
+        candidate.session_label = label;
+        for topic in &spellings {
+            candidate.videos[0].topic.clone_from(topic);
+            if format!("{:x}", Sha256::digest(serde_json::to_vec(&candidate)?)) == digest {
+                return Ok(());
+            }
+        }
+    }
+    bail!("different data already exists for the recovered {term} window check")
+}
+
 fn store_check_with_window(tx: &Connection, check: Check, base: &Path, window: Option<(&str, &str)>) -> Result<i64> {
     let NormalizedCheck {
         mut check,
@@ -1598,6 +1681,9 @@ fn store_check_with_window(tx: &Connection, check: Check, base: &Path, window: O
     let scope = if let Some((term, window)) = window {
         format!("{scope}:window:{}:{window}:{term}", window.len())
     } else { scope };
+    if let Some((term, _)) = window {
+        validate_recovery(tx, &check, term, &scope, &session_key)?;
+    }
     let existing: Option<(i64, String, Option<String>)> = tx
         .query_row(
             "SELECT id,digest,session_label FROM account_check WHERE platform=?1 AND handle=?2 AND checked=?3 AND scope=?4 AND session_mode=?5 AND session_key=?6",
@@ -1852,7 +1938,7 @@ fn connect(path: &Path) -> Result<Connection> {
         )?;
         ensure!(empty, "selected database already contains other tables");
         tx.execute_batch(include_str!("schema.sql"))?;
-    } else if app == CREATOR_DB_APP_ID && (1..=18).contains(&version) {
+    } else if app == CREATOR_DB_APP_ID && (1..=19).contains(&version) {
         if version < 2 {
             tx.execute_batch(
                 "ALTER TABLE account_check ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated'));
@@ -2102,9 +2188,10 @@ fn connect(path: &Path) -> Result<Connection> {
     }
     tx.commit()?;
     db.pragma_update(None, "foreign_keys", true)?;
-    if version < 18 {
+    if version < 19 {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 18 {
+        if tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 19 {
+            tx.execute_batch(include_str!("migrate_v19.sql"))?;
             topic_migration::migrate(&tx)?;
         }
         tx.commit()?;
@@ -2120,7 +2207,11 @@ pub fn run(args: CatalogArgs) -> Result<()> {
     };
     let mut db = connect(&path)?;
     match args.command {
-        CatalogCommand::MediaFolder { folder } => media::configure(&mut db, &path, &folder)?,
+        CatalogCommand::MediaFolder { folder } => {
+            media::configure(&mut db, &path, &folder)?;
+            let error = finish_catalog_publication(&mut db).err().map(|e| e.to_string());
+            println!("{}", serde_json::json!({"publicationError":error}));
+        }
         CatalogCommand::ImportPlaylist { url } => {
             let id = playlist::import(&mut db, &path, &url)?;
             println!("{}", serde_json::to_string(&id)?);
@@ -2340,7 +2431,10 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             ensure!(tx.execute("UPDATE video SET handle=?1 WHERE platform='youtube' AND post=?2
                        AND (handle=?1 OR handle IN ('youtube_creator','youtube_shorts','unknown'))",
                        params![owner,post_id])? == 1, "unknown post or conflicting YouTube owner for {post_id}");
+            queue_post_exports(&tx, "youtube", &[post_id])?;
             tx.commit()?;
+            let error = publish_pending_exports(&mut db).err().map(|e| e.to_string());
+            println!("{}", serde_json::json!({"exportError":error}));
         }
         CatalogCommand::ImportTopicStates { file } => {
             #[derive(Deserialize)]
@@ -2420,7 +2514,8 @@ pub fn run(args: CatalogArgs) -> Result<()> {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             queue_post_exports(&tx, platform.as_str(), &posts)?;
             tx.commit()?;
-            publish_pending_exports(&mut db).context("account linked, hashtag export failed")?;
+            let error = publish_pending_exports(&mut db).err().map(|e| e.to_string());
+            println!("{}", serde_json::json!({"exportError":error}));
         }
         CatalogCommand::SetOutreach {
             creator_id,
@@ -2486,7 +2581,8 @@ pub fn run(args: CatalogArgs) -> Result<()> {
         }
         CatalogCommand::DeleteTopic { term } => {
             let removed = delete_topic(&mut db, &term)?;
-            println!("{removed}");
+            let error = finish_catalog_publication(&mut db).err().map(|e| e.to_string());
+            println!("{}", serde_json::json!({"removed":removed,"publicationError":error}));
         }
     }
     Ok(())

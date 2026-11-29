@@ -236,6 +236,41 @@ struct CatalogTests {
             try expectEqual(scrape.isComplete, identifiable)
             try expectEqual(scrape.posts.map(\.postId), identifiable ? [firstID] + Array(ids.prefix(99)) : [])
         }
+        let generic = ["videoRenderer": ["videoId": firstID]]
+        let command = ["innertubeCommand": ["reelWatchEndpoint": ["videoId": firstID]]]
+        let modern: [String: Any] = ["lockupViewModel": [
+            "contentType": "LOCKUP_CONTENT_TYPE_VIDEO", "contentId": firstID,
+            "rendererContext": ["commandContext": ["onTap": command]]]]
+        let unknown: [String: Any] = ["unrecognizedContainer": ["item": modern]]
+        let undecoded: [String: Any] = ["lockupViewModel": ["contentType": "LOCKUP_CONTENT_TYPE_VIDEO"]]
+        let head = Array(reels.prefix(3))
+        let expected = [firstID] + Array(ids.prefix(99))
+        let fixtures: [([[String: Any]], [String])] = [
+            ([generic, first] + reels, expected), ([first, generic] + reels, expected),
+            ([modern] + reels, expected), (head + [unknown] + reels, Array(ids.prefix(3))),
+            (head + [undecoded] + reels, Array(ids.prefix(3)))]
+        for (rows, wanted) in fixtures {
+            let data = try JSONSerialization.data(withJSONObject: ["contents": rows])
+            let html = "<script>var ytInitialData = " + String(decoding: data, as: UTF8.self) + ";</script>"
+            let scrape = try await YouTubeLocalScraper.scrapeWindowVideos(topic: "coffee", window: .youtubeShorts,
+                localBaseURL: "http://fixture.invalid", skipEnrichmentIDs: Set(ids + [firstID])) { request in
+                (Data(html.utf8), makeHTTPResponse(url: request.url!))
+            }
+            try expectEqual(scrape.posts.map(\.postId), wanted)
+            try expectEqual(scrape.isComplete, wanted.count == 100)
+        }
+        let next: [String: Any] = ["continuationItemRenderer": ["continuationEndpoint": ["continuationCommand": ["token": "NEXT"]]]]
+        let initial = try JSONSerialization.data(withJSONObject: ["contents": [generic, next] as [[String: Any]]])
+        let pagedHTML = #"<script>"INNERTUBE_API_KEY":"TESTKEY";var ytInitialData = "# + String(decoding: initial, as: UTF8.self) + ";</script>"
+        let continued = try JSONSerialization.data(withJSONObject: ["onResponseReceivedCommands": [
+            ["appendContinuationItemsAction": ["targetId": "search-feed", "continuationItems": [modern] + reels]]]])
+        let paged = try await YouTubeLocalScraper.scrapeWindowVideos(topic: "coffee", window: .youtubeShorts,
+            localBaseURL: "http://fixture.invalid", skipEnrichmentIDs: Set(ids + [firstID])) { request in
+            let data = request.httpMethod == "POST" ? continued : Data(pagedHTML.utf8)
+            return (data, makeHTTPResponse(url: request.url!))
+        }
+        try expectEqual(paged.posts.map(\.postId), expected)
+        try expectEqual(paged.isComplete, true)
         let report = try JSONDecoder().decode(BatchRecordReport.self,
             from: Data(#"{"saved":1,"errors":["invalid owner"],"exportError":"unavailable"}"#.utf8))
         try expectEqual(report.saved, 1)
@@ -585,6 +620,19 @@ struct CatalogTests {
         try await store.setAdOverride(video, state: .ad)
         try expectEqual(store.library.videos.first?.adOverride, true)
         try expect(store.error?.contains("media offline") == true, "The export failure must remain visible after reloading")
+        for command in [["delete-topic", "coffee"], ["link-account", "old", "new", "--platform", "youtube"]] {
+            for committed in [true, false] {
+                let store = CatalogStore(cliRunner: { args in
+                    if args == ["library"] { return Data(#"{"savedNiches":["changed"]}"#.utf8) }
+                    guard args == command else { throw TestFailure(description: "Unexpected command") }
+                    guard committed else { throw TestFailure(description: "Rejected before commit") }
+                    return Data(#"{"publicationError":"media offline"}"#.utf8)
+                }, defaults: defaults)
+                await store.run(command)?.value
+                try expectEqual(store.savedNiches, committed ? ["changed"] : [])
+                try expectEqual(store.error?.contains("media offline"), committed)
+            }
+        }
         for laterFails in [false, true] {
             let gate = AsyncGate()
             let calls = RecordingBox<Int>()

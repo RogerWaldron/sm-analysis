@@ -806,10 +806,11 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
             .is_some_and(|p| Path::new(p).is_file());
     }
     let media_folder = super::media::configured(db)?;
-    if let Some(folder) = &media_folder {
+    let discovery_root = super::playlist::selected_root(db)?;
+    if discovery_root.is_dir() {
         let missing = videos.iter().filter(|v| !v.downloaded)
             .map(|v| (v.platform.as_str().to_owned(), v.post_id.clone())).collect();
-        let mut sources = super::media::sources(db, folder, &missing)?;
+        let mut sources = super::media::sources(db, &discovery_root, &missing)?;
         for v in videos.iter_mut().filter(|v| !v.downloaded) {
             if let Some(Some(path)) = sources.remove(&(v.platform.as_str().to_owned(), v.post_id.clone())) {
                 v.movie_path = Some(path.to_string_lossy().into_owned());

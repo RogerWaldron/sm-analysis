@@ -96,3 +96,12 @@
 | FP-93–95, FP-97 | Persist pending exports before deleting topic evidence, publish both creators’ summaries after relinking, resolve the default media folder, and return ad-override publication errors separately from the commit. Disconnect and reconnect the destination and compare generated files. |
 | FP-96 | Use canonical topic keys in peer groups. Check that alternate Unicode spellings alone cannot generate an outlier. |
 | FP-98 | Recover Shorts identity from its navigation endpoint and propagate undecodable primary items into completeness. Pass both outcomes through a seeded CLI sync. |
+
+## FP-99 through FP-110
+
+| Findings | Repair and verification |
+| --- | --- |
+| FP-99, FP-100, FP-105 | Preserve surviving replay digests, archive measurements from discarded completions, and queue every topic of affected posts before migration changes their history. Compare upgraded and fresh catalogs and try both replay orders. |
+| FP-101, FP-102, FP-109 | Persist root-specific file cleanup, reconcile owned exports when reselecting a root, and share adjacent-root resolution with discovery. Test offline deletion, a new owner and switching between two folders. |
+| FP-103, FP-104, FP-110 | Queue owner changes in their transaction, separate committed mutations from publication failures, and check metric totals before serialization. Verify UI reloads and independent exports after failure. |
+| FP-106–108 | Classify before deduplication, decode navigation-bearing video lockups and preserve the exact ranked prefix at gaps. Run the synthetic pages through the actual sync payload and replay the corrected response. |

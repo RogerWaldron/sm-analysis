@@ -387,6 +387,10 @@ fn direct_root(db: &Connection, database: &Path) -> Result<PathBuf> {
         );
         return Ok(root);
     }
+    adjacent_root(database)
+}
+
+fn adjacent_root(database: &Path) -> Result<PathBuf> {
     let database = fs::canonicalize(database)?;
     // Adjacent catalogs (including test catalogs) must have independent movie libraries.
     let mut name = database
@@ -395,6 +399,14 @@ fn direct_root(db: &Connection, database: &Path) -> Result<PathBuf> {
         .to_os_string();
     name.push(".videos");
     Ok(database.with_file_name(name))
+}
+
+/// Keep the configured identity available even while the drive is disconnected.
+pub(super) fn selected_root(db: &Connection) -> Result<PathBuf> {
+    match super::media::configured(db)? {
+        Some(root) => Ok(root),
+        None => adjacent_root(Path::new(db.path().context("catalog has no database path")?)),
+    }
 }
 
 /// Automatic exports use an installed library. Direct downloads may create the adjacent default.
@@ -1135,6 +1147,8 @@ fn import_disk_lessons(db: &mut Connection, root: &Path) -> Result<()> {
 pub(super) fn organize_media(db: &mut Connection, database: &Path) -> Result<usize> {
     let root = direct_root(db, database)?;
     ensure!(root.is_dir(), "media folder is unavailable: {}", root.display());
+    super::media::finish_pending_cleanup(db)?;
+    queue_existing_exports(db, &root)?;
     import_disk_lessons(db, &root)?;
     let data_version: i64 = db.query_row("PRAGMA data_version", [], |r| r.get(0))?;
     let mut stmt = db.prepare(
@@ -1328,10 +1342,10 @@ fn aggregate_hashtags(
         sponsored_posts: usize,
         views: Vec<i64>,
         likes: Vec<i64>,
-        total_views: i64,
-        total_likes: i64,
-        total_comments: i64,
-        total_shares: i64,
+        total_views: i128,
+        total_likes: i128,
+        total_comments: i128,
+        total_shares: i128,
     }
 
     let mut by_tag: std::collections::BTreeMap<String, TagAgg> = std::collections::BTreeMap::new();
@@ -1360,17 +1374,17 @@ fn aggregate_hashtags(
             }
             if let Some(v) = row.views {
                 entry.views.push(v);
-                entry.total_views += v;
+                entry.total_views += i128::from(v);
             }
             if let Some(l) = row.likes {
                 entry.likes.push(l);
-                entry.total_likes += l;
+                entry.total_likes += i128::from(l);
             }
             if let Some(c) = row.comments {
-                entry.total_comments += c;
+                entry.total_comments += i128::from(c);
             }
             if let Some(s) = row.shares {
-                entry.total_shares += s;
+                entry.total_shares += i128::from(s);
             }
         }
     }
@@ -1562,6 +1576,36 @@ fn export_metadata(file: &Path, term: &str, platform: &str, scope: &str) -> Opti
         && meta["platform"] == platform
         && super::topic_key(meta["searchTerm"].as_str()?) == super::topic_key(term))
     .then_some(meta)
+}
+
+/// Recover previously published topics even after their last database row was deleted.
+pub(super) fn queue_existing_exports(db: &Connection, root: &Path) -> Result<()> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        for platform in ["youtube", "tiktok"] {
+            let dir = entry.path().join(platform);
+            let file = dir.join("hashtags.json");
+            if dir.is_symlink() || file.is_symlink() || !file.is_file() {
+                continue;
+            }
+            let Ok(meta) = crate::read::<Value>(&file) else {
+                continue;
+            };
+            let Some(term) = meta["searchTerm"].as_str() else {
+                continue;
+            };
+            if meta["scope"] == "niche" && meta["platform"] == platform && !term.trim().is_empty() {
+                db.execute(
+                    "INSERT OR IGNORE INTO pending_hashtag_export VALUES (catalog_term(?1),?2)",
+                    params![term, platform],
+                )?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Write niche-wide `<search_term>/<platform>/hashtags.json` and every creator's

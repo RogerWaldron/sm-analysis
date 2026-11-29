@@ -315,6 +315,15 @@ enum CatalogClient {
         ])
     }
 
+    static func publicationWarning(_ data: Data) throws -> String? {
+        struct Report: Decodable { let exportError: String?; let publicationError: String? }
+        if data.isEmpty || Int(String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)) != nil {
+            return nil // Earlier CLI versions returned an empty response or a deletion count.
+        }
+        let report = try JSONDecoder().decode(Report.self, from: data)
+        return report.publicationError ?? report.exportError
+    }
+
     static func setAdOverride(
         video: Video,
         state: AdOverrideState,
@@ -325,9 +334,7 @@ enum CatalogClient {
             "--platform", video.platform.rawValue,
             "--state", state.rawValue,
         ])
-        struct Report: Decodable { let exportError: String? }
-        if data.isEmpty { return nil } // Older CLIs returned an empty success response.
-        return try JSONDecoder().decode(Report.self, from: data).exportError
+        return try publicationWarning(data)
     }
 
     static func setFavorite(

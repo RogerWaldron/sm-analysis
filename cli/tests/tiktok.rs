@@ -1167,7 +1167,7 @@ fn upgrading_v11_preserves_scope_and_recovers_chronological_rank() {
     assert_eq!(db.json(&["library"])["nicheCreators"].as_array().unwrap().len(), 2);
     let conn = rusqlite::Connection::open(path).unwrap();
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 18);
+    assert_eq!(version, 19);
 }
 
 #[test]
@@ -2674,7 +2674,7 @@ fn export_retries_survive_deletion_and_report_committed_overrides() {
             .unwrap()
     );
     fs::rename(&root, &offline).unwrap();
-    assert!(!db.cmd(&["delete-topic", "food"]).status.success());
+    assert!(db.json(&["delete-topic", "food"])["publicationError"].is_string());
     assert_eq!(db.json(&["library"])["videos"][0]["views"], 100);
     fs::rename(&offline, &root).unwrap();
     // The second deletion has no rows from which to rediscover either topic.
@@ -2757,7 +2757,7 @@ fn unicode_topic_aliases_supply_no_outside_outlier_peers() {
 
 #[test]
 fn v17_recovers_a_missing_winning_rank_from_the_retained_observation_or_replay() {
-    for retained in [false, true] {
+    for (retained, altered_first) in [(false, true), (false, false), (true, false)] {
         let db = Catalog::new();
         let options = json!({"term":"café","complete":true});
         db.sync(1000, vec![ranked(1, 1)], options.clone());
@@ -2782,12 +2782,210 @@ fn v17_recovers_a_missing_winning_rank_from_the_retained_observation_or_replay()
                 .unwrap();
             assert_eq!(db.json(&["library"])["videos"], json!([]));
         }
+        if altered_first {
+            let mut altered = ranked(1, 1);
+            altered["video"]["views"] = json!(999);
+            assert_eq!(db.sync(1000, vec![altered], options.clone())["saved"], 0);
+            let mut other = ranked(1, 1);
+            other["creator"] = json!("other");
+            assert_eq!(db.sync(1000, vec![other], options.clone())["saved"], 0);
+            assert_eq!(db.json(&["library"])["videos"], json!([]));
+        }
         assert_eq!(
-            db.sync(1000, vec![ranked(1, 1)], options)["errors"],
+            db.sync(1000, vec![ranked(1, 1)], options.clone())["errors"],
             json!([])
         );
+        let mut altered = ranked(1, 1);
+        altered["video"]["views"] = json!(999);
+        assert_eq!(db.sync(1000, vec![altered], options)["saved"], 0);
         let lib = db.json(&["library"]);
+        assert_eq!(lib["videos"][0]["views"], 100);
         assert_eq!(lib["videos"][0]["observationCount"], 1);
         assert_eq!(lib["videos"][0]["windowMemberships"][0]["currentRank"], 1);
     }
+}
+
+#[test]
+fn v18_missing_digest_cannot_be_replaced_by_an_unverified_observation() {
+    let db = Catalog::new();
+    let options = json!({"term":"café","complete":true});
+    db.sync(1000, vec![ranked(1, 1)], options.clone());
+    let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+    conn.execute(
+        "INSERT INTO topic_export_alias VALUES ('café',?1)",
+        ["cafe\u{301}"],
+    )
+    .unwrap();
+    conn.execute_batch(
+        "DELETE FROM rank_snapshot; DELETE FROM window_membership; DELETE FROM observation;
+        DELETE FROM account_check; DELETE FROM video; PRAGMA user_version=18;",
+    )
+    .unwrap();
+    let result = db.sync(1000, vec![ranked(1, 1)], options);
+    assert_eq!(result["saved"], 0);
+    assert!(
+        result["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("digest is unavailable")
+    );
+    assert_eq!(db.json(&["library"])["videos"], json!([]));
+}
+
+#[test]
+fn migration_retires_unopposed_losing_measurement_and_republishes_shared_post() {
+    let db = Catalog::new();
+    let root = db.0.path().join("media");
+    fs::create_dir(&root).unwrap();
+    db.ok(&["media-folder", root.to_str().unwrap()]);
+    let mut q = ranked(2, 1);
+    q["video"]["views"] = json!(50);
+    q["video"]["hashtags"] = json!(["beans"]);
+    db.sync(500, vec![q.clone()], json!({"term":"shared"}));
+    db.sync(
+        1000,
+        vec![ranked(1, 1)],
+        json!({"term":"café","complete":true}),
+    );
+    q["video"]["views"] = json!(999);
+    db.sync(1000, vec![q], json!({"term":"alias","complete":true}));
+    let total = |creator: &str| -> Value {
+        let file = root
+            .join("shared")
+            .join(creator)
+            .join("youtube/hashtags.json");
+        let data: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        data["hashtags"][0]["totalViews"].clone()
+    };
+    assert_eq!(total("author"), 999);
+    restore_v16_alias(&db);
+    let history = db.json(&["history", "v2", "--platform", "youtube"]);
+    assert_eq!(history.as_array().unwrap().len(), 1);
+    assert_eq!(history[0]["views"], 50);
+    db.sync(2000, vec![ranked(3, 1)], json!({"term":"unrelated"}));
+    assert_eq!(total(""), 50);
+    assert_eq!(total("author"), 50);
+    let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+    let archived: i64 = conn.query_row("SELECT views FROM superseded_window_check JOIN observation USING(check_id) WHERE post='v2'", [], |r| r.get(0)).unwrap();
+    assert_eq!(archived, 999);
+}
+
+#[test]
+fn offline_deletion_rechecks_owners_and_publishes_to_both_destinations() {
+    let db = Catalog::new();
+    let root = db.0.path().join("media");
+    let other = db.0.path().join("second");
+    let offline = db.0.path().join("offline");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&other).unwrap();
+    db.ok(&["media-folder", root.to_str().unwrap()]);
+    let keep = root.join("shared.mp4");
+    let remove = root.join("deleted.mp4");
+    fs::write(&keep, b"shared").unwrap();
+    fs::write(&remove, b"remove").unwrap();
+    db.save(&check(
+        1000,
+        json!([{"postId":"1","topic":"gone","moviePath":keep},
+                                {"postId":"2","topic":"gone","moviePath":remove}]),
+    ));
+    fs::rename(&root, &offline).unwrap();
+    let result = db.json(&["delete-topic", "gone"]);
+    assert_eq!(result["removed"], 2);
+    assert!(result["publicationError"].is_string());
+    db.save(&check(
+        2000,
+        json!([{"postId":"3","topic":"survives","moviePath":keep}]),
+    ));
+    db.ok(&["media-folder", other.to_str().unwrap()]);
+    fs::rename(&offline, &root).unwrap();
+    assert!(remove.is_file());
+    db.ok(&["media-folder", root.to_str().unwrap()]);
+    assert!(!remove.exists());
+    assert_eq!(fs::read(&keep).unwrap(), b"shared");
+    for folder in [root, other] {
+        let metrics: Value =
+            serde_json::from_slice(&fs::read(folder.join("gone/tiktok/hashtags.json")).unwrap())
+                .unwrap();
+        assert_eq!(metrics["totalPosts"], 0);
+    }
+}
+
+#[test]
+fn default_discovery_and_owner_exports_follow_the_same_post() {
+    let db = Catalog::new();
+    let root = db.0.path().join("creators.sqlite3.videos");
+    let movie = root.join("coffee/youtube-shorts/youtube/Content/first/source.mp4");
+    fs::create_dir_all(movie.parent().unwrap()).unwrap();
+    fs::write(&movie, b"movie").unwrap();
+    db.save(
+        &json!({"platform":"youtube","creator":"youtube_shorts","checkedAt":1000,"source":"test",
+        "status":"complete","videos":[{"postId":"first","topic":"coffee","hashtags":["beans"]}]}),
+    );
+    for explicit in [false, true] {
+        if explicit {
+            db.ok(&["media-folder", root.to_str().unwrap()]);
+        }
+        let library = db.json(&["library"]);
+        let found = library["videos"][0]["moviePath"].as_str().unwrap();
+        assert_eq!(library["videos"][0]["downloaded"], true);
+        assert_eq!(
+            fs::canonicalize(found).unwrap(),
+            fs::canonicalize(&movie).unwrap()
+        );
+    }
+    assert!(db.json(&["resolve-youtube-owner", "first", "confirmed"])["exportError"].is_null());
+    for (creator, count) in [("youtube-shorts", 0), ("confirmed", 1)] {
+        let metrics: Value = serde_json::from_slice(
+            &fs::read(
+                root.join("coffee")
+                    .join(creator)
+                    .join("youtube/hashtags.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(metrics["totalPosts"], count);
+    }
+}
+
+#[test]
+fn hashtag_exports_preserve_totals_beyond_u64_and_allow_other_writes() {
+    let db = Catalog::new();
+    let root = db.0.path().join("creators.sqlite3.videos");
+    fs::create_dir(&root).unwrap();
+    let videos: Vec<_> = (1..=3)
+        .map(|n| {
+            json!({"postId":n.to_string(),"topic":"large","hashtags":["x"],
+        "views":i64::MAX,"likes":i64::MAX,"comments":i64::MAX,"shares":i64::MAX})
+        })
+        .collect();
+    db.save(&check(1000, json!(videos)));
+    let data: Value =
+        serde_json::from_slice(&fs::read(root.join("large/tiktok/hashtags.json")).unwrap())
+            .unwrap();
+    for key in ["totalViews", "totalLikes", "totalComments", "totalShares"] {
+        assert_eq!(
+            data["hashtags"][0][key].to_string(),
+            (3 * i128::from(i64::MAX)).to_string()
+        );
+    }
+    db.save(&check(
+        2000,
+        json!([{"postId":"4","topic":"coffee","views":7,"hashtags":["x"]}]),
+    ));
+    assert!(
+        db.json(&[
+            "set-ad-override",
+            "4",
+            "--platform",
+            "tiktok",
+            "--state",
+            "ad"
+        ])["exportError"]
+            .is_null()
+    );
+    let coffee: Value =
+        serde_json::from_slice(&fs::read(root.join("coffee/tiktok/hashtags.json")).unwrap())
+            .unwrap();
+    assert_eq!(coffee["sponsoredPosts"], 1);
 }

@@ -1,30 +1,3 @@
--- Remember prior spellings so regeneration can retire only exports owned by this topic.
-CREATE TABLE IF NOT EXISTS topic_export_alias (
-    term TEXT NOT NULL, alias TEXT NOT NULL, PRIMARY KEY(term,alias)
-) WITHOUT ROWID;
-WITH spellings(raw) AS (
-    SELECT term FROM window_membership UNION SELECT term FROM rank_snapshot
-    UNION SELECT term FROM favorite_drop UNION SELECT term FROM window_removal
-    UNION SELECT term FROM completed_ranking UNION SELECT term FROM legacy_ranking_cutoff
-    UNION SELECT term FROM window_sync_time UNION SELECT topic FROM observation
-    UNION SELECT query FROM niche_suggestion UNION SELECT query FROM niche_creator
-    UNION SELECT term FROM opportunity_keyword UNION SELECT term FROM topic_state
-)
-INSERT OR IGNORE INTO topic_export_alias
-SELECT catalog_term(raw),raw FROM spellings WHERE raw!=catalog_term(raw);
-
-CREATE TEMP TABLE affected_term(term TEXT PRIMARY KEY);
-INSERT INTO affected_term
-SELECT catalog_term(term) FROM (
-    SELECT term FROM window_membership UNION SELECT term FROM rank_snapshot UNION SELECT term FROM favorite_drop
-    UNION SELECT term FROM window_removal UNION SELECT term FROM completed_ranking
-    UNION SELECT term FROM window_sync_time UNION SELECT term FROM legacy_ranking_cutoff
-) WHERE term!=catalog_term(term) GROUP BY catalog_term(term);
-
--- v17 catalogs may already have merged ranking keys. Legacy observations can
--- also be the only record of the spelling which previously escaped a prune.
-INSERT OR IGNORE INTO affected_term SELECT term FROM topic_export_alias WHERE legacy_term(alias)!=term;
-
 INSERT INTO topic_state SELECT catalog_term(term),status,updated_at FROM topic_state
 WHERE term!=catalog_term(term) ORDER BY updated_at,term
 ON CONFLICT(term) DO UPDATE SET status=excluded.status,updated_at=excluded.updated_at
@@ -59,6 +32,16 @@ WITH completions AS (
 )
 INSERT INTO accepted_position SELECT catalog_term(c.term),c.window,c.session_mode,c.session_label,
     c.scraped_at,j.key,j.value,c.term FROM completions c,json_each(c.assignments) j WHERE c.winner=1;
+-- Remember which raw completion supplied each displaced check before merging scopes.
+CREATE TEMP TABLE rejected_scope AS
+SELECT 'post:'||j.key||':window:'||length(c.window)||':'||c.window||':'||c.term AS scope,
+    c.scraped_at AS checked,c.session_mode,catalog_session_key(c.session_mode,c.session_label) AS session_key
+FROM completed_ranking c,json_each(c.assignments) j
+WHERE catalog_term(c.term) IN affected_term AND NOT EXISTS (
+    SELECT 1 FROM accepted_position a WHERE (a.source_term,a.window,a.session_mode,a.session_label,a.scraped_at,a.post)=
+        (c.term,c.window,c.session_mode,c.session_label,c.scraped_at,j.key));
+CREATE INDEX rejected_scope_key ON rejected_scope(scope,checked,session_mode,session_key);
+
 INSERT OR IGNORE INTO completed_ranking SELECT catalog_term(term),window,session_mode,session_label,scraped_at,assignments
 FROM completed_ranking WHERE term!=catalog_term(term) ORDER BY term;
 DELETE FROM completed_ranking WHERE term!=catalog_term(term);

@@ -11,6 +11,11 @@ CREATE TEMP TABLE accepted_check (
 INSERT INTO accepted_check SELECT 'post:'||post||':window:'||length(window)||':'||window||':'||source_term,
     scraped_at,session_mode,catalog_session_key(session_mode,session_label) FROM accepted_position;
 
+INSERT OR IGNORE INTO superseded_window_check
+    SELECT c.id,c.scope FROM account_check c JOIN rejected_scope r USING(scope,checked,session_mode,session_key);
+UPDATE account_check SET scope='post:retired-window:'||id WHERE id IN (SELECT check_id FROM superseded_window_check)
+    AND scope LIKE 'post:%:window:%';
+
 CREATE TEMP TABLE check_choice AS
 WITH candidates AS (
     SELECT c.*,canonical_window_scope(c.scope) AS canonical,
@@ -28,6 +33,7 @@ UPDATE account_check SET scope='post:retired-window:'||id WHERE id IN (SELECT id
 UPDATE account_check AS c SET scope=k.canonical FROM check_choice k WHERE c.id=k.id AND k.id=k.winner AND c.scope!=k.canonical;
 UPDATE rank_snapshot AS r SET check_id=k.winner FROM check_choice k WHERE r.check_id=k.id AND k.id!=k.winner;
 DROP TABLE check_choice;
+DROP TABLE rejected_scope;
 DROP TABLE accepted_check;
 
 DROP VIEW observed_video;

@@ -147,13 +147,21 @@ final class CatalogStore {
                     break
                 }
             }
+            var warning: String?
             do {
-                if !command.isEmpty { _ = try await self.cliRunner(command) }
+                if let name = command.first {
+                    let data = try await self.cliRunner(command)
+                    if ["delete-topic", "link-account", "media-folder"].contains(name) {
+                        warning = try CatalogClient.publicationWarning(data)
+                    }
+                }
                 try await self.reload()
                 onReloaded?()
+                if let warning { self.error = "Catalog change saved. " + warning }
             } catch {
                 if !(error is CancellationError) {
-                    self.error = error.localizedDescription
+                    self.error = [warning.map { "Catalog change saved. " + $0 }, error.localizedDescription]
+                        .compactMap { $0 }.joined(separator: "\n")
                 }
             }
         }
@@ -543,8 +551,9 @@ final class CatalogStore {
         var errors: [String] = []
         for (id, handle) in owners.sorted(by: { $0.key < $1.key }) {
             do {
-                _ = try await cliRunner(["resolve-youtube-owner", id, handle.rawValue])
+                let data = try await cliRunner(["resolve-youtube-owner", id, handle.rawValue])
                 saved += 1
+                if let warning = try CatalogClient.publicationWarning(data) { errors.append(warning) }
             } catch { errors.append(error.localizedDescription) }
         }
         if saved > 0 { try await reload() }

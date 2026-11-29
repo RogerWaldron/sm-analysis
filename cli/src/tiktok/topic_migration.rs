@@ -9,16 +9,6 @@ pub(super) fn migrate(tx: &Connection) -> Result<()> {
         rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx| Ok(ctx.get::<String>(0)?.trim().to_lowercase()),
     )?;
-    tx.execute_batch(include_str!("migrate_v17.sql"))?;
-    // A suggestion/creator refresh replaces a whole ordered list. Retain one complete list.
-    for table in ["niche_suggestion", "niche_creator"] {
-        tx.execute_batch(&format!("DELETE FROM {table} WHERE rowid IN (
-            SELECT id FROM (SELECT rowid AS id,query,FIRST_VALUE(query) OVER (
-                PARTITION BY platform,catalog_term(query),session_mode,session_key
-                ORDER BY scraped_at DESC,(query=catalog_term(query)) DESC,query) AS winner FROM {table}
-                WHERE catalog_term(query) IN (SELECT term FROM topic_export_alias)) WHERE query!=winner);
-            UPDATE {table} SET query=catalog_term(query) WHERE query!=catalog_term(query);"))?;
-    }
     // Window scopes embed the window name and term. Keep any colliding check's observations and ID.
     tx.create_scalar_function(
         "canonical_window_scope",
@@ -42,8 +32,31 @@ pub(super) fn migrate(tx: &Connection) -> Result<()> {
             Ok(scope)
         },
     )?;
+    let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version == 18 {
+        tx.execute_batch("CREATE TEMP TABLE affected_term(term TEXT PRIMARY KEY);
+            INSERT OR IGNORE INTO affected_term SELECT term FROM topic_export_alias WHERE legacy_term(alias)!=term;")?;
+        tx.execute_batch(include_str!("collect_topic_exports.sql"))?;
+        tx.execute_batch(include_str!("repair_merged_checks.sql"))?;
+        tx.execute_batch("CREATE TEMP TABLE accepted_position AS SELECT c.term,c.window,c.session_mode,c.session_label,
+            c.scraped_at,j.key AS post FROM completed_ranking c,json_each(c.assignments) j WHERE c.term IN affected_term;")?;
+        return finish_migration(tx);
+    }
+    tx.execute_batch(include_str!("collect_topic_aliases.sql"))?;
+    tx.execute_batch(include_str!("collect_topic_exports.sql"))?;
+    tx.execute_batch(include_str!("migrate_v17.sql"))?;
+    // A suggestion/creator refresh replaces a whole ordered list. Retain one complete list.
+    for table in ["niche_suggestion", "niche_creator"] {
+        tx.execute_batch(&format!("DELETE FROM {table} WHERE rowid IN (
+            SELECT id FROM (SELECT rowid AS id,query,FIRST_VALUE(query) OVER (
+                PARTITION BY platform,catalog_term(query),session_mode,session_key
+                ORDER BY scraped_at DESC,(query=catalog_term(query)) DESC,query) AS winner FROM {table}
+                WHERE catalog_term(query) IN (SELECT term FROM topic_export_alias)) WHERE query!=winner);
+            UPDATE {table} SET query=catalog_term(query) WHERE query!=catalog_term(query);"))?;
+    }
     tx.execute_batch(include_str!("migrate_window_checks.sql"))?;
 
+    tx.execute_batch(include_str!("repair_merged_checks.sql"))?;
     let mut stmt = tx.prepare("SELECT m.term,m.window,m.session_mode,m.session_label,m.platform,m.post,
         m.first_seen_at,m.last_seen_at,v.favorite FROM window_membership m JOIN video v USING(platform,post)
         WHERE m.term IN affected_term")?;
@@ -114,19 +127,39 @@ pub(super) fn migrate(tx: &Connection) -> Result<()> {
         DELETE FROM window_membership WHERE rowid IN (SELECT id FROM lost_rank);
         DROP TABLE lost_rank;
         DROP TABLE rank_bounds;")?;
+    finish_migration(tx)
+}
+
+fn finish_migration(tx: &Connection) -> Result<()> {
     tx.execute_batch(
-        "DELETE FROM account_check WHERE scope LIKE 'post:%:window:%'
+        "INSERT OR IGNORE INTO window_recovery(term,platform,scope,checked,session_mode,session_key,handle,session_label,digest)
+            SELECT a.term,c.platform,c.scope,c.checked,c.session_mode,c.session_key,c.handle,c.session_label,c.digest
+            FROM accepted_position a JOIN account_check c ON
+                c.scope='post:'||a.post||':window:'||length(a.window)||':'||a.window||':'||a.term
+                AND c.checked=a.scraped_at AND c.session_mode=a.session_mode
+                AND c.session_key=catalog_session_key(a.session_mode,a.session_label)
+            WHERE NOT EXISTS (SELECT 1 FROM observation WHERE check_id=c.id);
+        INSERT OR IGNORE INTO unverifiable_window_entry
+            SELECT a.term,'post:'||a.post||':window:'||length(a.window)||':'||a.window||':'||a.term,
+                a.scraped_at,a.session_mode,catalog_session_key(a.session_mode,a.session_label)
+            FROM accepted_position a WHERE (SELECT user_version FROM pragma_user_version) IN (17,18)
+                AND NOT EXISTS (SELECT 1 FROM rank_snapshot r WHERE (r.term,r.window,r.session_mode,r.session_label,r.post,r.scraped_at)=
+                    (a.term,a.window,a.session_mode,a.session_label,a.post,a.scraped_at))
+                AND NOT EXISTS (SELECT 1 FROM account_check c WHERE c.scope='post:'||a.post||':window:'||length(a.window)||':'||a.window||':'||a.term
+                    AND c.checked=a.scraped_at AND c.session_mode=a.session_mode AND c.session_key=catalog_session_key(a.session_mode,a.session_label))
+                AND NOT EXISTS (SELECT 1 FROM completed_ranking later WHERE
+                    (later.term,later.window,later.session_mode,later.session_label)=(a.term,a.window,a.session_mode,a.session_label)
+                    AND later.scraped_at>a.scraped_at AND NOT EXISTS (SELECT 1 FROM json_each(later.assignments) WHERE key=a.post));
+        DELETE FROM account_check WHERE scope LIKE 'post:%:window:%'
             AND NOT EXISTS (SELECT 1 FROM observation WHERE check_id=account_check.id)
             AND NOT EXISTS (SELECT 1 FROM rank_snapshot WHERE check_id=account_check.id);
-        CREATE TABLE IF NOT EXISTS pending_hashtag_export (
-            term TEXT NOT NULL, platform TEXT NOT NULL, PRIMARY KEY(term,platform)
-        ) WITHOUT ROWID;
         INSERT OR IGNORE INTO pending_hashtag_export
             SELECT term,CASE window WHEN 'tiktok' THEN 'tiktok' ELSE 'youtube' END
             FROM completed_ranking WHERE term IN affected_term;
         DROP TABLE accepted_position;
         DROP TABLE affected_term;
-        PRAGMA user_version=18;",
+        DROP TABLE changed_post;
+        PRAGMA user_version=19;",
     )?;
     ensure!(
         !tx.prepare("PRAGMA foreign_key_check")?.exists([])?,

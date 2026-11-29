@@ -17,9 +17,17 @@ pub(super) fn configure(db: &mut Connection, database: &Path, path: &Path) -> Re
     let root = fs::canonicalize(path).with_context(|| format!("opening {}", path.display()))?;
     ensure!(root.is_dir(), "select a media folder");
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let previous = super::playlist::selected_root(&tx)?;
+    let root_key = root
+        .to_str()
+        .context("media folder path must be valid UTF-8")?;
+    if previous != root {
+        tx.execute("INSERT OR IGNORE INTO deferred_root_export SELECT ?1,term,platform FROM pending_hashtag_export",
+            [previous.to_str().context("invalid previous media folder path")?])?;
+    }
     tx.execute(
         "INSERT INTO media_folder(id,path) VALUES (1,?) ON CONFLICT(id) DO UPDATE SET path=excluded.path",
-        [root.to_str().context("media folder path must be valid UTF-8")?],
+        [root_key],
     )?;
     let ids = tx
         .prepare("SELECT id FROM playlist ORDER BY id")?
@@ -28,27 +36,35 @@ pub(super) fn configure(db: &mut Connection, database: &Path, path: &Path) -> Re
     for id in ids {
         super::playlist::write_index(&tx, database, &id)?;
     }
+    super::playlist::queue_existing_exports(&tx, &root)?;
+    tx.execute("INSERT OR IGNORE INTO pending_hashtag_export SELECT term,platform FROM deferred_root_export WHERE root=?1", [root_key])?;
+    tx.execute("DELETE FROM deferred_root_export WHERE root=?1", [root_key])?;
     tx.commit()?;
     Ok(())
 }
 
-pub(super) fn remove_unreferenced_files(
-    db: &mut Connection,
-    root: &Path,
-    media_paths: Vec<(PathBuf, String)>,
-) -> Result<()> {
-    if media_paths.is_empty() {
-        return Ok(());
-    }
-    // Recheck current ownership after commit and exclude competing catalog writers during cleanup.
+pub(super) fn finish_pending_cleanup(db: &mut Connection) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if super::playlist::export_root(&tx)?
-        .and_then(|p| fs::canonicalize(p).ok())
-        .as_deref()
-        != Some(root)
-    {
+    let selected = super::playlist::selected_root(&tx)?;
+    let root_key = selected.to_str().context("invalid media folder path")?;
+    let paths = tx
+        .prepare("SELECT path,recording FROM pending_media_cleanup WHERE root=?1")?
+        .query_map([root_key], |r| {
+            Ok((
+                PathBuf::from(r.get::<_, String>(0)?),
+                r.get::<_, String>(1)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if paths.is_empty() {
         return Ok(());
     }
+    ensure!(
+        selected.is_dir(),
+        "media folder is unavailable: {}",
+        selected.display()
+    );
+    let root = fs::canonicalize(&selected)?;
     let mut retained = HashSet::new();
     {
         let mut stmt = tx.prepare(
@@ -62,45 +78,84 @@ pub(super) fn remove_unreferenced_files(
             }
         }
     }
-    for (path, recording) in media_paths {
-        let Ok(file) = fs::canonicalize(&path) else {
-            continue;
-        };
-        if !file.starts_with(root)
-            || retained.contains(&file)
-            || path.is_symlink()
-            || !file.is_file()
+    let mut errors = Vec::new();
+    for (path, recording) in paths {
+        let restored = recording
+            .split_once(':')
+            .context("invalid pending recording ID")?;
+        if !tx
+            .prepare("SELECT 1 FROM video WHERE platform=?1 AND post=?2")?
+            .exists([restored.0, restored.1])?
         {
-            continue;
+            if let Err(error) = remove_retired_file(&root, &path, &recording, &retained) {
+                errors.push(format!("cleaning {}: {error}", path.display()));
+                continue;
+            }
         }
-        if let Some(parent) = file.parent() {
-            let sidecar = parent.join("lesson.json");
-            let lesson = if file.file_name().is_some_and(|name| name == "source.mp4")
-                && !sidecar.is_symlink()
-            {
-                crate::read::<serde_json::Value>(&sidecar).ok()
-            } else {
-                None
-            };
-            let owner = lesson.as_ref().and_then(|l| l["recordingId"].as_str());
-            if owner.is_some_and(|id| id != recording) {
-                continue;
-            }
-            if fs::remove_file(&file).is_err() {
-                continue;
-            }
-            if owner == Some(&recording) && !retained.contains(&sidecar) {
-                let _ = fs::remove_file(sidecar);
-            }
-            for dir in parent.ancestors().take_while(|dir| *dir != root) {
-                if fs::remove_dir(dir).is_err() {
-                    break;
-                }
-            }
+        tx.execute(
+            "DELETE FROM pending_media_cleanup WHERE root=?1 AND path=?2 AND recording=?3",
+            rusqlite::params![root_key, path.to_str(), recording],
+        )?;
+    }
+    tx.commit()?;
+    ensure!(errors.is_empty(), "{}", errors.join("; "));
+    Ok(())
+}
+
+fn remove_retired_file(
+    root: &Path,
+    path: &Path,
+    recording: &str,
+    retained: &HashSet<PathBuf>,
+) -> Result<()> {
+    let (Some(directory), Some(name)) = (path.parent(), path.file_name()) else {
+        return Ok(());
+    };
+    let parent = match directory.canonicalize() {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let file = parent.join(name);
+    if !parent.starts_with(root) || retained.contains(&file) || file.is_symlink() {
+        return Ok(());
+    }
+    let sidecar = parent.join("lesson.json");
+    let lesson = if name == "source.mp4" {
+        match fs::symlink_metadata(&sidecar) {
+            Ok(meta) if meta.is_file() => Some(crate::read::<serde_json::Value>(&sidecar)?),
+            Ok(_) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err.into()),
+        }
+    } else {
+        None
+    };
+    let owner = lesson.as_ref().and_then(|l| l["recordingId"].as_str());
+    if owner.is_some_and(|id| id != recording) {
+        return Ok(());
+    }
+    if let (Some(lesson), Some((platform, post))) = (&lesson, recording.split_once(':')) {
+        if lesson["platform"].as_str().is_some_and(|id| id != platform)
+            || lesson["postId"].as_str().is_some_and(|id| id != post)
+        {
+            return Ok(());
         }
     }
-
-    tx.commit()?;
+    match fs::symlink_metadata(&file) {
+        Ok(metadata) if metadata.is_file() => fs::remove_file(&file)?,
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    if owner == Some(recording) && !retained.contains(&sidecar) {
+        fs::remove_file(sidecar)?;
+    }
+    for dir in parent.ancestors().take_while(|dir| *dir != root) {
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+    }
     Ok(())
 }
 
