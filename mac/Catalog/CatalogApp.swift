@@ -52,6 +52,7 @@ struct CatalogView: View {
     @State private var linkPlatform: Platform = .youtube
     @State private var outreachNotesDraft = ""
     @State private var risingLastSeenAt: Double = RisingFeedStore.lastSeenAt()
+    @State private var videoCreatorSeed: VideoCreatorSeed? = nil
 
     private var library: Library { store.library }
     private var loadState: CatalogLoadState { store.loadState }
@@ -105,6 +106,7 @@ struct CatalogView: View {
                     Label("Ad Explorer", systemImage: "megaphone").tag(WorkspaceRoute.adExplorer)
                     Label("Creator Pipeline", systemImage: "person.2").tag(WorkspaceRoute.creatorPipeline)
                     Label("Hook & Opportunity Bank", systemImage: "text.quote").tag(WorkspaceRoute.hookBank)
+                    Label("Video Creator", systemImage: "film.stack").tag(WorkspaceRoute.videoCreator)
                 } header: {
                     SwissKicker("Workspace")
                 }
@@ -480,7 +482,16 @@ struct CatalogView: View {
                         filter = GalleryFilter(searchTerm: video.topic)
                         selected = video.id
                     }
+                },
+                onSendToVideoCreator: { seed in
+                    videoCreatorSeed = seed
+                    navigate(to: .videoCreator)
                 }
+            )
+        case .videoCreator:
+            VideoCreatorView(
+                library: library,
+                incomingSeed: $videoCreatorSeed
             )
         case .scorecard:
             NicheScorecardView(

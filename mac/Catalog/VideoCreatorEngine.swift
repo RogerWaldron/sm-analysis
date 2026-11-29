@@ -1,0 +1,1994 @@
+import AVFoundation
+import Foundation
+import FoundationModels
+import Speech
+
+// MARK: - Domain Types
+
+enum VideoAspectRatio: String, CaseIterable, Identifiable, Codable, Sendable {
+    case vertical9x16 = "9:16"
+    case landscape16x9 = "16:9"
+    case square1x1 = "1:1"
+
+    var id: String { rawValue }
+
+    var width: Int {
+        switch self {
+        case .vertical9x16: 1080
+        case .landscape16x9: 1920
+        case .square1x1: 1080
+        }
+    }
+
+    var height: Int {
+        switch self {
+        case .vertical9x16: 1920
+        case .landscape16x9: 1080
+        case .square1x1: 1080
+        }
+    }
+
+    var displayLabel: String {
+        switch self {
+        case .vertical9x16: "9:16 Vertical"
+        case .landscape16x9: "16:9 Wide"
+        case .square1x1: "1:1 Square"
+        }
+    }
+
+    var ratio: Double {
+        Double(width) / Double(height)
+    }
+}
+
+enum TeaserVisualStyle: String, CaseIterable, Identifiable, Codable, Sendable {
+    case swissEditorial = "Swiss Editorial"
+    case obsidianKinetic = "Obsidian Kinetic"
+    case studioClean = "Studio Clean"
+
+    var id: String { rawValue }
+}
+
+struct TimedWord: Identifiable, Codable, Equatable, Sendable {
+    let id: String
+    let word: String
+    let start: Double
+    let duration: Double
+
+    var end: Double { start + duration }
+
+    init(id: String? = nil, word: String, start: Double, duration: Double) {
+        self.id = id ?? "\(Int((start * 1000).rounded()))-\(word)"
+        self.word = word
+        self.start = max(0, start)
+        self.duration = max(0.08, duration)
+    }
+}
+
+struct HyperframesPromptDirectives: Codable, Equatable, Sendable {
+    let targetDurationSeconds: Double
+    let keywordTitlesTimedToWords: Bool
+    let numberedPointGraphics: Bool
+    let punchInsEnabled: Bool
+    let noTerminalMode: Bool
+    let isOpener: Bool
+
+    static let defaultOpenerPrompt = "edit the first thirty seconds into a finished opener using Hyperframes. Keyword titles timed to my words. a graphic for each numbered point. Punch-ins where they help. no terminal: no preview, no renders"
+
+    var badgeLabels: [String] {
+        var labels: [String] = ["\(Int(targetDurationSeconds.rounded()))s \(isOpener ? "Opener" : "Teaser")"]
+        if keywordTitlesTimedToWords { labels.append("Timed Keyword Titles") }
+        if numberedPointGraphics { labels.append("Numbered Graphics") }
+        if punchInsEnabled { labels.append("Punch-Ins") }
+        if noTerminalMode { labels.append("No Terminal") }
+        return labels
+    }
+}
+
+struct HyperframesPromptPreset: Identifiable, Equatable, Sendable {
+    let id: String
+    let name: String
+    let prompt: String
+
+    static let all: [HyperframesPromptPreset] = [
+        HyperframesPromptPreset(
+            id: "finished-30s-opener",
+            name: "30s Finished Opener",
+            prompt: HyperframesPromptDirectives.defaultOpenerPrompt
+        ),
+        HyperframesPromptPreset(
+            id: "15s-hook-test",
+            name: "15s Hook Teaser",
+            prompt: "edit the first 15 seconds into a punchy hook opener using Hyperframes. Keyword titles timed to my words. Punch-ins where they help. no terminal: no preview, no renders"
+        ),
+        HyperframesPromptPreset(
+            id: "3-point-myth-buster",
+            name: "3-Point Myth Buster",
+            prompt: "edit the first thirty seconds into a 3-point myth-buster opener using Hyperframes. Keyword titles timed to my words. a graphic for each numbered point. Punch-ins on every reveal. no terminal: no preview, no renders"
+        ),
+        HyperframesPromptPreset(
+            id: "voc-pain-payoff",
+            name: "VoC Pain → Payoff",
+            prompt: "edit the first 25 seconds into a customer-pain opener using Hyperframes. Keyword titles timed to my words. a graphic for each numbered point. Punch-ins on objections and CTA. no terminal: no preview, no renders"
+        ),
+    ]
+}
+
+enum TeaserBeatKind: String, CaseIterable, Identifiable, Codable, Sendable {
+    case hookTitle = "Hook Title"
+    case keywordTitle = "Keyword Title"
+    case numberedPoint = "Numbered Graphic"
+    case ctaCard = "CTA / Payoff"
+
+    var id: String { rawValue }
+
+    var trackIndex: Int {
+        switch self {
+        case .numberedPoint: 1
+        case .hookTitle, .keywordTitle, .ctaCard: 2
+        }
+    }
+}
+
+struct TeaserBeat: Identifiable, Codable, Equatable, Sendable {
+    var id: String
+    var kind: TeaserBeatKind
+    var start: Double
+    var duration: Double
+    var headline: String
+    var keyword: String
+    var subtitle: String
+    var pointNumber: Int?
+    var graphicSymbol: String
+
+    var end: Double { start + duration }
+}
+
+struct PunchInCue: Identifiable, Codable, Equatable, Sendable {
+    var id: String
+    var start: Double
+    var duration: Double
+    var scale: Double
+    var focusYPercent: Double
+    var reason: String
+
+    var end: Double { start + duration }
+}
+
+struct HyperframesStoryboard: Identifiable, Codable, Equatable, Sendable {
+    var id: String
+    var title: String
+    var topic: String?
+    var prompt: String
+    var script: String
+    var aspect: VideoAspectRatio
+    var style: TeaserVisualStyle
+    var durationSeconds: Double
+    var fps: Int
+    var directives: HyperframesPromptDirectives
+    var sourceVideoPath: String?
+    var beats: [TeaserBeat]
+    var punchIns: [PunchInCue]
+    var timedWords: [TimedWord]
+    var generatedByModel: Bool
+}
+
+struct HyperframesBundle: Equatable, Sendable {
+    let compositionID: String
+    let previewHTML: String
+    let exportHTML: String
+    let configJSON: String
+    let readmeMarkdown: String
+}
+
+// MARK: - Discovered Copy Collector
+
+enum DiscoveredCopyKind: String, CaseIterable, Identifiable, Sendable {
+    case hook = "Hooks"
+    case opportunity = "Opportunities"
+    case voc = "VoC Quotes"
+    case caption = "Top Captions"
+
+    var id: String { rawValue }
+}
+
+struct DiscoveredCopySnippet: Identifiable, Equatable, Sendable {
+    let id: String
+    let kind: DiscoveredCopyKind
+    let title: String
+    let body: String
+    let sourceLabel: String
+    let topic: String?
+    let metricBadge: String?
+}
+
+enum DiscoveredCopyCollector {
+    static func topics(in library: Library) -> [String] {
+        Array(
+            Set(
+                library.videos.compactMap(\.topic)
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+            )
+        ).sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
+    static func collect(from library: Library, topic: String? = nil) -> [DiscoveredCopySnippet] {
+        let scopedVideos = library.videos.filter { video in
+            guard let topic, !topic.isEmpty else { return true }
+            return video.topic?.caseInsensitiveCompare(topic) == .orderedSame
+        }
+
+        var snippets: [DiscoveredCopySnippet] = []
+
+        // 1. Deconstructed Hooks & CTAs
+        let hookVideos = scopedVideos
+            .filter { $0.parsedDeconstruction != nil || $0.hookType != nil || $0.ctaText != nil }
+            .sorted { ($0.views ?? -1) > ($1.views ?? -1) }
+        for video in hookVideos.prefix(25) {
+            let decon = video.parsedDeconstruction
+            let hookType = video.hookType ?? decon?.hookType ?? "Hook"
+            var lines: [String] = []
+            if let ocr = decon?.onScreenHookText, !ocr.isEmpty {
+                lines.append(ocr.prefix(3).joined(separator: " "))
+            }
+            if let summary = decon?.hookSummary, !summary.isEmpty {
+                lines.append(summary)
+            } else if let title = video.title, !title.isEmpty {
+                lines.append(title)
+            }
+            if let cta = video.ctaText ?? decon?.cta, !cta.isEmpty, cta.lowercased() != "none detected" {
+                lines.append("CTA: \(cta)")
+            }
+            let body = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !body.isEmpty else { continue }
+            snippets.append(
+                DiscoveredCopySnippet(
+                    id: "hook:\(video.postKey)",
+                    kind: .hook,
+                    title: hookType,
+                    body: body,
+                    sourceLabel: "@\(video.handle)",
+                    topic: video.topic,
+                    metricBadge: video.views.map { "\(SwissNumber.compact($0)) views" }
+                )
+            )
+        }
+
+        // 2. Opportunities (Frustrations, Requests, Mentions)
+        let report = CommentOpportunityAnalyzer.analyze(
+            videos: scopedVideos,
+            customKeywords: library.customKeywords(forTerm: topic)
+        )
+        for match in report.allMatches.prefix(30) {
+            snippets.append(
+                DiscoveredCopySnippet(
+                    id: "opp:\(match.id)",
+                    kind: .opportunity,
+                    title: "\(match.category.rawValue) · \(match.matchedTrigger)",
+                    body: match.commentText,
+                    sourceLabel: "@\(match.videoHandle)",
+                    topic: match.videoTopic,
+                    metricBadge: match.likes.flatMap { $0 > 0 ? "\(SwissNumber.compact($0)) likes" : nil }
+                )
+            )
+        }
+
+        // 3. Voice of Customer verbatim quotes
+        let vocEntries: [(video: Video, comment: SavedComment)] = scopedVideos
+            .flatMap { video in video.usableComments.map { (video: video, comment: $0) } }
+            .sorted { ($0.comment.likes ?? -1) > ($1.comment.likes ?? -1) }
+        for entry in vocEntries.prefix(30) {
+            snippets.append(
+                DiscoveredCopySnippet(
+                    id: "voc:\(entry.video.postKey):\(entry.comment.id)",
+                    kind: .voc,
+                    title: "Verbatim Comment",
+                    body: entry.comment.text,
+                    sourceLabel: "@\(entry.video.handle)",
+                    topic: entry.video.topic,
+                    metricBadge: entry.comment.likes.flatMap { $0 > 0 ? "\(SwissNumber.compact($0)) likes" : nil }
+                )
+            )
+        }
+
+        // 4. Top Performing Video Titles / Captions
+        let topCaptions = scopedVideos
+            .filter { !($0.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
+            .sorted { ($0.views ?? -1) > ($1.views ?? -1) }
+        for video in topCaptions.prefix(25) {
+            let cleanTitle = (video.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard cleanTitle.count >= 10 else { continue }
+            snippets.append(
+                DiscoveredCopySnippet(
+                    id: "cap:\(video.postKey)",
+                    kind: .caption,
+                    title: video.isLikelyAd ? "Ad Copy" : "Viral Caption",
+                    body: cleanTitle,
+                    sourceLabel: "@\(video.handle)",
+                    topic: video.topic,
+                    metricBadge: video.views.map { "\(SwissNumber.compact($0)) views" }
+                )
+            )
+        }
+
+        return snippets
+    }
+
+    /// Auto-builds a crisp 30-second numbered-point teaser script directly from discovered catalog signals.
+    static func autoDraftScript(from library: Library, topic: String?) -> String {
+        let snippets = collect(from: library, topic: topic)
+        let label = topic?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? topic!
+            : (snippets.first?.topic ?? "your niche")
+
+        let hooks = snippets.filter { $0.kind == .hook }
+        let opps = snippets.filter { $0.kind == .opportunity }
+        let vocs = snippets.filter { $0.kind == .voc }
+        let captions = snippets.filter { $0.kind == .caption }
+
+        let openerLine: String
+        if let firstHook = hooks.first {
+            openerLine = firstSentence(of: firstHook.body)
+        } else if let firstCap = captions.first {
+            openerLine = firstSentence(of: firstCap.body)
+        } else {
+            openerLine = "Most people struggle with \(label) because they start with the wrong system."
+        }
+
+        var points: [String] = []
+        for opp in opps.prefix(2) {
+            points.append(firstSentence(of: opp.body))
+        }
+        for hook in hooks.dropFirst().prefix(2) where points.count < 3 {
+            points.append(firstSentence(of: hook.body))
+        }
+        for voc in vocs.prefix(2) where points.count < 3 {
+            points.append(firstSentence(of: voc.body))
+        }
+        for cap in captions.dropFirst().prefix(3) where points.count < 3 {
+            points.append(firstSentence(of: cap.body))
+        }
+
+        let fallbackPoints = [
+            "Lead with the sharpest pain point your audience already voices in comments.",
+            "Show one concrete visual proof moment before pitching any feature.",
+            "Close with a single low-friction action they can try in under sixty seconds.",
+        ]
+        while points.count < 3 {
+            points.append(fallbackPoints[points.count])
+        }
+
+        return """
+        \(openerLine)
+        Here are three things that actually move the needle in \(label):
+        1. \(points[0])
+        2. \(points[1])
+        3. \(points[2])
+        Save this framework and test the opener today.
+        """
+    }
+
+    private static func firstSentence(of text: String) -> String {
+        let collapsed = text
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let range = collapsed.range(of: #"[.!?](\s|$)"#, options: .regularExpression) {
+            let cut = String(collapsed[..<range.upperBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if cut.count >= 16 { return String(cut.prefix(140)) }
+        }
+        return String(collapsed.prefix(140))
+    }
+}
+
+// MARK: - Pure Prompt Parser
+
+enum HyperframesPromptParser {
+    private static let numberWords: [(String, Double)] = [
+        ("ninety", 90), ("sixty", 60), ("forty-five", 45), ("forty five", 45),
+        ("forty", 40), ("thirty-five", 35), ("thirty five", 35), ("thirty", 30),
+        ("twenty-five", 25), ("twenty five", 25), ("twenty", 20),
+        ("fifteen", 15), ("twelve", 12), ("ten", 10),
+    ]
+
+    static func parse(_ prompt: String) -> HyperframesPromptDirectives {
+        let lower = prompt.lowercased()
+        let duration = parseDuration(from: lower) ?? 30.0
+        let keywordTitles = lower.contains("keyword")
+            || lower.contains("title")
+            || lower.contains("timed to")
+            || lower.contains("caption")
+            || lower.contains("kinetic")
+            || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let numberedGraphics = lower.contains("numbered")
+            || lower.contains("graphic")
+            || lower.contains("point")
+            || lower.contains("callout")
+            || lower.contains("step")
+            || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let punchIns = lower.contains("punch-in")
+            || lower.contains("punch in")
+            || lower.contains("punchin")
+            || lower.contains("zoom")
+            || lower.contains("push-in")
+            || lower.contains("push in")
+        let noTerminal = lower.contains("no terminal")
+            || lower.contains("no preview")
+            || lower.contains("no render")
+        let isOpener = lower.contains("opener")
+            || lower.contains("hook")
+            || lower.contains("intro")
+            || lower.contains("first ")
+
+        return HyperframesPromptDirectives(
+            targetDurationSeconds: min(max(duration, 6.0), 120.0),
+            keywordTitlesTimedToWords: keywordTitles,
+            numberedPointGraphics: numberedGraphics,
+            punchInsEnabled: punchIns,
+            noTerminalMode: noTerminal,
+            isOpener: isOpener
+        )
+    }
+
+    private static func parseDuration(from lower: String) -> Double? {
+        if let match = lower.firstMatch(of: /\b(\d{1,3})\s*(?:seconds?|secs?|s)\b/),
+           let seconds = Double(match.1), seconds >= 5, seconds <= 180 {
+            return seconds
+        }
+        for (word, value) in numberWords {
+            if lower.contains("\(word) second") || lower.contains("\(word) sec") || lower.contains("first \(word)") {
+                return value
+            }
+        }
+        return nil
+    }
+}
+
+// MARK: - Storyboard Synthesizer (Pure Deterministic + Optional Apple Intelligence)
+
+@Generable
+private struct GeneratedTeaserBeat {
+    @Guide(description: "Beat type: one of hook, keyword, point, or cta.")
+    var role: String
+    @Guide(description: "Short punchy on-screen headline (3 to 8 words max) strictly derived from the script.")
+    var headline: String
+    @Guide(description: "Single strongest keyword to highlight visually (1 to 2 words).")
+    var keyword: String
+    @Guide(description: "Concise supporting subtitle (max 10 words, or empty string if none).")
+    var subtitle: String
+    @Guide(description: "Point number (1, 2, 3...) when role is point, otherwise 0.")
+    var pointNumber: Int
+}
+
+@Generable
+private struct GeneratedTeaserPlan {
+    @Guide(description: "Short title for the teaser composition (3 to 6 words).")
+    var title: String
+    @Guide(description: "4 to 7 ordered beats covering the full opener script with crisp keyword titles and numbered point graphics.")
+    var beats: [GeneratedTeaserBeat]
+}
+
+enum HyperframesStoryboardGenerator {
+    private static let keywordStopWords: Set<String> = [
+        "the", "and", "for", "that", "this", "with", "from", "your", "you", "are",
+        "was", "were", "have", "has", "had", "not", "but", "into", "about", "just",
+        "they", "them", "their", "what", "when", "where", "which", "who", "how",
+        "here", "there", "will", "would", "could", "should", "can", "all", "one",
+        "two", "three", "first", "second", "third", "point", "number", "step",
+        "more", "most", "very", "really", "actually", "literally", "because", "than",
+    ]
+
+    private static let pointSymbols: [String] = [
+        "spark", "target", "bolt", "layers", "check", "flame",
+    ]
+
+    /// Generates word-level timings across the target duration when no spoken transcript timestamps are supplied.
+    static func synthesizeWordTimings(script: String, targetDuration: Double) -> [TimedWord] {
+        let tokens = script
+            .components(separatedBy: .whitespacesAndNewlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !tokens.isEmpty else { return [] }
+
+        let weights: [Double] = tokens.map { token in
+            var w = max(2.0, Double(token.count) * 0.45)
+            if token.hasSuffix(".") || token.hasSuffix("!") || token.hasSuffix("?") { w += 2.6 }
+            else if token.hasSuffix(",") || token.hasSuffix(":") || token.hasSuffix(";") { w += 1.2 }
+            return w
+        }
+        let totalWeight = max(1.0, weights.reduce(0, +))
+        let usableDuration = max(4.0, targetDuration - 0.6)
+        var cursor = 0.25
+        var result: [TimedWord] = []
+        result.reserveCapacity(tokens.count)
+
+        for (idx, token) in tokens.enumerated() {
+            let dur = (weights[idx] / totalWeight) * usableDuration
+            result.append(TimedWord(id: "w\(idx)", word: token, start: cursor, duration: dur))
+            cursor += dur
+        }
+        return result
+    }
+
+    /// Pure, deterministic storyboard compiler from script + prompt + optional real word timings.
+    static func deterministicStoryboard(
+        script: String,
+        prompt: String,
+        topic: String? = nil,
+        aspect: VideoAspectRatio = .vertical9x16,
+        style: TeaserVisualStyle = .swissEditorial,
+        sourceVideoPath: String? = nil,
+        transcribedWords: [TimedWord] = [],
+        id: String = UUID().uuidString
+    ) -> HyperframesStoryboard {
+        let directives = HyperframesPromptParser.parse(prompt)
+        let trimmedScript = script.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveScript = trimmedScript.isEmpty
+            ? "Stop losing viewers in the first three seconds.\n1. Open with the exact frustration your audience already feels.\n2. Pair every numbered takeaway with a bold visual graphic.\n3. Use subtle punch-ins on key words to lock attention.\nTest this opener structure on your next video."
+            : trimmedScript
+
+        let clippedTranscribed = transcribedWords
+            .filter { $0.start < directives.targetDurationSeconds }
+            .map { w in
+                TimedWord(
+                    id: w.id,
+                    word: w.word,
+                    start: w.start,
+                    duration: min(w.duration, max(0.08, directives.targetDurationSeconds - w.start))
+                )
+            }
+
+        let timedWords: [TimedWord] = clippedTranscribed.isEmpty
+            ? synthesizeWordTimings(script: effectiveScript, targetDuration: directives.targetDurationSeconds)
+            : clippedTranscribed
+
+        let duration = directives.targetDurationSeconds
+        let rawSegments = parseScriptSegments(effectiveScript, numberedGraphics: directives.numberedPointGraphics)
+        let beats = alignSegmentsToTimeline(
+            segments: rawSegments,
+            timedWords: timedWords,
+            totalDuration: duration,
+            directives: directives
+        )
+        let punchIns = directives.punchInsEnabled
+            ? buildPunchInCues(for: beats, totalDuration: duration)
+            : []
+
+        let title = deriveTitle(from: beats, topic: topic)
+        return HyperframesStoryboard(
+            id: id,
+            title: title,
+            topic: topic,
+            prompt: prompt,
+            script: effectiveScript,
+            aspect: aspect,
+            style: style,
+            durationSeconds: duration,
+            fps: 30,
+            directives: directives,
+            sourceVideoPath: sourceVideoPath,
+            beats: beats,
+            punchIns: punchIns,
+            timedWords: timedWords,
+            generatedByModel: false
+        )
+    }
+
+    /// Uses Apple Intelligence (`FoundationModels`) when available to refine beat headlines/keywords,
+    /// falling back seamlessly to the deterministic storyboard.
+    static func generate(
+        script: String,
+        prompt: String,
+        topic: String? = nil,
+        aspect: VideoAspectRatio = .vertical9x16,
+        style: TeaserVisualStyle = .swissEditorial,
+        sourceVideoPath: String? = nil,
+        transcribedWords: [TimedWord] = []
+    ) async -> HyperframesStoryboard {
+        let base = deterministicStoryboard(
+            script: script,
+            prompt: prompt,
+            topic: topic,
+            aspect: aspect,
+            style: style,
+            sourceVideoPath: sourceVideoPath,
+            transcribedWords: transcribedWords
+        )
+
+        let model = SystemLanguageModel.default
+        guard case .available = model.availability else {
+            return base
+        }
+
+        let payload: [String: Any] = [
+            "prompt": prompt,
+            "topic": topic ?? "",
+            "targetDurationSeconds": base.durationSeconds,
+            "script": base.script,
+            "directives": base.directives.badgeLabels,
+        ]
+        let instructions = """
+            You are a short-form motion-graphics editor designing a HyperFrames video opener storyboard.
+            Base every beat headline, emphasized keyword, and numbered point strictly on the provided script and prompt.
+            Keep headlines punchy (3-8 words). Never invent unrelated claims or add commentary outside the script.
+            """
+        do {
+            let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+            let promptJSON = String(decoding: data, as: UTF8.self)
+            let session = LanguageModelSession(model: model, instructions: instructions)
+            #if compiler(>=6.4)
+            let options = GenerationOptions(samplingMode: .greedy)
+            #else
+            let options = GenerationOptions(sampling: .greedy)
+            #endif
+            let response = try await session.respond(to: promptJSON, generating: GeneratedTeaserPlan.self, options: options)
+            let plan = response.content
+            guard !plan.beats.isEmpty else { return base }
+
+            let mappedSegments: [ScriptSegment] = plan.beats.enumerated().map { idx, item in
+                let roleLower = item.role.lowercased()
+                let kind: TeaserBeatKind
+                let pointNum: Int?
+                if roleLower.contains("point") || item.pointNumber > 0 {
+                    kind = base.directives.numberedPointGraphics ? .numberedPoint : .keywordTitle
+                    pointNum = item.pointNumber > 0 ? item.pointNumber : nil
+                } else if idx == 0 || roleLower.contains("hook") {
+                    kind = .hookTitle
+                    pointNum = nil
+                } else if roleLower.contains("cta") || (idx == plan.beats.count - 1 && plan.beats.count >= 4) {
+                    kind = .ctaCard
+                    pointNum = nil
+                } else {
+                    kind = .keywordTitle
+                    pointNum = nil
+                }
+                let headline = item.headline.trimmingCharacters(in: .whitespacesAndNewlines)
+                let keyword = item.keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+                let subtitle = item.subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                return ScriptSegment(
+                    kind: kind,
+                    rawText: "\(headline) \(subtitle)",
+                    headline: headline.isEmpty ? base.title : headline,
+                    keyword: keyword.isEmpty ? strongestKeyword(in: headline) : keyword,
+                    subtitle: subtitle,
+                    pointNumber: pointNum
+                )
+            }
+
+            let alignedBeats = alignSegmentsToTimeline(
+                segments: mappedSegments,
+                timedWords: base.timedWords,
+                totalDuration: base.durationSeconds,
+                directives: base.directives
+            )
+            let punchIns = base.directives.punchInsEnabled
+                ? buildPunchInCues(for: alignedBeats, totalDuration: base.durationSeconds)
+                : []
+            let cleanTitle = plan.title.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            var refined = base
+            refined.title = cleanTitle.isEmpty ? base.title : cleanTitle
+            refined.beats = alignedBeats
+            refined.punchIns = punchIns
+            refined.generatedByModel = true
+            return refined
+        } catch {
+            return base
+        }
+    }
+
+    // MARK: Internal Pure Helpers
+
+    private struct ScriptSegment {
+        let kind: TeaserBeatKind
+        let rawText: String
+        let headline: String
+        let keyword: String
+        let subtitle: String
+        let pointNumber: Int?
+    }
+
+    private static func parseScriptSegments(_ script: String, numberedGraphics: Bool) -> [ScriptSegment] {
+        // Split by newlines first; if it's a single paragraph, split into sentences.
+        let rawLines = script
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        let units: [String]
+        if rawLines.count >= 2 {
+            units = rawLines
+        } else {
+            let sentences = script
+                .replacingOccurrences(of: #"([.!?])\s+"#, with: "$1\n", options: .regularExpression)
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            units = sentences.isEmpty ? [script] : sentences
+        }
+
+        var segments: [ScriptSegment] = []
+        var detectedPointCount = 0
+
+        for (index, line) in units.enumerated() {
+            if let (num, body) = extractNumberedPoint(from: line) {
+                detectedPointCount += 1
+                let (head, sub) = splitHeadlineAndSubtitle(body)
+                segments.append(
+                    ScriptSegment(
+                        kind: numberedGraphics ? .numberedPoint : .keywordTitle,
+                        rawText: line,
+                        headline: head,
+                        keyword: strongestKeyword(in: head),
+                        subtitle: sub,
+                        pointNumber: numberedGraphics ? num : nil
+                    )
+                )
+            } else if index == 0 {
+                let (head, sub) = splitHeadlineAndSubtitle(line)
+                segments.append(
+                    ScriptSegment(
+                        kind: .hookTitle,
+                        rawText: line,
+                        headline: head,
+                        keyword: strongestKeyword(in: head),
+                        subtitle: sub,
+                        pointNumber: nil
+                    )
+                )
+            } else if index == units.count - 1 && units.count >= 3 && looksLikeCTA(line) {
+                let (head, sub) = splitHeadlineAndSubtitle(line)
+                segments.append(
+                    ScriptSegment(
+                        kind: .ctaCard,
+                        rawText: line,
+                        headline: head,
+                        keyword: strongestKeyword(in: head),
+                        subtitle: sub,
+                        pointNumber: nil
+                    )
+                )
+            } else {
+                let (head, sub) = splitHeadlineAndSubtitle(line)
+                segments.append(
+                    ScriptSegment(
+                        kind: .keywordTitle,
+                        rawText: line,
+                        headline: head,
+                        keyword: strongestKeyword(in: head),
+                        subtitle: sub,
+                        pointNumber: nil
+                    )
+                )
+            }
+        }
+
+        // If user asked for numbered point graphics but pasted plain prose without explicit `1. 2. 3.`,
+        // promote middle beats into clean numbered points so the storytelling structure shines.
+        if numberedGraphics && detectedPointCount == 0 && segments.count >= 3 {
+            var nextPoint = 1
+            for idx in 1..<segments.count {
+                let isFinalCTA = (idx == segments.count - 1 && segments[idx].kind == .ctaCard)
+                if !isFinalCTA {
+                    let existing = segments[idx]
+                    segments[idx] = ScriptSegment(
+                        kind: .numberedPoint,
+                        rawText: existing.rawText,
+                        headline: existing.headline,
+                        keyword: existing.keyword,
+                        subtitle: existing.subtitle,
+                        pointNumber: nextPoint
+                    )
+                    nextPoint += 1
+                }
+            }
+        }
+
+        return Array(segments.prefix(8))
+    }
+
+    private static func extractNumberedPoint(from line: String) -> (Int, String)? {
+        if let m = line.firstMatch(of: /(?i)^(?:point\s+|step\s+|#)?(\d{1,2})[.):\-]\s*(.+)$/),
+           let num = Int(m.1), num >= 1, num <= 20 {
+            return (num, String(m.2).trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        let ordinals: [(String, Int)] = [
+            ("first", 1), ("second", 2), ("third", 3), ("fourth", 4), ("fifth", 5),
+            ("number one", 1), ("number two", 2), ("number three", 3), ("number four", 4),
+        ]
+        let lower = line.lowercased()
+        for (prefix, num) in ordinals {
+            if lower.hasPrefix("\(prefix):") || lower.hasPrefix("\(prefix),") || lower.hasPrefix("\(prefix) -") {
+                let rest = String(line.dropFirst(prefix.count + 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !rest.isEmpty { return (num, rest) }
+            }
+        }
+        return nil
+    }
+
+    private static func looksLikeCTA(_ line: String) -> Bool {
+        let l = line.lowercased()
+        let cues = ["save ", "follow", "try ", "test ", "comment", "link", "download", "start ", "click", "join", "subscribe", "check out"]
+        return cues.contains { l.contains($0) }
+    }
+
+    private static func splitHeadlineAndSubtitle(_ raw: String) -> (headline: String, subtitle: String) {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let colon = clean.firstIndex(of: ":") {
+            let left = String(clean[..<colon]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let right = String(clean[clean.index(after: colon)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if left.count >= 4 && left.count <= 48 && !right.isEmpty {
+                return (left, String(right.prefix(88)))
+            }
+        }
+        let words = clean.split(separator: " ").map(String.init)
+        if words.count <= 7 {
+            return (clean, "")
+        }
+        let head = words.prefix(6).joined(separator: " ")
+        let sub = words.dropFirst(6).prefix(12).joined(separator: " ")
+        return (head, sub)
+    }
+
+    static func strongestKeyword(in text: String) -> String {
+        let cleaned = text
+            .replacingOccurrences(of: #"[^A-Za-z0-9'\-\s]"#, with: " ", options: .regularExpression)
+            .split(separator: " ")
+            .map(String.init)
+        let candidates = cleaned.filter { word in
+            let lower = word.lowercased()
+            return word.count >= 3 && !keywordStopWords.contains(lower)
+        }
+        if let longest = candidates.max(by: { lhs, rhs in
+            if lhs.count != rhs.count { return lhs.count < rhs.count }
+            return false
+        }) {
+            return longest
+        }
+        return cleaned.first ?? "FOCUS"
+    }
+
+    private static func alignSegmentsToTimeline(
+        segments: [ScriptSegment],
+        timedWords: [TimedWord],
+        totalDuration: Double,
+        directives: HyperframesPromptDirectives
+    ) -> [TeaserBeat] {
+        guard !segments.isEmpty else { return [] }
+
+        let wordCounts: [Double] = segments.map { seg in
+            let words = seg.rawText.split(separator: " ").count
+            let bonus: Double = seg.kind == .numberedPoint ? 3.0 : (seg.kind == .hookTitle ? 2.0 : 1.0)
+            return max(3.0, Double(words) + bonus)
+        }
+        let totalWeight = max(1.0, wordCounts.reduce(0, +))
+        let safeDuration = max(4.0, totalDuration)
+
+        var cursor = 0.0
+        var beats: [TeaserBeat] = []
+        var symbolIdx = 0
+
+        for (idx, seg) in segments.enumerated() {
+            let share = (wordCounts[idx] / totalWeight) * safeDuration
+            let start: Double
+            if idx == 0 {
+                start = 0.0
+            } else if directives.keywordTitlesTimedToWords,
+                      let matchedWord = findWordAnchor(for: seg.keyword, after: cursor - 0.8, before: min(safeDuration - 1.2, cursor + share * 0.45), in: timedWords) {
+                start = max(cursor, matchedWord.start - 0.12)
+            } else {
+                start = cursor
+            }
+
+            let isLast = idx == segments.count - 1
+            let dur = isLast ? max(1.2, safeDuration - start) : max(1.5, min(share, safeDuration - start - 0.8))
+            let symbol = seg.kind == .numberedPoint ? pointSymbols[symbolIdx % pointSymbols.count] : "title"
+            if seg.kind == .numberedPoint { symbolIdx += 1 }
+
+            beats.append(
+                TeaserBeat(
+                    id: "beat-\(idx + 1)",
+                    kind: seg.kind,
+                    start: (start * 100).rounded() / 100,
+                    duration: (dur * 100).rounded() / 100,
+                    headline: seg.headline,
+                    keyword: seg.keyword,
+                    subtitle: seg.subtitle,
+                    pointNumber: seg.pointNumber,
+                    graphicSymbol: symbol
+                )
+            )
+            cursor = start + dur
+        }
+
+        // Normalize last beat to end cleanly at totalDuration.
+        if var last = beats.last {
+            last.duration = max(1.0, ((safeDuration - last.start) * 100).rounded() / 100)
+            beats[beats.count - 1] = last
+        }
+        return beats
+    }
+
+    private static func findWordAnchor(
+        for keyword: String,
+        after minTime: Double,
+        before maxTime: Double,
+        in words: [TimedWord]
+    ) -> TimedWord? {
+        let needle = keyword.lowercased().trimmingCharacters(in: .punctuationCharacters)
+        guard needle.count >= 3 else { return nil }
+        return words.first { word in
+            word.start >= max(0, minTime)
+                && word.start <= maxTime
+                && word.word.lowercased().trimmingCharacters(in: .punctuationCharacters).contains(needle)
+        }
+    }
+
+    private static func buildPunchInCues(for beats: [TeaserBeat], totalDuration: Double) -> [PunchInCue] {
+        var cues: [PunchInCue] = []
+        for (idx, beat) in beats.enumerated() {
+            switch beat.kind {
+            case .hookTitle:
+                let start = min(max(0.25, beat.start + 0.25), max(0.25, totalDuration - 1.5))
+                let dur = min(2.4, max(1.2, beat.duration * 0.65))
+                cues.append(
+                    PunchInCue(
+                        id: "punch-\(idx + 1)",
+                        start: (start * 100).rounded() / 100,
+                        duration: (dur * 100).rounded() / 100,
+                        scale: 1.12,
+                        focusYPercent: 42,
+                        reason: "Hook emphasis punch-in"
+                    )
+                )
+            case .numberedPoint:
+                let dur = min(2.2, max(1.1, beat.duration * 0.55))
+                cues.append(
+                    PunchInCue(
+                        id: "punch-\(idx + 1)",
+                        start: (beat.start * 100).rounded() / 100,
+                        duration: (dur * 100).rounded() / 100,
+                        scale: idx.isMultiple(of: 2) ? 1.10 : 1.14,
+                        focusYPercent: 44,
+                        reason: "Point \(beat.pointNumber ?? idx) reveal"
+                    )
+                )
+            case .ctaCard:
+                let dur = min(2.4, max(1.0, beat.duration * 0.7))
+                cues.append(
+                    PunchInCue(
+                        id: "punch-\(idx + 1)",
+                        start: (beat.start * 100).rounded() / 100,
+                        duration: (dur * 100).rounded() / 100,
+                        scale: 1.11,
+                        focusYPercent: 46,
+                        reason: "Closing payoff push-in"
+                    )
+                )
+            case .keywordTitle:
+                // Place punch-in on alternating keyword beats to avoid over-zooming.
+                if idx.isMultiple(of: 2) {
+                    let dur = min(1.8, max(1.0, beat.duration * 0.5))
+                    cues.append(
+                        PunchInCue(
+                            id: "punch-\(idx + 1)",
+                            start: (beat.start * 100).rounded() / 100,
+                            duration: (dur * 100).rounded() / 100,
+                            scale: 1.09,
+                            focusYPercent: 45,
+                            reason: "Keyword emphasis: \(beat.keyword)"
+                        )
+                    )
+                }
+            }
+        }
+        return cues
+    }
+
+    private static func deriveTitle(from beats: [TeaserBeat], topic: String?) -> String {
+        if let first = beats.first?.headline, !first.isEmpty {
+            return String(first.prefix(48))
+        }
+        if let topic, !topic.isEmpty {
+            return "\(topic) Teaser Opener"
+        }
+        return "HyperFrames Opener"
+    }
+}
+
+// MARK: - Pure HyperFrames HTML/CSS/JS Compiler
+
+enum HyperframesHTMLCompiler {
+    static func compile(
+        _ storyboard: HyperframesStoryboard,
+        previewVideoSrc: String? = nil,
+        exportVideoRelativeSrc: String? = nil
+    ) -> HyperframesBundle {
+        let slug = slugify(storyboard.title)
+        let previewHTML = renderHTML(storyboard: storyboard, videoSrc: previewVideoSrc, includeInteractiveBridge: true)
+        let exportHTML = renderHTML(storyboard: storyboard, videoSrc: exportVideoRelativeSrc, includeInteractiveBridge: true)
+
+        let configObject: [String: Any] = [
+            "compositionId": slug,
+            "entry": "index.html",
+            "width": storyboard.aspect.width,
+            "height": storyboard.aspect.height,
+            "fps": storyboard.fps,
+            "duration": storyboard.durationSeconds,
+            "style": storyboard.style.rawValue,
+            "directives": [
+                "keywordTitlesTimedToWords": storyboard.directives.keywordTitlesTimedToWords,
+                "numberedPointGraphics": storyboard.directives.numberedPointGraphics,
+                "punchInsEnabled": storyboard.directives.punchInsEnabled,
+                "noTerminalMode": storyboard.directives.noTerminalMode,
+            ],
+        ]
+        let configData = (try? JSONSerialization.data(withJSONObject: configObject, options: [.prettyPrinted, .sortedKeys])) ?? Data("{}".utf8)
+        let configJSON = String(decoding: configData, as: UTF8.self)
+
+        let readme = """
+        # \(storyboard.title)
+
+        Generated by **SM Analysis · Video Creator** for **HyperFrames**.
+
+        - Composition ID: `\(slug)`
+        - Canvas: `\(storyboard.aspect.width)x\(storyboard.aspect.height)` @ `\(storyboard.fps) fps`
+        - Duration: `\(formatSeconds(storyboard.durationSeconds))s`
+        - Visual Style: `\(storyboard.style.rawValue)`
+        - Beats: `\(storyboard.beats.count)` · Punch-Ins: `\(storyboard.punchIns.count)`
+
+        ## Prompt
+        > \(storyboard.prompt)
+
+        ## Optional HyperFrames CLI Commands
+        ```bash
+        npx hyperframes lint
+        npx hyperframes preview
+        npx hyperframes render --output \(slug).mp4
+        ```
+        """
+
+        return HyperframesBundle(
+            compositionID: slug,
+            previewHTML: previewHTML,
+            exportHTML: exportHTML,
+            configJSON: configJSON,
+            readmeMarkdown: readme
+        )
+    }
+
+    private static func renderHTML(
+        storyboard: HyperframesStoryboard,
+        videoSrc: String?,
+        includeInteractiveBridge: Bool
+    ) -> String {
+        let slug = slugify(storyboard.title)
+        let w = storyboard.aspect.width
+        let h = storyboard.aspect.height
+        let dur = formatSeconds(storyboard.durationSeconds)
+        let palette = StylePalette.forStyle(storyboard.style, hasVideo: videoSrc != nil)
+
+        let beatElements = storyboard.beats.map { beat -> String in
+            let start = formatSeconds(beat.start)
+            let beatDur = formatSeconds(beat.duration)
+            let track = beat.kind.trackIndex
+            switch beat.kind {
+            case .hookTitle:
+                return """
+                <div class="hf-clip hf-hook" data-clip-id="\(escapeAttr(beat.id))" data-start="\(start)" data-duration="\(beatDur)" data-track-index="\(track)">
+                  <div class="hf-kicker">OPENER · \(escapeHTML(storyboard.topic?.uppercased() ?? "STORYTELLING"))</div>
+                  <h1 class="hf-headline">\(highlightKeyword(beat.headline, keyword: beat.keyword))</h1>
+                  \(beat.subtitle.isEmpty ? "" : "<p class=\"hf-sub\">\(escapeHTML(beat.subtitle))</p>")
+                </div>
+                """
+            case .keywordTitle:
+                return """
+                <div class="hf-clip hf-keyword-card" data-clip-id="\(escapeAttr(beat.id))" data-start="\(start)" data-duration="\(beatDur)" data-track-index="\(track)">
+                  <div class="hf-keyword-pill">\(escapeHTML(beat.keyword.uppercased()))</div>
+                  <h2 class="hf-keyword-headline">\(highlightKeyword(beat.headline, keyword: beat.keyword))</h2>
+                  \(beat.subtitle.isEmpty ? "" : "<p class=\"hf-sub\">\(escapeHTML(beat.subtitle))</p>")
+                </div>
+                """
+            case .numberedPoint:
+                let numStr = String(format: "%02d", beat.pointNumber ?? 1)
+                let iconSVG = svgIcon(for: beat.graphicSymbol, accent: palette.accent)
+                return """
+                <div class="hf-clip hf-point-card" data-clip-id="\(escapeAttr(beat.id))" data-start="\(start)" data-duration="\(beatDur)" data-track-index="\(track)">
+                  <div class="hf-point-header">
+                    <div class="hf-point-num">\(numStr)</div>
+                    <div class="hf-point-icon">\(iconSVG)</div>
+                  </div>
+                  <div class="hf-point-bar"><span></span></div>
+                  <h2 class="hf-point-title">\(highlightKeyword(beat.headline, keyword: beat.keyword))</h2>
+                  \(beat.subtitle.isEmpty ? "" : "<p class=\"hf-point-sub\">\(escapeHTML(beat.subtitle))</p>")
+                </div>
+                """
+            case .ctaCard:
+                return """
+                <div class="hf-clip hf-cta-card" data-clip-id="\(escapeAttr(beat.id))" data-start="\(start)" data-duration="\(beatDur)" data-track-index="\(track)">
+                  <div class="hf-kicker">TAKEAWAY</div>
+                  <h2 class="hf-cta-title">\(highlightKeyword(beat.headline, keyword: beat.keyword))</h2>
+                  \(beat.subtitle.isEmpty ? "" : "<p class=\"hf-sub\">\(escapeHTML(beat.subtitle))</p>")
+                  <div class="hf-cta-badge">\(escapeHTML(beat.keyword.uppercased())) →</div>
+                </div>
+                """
+            }
+        }.joined(separator: "\n")
+
+        let videoLayer: String
+        if let videoSrc, !videoSrc.isEmpty {
+            videoLayer = """
+            <video id="hf-source-video" class="hf-media-layer" data-start="0" data-duration="\(dur)" data-track-index="0" src="\(escapeAttr(videoSrc))" playsinline preload="auto"></video>
+            <div class="hf-scrim"></div>
+            """
+        } else {
+            videoLayer = """
+            <div class="hf-studio-backdrop" data-start="0" data-duration="\(dur)" data-track-index="0">
+              <div class="hf-grid-overlay"></div>
+              <div class="hf-orb hf-orb-a"></div>
+              <div class="hf-orb hf-orb-b"></div>
+            </div>
+            """
+        }
+
+        let punchInsJSON = encodeJSON(storyboard.punchIns)
+        let wordsJSON = encodeJSON(storyboard.timedWords)
+        let isVertical = storyboard.aspect == .vertical9x16
+        let headlineSize = isVertical ? 82 : 72
+        let pointTitleSize = isVertical ? 64 : 56
+        let subSize = isVertical ? 36 : 32
+        let safePadX = isVertical ? 84 : 112
+
+        let runtimeScript = includeInteractiveBridge ? """
+        <script>
+        (function() {
+          const DURATION = \(dur);
+          const PUNCH_INS = \(punchInsJSON);
+          const WORDS = \(wordsJSON);
+          const stage = document.getElementById('stage');
+          const camera = document.getElementById('camera-rig');
+          const clips = Array.from(document.querySelectorAll('.hf-clip'));
+          const progressFill = document.getElementById('hf-progress-fill');
+          const captionRail = document.getElementById('hf-caption-rail');
+          const sourceVideo = document.getElementById('hf-source-video');
+
+          let currentTime = 0;
+          let playing = false;
+          let lastFrameTs = null;
+          let rafId = null;
+
+          function fitStage() {
+            const vw = window.innerWidth || \(w);
+            const vh = window.innerHeight || \(h);
+            const scale = Math.min(vw / \(w), vh / \(h));
+            stage.style.transform = 'translate(-50%, -50%) scale(' + scale.toFixed(5) + ')';
+          }
+          window.addEventListener('resize', fitStage);
+          fitStage();
+
+          function easeOutCubic(x) { return 1 - Math.pow(1 - Math.max(0, Math.min(1, x)), 3); }
+          function easeInOutQuad(x) { return x < 0.5 ? 2*x*x : 1 - Math.pow(-2*x + 2, 2)/2; }
+
+          function renderFrame(t) {
+            currentTime = Math.max(0, Math.min(DURATION, t));
+            if (progressFill) {
+              progressFill.style.width = ((currentTime / Math.max(0.01, DURATION)) * 100).toFixed(2) + '%';
+            }
+
+            // Camera punch-in rig
+            let camScale = 1.0;
+            let camOriginY = 45;
+            for (const cue of PUNCH_INS) {
+              if (currentTime >= cue.start && currentTime <= cue.start + cue.duration) {
+                const local = (currentTime - cue.start) / Math.max(0.01, cue.duration);
+                const envelope = local < 0.22
+                  ? easeOutCubic(local / 0.22)
+                  : (local > 0.78 ? easeOutCubic((1 - local) / 0.22) : 1.0);
+                const candidate = 1.0 + (cue.scale - 1.0) * envelope;
+                if (candidate > camScale) {
+                  camScale = candidate;
+                  camOriginY = cue.focusYPercent || 45;
+                }
+              }
+            }
+            if (camera) {
+              camera.style.transformOrigin = '50% ' + camOriginY + '%';
+              camera.style.transform = 'scale(' + camScale.toFixed(4) + ')';
+            }
+
+            // Clip visibility and smooth entrance/exit transitions
+            for (const el of clips) {
+              const s = parseFloat(el.dataset.start || '0');
+              const d = parseFloat(el.dataset.duration || '1');
+              const e = s + d;
+              if (currentTime >= s && currentTime < e) {
+                const inP = Math.min(1, (currentTime - s) / 0.28);
+                const outP = Math.min(1, (e - currentTime) / 0.22);
+                const alpha = Math.min(easeOutCubic(inP), easeOutCubic(outP));
+                const lift = (1 - easeOutCubic(inP)) * 34;
+                const pop = 0.96 + 0.04 * easeOutCubic(inP);
+                el.style.opacity = alpha.toFixed(3);
+                el.style.transform = 'translateY(' + lift.toFixed(1) + 'px) scale(' + pop.toFixed(4) + ')';
+                el.style.pointerEvents = 'auto';
+                const bar = el.querySelector('.hf-point-bar span');
+                if (bar) {
+                  const pct = Math.max(0, Math.min(1, (currentTime - s) / Math.max(0.01, d)));
+                  bar.style.width = (easeInOutQuad(pct) * 100).toFixed(1) + '%';
+                }
+              } else {
+                el.style.opacity = '0';
+                el.style.transform = 'translateY(28px) scale(0.96)';
+                el.style.pointerEvents = 'none';
+              }
+            }
+
+            // Timed word-by-word caption rail
+            if (captionRail && WORDS.length > 0) {
+              let activeIdx = -1;
+              for (let i = 0; i < WORDS.length; i++) {
+                if (currentTime >= WORDS[i].start && currentTime <= WORDS[i].start + WORDS[i].duration + 0.18) {
+                  activeIdx = i;
+                  break;
+                }
+              }
+              if (activeIdx === -1) {
+                for (let i = WORDS.length - 1; i >= 0; i--) {
+                  if (WORDS[i].start <= currentTime) { activeIdx = i; break; }
+                }
+              }
+              if (activeIdx >= 0) {
+                const chunkStart = Math.floor(activeIdx / 6) * 6;
+                const slice = WORDS.slice(chunkStart, chunkStart + 6);
+                captionRail.innerHTML = slice.map((w, idx) => {
+                  const isCurrent = (chunkStart + idx) === activeIdx;
+                  const safe = w.word.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+                  return '<span class="hf-word' + (isCurrent ? ' active' : '') + '">' + safe + '</span>';
+                }).join(' ');
+                captionRail.style.opacity = '1';
+              } else {
+                captionRail.style.opacity = '0';
+              }
+            }
+
+            if (sourceVideo && !playing && Math.abs((sourceVideo.currentTime || 0) - currentTime) > 0.08) {
+              try { sourceVideo.currentTime = currentTime; } catch (_) {}
+            }
+          }
+
+          function notifyHost() {
+            if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hfPlayer) {
+              window.webkit.messageHandlers.hfPlayer.postMessage({
+                time: currentTime,
+                playing: playing,
+                duration: DURATION
+              });
+            }
+          }
+
+          function tick(ts) {
+            if (!playing) return;
+            if (lastFrameTs === null) lastFrameTs = ts;
+            const dt = (ts - lastFrameTs) / 1000;
+            lastFrameTs = ts;
+            let nextTime = currentTime + dt;
+            if (sourceVideo && !sourceVideo.paused && isFinite(sourceVideo.currentTime)) {
+              nextTime = sourceVideo.currentTime;
+            }
+            if (nextTime >= DURATION) {
+              renderFrame(DURATION);
+              playing = false;
+              if (sourceVideo) sourceVideo.pause();
+              notifyHost();
+              return;
+            }
+            renderFrame(nextTime);
+            notifyHost();
+            rafId = requestAnimationFrame(tick);
+          }
+
+          window.__hfSeek = function(t) { renderFrame(Number(t) || 0); };
+          window.hfPlayer = {
+            play: function() {
+              if (currentTime >= DURATION - 0.05) currentTime = 0;
+              playing = true;
+              lastFrameTs = null;
+              if (sourceVideo) {
+                try { sourceVideo.currentTime = currentTime; } catch (_) {}
+                sourceVideo.play().catch(function() {});
+              }
+              notifyHost();
+              rafId = requestAnimationFrame(tick);
+            },
+            pause: function() {
+              playing = false;
+              if (rafId) cancelAnimationFrame(rafId);
+              if (sourceVideo) sourceVideo.pause();
+              notifyHost();
+            },
+            seek: function(t) {
+              renderFrame(Number(t) || 0);
+              if (sourceVideo) { try { sourceVideo.currentTime = currentTime; } catch (_) {} }
+              notifyHost();
+            },
+            setMuted: function(muted) {
+              if (sourceVideo) sourceVideo.muted = Boolean(muted);
+            }
+          };
+
+          renderFrame(0.35);
+        })();
+        </script>
+        """ : ""
+
+        return """
+        <!DOCTYPE html>
+        <html lang="en">
+        <head>
+          <meta charset="UTF-8" />
+          <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+          <title>\(escapeHTML(storyboard.title))</title>
+          <style>
+            * { box-sizing: border-box; margin: 0; padding: 0; }
+            html, body {
+              width: 100%;
+              height: 100%;
+              overflow: hidden;
+              background: #0d0e11;
+              font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Helvetica Neue", Arial, sans-serif;
+              -webkit-font-smoothing: antialiased;
+            }
+            #stage {
+              position: absolute;
+              top: 50%;
+              left: 50%;
+              width: \(w)px;
+              height: \(h)px;
+              transform: translate(-50%, -50%);
+              transform-origin: center center;
+              overflow: hidden;
+              background: \(palette.canvas);
+              color: \(palette.ink);
+            }
+            #camera-rig {
+              position: absolute;
+              inset: 0;
+              will-change: transform;
+            }
+            .hf-media-layer {
+              position: absolute;
+              inset: 0;
+              width: 100%;
+              height: 100%;
+              object-fit: cover;
+            }
+            .hf-scrim {
+              position: absolute;
+              inset: 0;
+              background: linear-gradient(180deg, rgba(10,12,16,0.46) 0%, rgba(10,12,16,0.18) 42%, rgba(10,12,16,0.72) 100%);
+            }
+            .hf-studio-backdrop {
+              position: absolute;
+              inset: 0;
+              background: \(palette.backdropGradient);
+            }
+            .hf-grid-overlay {
+              position: absolute;
+              inset: 0;
+              background-image:
+                linear-gradient(\(palette.gridLine) 1px, transparent 1px),
+                linear-gradient(90deg, \(palette.gridLine) 1px, transparent 1px);
+              background-size: 96px 96px;
+              opacity: 0.5;
+            }
+            .hf-orb {
+              position: absolute;
+              border-radius: 9999px;
+              filter: blur(110px);
+              opacity: 0.24;
+            }
+            .hf-orb-a {
+              width: 560px; height: 560px;
+              top: -120px; right: -120px;
+              background: \(palette.accent);
+            }
+            .hf-orb-b {
+              width: 480px; height: 480px;
+              bottom: -140px; left: -100px;
+              background: \(palette.secondaryGlow);
+            }
+            .hf-progress-track {
+              position: absolute;
+              top: 0; left: 0; right: 0;
+              height: 10px;
+              background: \(palette.progressTrack);
+              z-index: 40;
+            }
+            #hf-progress-fill {
+              height: 100%;
+              width: 0%;
+              background: \(palette.accent);
+            }
+            .hf-clip {
+              position: absolute;
+              left: \(safePadX)px;
+              right: \(safePadX)px;
+              top: 50%;
+              margin-top: \(isVertical ? "-320px" : "-230px");
+              opacity: 0;
+              will-change: opacity, transform;
+              z-index: 20;
+            }
+            .hf-kicker {
+              display: inline-block;
+              font-size: 24px;
+              font-weight: 700;
+              letter-spacing: 0.16em;
+              text-transform: uppercase;
+              color: \(palette.accent);
+              margin-bottom: 24px;
+            }
+            .hf-headline {
+              font-size: \(headlineSize)px;
+              font-weight: 850;
+              line-height: 1.04;
+              letter-spacing: -0.03em;
+              color: \(palette.ink);
+              text-shadow: \(palette.textShadow);
+            }
+            .hf-keyword-card {
+              background: \(palette.cardBg);
+              border: 2px solid \(palette.cardBorder);
+              padding: 52px 56px;
+              backdrop-filter: blur(18px);
+            }
+            .hf-keyword-pill {
+              display: inline-block;
+              background: \(palette.accent);
+              color: #ffffff;
+              font-size: 24px;
+              font-weight: 800;
+              letter-spacing: 0.12em;
+              padding: 10px 22px;
+              margin-bottom: 28px;
+            }
+            .hf-keyword-headline {
+              font-size: \(pointTitleSize)px;
+              font-weight: 800;
+              line-height: 1.08;
+              letter-spacing: -0.025em;
+              color: \(palette.cardInk);
+            }
+            .hf-point-card {
+              background: \(palette.cardBg);
+              border: 2px solid \(palette.cardBorder);
+              border-top: 10px solid \(palette.accent);
+              padding: 54px 56px;
+              backdrop-filter: blur(20px);
+              box-shadow: 0 28px 80px rgba(0, 0, 0, 0.22);
+            }
+            .hf-point-header {
+              display: flex;
+              align-items: center;
+              justify-content: space-between;
+              margin-bottom: 28px;
+            }
+            .hf-point-num {
+              font-size: 92px;
+              font-weight: 900;
+              line-height: 1;
+              letter-spacing: -0.04em;
+              color: \(palette.accent);
+              font-variant-numeric: tabular-nums;
+            }
+            .hf-point-icon {
+              width: 84px;
+              height: 84px;
+              border: 2px solid \(palette.cardBorder);
+              display: flex;
+              align-items: center;
+              justify-content: center;
+              background: \(palette.iconBg);
+            }
+            .hf-point-bar {
+              width: 100%;
+              height: 6px;
+              background: \(palette.cardBorder);
+              margin-bottom: 32px;
+              overflow: hidden;
+            }
+            .hf-point-bar span {
+              display: block;
+              height: 100%;
+              width: 0%;
+              background: \(palette.accent);
+            }
+            .hf-point-title {
+              font-size: \(pointTitleSize)px;
+              font-weight: 800;
+              line-height: 1.08;
+              letter-spacing: -0.025em;
+              color: \(palette.cardInk);
+            }
+            .hf-point-sub, .hf-sub {
+              margin-top: 24px;
+              font-size: \(subSize)px;
+              font-weight: 500;
+              line-height: 1.35;
+              color: \(palette.subInk);
+            }
+            .hf-cta-card {
+              background: \(palette.ctaBg);
+              color: \(palette.ctaInk);
+              padding: 58px 56px;
+              border-left: 12px solid \(palette.accent);
+            }
+            .hf-cta-title {
+              font-size: \(pointTitleSize)px;
+              font-weight: 850;
+              line-height: 1.08;
+              letter-spacing: -0.025em;
+              color: \(palette.ctaInk);
+            }
+            .hf-cta-badge {
+              display: inline-block;
+              margin-top: 34px;
+              background: \(palette.accent);
+              color: #ffffff;
+              font-size: 28px;
+              font-weight: 800;
+              letter-spacing: 0.1em;
+              padding: 16px 32px;
+            }
+            .hf-kw {
+              color: \(palette.accent);
+              text-decoration: underline;
+              text-decoration-thickness: 5px;
+              text-underline-offset: 8px;
+            }
+            #hf-caption-rail {
+              position: absolute;
+              left: \(safePadX)px;
+              right: \(safePadX)px;
+              bottom: \(isVertical ? 140 : 68)px;
+              z-index: 30;
+              display: flex;
+              flex-wrap: wrap;
+              justify-content: center;
+              gap: 12px;
+              padding: 20px 28px;
+              background: \(palette.captionBg);
+              border: 1px solid \(palette.cardBorder);
+              backdrop-filter: blur(14px);
+              transition: opacity 0.15s ease;
+            }
+            .hf-word {
+              font-size: \(isVertical ? 34 : 28)px;
+              font-weight: 600;
+              color: \(palette.captionInk);
+              transition: color 0.08s ease, transform 0.08s ease;
+            }
+            .hf-word.active {
+              color: \(palette.accent);
+              font-weight: 800;
+              transform: scale(1.06);
+            }
+          </style>
+        </head>
+        <body>
+          <div id="stage"
+               data-composition-id="\(escapeAttr(slug))"
+               data-start="0"
+               data-duration="\(dur)"
+               data-width="\(w)"
+               data-height="\(h)"
+               data-fps="\(storyboard.fps)">
+            <div class="hf-progress-track"><div id="hf-progress-fill"></div></div>
+            <div id="camera-rig">
+              \(videoLayer)
+              \(beatElements)
+            </div>
+            \(storyboard.directives.keywordTitlesTimedToWords ? "<div id=\"hf-caption-rail\" data-start=\"0\" data-duration=\"\(dur)\" data-track-index=\"3\"></div>" : "")
+          </div>
+          \(runtimeScript)
+        </body>
+        </html>
+        """
+    }
+
+    private struct StylePalette {
+        let canvas: String
+        let backdropGradient: String
+        let gridLine: String
+        let ink: String
+        let subInk: String
+        let accent: String
+        let secondaryGlow: String
+        let cardBg: String
+        let cardBorder: String
+        let cardInk: String
+        let iconBg: String
+        let ctaBg: String
+        let ctaInk: String
+        let captionBg: String
+        let captionInk: String
+        let progressTrack: String
+        let textShadow: String
+
+        static func forStyle(_ style: TeaserVisualStyle, hasVideo: Bool) -> StylePalette {
+            switch style {
+            case .swissEditorial:
+                return StylePalette(
+                    canvas: "#f7f5f0",
+                    backdropGradient: "linear-gradient(155deg, #f7f5f0 0%, #ebe6dc 100%)",
+                    gridLine: "rgba(18, 18, 20, 0.06)",
+                    ink: hasVideo ? "#ffffff" : "#121214",
+                    subInk: hasVideo ? "rgba(255,255,255,0.88)" : "#45454d",
+                    accent: "#e11d2a",
+                    secondaryGlow: "#121214",
+                    cardBg: hasVideo ? "rgba(247, 245, 240, 0.92)" : "#ffffff",
+                    cardBorder: "rgba(18, 18, 20, 0.14)",
+                    cardInk: "#121214",
+                    iconBg: "#f7f5f0",
+                    ctaBg: "#121214",
+                    ctaInk: "#ffffff",
+                    captionBg: hasVideo ? "rgba(18, 18, 20, 0.78)" : "rgba(255, 255, 255, 0.92)",
+                    captionInk: hasVideo ? "#ffffff" : "#121214",
+                    progressTrack: "rgba(18, 18, 20, 0.12)",
+                    textShadow: hasVideo ? "0 8px 32px rgba(0,0,0,0.45)" : "none"
+                )
+            case .obsidianKinetic:
+                return StylePalette(
+                    canvas: "#0b0d12",
+                    backdropGradient: "radial-gradient(circle at 20% 20%, #171d2c 0%, #090b10 72%)",
+                    gridLine: "rgba(255, 255, 255, 0.06)",
+                    ink: "#f8fafc",
+                    subInk: "rgba(226, 232, 240, 0.84)",
+                    accent: "#ff4d2e",
+                    secondaryGlow: "#38bdf8",
+                    cardBg: "rgba(15, 20, 30, 0.86)",
+                    cardBorder: "rgba(255, 255, 255, 0.16)",
+                    cardInk: "#f8fafc",
+                    iconBg: "rgba(255, 255, 255, 0.05)",
+                    ctaBg: "#111827",
+                    ctaInk: "#f8fafc",
+                    captionBg: "rgba(9, 11, 16, 0.82)",
+                    captionInk: "#f8fafc",
+                    progressTrack: "rgba(255, 255, 255, 0.12)",
+                    textShadow: "0 10px 36px rgba(0,0,0,0.5)"
+                )
+            case .studioClean:
+                return StylePalette(
+                    canvas: "#ffffff",
+                    backdropGradient: "linear-gradient(160deg, #ffffff 0%, #f1f5f9 100%)",
+                    gridLine: "rgba(15, 23, 42, 0.05)",
+                    ink: hasVideo ? "#ffffff" : "#0f172a",
+                    subInk: hasVideo ? "rgba(255,255,255,0.88)" : "#475569",
+                    accent: "#2563eb",
+                    secondaryGlow: "#0ea5e9",
+                    cardBg: hasVideo ? "rgba(255, 255, 255, 0.90)" : "#ffffff",
+                    cardBorder: "rgba(15, 23, 42, 0.12)",
+                    cardInk: "#0f172a",
+                    iconBg: "#eff6ff",
+                    ctaBg: "#0f172a",
+                    ctaInk: "#ffffff",
+                    captionBg: hasVideo ? "rgba(15, 23, 42, 0.78)" : "rgba(255, 255, 255, 0.94)",
+                    captionInk: hasVideo ? "#ffffff" : "#0f172a",
+                    progressTrack: "rgba(15, 23, 42, 0.1)",
+                    textShadow: hasVideo ? "0 8px 32px rgba(0,0,0,0.4)" : "none"
+                )
+            }
+        }
+    }
+
+    private static func highlightKeyword(_ text: String, keyword: String) -> String {
+        let escapedText = escapeHTML(text)
+        let cleanKeyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanKeyword.isEmpty else { return escapedText }
+        let escapedKeyword = escapeHTML(cleanKeyword)
+        if let range = escapedText.range(of: escapedKeyword, options: [.caseInsensitive]) {
+            let matched = String(escapedText[range])
+            return escapedText.replacingCharacters(in: range, with: "<span class=\"hf-kw\">\(matched)</span>")
+        }
+        return escapedText
+    }
+
+    private static func svgIcon(for symbol: String, accent: String) -> String {
+        switch symbol {
+        case "target":
+            return "<svg width=\"42\" height=\"42\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"\(accent)\" stroke-width=\"2\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><circle cx=\"12\" cy=\"12\" r=\"5\"/><circle cx=\"12\" cy=\"12\" r=\"1.5\" fill=\"\(accent)\"/></svg>"
+        case "bolt":
+            return "<svg width=\"42\" height=\"42\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"\(accent)\" stroke-width=\"2\"><polygon points=\"13 2 3 14 12 14 11 22 21 10 12 10 13 2\"/></svg>"
+        case "layers":
+            return "<svg width=\"42\" height=\"42\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"\(accent)\" stroke-width=\"2\"><polygon points=\"12 2 2 7 12 12 22 7 12 2\"/><polyline points=\"2 17 12 22 22 17\"/><polyline points=\"2 12 12 17 22 12\"/></svg>"
+        case "check":
+            return "<svg width=\"42\" height=\"42\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"\(accent)\" stroke-width=\"2.2\"><polyline points=\"20 6 9 17 4 12\"/></svg>"
+        default:
+            return "<svg width=\"42\" height=\"42\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"\(accent)\" stroke-width=\"2\"><path d=\"M12 2l2.6 6.8L21 12l-6.4 3.2L12 22l-2.6-6.8L3 12l6.4-3.2L12 2z\"/></svg>"
+        }
+    }
+
+    static func slugify(_ raw: String) -> String {
+        let lower = raw.lowercased()
+        let dashed = lower.replacingOccurrences(of: #"[^a-z0-9]+"#, with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        return dashed.isEmpty ? "hyperframes-opener" : String(dashed.prefix(48))
+    }
+
+    private static func formatSeconds(_ value: Double) -> String {
+        String(format: "%.2f", value)
+    }
+
+    private static func escapeHTML(_ text: String) -> String {
+        text.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+    }
+
+    private static func escapeAttr(_ text: String) -> String {
+        escapeHTML(text).replacingOccurrences(of: "'", with: "&#39;")
+    }
+
+    private static func encodeJSON<T: Encodable>(_ value: T) -> String {
+        guard let data = try? JSONEncoder().encode(value),
+              let raw = String(data: data, encoding: .utf8) else {
+            return "[]"
+        }
+        return raw.replacingOccurrences(of: "</script>", with: "<\\/script>")
+    }
+}
+
+// MARK: - On-Device Word-Level Transcription (Effect Shell)
+
+enum VideoWordTranscriber {
+    private final class TaskBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var task: SFSpeechRecognitionTask?
+        private var resumed = false
+
+        func store(_ task: SFSpeechRecognitionTask) {
+            lock.lock(); self.task = task; lock.unlock()
+        }
+
+        func cancel() {
+            lock.lock(); let t = task; lock.unlock()
+            t?.cancel()
+        }
+
+        func resume(_ continuation: CheckedContinuation<[TimedWord], Never>, with value: [TimedWord]) {
+            lock.lock()
+            guard !resumed else { lock.unlock(); return }
+            resumed = true
+            lock.unlock()
+            continuation.resume(returning: value)
+        }
+    }
+
+    static func transcribeWords(from url: URL, maxDuration: Double = 35.0) async -> [TimedWord] {
+        let status = await withCheckedContinuation { continuation in
+            SFSpeechRecognizer.requestAuthorization { auth in
+                continuation.resume(returning: auth)
+            }
+        }
+        guard status == .authorized,
+              let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US")),
+              recognizer.isAvailable else {
+            return []
+        }
+        let request = SFSpeechURLRecognitionRequest(url: url)
+        request.shouldReportPartialResults = false
+        if recognizer.supportsOnDeviceRecognition {
+            request.requiresOnDeviceRecognition = true
+        }
+        let box = TaskBox()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let task = recognizer.recognitionTask(with: request) { result, error in
+                    if let result, result.isFinal {
+                        let words = result.bestTranscription.segments
+                            .filter { $0.timestamp <= maxDuration }
+                            .enumerated()
+                            .map { idx, seg in
+                                TimedWord(
+                                    id: "speech-\(idx)",
+                                    word: seg.substring,
+                                    start: seg.timestamp,
+                                    duration: max(0.12, seg.duration)
+                                )
+                            }
+                        box.resume(continuation, with: words)
+                    } else if error != nil {
+                        box.resume(continuation, with: [])
+                    }
+                }
+                box.store(task)
+                if Task.isCancelled {
+                    box.cancel()
+                    box.resume(continuation, with: [])
+                }
+            }
+        } onCancel: {
+            box.cancel()
+        }
+    }
+}
+
+// MARK: - Project Staging, Export & Optional CLI Render (Effect Shell)
+
+enum VideoCreatorWorkspaceIO {
+    private static let draftDefaultsKey = "SMAnalysis.videoCreatorDraft.v1"
+
+    struct DraftState: Codable, Equatable, Sendable {
+        var prompt: String
+        var script: String
+        var topic: String?
+        var aspect: VideoAspectRatio
+        var style: TeaserVisualStyle
+        var sourceVideoPath: String?
+        var storyboard: HyperframesStoryboard?
+    }
+
+    static func saveDraft(_ draft: DraftState, defaults: UserDefaults = .standard) {
+        guard let data = try? JSONEncoder().encode(draft) else { return }
+        defaults.set(data, forKey: draftDefaultsKey)
+    }
+
+    static func loadDraft(defaults: UserDefaults = .standard) -> DraftState? {
+        guard let data = defaults.data(forKey: draftDefaultsKey),
+              let decoded = try? JSONDecoder().decode(DraftState.self, from: data) else {
+            return nil
+        }
+        return decoded
+    }
+
+    /// Stages a live preview HTML file (plus local video copy/link if attached) inside a temp directory
+    /// so `WKWebView.loadFileURL` can play local footage seamlessly without CORS errors.
+    static func stagePreview(
+        storyboard: HyperframesStoryboard,
+        fileManager: FileManager = .default
+    ) throws -> (htmlURL: URL, readAccessURL: URL, bundle: HyperframesBundle) {
+        let root = fileManager.temporaryDirectory
+            .appending(path: "SMAnalysis-Hyperframes-Preview", directoryHint: .isDirectory)
+            .appending(path: storyboard.id, directoryHint: .isDirectory)
+        try fileManager.createDirectory(at: root, withIntermediateDirectories: true)
+
+        var previewVideoSrc: String? = nil
+        var exportVideoSrc: String? = nil
+        if let path = storyboard.sourceVideoPath, fileManager.isReadableFile(atPath: path) {
+            let srcURL = URL(fileURLWithPath: path)
+            let ext = srcURL.pathExtension.isEmpty ? "mp4" : srcURL.pathExtension
+            let stagedName = "source.\(ext)"
+            let stagedURL = root.appending(path: stagedName)
+            if fileManager.fileExists(atPath: stagedURL.path) {
+                try? fileManager.removeItem(at: stagedURL)
+            }
+            // Symlink avoids copying large MP4s during live preview iteration.
+            try fileManager.createSymbolicLink(at: stagedURL, withDestinationURL: srcURL)
+            previewVideoSrc = stagedName
+            exportVideoSrc = "assets/\(stagedName)"
+        }
+
+        let bundle = HyperframesHTMLCompiler.compile(
+            storyboard,
+            previewVideoSrc: previewVideoSrc,
+            exportVideoRelativeSrc: exportVideoSrc
+        )
+        let htmlURL = root.appending(path: "index.html")
+        try bundle.previewHTML.write(to: htmlURL, atomically: true, encoding: .utf8)
+        return (htmlURL, root, bundle)
+    }
+
+    /// Exports a complete standalone HyperFrames project folder ready for `npx hyperframes`.
+    static func exportProject(
+        storyboard: HyperframesStoryboard,
+        to parentDirectory: URL,
+        fileManager: FileManager = .default
+    ) throws -> URL {
+        let slug = HyperframesHTMLCompiler.slugify(storyboard.title)
+        let projectDir = parentDirectory.appending(path: slug, directoryHint: .isDirectory)
+        try fileManager.createDirectory(at: projectDir, withIntermediateDirectories: true)
+
+        var exportVideoRel: String? = nil
+        if let path = storyboard.sourceVideoPath, fileManager.isReadableFile(atPath: path) {
+            let assetsDir = projectDir.appending(path: "assets", directoryHint: .isDirectory)
+            try fileManager.createDirectory(at: assetsDir, withIntermediateDirectories: true)
+            let srcURL = URL(fileURLWithPath: path)
+            let ext = srcURL.pathExtension.isEmpty ? "mp4" : srcURL.pathExtension
+            let dest = assetsDir.appending(path: "source.\(ext)")
+            if fileManager.fileExists(atPath: dest.path) {
+                try fileManager.removeItem(at: dest)
+            }
+            try fileManager.copyItem(at: srcURL, to: dest)
+            exportVideoRel = "assets/source.\(ext)"
+        }
+
+        let bundle = HyperframesHTMLCompiler.compile(
+            storyboard,
+            previewVideoSrc: exportVideoRel,
+            exportVideoRelativeSrc: exportVideoRel
+        )
+        try bundle.exportHTML.write(to: projectDir.appending(path: "index.html"), atomically: true, encoding: .utf8)
+        try bundle.configJSON.write(to: projectDir.appending(path: "hyperframes.json"), atomically: true, encoding: .utf8)
+        try bundle.readmeMarkdown.write(to: projectDir.appending(path: "README.md"), atomically: true, encoding: .utf8)
+        try storyboard.prompt.write(to: projectDir.appending(path: "PROMPT.txt"), atomically: true, encoding: .utf8)
+        let storyboardData = try JSONEncoder().encode(storyboard)
+        try storyboardData.write(to: projectDir.appending(path: "storyboard.json"), options: .atomic)
+        return projectDir
+    }
+
+    static func defaultExportParentDirectory(mediaFolder: String?, fileManager: FileManager = .default) -> URL {
+        if let mediaFolder, !mediaFolder.isEmpty {
+            return URL(fileURLWithPath: mediaFolder, isDirectory: true)
+                .appending(path: "VideoCreator", directoryHint: .isDirectory)
+        }
+        return fileManager.homeDirectoryForCurrentUser
+            .appending(path: "Movies/SM Analysis/VideoCreator", directoryHint: .isDirectory)
+    }
+
+    /// Optional one-click MP4 render via `npx hyperframes render` (only invoked when the user clicks Render MP4).
+    static func renderMP4(projectDir: URL, outputFilename: String) async throws -> URL {
+        let outputURL = projectDir.appending(path: outputFilename)
+        guard let npxPath = findExecutable("npx") else {
+            throw NSError(
+                domain: "VideoCreator",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Node.js / npx not found on PATH. Exported the HyperFrames folder cleanly — install Node.js (`brew install node`) to enable one-click `npx hyperframes render`."]
+            )
+        }
+
+        return try await Task.detached(priority: .userInitiated) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: npxPath)
+            process.arguments = ["--yes", "hyperframes", "render", "--output", outputURL.path]
+            process.currentDirectoryURL = projectDir
+            var env = ProcessInfo.processInfo.environment
+            let extraPaths = [
+                URL(fileURLWithPath: npxPath).deletingLastPathComponent().path,
+                "/opt/homebrew/bin",
+                "/usr/local/bin",
+                "/usr/bin",
+                "/bin",
+            ]
+            env["PATH"] = (extraPaths + [env["PATH"] ?? ""]).joined(separator: ":")
+            process.environment = env
+
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            process.standardOutput = outPipe
+            process.standardError = errPipe
+            try process.run()
+            process.waitUntilExit()
+
+            if process.terminationStatus == 0 && FileManager.default.fileExists(atPath: outputURL.path) {
+                return outputURL
+            }
+            let errText = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let outText = String(decoding: outPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let detail = errText.isEmpty ? outText : errText
+            throw NSError(
+                domain: "VideoCreator",
+                code: Int(process.terminationStatus),
+                userInfo: [NSLocalizedDescriptionKey: detail.isEmpty ? "HyperFrames render exited with status \(process.terminationStatus)." : String(detail.prefix(320))]
+            )
+        }.value
+    }
+
+    private static func findExecutable(_ name: String) -> String? {
+        let fm = FileManager.default
+        var candidates: [String] = [
+            "/opt/homebrew/bin/\(name)",
+            "/usr/local/bin/\(name)",
+            "/usr/bin/\(name)",
+        ]
+        let nvmRoot = fm.homeDirectoryForCurrentUser.appending(path: ".nvm/versions/node")
+        if let versions = try? fm.contentsOfDirectory(atPath: nvmRoot.path) {
+            for v in versions.sorted().reversed() {
+                candidates.append(nvmRoot.appending(path: "\(v)/bin/\(name)").path)
+            }
+        }
+        return candidates.first { fm.isExecutableFile(atPath: $0) }
+    }
+}

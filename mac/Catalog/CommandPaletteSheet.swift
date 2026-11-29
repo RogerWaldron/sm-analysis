@@ -71,6 +71,7 @@ struct CommandPaletteSheet: View {
             .route(.adExplorer, title: "Ad Explorer", subtitle: "Swipe file, OCR deconstruction & VoC"),
             .route(.creatorPipeline, title: "Creator Pipeline", subtitle: "UGC outreach CRM across tracked creators"),
             .route(.hookBank, title: "Hook & Opportunity Bank", subtitle: "Aggregated hooks, opportunities & buyer objections"),
+            .route(.videoCreator, title: "Video Creator", subtitle: "Generate HyperFrames teaser openers from discovered copy"),
             .route(.allVideos, title: "All Videos", subtitle: "Full media gallery"),
             .batchRefresh,
         ]

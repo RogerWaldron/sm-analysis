@@ -13,6 +13,7 @@ private enum HookBankTab: String, CaseIterable, Identifiable {
 struct HookBankView: View {
     let library: Library
     let onOpenVideo: (Video) -> Void
+    var onSendToVideoCreator: ((VideoCreatorSeed) -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var activeTab: HookBankTab = .hooks
@@ -260,9 +261,29 @@ struct HookBankView: View {
                                         .foregroundStyle(SwissColor.ink)
                                         .frame(width: 68, alignment: .trailing)
 
-                                    Button("View") { onOpenVideo(video) }
-                                        .buttonStyle(SwissOutlineButtonStyle(compact: true))
-                                        .frame(width: 54, alignment: .trailing)
+                                    HStack(spacing: 6) {
+                                        if let onSendToVideoCreator {
+                                            Button("Teaser") {
+                                                let copy = [
+                                                    decon?.onScreenHookText.prefix(3).joined(separator: " "),
+                                                    decon?.hookSummary ?? video.title,
+                                                    cta.map { "CTA: \($0)" },
+                                                ].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                                                 .filter { !$0.isEmpty }
+                                                 .joined(separator: "\n")
+                                                onSendToVideoCreator(
+                                                    VideoCreatorSeed(
+                                                        copy: copy.isEmpty ? video.name : copy,
+                                                        topic: video.topic,
+                                                        sourceVideoPath: video.moviePath
+                                                    )
+                                                )
+                                            }
+                                            .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                                        }
+                                        Button("View") { onOpenVideo(video) }
+                                            .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                                    }
                                 }
                                 .padding(.vertical, 10)
                                 .swissRowHover()
@@ -311,6 +332,18 @@ struct HookBankView: View {
                                         }
                                     }
                                     Spacer()
+                                    if let onSendToVideoCreator {
+                                        Button("Teaser") {
+                                            onSendToVideoCreator(
+                                                VideoCreatorSeed(
+                                                    copy: entry.comment.text,
+                                                    topic: entry.video.topic,
+                                                    sourceVideoPath: entry.video.moviePath
+                                                )
+                                            )
+                                        }
+                                        .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                                    }
                                     let isCopied = copiedCommentID == entry.comment.id
                                     Button {
                                         NSPasteboard.general.clearContents()
@@ -482,6 +515,19 @@ struct HookBankView: View {
                                         }
                                         Spacer()
                                         HStack(spacing: 6) {
+                                            if let onSendToVideoCreator {
+                                                Button("Teaser") {
+                                                    let video = library.videos.first { $0.postKey == match.videoPostKey }
+                                                    onSendToVideoCreator(
+                                                        VideoCreatorSeed(
+                                                            copy: match.commentText,
+                                                            topic: match.videoTopic,
+                                                            sourceVideoPath: video?.moviePath
+                                                        )
+                                                    )
+                                                }
+                                                .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                                            }
                                             if let video = library.videos.first(where: { $0.postKey == match.videoPostKey }) {
                                                 Button("View") { onOpenVideo(video) }
                                                     .buttonStyle(SwissOutlineButtonStyle(compact: true))

@@ -7,6 +7,7 @@ enum WorkspaceRoute: Hashable, Sendable {
     case adExplorer
     case creatorPipeline
     case hookBank
+    case videoCreator
     case scorecard
     case archive
     case help

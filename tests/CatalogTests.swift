@@ -155,6 +155,7 @@ struct CatalogTests {
             ("NicheExplorerCoordinator cancels stale analysis race", testNicheExplorerAnalysisCancellation),
             ("Top 100 windows, Top 50 partitioning, rank history & favorite freeze rules", testTop100WindowsPartitioningAndPagination),
             ("Account session storage, keyword routing & creator overrides", testAccountSessionRoutingAndCookieStorage),
+            ("Video Creator HyperFrames prompt parser, storyboard & HTML compiler", testVideoCreatorHyperframesEngine),
         ]
 
         var passed = 0
@@ -1783,5 +1784,72 @@ struct CatalogTests {
         try expect(!dualVideo.observedIn(.account("ASL YouTube")), "Video must not appear in unrelated account")
         try expectEqual(dualVideo.membership(forTerm: "adhd", window: .youtubeLong, scope: .anonymous)?.currentRank, 12)
         try expectEqual(dualVideo.membership(forTerm: "adhd", window: .youtubeLong, scope: .account("ADHD YouTube"))?.currentRank, 2)
+    }
+
+    private static func testVideoCreatorHyperframesEngine() async throws {
+        // 1. Prompt directive parsing on the exact user opener prompt
+        let userPrompt = "edit the first thirty seconds into a finished opener using Hyperframes. Keyword titles timed to my words. a graphic for each numbered point. Punch-ins where they help. no terminal: no preview, no renders"
+        let directives = HyperframesPromptParser.parse(userPrompt)
+        try expectEqual(directives.targetDurationSeconds, 30.0)
+        try expect(directives.keywordTitlesTimedToWords, "Must detect keyword titles timed to words")
+        try expect(directives.numberedPointGraphics, "Must detect numbered point graphics")
+        try expect(directives.punchInsEnabled, "Must detect punch-ins")
+        try expect(directives.noTerminalMode, "Must detect no-terminal mode")
+        try expect(directives.isOpener, "Must detect opener intent")
+
+        let quickDirectives = HyperframesPromptParser.parse("create a 15s hook teaser without zooms")
+        try expectEqual(quickDirectives.targetDurationSeconds, 15.0)
+        try expect(!quickDirectives.noTerminalMode, "Should not enable noTerminalMode unless requested")
+
+        // 2. Deterministic storyboard with numbered points, word timing & punch-ins
+        let script = """
+        Stop losing half your audience before second three.
+        1. Open with the exact frustration people already vent about in comments.
+        2. Show a bold numbered visual graphic for every single takeaway.
+        3. Drop subtle punch-ins right on the sharpest keyword.
+        Save this opener structure and test it today.
+        """
+        let storyboard = HyperframesStoryboardGenerator.deterministicStoryboard(
+            script: script,
+            prompt: userPrompt,
+            topic: "adhd",
+            aspect: .vertical9x16,
+            style: .swissEditorial,
+            id: "test-opener-1"
+        )
+        try expectEqual(storyboard.durationSeconds, 30.0)
+        try expectEqual(storyboard.beats.first?.kind, .hookTitle)
+        let pointBeats = storyboard.beats.filter { $0.kind == .numberedPoint }
+        try expectEqual(pointBeats.count, 3, "Must create 3 numbered-point graphic beats")
+        try expectEqual(pointBeats.map(\.pointNumber), [1, 2, 3])
+        try expectEqual(storyboard.beats.last?.kind, .ctaCard)
+        try expect(!storyboard.punchIns.isEmpty, "Must place punch-in cues when requested")
+        try expect(!storyboard.timedWords.isEmpty, "Must synthesize word timings for caption rail")
+
+        // 3. HyperFrames HTML/CSS/JS compiler output invariants
+        let bundle = HyperframesHTMLCompiler.compile(
+            storyboard,
+            previewVideoSrc: "source.mp4",
+            exportVideoRelativeSrc: "assets/source.mp4"
+        )
+        try expect(bundle.exportHTML.contains("data-composition-id="), "Must emit HyperFrames data-composition-id")
+        try expect(bundle.exportHTML.contains("data-width=\"1080\""), "Must emit 9:16 width")
+        try expect(bundle.exportHTML.contains("data-height=\"1920\""), "Must emit 9:16 height")
+        try expect(bundle.exportHTML.contains("data-track-index=\"1\""), "Must emit numbered graphics track")
+        try expect(bundle.exportHTML.contains("data-track-index=\"2\""), "Must emit keyword titles track")
+        try expect(bundle.exportHTML.contains("src=\"assets/source.mp4\""), "Export HTML must reference relative assets video")
+        try expect(bundle.previewHTML.contains("src=\"source.mp4\""), "Preview HTML must reference staged video")
+        try expect(bundle.exportHTML.contains("hf-point-num\">01<"), "Must render numbered graphic 01")
+        try expect(bundle.exportHTML.contains("hf-point-num\">03<"), "Must render numbered graphic 03")
+        try expect(bundle.configJSON.contains("\"compositionId\""), "Must emit valid hyperframes.json")
+
+        // 4. Project folder export to isolated temp dir
+        let tempParent = FileManager.default.temporaryDirectory.appending(path: "SMAnalysis-HFTest-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: tempParent) }
+        let exported = try VideoCreatorWorkspaceIO.exportProject(storyboard: storyboard, to: tempParent)
+        try expect(FileManager.default.fileExists(atPath: exported.appending(path: "index.html").path), "Must write index.html")
+        try expect(FileManager.default.fileExists(atPath: exported.appending(path: "hyperframes.json").path), "Must write hyperframes.json")
+        try expect(FileManager.default.fileExists(atPath: exported.appending(path: "PROMPT.txt").path), "Must write PROMPT.txt")
+        try expect(FileManager.default.fileExists(atPath: exported.appending(path: "storyboard.json").path), "Must write storyboard.json")
     }
 }
