@@ -799,7 +799,7 @@ private struct AdInspector: View {
                 VStack(alignment: .leading, spacing: 6) {
                     if let topic = video.topic { adRow("Topic", topic) }
                     adRow("Session", video.sessionBadgeLabel)
-                    adRow("Observed", checkDate(video.checkedAt))
+                    adRow("Observed", checkDate(video.lastObservedAt))
                     if let date = video.publishedAt { adRow("Posted", checkDate(date)) }
                     if let days = video.daysActive {
                         adRow("Active", "\(days)d (\(video.observationCount ?? 1) checks)")

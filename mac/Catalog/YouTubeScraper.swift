@@ -217,20 +217,7 @@ enum YouTubeLocalScraper {
             absorb(firstPagePosts)
         }
 
-        // If Shorts-dedicated search yielded fewer than targetCount, also check the main search Shorts shelf.
-        if wantShorts && collected.count < targetCount {
-            var genComp = URLComponents()
-            genComp.scheme = "https"
-            genComp.host = "www.youtube.com"
-            genComp.path = "/results"
-            genComp.queryItems = [URLQueryItem(name: "search_query", value: trimmed)]
-            if let genURL = genComp.url,
-               let genHTML = await fetchDirectHTML(url: genURL, authHeader: authHeader, httpLoader: httpLoader),
-               let genData = extractYTInitialData(from: genHTML) {
-                absorb(parseVideos(fromJSONRoot: genData, now: now))
-            }
-        }
-
+        // Rankings reflect only the dedicated search and its continuation pages.
         let capped = Array(collected.prefix(targetCount))
         let posts = await finalizeParsedPosts(capped, authHeader: authHeader, skipEnrichmentIDs: skipEnrichmentIDs, httpLoader: httpLoader)
         try Task.checkCancellation()
@@ -250,7 +237,7 @@ enum YouTubeLocalScraper {
         )
         req.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
         if let authHeader {
-            guard let header = ResearchCookies.header(authHeader, for: url) else { return nil }
+            guard let header = ResearchCookies.authenticatedHeader(authHeader, for: url) else { return nil }
             req.setValue(header, forHTTPHeaderField: "Cookie")
         }
         guard let (data, resp) = try? await httpLoader(req),
@@ -299,7 +286,7 @@ enum YouTubeLocalScraper {
             forHTTPHeaderField: "User-Agent"
         )
         if let authHeader {
-            guard let header = ResearchCookies.header(authHeader, for: url) else { return nil }
+            guard let header = ResearchCookies.authenticatedHeader(authHeader, for: url) else { return nil }
             req.setValue(header, forHTTPHeaderField: "Cookie")
         }
         let body: [String: Any] = [
@@ -432,7 +419,7 @@ enum YouTubeLocalScraper {
         )
         request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
         if let authHeader {
-            guard let header = ResearchCookies.header(authHeader, for: url) else { return nil }
+            guard let header = ResearchCookies.authenticatedHeader(authHeader, for: url) else { return nil }
             request.setValue(header, forHTTPHeaderField: "Cookie")
         }
         guard let (data, response) = try? await httpLoader(request),

@@ -64,3 +64,14 @@
 | FP-59, FP-60, FP-61, FP-63 | Track which search supplied a ranking, validate request-scoped credentials, keep watch measurements in their request context and verify empty responses. Replay synthetic HTTP responses through the scrape and refresh paths. |
 | FP-62, FP-65 | Select the best active membership for combined views and keep title-only updates from displacing measured metrics. Verify named and combined projections, history and timestamps. |
 | FP-64, FP-66 | Return committed counts on export failure and derive topic and creator exports from memberships as well as legacy observations. Test an unavailable destination, replay the export, and inspect both topics' files. |
+
+## FP-68 through FP-78
+
+| Findings | Repair and verification |
+| --- | --- |
+| FP-68, FP-71 | Persist completed rank assignments and reject conflicting replays and duplicate positions. Reopen the database between an older completion, a newer completion, and a conflicting retry. |
+| FP-69, FP-70 | Require eligible login credentials for named observations and use dedicated Shorts results for ranking. Repeat the independent cookie and supplemental-search fixtures. |
+| FP-72, FP-73 | Parse root-relative media layouts and persist explicit deletions so retained lessons cannot undo them. Repeat discovery with colliding platform IDs and organize a shared lesson before and after deletion. |
+| FP-74, FP-75 | Refresh the affected topics for shared observations and give colliding topics independent export locations. Compare niche and creator files across updates, export orders and existing folders. |
+| FP-76 | Preserve the count returned by each committed operation across cancellation. Exercise cancellation before saving, between windows and during reload. |
+| FP-77, FP-78 | Combine eligible per-account legacy observations and date feed signals from the evidence that introduced them. Check independent removals, a newly disclosed ad and a read momentum signal after a metadata change. |

@@ -1037,7 +1037,7 @@ struct NicheExplorerView: View {
         let q = normalizedQuery
         guard !q.isEmpty else { return .empty }
         let matching = library.videos.compactMap { $0.projected(in: dataScope) }
-            .filter { AnalyticsCore.video($0, matchesTerm: q, includeHandle: true) }
+            .filter { $0.matchesTerm(q, in: dataScope, includeHandle: true) }
         return library.windowPartition(forTerm: q, window: selectedWindow, videos: matching, scope: dataScope)
     }
 
@@ -2803,7 +2803,7 @@ enum FirecrawlLocalScraper {
                 "formats": ["markdown", "rawHtml", "html", "links"],
             ]
             if let authHeader {
-                guard let header = ResearchCookies.header(authHeader, for: URL(string: targetURL)) else {
+                guard let header = ResearchCookies.authenticatedHeader(authHeader, for: URL(string: targetURL)) else {
                     throw FirecrawlError.apiError("The selected session has no usable cookies for this request.")
                 }
                 payload["headers"] = ["Cookie": header]
@@ -3753,7 +3753,7 @@ enum FirecrawlLocalScraper {
         )
         request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
         if let authHeader {
-            guard let header = ResearchCookies.header(authHeader, for: url) else { return nil }
+            guard let header = ResearchCookies.authenticatedHeader(authHeader, for: url) else { return nil }
             request.setValue(header, forHTTPHeaderField: "Cookie")
         }
         guard let (data, response) = try? await httpLoader(request),

@@ -74,6 +74,7 @@ struct ScopedMetrics {
     session_label: Option<String>,
     first_observed_at: i64,
     last_observed_at: i64,
+    ad_disclosed_at: Option<i64>,
     observation_count: usize,
     previous_views: Option<i64>,
     previous_views_at: Option<i64>,
@@ -83,6 +84,26 @@ struct ScopedMetrics {
     topic: Option<String>,
     hashtags: Vec<String>,
     snapshots: Vec<VideoSnapshot>,
+}
+
+// Missing metadata keeps its previous value. Date the transition into the current disclosed state.
+fn ad_disclosed_at<'a>(rows: impl Iterator<Item = &'a SessionObservation>) -> Option<i64> {
+    let mut title = None;
+    let mut tags: &[String] = &[];
+    let mut since = None;
+    for row in rows {
+        if row.title.is_none() && row.tags.is_none() {
+            continue;
+        }
+        title = row.title.as_deref().or(title);
+        tags = row.tags.as_deref().unwrap_or(tags);
+        if super::playlist::discloses_ad(title, tags) {
+            since.get_or_insert(row.snapshot.checked_at);
+        } else {
+            since = None;
+        }
+    }
+    since
 }
 
 // Rows arrive in (checked, check_id) order. Compute each scope before limiting its chart history.
@@ -123,6 +144,7 @@ fn metrics_by_scope(history: &[SessionObservation], now: i64) -> Vec<ScopedMetri
                 session_label: latest.label.clone(),
                 first_observed_at: first,
                 last_observed_at: last,
+                ad_disclosed_at: ad_disclosed_at(rows.iter().copied()),
                 observation_count: rows.len(),
                 previous_views: previous.and_then(|s| s.views),
                 previous_views_at: previous.map(|s| s.checked_at),
@@ -222,6 +244,7 @@ pub(super) struct Video {
     checked_at: i64,
     first_observed_at: i64,
     last_observed_at: i64,
+    ad_disclosed_at: Option<i64>,
     days_active: i64,
     observation_count: i64,
     views_per_day: Option<f64>,
@@ -512,6 +535,7 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
                 checked_at,
                 first_observed_at,
                 last_observed_at: checked_at,
+                ad_disclosed_at: None,
                 days_active,
                 observation_count,
                 views_per_day,
@@ -702,6 +726,7 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
                 v.last_observed_at = last.snapshot.checked_at;
                 v.days_active = (v.last_observed_at - v.first_observed_at) / 86_400;
             }
+            v.ad_disclosed_at = ad_disclosed_at(history.iter());
             v.scoped_metrics = metrics_by_scope(&history, now_ts);
             v.snapshots = chart_snapshots(history.iter());
         }

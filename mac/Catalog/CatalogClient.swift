@@ -106,6 +106,11 @@ struct SyncWindowReport: Decodable, Equatable, Sendable {
     let errors: [String]
     var exportError: String? = nil
     var reloadError: String? = nil
+    var reloadCancelled = false
+
+    private enum CodingKeys: String, CodingKey {
+        case saved, skippedFrozenFavorites, prunedCount, droppedFavorites, top50Count, top100Count, errors, exportError, reloadError
+    }
 
     var issues: [String] {
         var messages = errors

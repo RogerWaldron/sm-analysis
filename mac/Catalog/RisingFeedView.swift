@@ -96,13 +96,14 @@ enum RisingFeedBuilder {
             if let mult, mult >= CohortOutlierDetector.minimumMultiplier {
                 kinds.append(.breakout)
             }
-            let firstSeen = video.firstObservedAt ?? video.checkedAt
-            if video.isLikelyAd && firstSeen >= cutoff {
+            let adSince = video.adDisclosedAt ?? video.firstObservedAt ?? video.checkedAt
+            let measurementUnread = !kinds.isEmpty && video.checkedAt > lastSeenAt
+            if video.isLikelyAd && adSince >= cutoff {
                 kinds.append(.newAd)
             }
             guard !kinds.isEmpty else { return nil }
 
-            let isUnread = video.checkedAt > lastSeenAt
+            let isUnread = measurementUnread || (kinds.contains(.newAd) && adSince > lastSeenAt)
             return RisingFeedItem(
                 video: video,
                 kinds: kinds,

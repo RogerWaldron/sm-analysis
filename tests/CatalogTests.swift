@@ -134,6 +134,8 @@ private actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Shorts ranking provenance, scoped legacy visibility and unread signals", testRankingAndSignalEvidence),
+            ("Save counts across window and reload cancellation", testCommittedCancellation),
             ("Primary search rankings and discovery evidence", testPrimaryRankEvidence),
             ("Research session and watch measurement provenance", testWindowCredentials),
             ("Combined account ranks and failed refresh scheduling", testCombinedRanksAndFailedRefresh),
@@ -182,6 +184,92 @@ struct CatalogTests {
         print("All \(passed)/\(suites.count) Swift catalog tests passed.")
     }
 
+    @MainActor
+    private static func testRankingAndSignalEvidence() async throws {
+        let ids = (1...100).map { String(format: "short%06d", $0) }
+        func page(_ ids: [String]) throws -> String {
+            let rows = ids.map { ["reelItemRenderer": ["videoId": $0]] }
+            let data = try JSONSerialization.data(withJSONObject: ["contents": rows])
+            return "<script>var ytInitialData = " + String(decoding: data, as: UTF8.self) + ";</script>"
+        }
+        let general = try page(ids)
+        for count in [0, 2, 100] {
+            let primary = try page(Array(ids.prefix(count)))
+            let scrape = try await YouTubeLocalScraper.scrapeWindowVideos(topic: "coffee", window: .youtubeShorts,
+                localBaseURL: "http://fixture.invalid", skipEnrichmentIDs: Set(ids)) { request in
+                let url = request.url!
+                let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first?.value
+                return (Data((query == "coffee #shorts" ? primary : general).utf8), makeHTTPResponse(url: url))
+            }
+            try expectEqual(scrape.posts.map(\.postId), Array(ids.prefix(count)))
+            try expectEqual(scrape.isComplete, count == 100)
+        }
+
+        for removed in [["A"], ["A", "Z"]] {
+            let sessions = ["A", "Z"].map { ["sessionMode": "authenticated", "sessionLabel": $0] }
+            let series: [[String: Any]] = sessions.map { session in
+                ["sessionMode":"authenticated", "sessionLabel":session["sessionLabel"]!, "allAccounts":false,
+                 "firstObservedAt":1000, "observationCount":1, "topic":"coffee", "hashtags":[],
+                 "snapshots":[["checkedAt":1000, "views":100]]]
+            }
+            let removals = removed.map { ["sessionMode":"authenticated", "sessionLabel":$0, "term":"coffee", "window":"youtube_long"] }
+            let data: [String: Any] = ["platform":"youtube", "postId":"legacy", "creatorId":"c", "handle":"author",
+                "checkedAt":1000, "topic":"coffee", "sessionMode":"authenticated", "sessionLabel":"A",
+                "observedSessions":sessions, "scopedMetrics":series, "windowRemovals":removals]
+            let video = try JSONDecoder().decode(Video.self, from: JSONSerialization.data(withJSONObject:data))
+            let lib = Library(videos: [video])
+            let split = lib.windowPartition(forTerm: "coffee", window: .youtubeLong, videos: [video], scope: .allAccounts)
+            try expectEqual(split.visibleTop50.count, removed.count == 1 ? 1 : 0)
+        }
+
+        for hasDisclosure in [false, true] {
+            var data: [String: Any] = ["platform":"youtube", "postId":"signal", "creatorId":"c", "handle":"author",
+                "checkedAt":1000, "lastObservedAt":4000, "firstObservedAt":500, "views":200,
+                "previousViews":100, "previousViewsAt":500, "viewsDelta":100]
+            if hasDisclosure {
+                data["hashtags"] = ["ad"]
+                data["adDisclosedAt"] = 3000
+            }
+            let video = try JSONDecoder().decode(Video.self, from: JSONSerialization.data(withJSONObject:data))
+            let items = RisingFeedBuilder.build(library: Library(videos:[video]), lastSeenAt:2000, now:Date(timeIntervalSince1970:4001))
+            try expectEqual(items.first?.isUnread, hasDisclosure)
+            let read = RisingFeedBuilder.build(library: Library(videos:[video]), lastSeenAt:3500, now:Date(timeIntervalSince1970:4001))
+            try expectEqual(read.first?.isUnread, false)
+        }
+    }
+
+    @MainActor
+    private static func testCommittedCancellation() async throws {
+        let plan = BatchRefreshPlan(terms:["coffee"], includeTikTok:false, includeYouTube:true, includeTrackedCreators:false,
+                                    trackedCreators:[], localBaseURL:"http://fixture.invalid")
+        enum Stop { case beforeFirstWrite, duringFirstReload, betweenWindows }
+        for stop in [Stop.beforeFirstWrite, .duringFirstReload, .betweenWindows] {
+            let store = CatalogStore(cliRunner: { args in
+                if args.first == "sync-window" {
+                    return Data(#"{"saved":1,"prunedCount":0,"top50Count":1,"top100Count":1,"skippedFrozenFavorites":0,"droppedFavorites":0,"errors":[]}"#.utf8)
+                }
+                throw CancellationError()
+            })
+            let runner = BatchRefreshRunner()
+            var scheduled = false
+            let deps = BatchRefreshDependencies(scrapeTikTok:{_,_,_ in []}, scrapeYouTube:{_,_,_ in []}, importPosts:{_,_,_,_ in 0},
+                syncWindow:{ scrape,term,window,source,session in
+                    if stop == .duringFirstReload {
+                        return try await store.syncWindowPosts(scrape,topic:term,window:window,source:source,session:session)
+                    }
+                    return SyncWindowReport(saved:1,skippedFrozenFavorites:0,prunedCount:0,droppedFavorites:0,top50Count:1,top100Count:1,errors:[])
+                }, scrapeWindow:{ _,window,_,_,_ in
+                    if stop == .beforeFirstWrite || window == .youtubeShorts { throw CancellationError() }
+                    return RankingWindowScrape(posts:[],window:window,observedAt:Date(),collectionSucceeded:true)
+                }, fetchFollowers:{_,_ in 0}, latestLibrary:{ Library() }, recordRefreshNow:{ scheduled = true })
+            await runner.start(plan:plan, librarySnapshot:Library(), dependencies:deps)?.value
+            guard case let .finished(_,_,summary,cancelled,_,_) = runner.state else { throw TestFailure(description:"Batch did not finish") }
+            try expect(cancelled && !scheduled, "Cancellation must not advance the schedule")
+            let saved = stop == .beforeFirstWrite ? 0 : 1
+            try expect(summary.contains("\(saved) video snapshot(s) saved"), summary)
+        }
+    }
+
     private static func testPrimaryRankEvidence() async throws {
         for originalCount in [0, 2, 100] {
             let outcome = try await FirecrawlLocalScraper.scrapeTopicVideosResult(topic: "coffee", localBaseURL: "http://fixture.invalid") { req in
@@ -211,7 +299,7 @@ struct CatalogTests {
             (".youtube.com", "/", 1, false, true), (".google.com", "/", 0, false, true),
             (".youtube.com", "/results", 0, true, false), (".youtube.com", "/", 0, true, true)
         ] {
-            let jar = "# Netscape HTTP Cookie File\n\(domain)\tTRUE\t\(path)\tTRUE\t\(expires)\tSID\tfixture\n"
+            let jar = "# Netscape HTTP Cookie File\n\(domain)\tTRUE\t\(path)\tTRUE\t\(expires)\tSID\tfixture\n.youtube.com\tTRUE\t/\tTRUE\t0\tPREF\ttheme\n"
             let resolved = ResearchSessionStore.resolveSession(forPlatform: .youtube, profiles: [profile],
                 topicAssignments: [:], creatorAssignments: [:], defaultProfileID: profile.id, loadCookie: { _ in jar })
             try expectEqual(resolved.context, named ? .authenticated(label: "Work") : .anonymous)
@@ -220,7 +308,7 @@ struct CatalogTests {
                 localBaseURL: "http://fixture.invalid", authHeader: resolved.authHeader) { req in
                 let url = req.url!
                 if url.path == "/results" || url.path == "/watch" {
-                    await requests.append(url.path + (req.value(forHTTPHeaderField: "Cookie") == "SID=fixture" ? "-work" : "-public"))
+                    await requests.append(url.path + (req.value(forHTTPHeaderField: "Cookie")?.contains("SID=fixture") == true ? "-work" : "-public"))
                 }
                 let body = url.path == "/results" ? page : url.path == "/watch" ? #"{"viewCount":"250"}"# : ""
                 return (Data(body.utf8), makeHTTPResponse(url: url, status: body.isEmpty ? 404 : 200))

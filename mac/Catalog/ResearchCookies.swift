@@ -7,6 +7,24 @@ enum ResearchCookies {
         return roots.contains { host == $0 || host.hasSuffix("." + $0) }
     }
 
+    static func isLoginCookie(_ name: String, for platform: Platform) -> Bool {
+        switch platform {
+        case .youtube: ["SAPISID", "SID", "__Secure-3PAPISID", "__Secure-3PSID"].contains(name)
+        case .tiktok: ["sessionid", "sessionid_ss", "sid_tt"].contains(name)
+        }
+    }
+
+    static func authenticatedHeader(_ credentials: String?, for url: URL?, now: Date = Date()) -> String? {
+        guard let host = url?.host, let header = header(credentials, for: url, now: now) else { return nil }
+        let platform: Platform = belongs(host, to: .youtube) ? .youtube : .tiktok
+        let hasLogin = header.split(separator: ";").contains { pair in
+            let fields = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            return fields.count == 2 && !fields[1].isEmpty
+                && isLoginCookie(fields[0].trimmingCharacters(in: .whitespaces), for: platform)
+        }
+        return hasLogin ? header : nil
+    }
+
     /// Netscape format retains host-only and path rules and is also understood by yt-dlp.
     static func jar(_ cookies: [HTTPCookie], platform: Platform) -> String? {
         let rows = cookies.compactMap { cookie -> String? in

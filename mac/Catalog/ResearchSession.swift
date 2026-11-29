@@ -404,7 +404,7 @@ enum ResolvedResearchSession: Equatable, Sendable {
                         now: Date) -> Self {
         let search = profile.platform == .youtube ? "https://www.youtube.com/results" : "https://www.tiktok.com/search/video"
         guard !profile.sessionExpired, let credentials, !credentials.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              ResearchCookies.header(credentials, for: URL(string: search), now: now) != nil else {
+              ResearchCookies.authenticatedHeader(credentials, for: URL(string: search), now: now) != nil else {
             return .needsSignIn(profile: profile, source: source)
         }
         return .authenticated(profile: profile, cookieHeader: credentials, source: source)
@@ -918,13 +918,7 @@ private struct PlatformLoginWebView: NSViewRepresentable {
                     let matching = cookies.filter { ResearchCookies.belongs($0.domain, to: self.platform) }
                     guard !matching.isEmpty else { return }
 
-                    let names = Set(matching.map(\.name))
-                    let hasAuthCookie: Bool = switch self.platform {
-                    case .tiktok:
-                        !names.intersection(["sessionid", "sessionid_ss", "sid_tt", "uid_tt"]).isEmpty
-                    case .youtube:
-                        !names.intersection(["SAPISID", "SID", "__Secure-3PAPISID", "__Secure-3PSID"]).isEmpty
-                    }
+                    let hasAuthCookie = matching.contains { !$0.value.isEmpty && ResearchCookies.isLoginCookie($0.name, for: self.platform) }
                     guard hasAuthCookie || forceCapture else { return }
 
                     guard let header = ResearchCookies.jar(matching, platform: self.platform) else { return }

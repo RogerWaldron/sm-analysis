@@ -211,17 +211,10 @@ pub(super) fn sources(
                     }
                 }
                 if platform.is_none() {
-                    let parent = dir
-                        .parent()
-                        .and_then(Path::file_name)
-                        .and_then(|s| s.to_str());
-                    let hint = match parent {
-                        Some("Content" | "Ads") => dir
-                            .parent()
-                            .and_then(Path::parent)
-                            .and_then(Path::file_name)
-                            .and_then(|s| s.to_str()),
-                        name => name,
+                    let components: Vec<_> = dir.strip_prefix(root)?.iter().map(|c| c.to_str()).collect();
+                    let hint = match components.as_slice() {
+                        [_, _, platform, Some("Content" | "Ads"), _] | [platform, _] => *platform,
+                        _ => None,
                     };
                     platform = hint
                         .filter(|p| matches!(*p, "tiktok" | "youtube"))

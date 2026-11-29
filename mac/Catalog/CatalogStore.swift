@@ -388,12 +388,12 @@ final class CatalogStore {
         do {
             try await reload()
         } catch {
-            if error is CancellationError || Task.isCancelled { throw error }
+            report.reloadCancelled = error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled
             report.reloadError = error.localizedDescription
             return report
         }
 
-        if report.saved > 0 {
+        if report.saved > 0 && !Task.isCancelled {
             await backfillMissingFollowers(for: Array(merged.prefix(RankingWindow.visibleLimit)))
         }
         return report

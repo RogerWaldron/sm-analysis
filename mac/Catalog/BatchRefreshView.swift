@@ -354,7 +354,9 @@ final class BatchRefreshRunner {
                                     let posts = try await scrapeWindow(term, win, plan.localBaseURL, frozen, resolved)
                                     try Task.checkCancellation()
                                     let report = try await syncWindow(posts, term, win, "\(spec.source) [\(win.shortLabel)]", resolved.context)
+                                    totalVideosSaved += report.saved
                                     savedInStep += report.saved
+                                    if report.reloadCancelled { throw CancellationError() }
                                     top50Total += report.top50Count
                                     prunedTotal += report.prunedCount
                                     errors += report.issues.map { "\(win.shortLabel): \($0)" }
@@ -367,9 +369,8 @@ final class BatchRefreshRunner {
                             return (savedInStep, "Top 50: \(top50Total) · Tracked: \(savedInStep) · Pruned: \(prunedTotal)")
                         }
                         switch outcome {
-                        case .succeeded(let saved): totalVideosSaved += saved
-                        case .failed(let saved):
-                            totalVideosSaved += saved
+                        case .succeeded: break
+                        case .failed:
                             failedCount += 1
                         case .cancelled: break outerLoop
                         }

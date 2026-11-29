@@ -123,7 +123,7 @@ struct SearchTermDashboardView: View {
 
     private var allTermVideos: [Video] {
         library.videos.compactMap { $0.projected(in: dataScope) }
-            .filter { AnalyticsCore.video($0, matchesTerm: term) }
+            .filter { $0.matchesTerm(term, in: dataScope) }
     }
 
     private var platformVideos: [Video] {

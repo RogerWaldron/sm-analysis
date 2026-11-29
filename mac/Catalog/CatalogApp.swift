@@ -1065,7 +1065,7 @@ private struct Inspector: View {
                     if let velocity = AnalyticsCore.effectiveViewsPerDay(for: video, now: Date()) { row("Velocity", "\(SwissNumber.compact(velocity))/day") }
                     if let days = video.daysActive, days > 0 { row("Tracked", "\(days)d") }
                     row("Session", video.sessionBadgeLabel)
-                    row("Observed", checkDate(video.checkedAt))
+                    row("Observed", checkDate(video.lastObservedAt))
                     if let date = video.publishedAt { row("Posted", checkDate(date)) }
                 }
 

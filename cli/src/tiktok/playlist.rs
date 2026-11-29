@@ -397,7 +397,23 @@ fn direct_root(db: &Connection, database: &Path) -> Result<PathBuf> {
     Ok(database.with_file_name(name))
 }
 
-pub(super) fn sanitize_search_term(raw: &str) -> String {
+// Preserve the familiar directory for simple terms. Reserve '~' for hashed names so
+// punctuation, Unicode and arbitrarily long terms cannot collide with a simple term.
+fn topic_folder(raw: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let term = raw.trim().to_lowercase();
+    if !term.is_empty() && term.len() <= 180 && term.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return term;
+    }
+    let slug = legacy_topic_folder(&term);
+    format!(
+        "{}~{:x}",
+        &slug[..slug.len().min(80)],
+        Sha256::digest(term.as_bytes())
+    )
+}
+
+fn legacy_topic_folder(raw: &str) -> String {
     let mut out = String::new();
     let mut prev_sep = false;
     for ch in raw.trim().chars() {
@@ -454,7 +470,7 @@ pub(super) fn ensure_niche_platform_folder(
     search_term: &str,
     platform: &str,
 ) -> Result<PathBuf> {
-    let term_dir = root.join(sanitize_search_term(search_term));
+    let term_dir = root.join(topic_folder(search_term));
     let platform_dir = term_dir.join(platform);
     ensure!(
         !term_dir.is_symlink() && !platform_dir.is_symlink(),
@@ -472,7 +488,7 @@ pub(super) fn ensure_creator_platform_folders(
     creator_slug: &str,
     platform: &str,
 ) -> Result<(PathBuf, PathBuf, PathBuf)> {
-    let term_dir = root.join(sanitize_search_term(search_term));
+    let term_dir = root.join(topic_folder(search_term));
     let creator_dir = term_dir.join(sanitize_creator_slug(creator_slug));
     let platform_dir = creator_dir.join(platform);
     let content_dir = platform_dir.join("Content");
@@ -542,15 +558,6 @@ fn detect_is_ad(
             |r| r.get(0),
         )
         .optional()?;
-    if let Some(title) = title {
-        let lower = title.to_lowercase();
-        let markers = ["paid partnership", "sponsored by", "tiktok shop"];
-        static GIFTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
-            regex::Regex::new(r"\bgifted\b").expect("valid disclosure pattern"));
-        if super::title_has_tag(&lower, AD_TAGS) || GIFTED.is_match(&lower) || markers.iter().any(|m| lower.contains(m)) {
-            return Ok(true);
-        }
-    }
     let mut stmt = db.prepare(
         "SELECT tag FROM hashtag WHERE platform=?1 AND post=?2 AND check_id=(
             SELECT check_id FROM observed_video WHERE platform=?1 AND post=?2 AND tags_known ORDER BY checked DESC, check_id DESC LIMIT 1
@@ -559,7 +566,24 @@ fn detect_is_ad(
     let tags = stmt
         .query_map(params![platform, post_id], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(tags.iter().any(|t| AD_TAGS.contains(&t.as_str())))
+    Ok(discloses_ad(title.as_deref(), &tags))
+}
+
+pub(super) fn discloses_ad(title: Option<&str>, tags: &[String]) -> bool {
+    if let Some(title) = title {
+        let lower = title.to_lowercase();
+        let markers = ["paid partnership", "sponsored by", "tiktok shop"];
+        static GIFTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"\bgifted\b").expect("valid disclosure pattern")
+        });
+        if super::title_has_tag(&lower, AD_TAGS)
+            || GIFTED.is_match(&lower)
+            || markers.iter().any(|m| lower.contains(m))
+        {
+            return true;
+        }
+    }
+    tags.iter().any(|tag| AD_TAGS.contains(&tag.as_str()))
 }
 
 pub(super) fn download_url(
@@ -704,7 +728,8 @@ pub(super) fn download_url(
         params![movie.to_string_lossy(), link.post_id],
     )?;
     tx.commit()?;
-    write_all_hashtag_metrics_for_topic(db, &root, &resolved_topic, "tiktok")?;
+    super::refresh_post_exports(db, &root, "tiktok", std::slice::from_ref(&link.post_id),
+        std::collections::BTreeSet::from([resolved_topic]))?;
     Ok(movie)
 }
 
@@ -985,7 +1010,8 @@ pub(super) fn download_youtube_url(
         params![movie.to_string_lossy(), link.post_id],
     )?;
     tx.commit()?;
-    write_all_hashtag_metrics_for_topic(db, &root, &resolved_topic, "youtube")?;
+    super::refresh_post_exports(db, &root, "youtube", std::slice::from_ref(&link.post_id),
+        std::collections::BTreeSet::from([resolved_topic]))?;
     Ok(movie)
 }
 
@@ -1034,12 +1060,10 @@ fn import_disk_lessons(db: &mut Connection, root: &Path) -> Result<()> {
             _ => Platform::Tiktok,
         };
         let platform_str = platform.as_str();
-        let exists: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM video WHERE platform=?1 AND post=?2)",
-            params![platform_str, post_id],
-            |r| r.get(0),
-        )?;
-        if exists {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.prepare("SELECT 1 FROM video WHERE platform=?1 AND post=?2
+            UNION ALL SELECT 1 FROM disk_import_exclusion WHERE platform=?1 AND post=?2")?
+            .exists(params![platform_str,post_id])? {
             continue;
         }
         let topic = meta["topic"]
@@ -1047,9 +1071,8 @@ fn import_disk_lessons(db: &mut Connection, root: &Path) -> Result<()> {
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("uncategorized"))
             .map(str::to_owned);
-        let checked_at: i64 = db.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let _ = store_check(
+        let checked_at: i64 = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
+        if store_check(
             &tx,
             Check {
                 platform,
@@ -1079,11 +1102,11 @@ fn import_disk_lessons(db: &mut Connection, root: &Path) -> Result<()> {
                 }],
             },
             root,
-        );
-        let _ = tx.execute(
+        ).is_err() { continue; }
+        tx.execute(
             "UPDATE video SET attached_movie=?1 WHERE platform=?2 AND post=?3",
             params![movie_file.to_string_lossy(), platform_str, post_id],
-        );
+        )?;
         tx.commit()?;
     }
     Ok(())
@@ -1239,7 +1262,7 @@ pub(super) fn organize_media(db: &mut Connection, database: &Path) -> Result<usi
         write_all_hashtag_metrics_for_topic(db, &root, &topic, &platform)?;
         // Remove legacy top-level `<search_term>/hashtags.json` if superseded by `<search_term>/<platform>/hashtags.json`.
         let legacy_tags = root
-            .join(sanitize_search_term(&topic))
+            .join(topic_folder(&topic))
             .join("hashtags.json");
         if legacy_tags.is_file() {
             let _ = fs::remove_file(&legacy_tags);
@@ -1418,7 +1441,7 @@ pub(super) fn write_niche_hashtag_metrics(
             "scope": "niche",
             "platform": platform,
             "searchTerm": trimmed,
-            "folder": sanitize_search_term(trimmed),
+            "folder": topic_folder(trimmed),
             "updatedAt": updated_at,
             "totalPosts": posts.len(),
             "organicPosts": organic_total,
@@ -1479,7 +1502,7 @@ pub(super) fn write_creator_hashtag_metrics(
             "creatorId": creator_id,
             "creatorFolder": creator_slug,
             "searchTerm": trimmed,
-            "folder": sanitize_search_term(trimmed),
+            "folder": topic_folder(trimmed),
             "updatedAt": updated_at,
             "totalPosts": posts.len(),
             "organicPosts": organic_total,
@@ -1490,10 +1513,27 @@ pub(super) fn write_creator_hashtag_metrics(
     Ok(path)
 }
 
+fn same_directory(first: &Path, second: &Path) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let (a, b) = (fs::metadata(first)?, fs::metadata(second)?);
+    Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
+
+fn export_metadata(file: &Path, term: &str, platform: &str, scope: &str) -> Option<Value> {
+    if !file.is_file() || file.is_symlink() {
+        return None;
+    }
+    let meta = crate::read::<Value>(file).ok()?;
+    (meta["scope"] == scope
+        && meta["platform"] == platform
+        && meta["searchTerm"].as_str()?.trim().to_lowercase() == term.to_lowercase())
+    .then_some(meta)
+}
+
 /// Write niche-wide `<search_term>/<platform>/hashtags.json` and every creator's
 /// `<search_term>/<creator_id>/<platform>/hashtags.json` for a search term and platform.
 pub(super) fn write_all_hashtag_metrics_for_topic(
-    db: &Connection,
+    db: &mut Connection,
     root: &Path,
     search_term: &str,
     platform: &str,
@@ -1502,8 +1542,9 @@ pub(super) fn write_all_hashtag_metrics_for_topic(
     if trimmed.is_empty() {
         return Ok(());
     }
-    write_niche_hashtag_metrics(db, root, trimmed, platform)?;
-    let mut creator_stmt = db.prepare(&format!(
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    write_niche_hashtag_metrics(&tx, root, trimmed, platform)?;
+    let mut creator_stmt = tx.prepare(&format!(
         "SELECT DISTINCT a.creator_id
          FROM video v
          JOIN creator_account a ON a.platform = v.platform AND a.handle = v.handle
@@ -1515,26 +1556,43 @@ pub(super) fn write_all_hashtag_metrics_for_topic(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(creator_stmt);
     // Include previously exported creators so removing the last member refreshes their file to zero.
-    let term_dir = root.join(sanitize_search_term(trimmed));
-    for entry in fs::read_dir(&term_dir)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() { continue; }
-        let file = entry.path().join(platform).join("hashtags.json");
-        if !file.is_file() || file.is_symlink() { continue; }
-        if let Ok(meta) = crate::read::<Value>(&file)
-            && meta["scope"] == "creator" && meta["platform"] == platform
-            && meta["searchTerm"].as_str().is_some_and(|t| t.to_lowercase() == trimmed.to_lowercase())
-            && let Some(id) = meta["creatorId"].as_str()
-            && entry.file_name().to_str() == Some(&sanitize_creator_slug(id))
-        {
-            creators.push(id.to_owned());
+    let term_dir = root.join(topic_folder(trimmed));
+    let legacy_dir = root.join(legacy_topic_folder(trimmed));
+    let mut directories = vec![(&term_dir, false)];
+    if legacy_dir.is_dir() && !legacy_dir.is_symlink() && !same_directory(&term_dir, &legacy_dir)? {
+        directories.push((&legacy_dir, true));
+    }
+    let mut obsolete = Vec::new();
+    for (dir, legacy) in directories {
+        if legacy {
+            let platform_dir = dir.join(platform);
+            let file = platform_dir.join("hashtags.json");
+            if !platform_dir.is_symlink() && export_metadata(&file, trimmed, platform, "niche").is_some() {
+                obsolete.push(file);
+            }
+        }
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() { continue; }
+            let platform_dir = entry.path().join(platform);
+            if platform_dir.is_symlink() { continue; }
+            let file = platform_dir.join("hashtags.json");
+            if let Some(meta) = export_metadata(&file, trimmed, platform, "creator")
+                && let Some(id) = meta["creatorId"].as_str()
+                && entry.file_name().to_str() == Some(&sanitize_creator_slug(id))
+            {
+                creators.push(id.to_owned());
+                if legacy { obsolete.push(file); }
+            }
         }
     }
     creators.sort();
     creators.dedup();
     for creator_id in creators {
-        write_creator_hashtag_metrics(db, root, trimmed, &creator_id, platform)?;
+        write_creator_hashtag_metrics(&tx, root, trimmed, &creator_id, platform)?;
     }
+    for file in obsolete { fs::remove_file(file)?; }
+    tx.commit()?;
     Ok(())
 }
 

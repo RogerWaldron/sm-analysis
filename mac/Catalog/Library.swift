@@ -172,22 +172,13 @@ struct Library: Decodable, Sendable {
         var droppedFavs: [Video] = []
 
         for video in videos {
-            if let membership = video.membership(forTerm: normalized, window: window, scope: scope) {
-                switch membership.status {
-                case .top50:
-                    visible.append(video)
-                case .top100:
-                    hiddenCount += 1
-                case .dropped:
-                    if video.favorite {
-                        droppedFavs.append(video)
-                    }
-                }
-            } else if !video.windowMemberships.contains(where: { membership in
-                AnalyticsCore.normalizedTerm(membership.term) == normalized && (scope?.matches(membership.session) ?? true)
-            }) && video.rankingWindow == window && !video.wasRemoved(forTerm: normalized, window: window, scope: scope) {
-                // Legacy observations before first Top-100 window sync still appear up to 50.
+            let membership = video.membership(forTerm: normalized, window: window, scope: scope)
+            if membership?.status == .top50 || video.hasVisibleLegacyObservation(forTerm: normalized, window: window, scope: scope) {
                 visible.append(video)
+            } else if membership?.status == .top100 {
+                hiddenCount += 1
+            } else if membership?.status == .dropped && video.favorite {
+                droppedFavs.append(video)
             }
         }
 
@@ -469,6 +460,7 @@ struct Video: Decodable, Identifiable, Sendable {
     let brand, creativeFormat, hookType, ctaText: String?
     let deconstruction: CreativeDeconstruction?
     private(set) var checkedAt: Double
+    private(set) var adDisclosedAt: Double?
     private(set) var lastObservedAt: Double
     private(set) var firstObservedAt: Double?
     private(set) var daysActive: Int?
@@ -501,6 +493,7 @@ struct Video: Decodable, Identifiable, Sendable {
         let sessionMode: String
         let sessionLabel: String?
         let firstObservedAt: Double
+        let adDisclosedAt: Double?
         let lastObservedAt: Double?
         let observationCount: Int
         let previousViews: Int?
@@ -526,7 +519,7 @@ struct Video: Decodable, Identifiable, Sendable {
         case sessionMode, sessionLabel
         case title, topic, thumbnailPath, thumbnailUrl, moviePath, downloaded
         case brand, creativeFormat, hookType, ctaText, deconstructionJson
-        case checkedAt, lastObservedAt, firstObservedAt, daysActive, observationCount, viewsPerDay
+        case checkedAt, adDisclosedAt, lastObservedAt, firstObservedAt, daysActive, observationCount, viewsPerDay
         case previousViews, previousViewsAt, viewsDelta, viewsDeltaPercent
         case adOverride, favorite, publishedAt, hashtags
         case likes, comments, shares, views
@@ -563,6 +556,7 @@ struct Video: Decodable, Identifiable, Sendable {
         }
 
         checkedAt = try c.decode(Double.self, forKey: .checkedAt)
+        adDisclosedAt = try c.decodeIfPresent(Double.self, forKey: .adDisclosedAt)
         lastObservedAt = try c.decodeIfPresent(Double.self, forKey: .lastObservedAt) ?? checkedAt
         firstObservedAt = try c.decodeIfPresent(Double.self, forKey: .firstObservedAt)
         daysActive = try c.decodeIfPresent(Int.self, forKey: .daysActive)
@@ -680,6 +674,7 @@ struct Video: Decodable, Identifiable, Sendable {
             result.hashtags = series.hashtags
             result.publishedAt = series.publishedAt
             result.checkedAt = latest.checkedAt
+            result.adDisclosedAt = series.adDisclosedAt
             result.lastObservedAt = series.lastObservedAt ?? latest.checkedAt
             result.firstObservedAt = series.firstObservedAt
             result.daysActive = Int((result.lastObservedAt - series.firstObservedAt) / 86_400)
@@ -704,6 +699,28 @@ struct Video: Decodable, Identifiable, Sendable {
             result.observationCount = nil
         }
         return result
+    }
+
+    func matchesTerm(_ term: String, in scope: SessionDataScope, includeHandle: Bool = false) -> Bool {
+        if AnalyticsCore.video(self, matchesTerm: term, includeHandle: includeHandle) { return true }
+        guard scope == .allAccounts else { return false }
+        return allObservedSessions.filter(scope.matches).contains { session in
+            projected(in: SessionDataScope(session: session)).map {
+                AnalyticsCore.video($0, matchesTerm: term, includeHandle: includeHandle)
+            } == true
+        }
+    }
+
+    fileprivate func hasVisibleLegacyObservation(forTerm term: String, window: RankingWindow, scope: SessionDataScope?) -> Bool {
+        let combined = scope == nil || scope == .allAccounts
+        return allObservedSessions.contains { session in
+            guard scope?.matches(session) != false else { return false }
+            let account = SessionDataScope(session: session)
+            guard !windowMemberships.contains(where: { AnalyticsCore.normalizedTerm($0.term) == term && account.matches($0.session) }),
+                  !wasRemoved(forTerm: term, window: window, scope: account),
+                  let observation = projected(in: account), observation.rankingWindow == window else { return false }
+            return !combined || allObservedSessions.count == 1 || AnalyticsCore.video(observation, matchesTerm: term, includeHandle: true)
+        }
     }
 
     func wasRemoved(forTerm term: String, window: RankingWindow, scope: SessionDataScope?) -> Bool {

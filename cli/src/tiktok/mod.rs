@@ -13,6 +13,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -743,6 +744,8 @@ fn delete_topic(db: &mut Connection, raw_term: &str) -> Result<usize> {
     tx.execute("DELETE FROM favorite_drop WHERE term = ?1", [&term])?;
     tx.execute("DELETE FROM window_removal WHERE term = ?1", [&term])?;
     tx.execute("DELETE FROM window_sync_time WHERE term = ?1", [&term])?;
+    tx.execute("DELETE FROM completed_ranking WHERE term=?1", [&term])?;
+    tx.execute("DELETE FROM legacy_ranking_cutoff WHERE term=?1", [&term])?;
     tx.execute(
         "DELETE FROM rank_snapshot WHERE catalog_term(term) = ?1",
         [&term],
@@ -798,6 +801,7 @@ fn delete_topic(db: &mut Connection, raw_term: &str) -> Result<usize> {
                 "DELETE FROM video_comment WHERE platform=?1 AND post=?2",
                 key,
             )?;
+            tx.execute("INSERT OR IGNORE INTO disk_import_exclusion VALUES (?1,?2)", key)?;
             removed_posts += tx.execute("DELETE FROM video WHERE platform=?1 AND post=?2", key)?;
         }
     }
@@ -855,7 +859,7 @@ struct SyncWindowEntry {
     video: Observation,
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SyncWindowReport {
     saved: usize,
@@ -890,6 +894,35 @@ fn normalize_session_label_key(mode: SessionMode, label: Option<&str>) -> String
             .unwrap_or("")
             .to_owned(),
     }
+}
+
+// The latest measurements and tags belong to a post. Every topic containing it
+// depends on them, including the previous legacy topic when its metadata changes.
+fn refresh_post_exports(
+    db: &mut Connection,
+    root: &Path,
+    platform: &str,
+    ids: &[String],
+    mut topics: BTreeSet<String>,
+) -> Result<()> {
+    let posts = serde_json::to_string(ids)?;
+    let mut stmt = db.prepare("WITH changed(post) AS (SELECT value FROM json_each(?1))
+        SELECT DISTINCT COALESCE(topic,'Uncategorized') FROM observation JOIN changed USING(post) WHERE platform=?2
+        UNION SELECT term FROM window_membership JOIN changed USING(post) WHERE platform=?2")?;
+    for topic in stmt.query_map(params![posts, platform], |row| row.get::<_, String>(0))? {
+        topics.insert(topic?);
+    }
+    drop(stmt);
+    let mut errors = Vec::new();
+    for topic in topics {
+        if let Err(error) =
+            playlist::write_all_hashtag_metrics_for_topic(db, root, &topic, platform)
+        {
+            errors.push(format!("{topic} ({platform}): {error}"));
+        }
+    }
+    ensure!(errors.is_empty(), "{}", errors.join("; "));
+    Ok(())
 }
 
 fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
@@ -934,6 +967,88 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
     let mut seen_posts: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
     let entry_count = input.entries.len();
+    let assignments: BTreeMap<_, _> = input
+        .entries
+        .iter()
+        .map(|entry| (entry.video.post_id.trim().to_owned(), entry.rank))
+        .collect();
+    let ranks: BTreeSet<_> = assignments.values().copied().collect();
+    let complete = input
+        .complete
+        .unwrap_or(ranks.len() == TOP_TRACKED_RANK as usize);
+    let authoritative = input.prune
+        && complete
+        && entry_count > 0
+        && assignments.len() == entry_count
+        && !assignments.contains_key("")
+        && ranks.len() == entry_count
+        && ranks
+            .iter()
+            .all(|rank| (1..=TOP_TRACKED_RANK).contains(rank));
+    let instant = params![
+        term,
+        window_str,
+        session_mode_str,
+        session_label_key,
+        input.scraped_at
+    ];
+    let sealed: Option<String> = tx
+        .query_row(
+            "SELECT assignments FROM completed_ranking
+        WHERE (term,window,session_mode,session_label,scraped_at)=(?1,?2,?3,?4,?5)",
+            instant,
+            |r| r.get(0),
+        )
+        .optional()?;
+    let sealed = sealed
+        .map(|json| serde_json::from_str::<BTreeMap<String, i64>>(&json))
+        .transpose()?;
+    if let Some(accepted) = &sealed {
+        if assignments
+            .iter()
+            .any(|(id, rank)| accepted.get(id) != Some(rank))
+            || (input.prune && complete && (!authoritative || &assignments != accepted))
+        {
+            return Ok(SyncWindowReport {
+                errors: vec!["entry set differs from the completed window".into()],
+                ..Default::default()
+            });
+        }
+    }
+    let unverified_legacy = sealed.is_none()
+        && authoritative
+        && tx
+            .prepare(
+                "SELECT 1 FROM legacy_ranking_cutoff
+        WHERE (term,window,session_mode,session_label)=(?1,?2,?3,?4) AND cutoff>?5",
+            )?
+            .exists(instant)?;
+    let mut displaced_partial = false;
+    let owners = tx
+        .prepare(
+            "SELECT rank,post FROM rank_snapshot r
+        WHERE (term,window,session_mode,session_label,scraped_at)=(?1,?2,?3,?4,?5)
+        AND NOT EXISTS (SELECT 1 FROM favorite_drop d WHERE
+            (d.term,d.window,d.session_mode,d.session_label,d.platform,d.post,d.dropped_at)=
+            (r.term,r.window,r.session_mode,r.session_label,r.platform,r.post,r.scraped_at))",
+        )?
+        .query_map(instant, |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+    // v15 kept only its latest completion. Matching historical observations can replay,
+    // but an unverifiable replacement must never remove other previously accepted history.
+    if unverified_legacy
+        && (assignments.len() != owners.len()
+            || assignments
+                .iter()
+                .any(|(id, rank)| owners.get(rank) != Some(id)))
+    {
+        return Ok(SyncWindowReport {
+            errors: vec!["cannot verify a completed window before catalog migration".into()],
+            ..Default::default()
+        });
+    }
     let mut seen_ranks = std::collections::BTreeSet::new();
     for entry in input.entries {
         if entry.rank < 1 || entry.rank > TOP_TRACKED_RANK {
@@ -944,7 +1059,18 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
             continue;
         }
 
-        seen_ranks.insert(entry.rank);
+        if !seen_ranks.insert(entry.rank) {
+            errors.push(format!("duplicate rank {} at {}", entry.rank, input.scraped_at));
+            continue;
+        }
+        if let Some(owner) = owners.get(&entry.rank) && owner != &post_id {
+            if !authoritative || sealed.is_some() || assignments.contains_key(owner) {
+                errors.push(format!("rank {} already belongs to {owner}", entry.rank));
+                continue;
+            }
+            // A complete result may replace an omitted partial owner only if its prune succeeds.
+            displaced_partial = true;
+        }
 
         let prior_rank: Option<i64> = tx.query_row(
             "SELECT rank FROM rank_snapshot WHERE (term,window,session_mode,session_label,platform,post,scraped_at)
@@ -1064,22 +1190,14 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
     let mut pruned_count = 0usize;
     let mut dropped_favorites = 0usize;
 
-    let valid_window = !seen_posts.is_empty() && seen_posts.len() == entry_count
-        && seen_ranks.len() == entry_count && errors.is_empty();
-    let complete = input.complete.unwrap_or(seen_ranks.len() == TOP_TRACKED_RANK as usize);
-    // A sealed snapshot may be replayed, but a shorter retry cannot remove its other entries.
-    if input.prune && complete && valid_window && input.scraped_at == last_pruned_at {
-        let sealed_count: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM rank_snapshot r WHERE (term,window,session_mode,session_label,scraped_at)=(?1,?2,?3,?4,?5)
-             AND NOT EXISTS (SELECT 1 FROM favorite_drop d WHERE (d.term,d.window,d.session_mode,d.session_label,d.platform,d.post,d.dropped_at)
-                 = (r.term,r.window,r.session_mode,r.session_label,r.platform,r.post,r.scraped_at))",
-            params![term, window_str, session_mode_str, session_label_key, input.scraped_at], |row| row.get(0))?;
-        if sealed_count != seen_posts.len() as i64 {
-            errors.push("entry set differs from the completed window".to_owned());
-        }
+    let should_prune = authoritative && errors.is_empty() && sealed.is_none() && !unverified_legacy;
+    if displaced_partial && !should_prune {
+        return Ok(SyncWindowReport { errors, ..Default::default() });
     }
-    let should_prune = input.prune && complete && valid_window && input.scraped_at != last_pruned_at;
+    let mut affected_posts: Vec<_> = assignments.keys().cloned().collect();
     if should_prune {
+        tx.execute("INSERT INTO completed_ranking VALUES (?1,?2,?3,?4,?5,?6)",
+            params![term,window_str,session_mode_str,session_label_key,input.scraped_at,serde_json::to_string(&assignments)?])?;
         // Collect all videos previously tracked in this EXACT (term, window, session_mode, session_label) slice
         // so Anonymous and Account scrapes never overwrite or prune each other.
         let mut prior_posts: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -1142,6 +1260,7 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
             if seen_posts.contains(&post_id) {
                 continue;
             }
+            affected_posts.push(post_id.clone());
             let is_fav: bool = tx
                 .query_row(
                     "SELECT favorite FROM video WHERE platform=?1 AND post=?2",
@@ -1196,7 +1315,7 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
     let export = media::configured(db).and_then(|root| {
         if let Some(root) = root {
             ensure!(root.is_dir(), "media folder is unavailable: {}", root.display());
-            playlist::write_all_hashtag_metrics_for_topic(db, &root, &term, platform_str)?;
+            refresh_post_exports(db, &root, platform_str, &affected_posts, BTreeSet::from([term]))?;
         }
         Ok(())
     });
@@ -1258,29 +1377,19 @@ fn record_batch(db: &mut Connection, file: &Path) -> Result<BatchRecordReport> {
     let file = fs::canonicalize(file).context("opening batch creator checks")?;
     let checks: Vec<Check> = crate::read(&file)?;
     let base = file.parent().context("check batch must be a file")?;
-    let mut topic_platforms: std::collections::BTreeSet<(String, String)> =
-        std::collections::BTreeSet::new();
+    let mut changed_posts = BTreeMap::<String, Vec<String>>::new();
     let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut saved = 0usize;
     let mut errors: Vec<String> = Vec::new();
     for check in checks {
         let plat = check.platform.as_str().to_owned();
-        let check_topics: Vec<String> = check
-            .videos
-            .iter()
-            .filter_map(|v| v.topic.as_deref())
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .map(str::to_owned)
-            .collect();
+        let posts: Vec<_> = check.videos.iter().map(|video| video.post_id.trim().to_owned()).collect();
         let entry_tx = tx.savepoint()?;
         match store_check(&entry_tx, check, base) {
             Ok(_) => {
                 entry_tx.commit()?;
                 saved += 1;
-                for t in check_topics {
-                    topic_platforms.insert((t, plat.clone()));
-                }
+                changed_posts.entry(plat).or_default().extend(posts);
             }
             Err(e) => {
                 entry_tx.finish()?;
@@ -1292,8 +1401,8 @@ fn record_batch(db: &mut Connection, file: &Path) -> Result<BatchRecordReport> {
     if let Some(root) = media::configured(db)?
         && root.is_dir()
     {
-        for (topic, plat) in topic_platforms {
-            playlist::write_all_hashtag_metrics_for_topic(db, &root, &topic, &plat)?;
+        for (platform, posts) in changed_posts {
+            refresh_post_exports(db, &root, &platform, &posts, BTreeSet::new())?;
         }
     }
     if saved == 0
@@ -1345,23 +1454,14 @@ fn record(db: &mut Connection, file: &Path) -> Result<()> {
     let file = fs::canonicalize(file).context("opening creator check")?;
     let check: Check = crate::read(&file)?;
     let platform_str = check.platform.as_str();
-    let topics: std::collections::BTreeSet<String> = check
-        .videos
-        .iter()
-        .filter_map(|v| v.topic.as_deref())
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(str::to_owned)
-        .collect();
+    let posts: Vec<_> = check.videos.iter().map(|v| v.post_id.trim().to_owned()).collect();
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     store_check(&tx, check, file.parent().context("check must be a file")?)?;
     tx.commit()?;
     if let Some(root) = media::configured(db)?
         && root.is_dir()
     {
-        for topic in topics {
-            playlist::write_all_hashtag_metrics_for_topic(db, &root, &topic, platform_str)?;
-        }
+        refresh_post_exports(db, &root, platform_str, &posts, BTreeSet::new())?;
     }
     Ok(())
 }
@@ -1658,6 +1758,50 @@ fn migrate_v15(tx: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn migrate_v16(tx: &Connection) -> Result<()> {
+    // v15 admitted multiple partial owners for one position. Retain its first stored
+    // assignment and preserve all observations, including those from the rejected ranks.
+    tx.execute_batch("CREATE TEMP TABLE conflicting_rank AS
+        SELECT * FROM (SELECT r.rowid AS row_id,r.term,r.window,r.session_mode,r.session_label,r.platform,r.post,r.scraped_at,
+            ROW_NUMBER() OVER (PARTITION BY r.term,r.window,r.session_mode,r.session_label,r.scraped_at,r.rank ORDER BY r.rowid) AS ordinal
+            FROM rank_snapshot r WHERE NOT EXISTS (SELECT 1 FROM favorite_drop d WHERE
+                (d.term,d.window,d.session_mode,d.session_label,d.platform,d.post,d.dropped_at)=
+                (r.term,r.window,r.session_mode,r.session_label,r.platform,r.post,r.scraped_at))) WHERE ordinal>1;
+        DELETE FROM rank_snapshot WHERE rowid IN (SELECT row_id FROM conflicting_rank);")?;
+    let mut affected = tx.prepare("SELECT term,window,session_mode,session_label,platform,post,MAX(scraped_at)
+        FROM conflicting_rank JOIN window_membership USING(term,window,session_mode,session_label,platform,post)
+        GROUP BY term,window,session_mode,session_label,platform,post")?;
+    for row in affected
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, i64>(6)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    {
+        let (term, window, mode, label, platform, post, at) = row;
+        WindowPost {
+            term: &term,
+            window: &window,
+            mode: &mode,
+            label: &label,
+            platform: &platform,
+            post: &post,
+        }
+        .reconcile(tx, at)?;
+    }
+    drop(affected);
+    tx.execute_batch("DROP TABLE conflicting_rank;")?;
+    tx.execute_batch(include_str!("migrate_v16.sql"))?;
+    Ok(())
+}
+
 fn connect(path: &Path) -> Result<Connection> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
@@ -1683,7 +1827,7 @@ fn connect(path: &Path) -> Result<Connection> {
         )?;
         ensure!(empty, "selected database already contains other tables");
         tx.execute_batch(include_str!("schema.sql"))?;
-    } else if app == CREATOR_DB_APP_ID && (1..=15).contains(&version) {
+    } else if app == CREATOR_DB_APP_ID && (1..=16).contains(&version) {
         if version < 2 {
             tx.execute_batch(
                 "ALTER TABLE account_check ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated'));
@@ -1922,6 +2066,9 @@ fn connect(path: &Path) -> Result<Connection> {
     if version < 15 {
         migrate_v15(&tx)?;
     }
+    if version < 16 {
+        migrate_v16(&tx)?;
+    }
     tx.commit()?;
     db.pragma_update(None, "foreign_keys", true)?;
     Ok(db)
@@ -1988,7 +2135,7 @@ pub fn run(args: CatalogArgs) -> Result<()> {
         CatalogCommand::ExportHashtags { term, platform } => {
             let root = media::configured(&db)?.context("no configured media folder")?;
             ensure!(root.is_dir(), "media folder is unavailable: {}", root.display());
-            playlist::write_all_hashtag_metrics_for_topic(&db, &root, &term, platform.as_str())?;
+            playlist::write_all_hashtag_metrics_for_topic(&mut db, &root, &term, platform.as_str())?;
         }
         CatalogCommand::OrganizeMedia => {
             let moved = playlist::organize_media(&mut db, &path)?;
