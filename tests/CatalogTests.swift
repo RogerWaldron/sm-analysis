@@ -155,6 +155,8 @@ struct CatalogTests {
             ("NicheExplorerCoordinator cancels stale analysis race", testNicheExplorerAnalysisCancellation),
             ("Top 100 windows, Top 50 partitioning, rank history & favorite freeze rules", testTop100WindowsPartitioningAndPagination),
             ("Account session storage, keyword routing & creator overrides", testAccountSessionRoutingAndCookieStorage),
+            ("Scoped observations and Rising Feed momentum", testScopedMomentum),
+            ("Video Creator speech, delayed edits and asset replacement", testVideoCreatorEffects),
             ("Video Creator HyperFrames prompt parser, storyboard & HTML compiler", testVideoCreatorHyperframesEngine),
         ]
 
@@ -1478,7 +1480,25 @@ struct CatalogTests {
                 return (Data(), makeHTTPResponse(url: req.url!, status: 404))
             }
         )
-        try expectEqual(ytWindowPosts.map(\.postId), ["longvid0001", "longvid0002"], "Pagination must collect results across continuation pages")
+        try expectEqual(ytWindowPosts.posts.map(\.postId), ["longvid0001", "longvid0002"], "Pagination must collect results across continuation pages")
+
+        try expect(!ytWindowPosts.isComplete, "Two results cannot establish a full Top 100")
+        var firstPageContents: [[String: Any]] = (1...10).map { index in
+            ["videoRenderer": ["videoId": String(format: "longvid%04d", index), "title": ["simpleText": "Topic \(index)"]]]
+        }
+        firstPageContents.append(["continuationItemRenderer": ["continuationEndpoint": ["continuationCommand": ["token": "NEXT"]]]])
+        let page = try JSONSerialization.data(withJSONObject: ["contents": firstPageContents])
+        let html = #"<script>"INNERTUBE_API_KEY":"TESTKEY";var ytInitialData = "# + String(decoding: page, as: UTF8.self) + ";</script>"
+        let interrupted = try await YouTubeLocalScraper.scrapeWindowVideos(
+            topic: "sample", window: .youtubeLong, localBaseURL: "http://localhost:3002",
+            httpLoader: { request in
+                let url = request.url!
+                let first = url.path == "/results"
+                return (first ? Data(html.utf8) : Data(), makeHTTPResponse(url: url, status: first ? 200 : 503))
+            }
+        )
+        try expectEqual(interrupted.posts.count, 10)
+        try expect(!interrupted.isComplete, "A failed second page must disable pruning")
 
         // 4. TikTok whole-word discover slug filtering & multi-page Top-100 harvesting
         let slugs = FirecrawlLocalScraper.discoverSlugs(
@@ -1784,6 +1804,91 @@ struct CatalogTests {
         try expect(!dualVideo.observedIn(.account("ASL YouTube")), "Video must not appear in unrelated account")
         try expectEqual(dualVideo.membership(forTerm: "adhd", window: .youtubeLong, scope: .anonymous)?.currentRank, 12)
         try expectEqual(dualVideo.membership(forTerm: "adhd", window: .youtubeLong, scope: .account("ADHD YouTube"))?.currentRank, 2)
+    }
+
+    private static func testScopedMomentum() async throws {
+        let video = try JSONDecoder().decode(Video.self, from: Data(#"""
+        {"platform":"youtube","postId":"v1","creatorId":"c","handle":"author","checkedAt":2000,
+         "sessionMode":"authenticated","sessionLabel":"Work","views":900,"previousViews":100,"viewsDelta":800,
+         "observedSessions":[{"sessionMode":"anonymous"},{"sessionMode":"authenticated","sessionLabel":"Work"}],
+         "scopedMetrics":[
+            {"allAccounts":false,"sessionMode":"anonymous","firstObservedAt":1000,"observationCount":1,
+             "hashtags":[],"snapshots":[{"checkedAt":1000,"views":100}]},
+            {"allAccounts":false,"sessionMode":"authenticated","sessionLabel":"Work","firstObservedAt":2000,
+             "observationCount":1,"hashtags":[],"snapshots":[{"checkedAt":2000,"views":900}]},
+            {"allAccounts":true,"sessionMode":"authenticated","sessionLabel":"Work","firstObservedAt":2000,
+             "observationCount":1,"hashtags":[],"snapshots":[{"checkedAt":2000,"views":900}]}
+         ]}
+        """#.utf8))
+        let library = Library(videos: [video])
+        for (scope, views) in [(SessionDataScope.anonymous, 100), (.account("work"), 900), (.allAccounts, 900)] {
+            let scoped = library.scoped(to: scope)
+            try expectEqual(scoped.videos.first?.views, views)
+            try expectEqual(scoped.videos.first?.observationCount, 1)
+            try expect(scoped.videos.first?.viewsDelta == nil, "A single observation cannot establish momentum")
+            try expect(RisingFeedBuilder.build(library: scoped, lastSeenAt: 0).isEmpty, "Cross-account growth must not appear in Rising Feed")
+        }
+        try expect(library.scoped(to: .account("Personal")).videos.isEmpty, "Unobserved account must have no sample")
+    }
+
+    @MainActor
+    private static func testVideoCreatorEffects() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let source = root.appending(path: "clip.mp4")
+        let original = Data("original footage".utf8)
+        try original.write(to: source)
+        do {
+            _ = try VideoWordTranscriber.localRequest(for: source, supported: false)
+            throw TestFailure(description: "Unsupported recognition must stop before creating a request")
+        } catch VideoWordTranscriber.LocalSpeechError.unavailable {}
+        let request = try VideoWordTranscriber.localRequest(for: source, supported: true)
+        try expect(request.requiresOnDeviceRecognition, "Every accepted request must use local recognition")
+
+        var board = HyperframesStoryboardGenerator.deterministicStoryboard(
+            script: "Opening line", prompt: "", sourceVideoPath: source.path, id: "edit"
+        )
+        board.beats[0].headline = "Edited headline"
+        let coordinator = VideoCreatorCoordinator()
+        let staged: HyperframesStoryboard = await withCheckedContinuation { completion in
+            coordinator.schedulePreviewStage(delayNanoseconds: 0, currentStoryboard: { board }) { latest in
+                completion.resume(returning: latest)
+            }
+            board.aspect = .landscape16x9
+        }
+        try expectEqual(staged, board, "The staged board must include the edit and the later aspect choice")
+        let folder = try VideoCreatorWorkspaceIO.exportProject(storyboard: staged, to: root)
+        let asset = folder.appending(path: "assets/source.mp4")
+        board.sourceVideoPath = asset.path
+        _ = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: root)
+        try expectEqual(try Data(contentsOf: asset), original)
+        board.sourceVideoPath = source.path
+        let replacement = Data("replacement footage".utf8)
+        try replacement.write(to: source)
+        _ = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: root)
+        try expectEqual(try Data(contentsOf: asset), replacement)
+        final class FailingAssetCopy: FileManager, @unchecked Sendable {
+            override func copyItem(at srcURL: URL, to dstURL: URL) throws {
+                try Data("partial copy".utf8).write(to: dstURL)
+                throw CocoaError(.fileWriteOutOfSpace)
+            }
+        }
+        do {
+            _ = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: root, fileManager: FailingAssetCopy())
+            throw TestFailure(description: "A failed copy must fail the export")
+        } catch let error as CocoaError where error.code == .fileWriteOutOfSpace {}
+        try expectEqual(try Data(contentsOf: asset), replacement, "A partial copy must never replace the previous footage")
+        try fm.removeItem(at: source)
+        do {
+            _ = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: root)
+            throw TestFailure(description: "A missing source must fail the export")
+        } catch is CocoaError {}
+        try expectEqual(try Data(contentsOf: asset), replacement, "A failed replacement must preserve the previous footage")
+        let exported = try JSONDecoder().decode(HyperframesStoryboard.self, from: Data(contentsOf: folder.appending(path: "storyboard.json")))
+        try expectEqual(exported.aspect, .landscape16x9)
+        try expectEqual(exported.beats[0].headline, "Edited headline")
     }
 
     private static func testVideoCreatorHyperframesEngine() async throws {

@@ -195,8 +195,8 @@ struct BatchRefreshDependencies {
     var scrapeTikTok: @Sendable (String, String) async throws -> [NichePost]
     var scrapeYouTube: @Sendable (String, String) async throws -> [NichePost]
     var importPosts: @MainActor ([NichePost], String, String, SessionContext) async throws -> Int
-    var syncWindow: (@MainActor ([NichePost], String, RankingWindow, String, SessionContext) async throws -> SyncWindowReport)? = nil
-    var scrapeWindow: (@Sendable (String, RankingWindow, String, Set<String>) async throws -> [NichePost])? = nil
+    var syncWindow: (@MainActor (RankingWindowScrape, String, RankingWindow, String, SessionContext) async throws -> SyncWindowReport)? = nil
+    var scrapeWindow: (@Sendable (String, RankingWindow, String, Set<String>) async throws -> RankingWindowScrape)? = nil
     var fetchFollowers: @MainActor (Platform, [CreatorHandle]) async throws -> Int
     var latestLibrary: @MainActor () -> Library
     var recordRefreshNow: @MainActor () -> Void
@@ -204,7 +204,7 @@ struct BatchRefreshDependencies {
 
     static func live(
         onImportPosts: @escaping @MainActor ([NichePost], String, String, SessionContext) async throws -> Int,
-        onSyncWindow: (@MainActor ([NichePost], String, RankingWindow, String, SessionContext) async throws -> SyncWindowReport)? = nil,
+        onSyncWindow: (@MainActor (RankingWindowScrape, String, RankingWindow, String, SessionContext) async throws -> SyncWindowReport)? = nil,
         onFetchFollowers: @escaping @MainActor (Platform, [CreatorHandle]) async throws -> Int,
         latestLibrary: @escaping @MainActor () -> Library,
         recordRefreshNow: @escaping @MainActor () -> Void = { BatchRefreshStore.recordRefreshNow() }
@@ -246,7 +246,7 @@ struct BatchRefreshDependencies {
                     if let profileID = resolved.profile?.id {
                         await MainActor.run { outcome.sessionHealth.apply(to: profileID) }
                     }
-                    return outcome.posts
+                    return outcome.windowScrape
                 case .youtubeShorts, .youtubeLong:
                     return try await YouTubeLocalScraper.scrapeWindowVideos(
                         topic: term,
@@ -454,7 +454,7 @@ struct BatchRefreshSheet: View {
     let trackedCreators: [Creator]
     let librarySnapshot: Library
     let onImportPosts: @MainActor ([NichePost], String, String, SessionContext) async throws -> Int
-    var onSyncWindow: (@MainActor ([NichePost], String, RankingWindow, String, SessionContext) async throws -> SyncWindowReport)? = nil
+    var onSyncWindow: (@MainActor (RankingWindowScrape, String, RankingWindow, String, SessionContext) async throws -> SyncWindowReport)? = nil
     let onFetchFollowers: @MainActor (Platform, [CreatorHandle]) async throws -> Int
     let latestLibrary: @MainActor () -> Library
 

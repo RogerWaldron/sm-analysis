@@ -142,7 +142,7 @@ struct RisingFeedView: View {
     @State private var dataScope: SessionDataScope = .anonymous
 
     private var scopedLibrary: Library {
-        library.filteringVideos { $0.observedIn(dataScope) }
+        library.scoped(to: dataScope)
     }
 
     private var allItems: [RisingFeedItem] {

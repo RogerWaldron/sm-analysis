@@ -1842,7 +1842,21 @@ enum VideoWordTranscriber {
         }
     }
 
-    static func transcribeWords(from url: URL, maxDuration: Double = 35.0) async -> [TimedWord] {
+    enum LocalSpeechError: LocalizedError {
+        case unavailable
+
+        var errorDescription: String? { "On-device speech recognition is unavailable. You can paste your script instead." }
+    }
+
+    static func localRequest(for url: URL, supported: Bool) throws -> SFSpeechURLRecognitionRequest {
+        guard supported else { throw LocalSpeechError.unavailable }
+        let request = SFSpeechURLRecognitionRequest(url: url)
+        request.requiresOnDeviceRecognition = true
+        request.shouldReportPartialResults = false
+        return request
+    }
+
+    static func transcribeWords(from url: URL, maxDuration: Double = 35.0) async throws -> [TimedWord] {
         let status = await withCheckedContinuation { continuation in
             SFSpeechRecognizer.requestAuthorization { auth in
                 continuation.resume(returning: auth)
@@ -1853,11 +1867,7 @@ enum VideoWordTranscriber {
               recognizer.isAvailable else {
             return []
         }
-        let request = SFSpeechURLRecognitionRequest(url: url)
-        request.shouldReportPartialResults = false
-        if recognizer.supportsOnDeviceRecognition {
-            request.requiresOnDeviceRecognition = true
-        }
+        let request = try localRequest(for: url, supported: recognizer.supportsOnDeviceRecognition)
         let box = TaskBox()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
@@ -1967,16 +1977,25 @@ enum VideoCreatorWorkspaceIO {
         try fileManager.createDirectory(at: projectDir, withIntermediateDirectories: true)
 
         var exportVideoRel: String? = nil
-        if let path = storyboard.sourceVideoPath, fileManager.isReadableFile(atPath: path) {
+        if let path = storyboard.sourceVideoPath {
             let assetsDir = projectDir.appending(path: "assets", directoryHint: .isDirectory)
             try fileManager.createDirectory(at: assetsDir, withIntermediateDirectories: true)
             let srcURL = URL(fileURLWithPath: path)
             let ext = srcURL.pathExtension.isEmpty ? "mp4" : srcURL.pathExtension
             let dest = assetsDir.appending(path: "source.\(ext)")
-            if fileManager.fileExists(atPath: dest.path) {
-                try fileManager.removeItem(at: dest)
+            let source = srcURL.resolvingSymlinksInPath().standardizedFileURL
+            guard fileManager.isReadableFile(atPath: source.path) else {
+                throw CocoaError(.fileReadNoSuchFile, userInfo: [NSFilePathErrorKey: path])
             }
-            try fileManager.copyItem(at: srcURL, to: dest)
+            if source != dest.resolvingSymlinksInPath().standardizedFileURL {
+                let staging = assetsDir.appending(path: UUID().uuidString)
+                defer { try? fileManager.removeItem(at: staging) }
+                try fileManager.copyItem(at: source, to: staging)
+                // Both paths are in assetsDir, so rename installs the finished copy atomically.
+                guard rename(staging.path, dest.path) == 0 else {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+            }
             exportVideoRel = "assets/source.\(ext)"
         }
 

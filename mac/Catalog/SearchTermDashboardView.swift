@@ -116,11 +116,14 @@ struct SearchTermDashboardView: View {
     }
 
     private var rawTermVideos: [Video] {
-        AnalyticsCore.videos(in: library, matchingTerm: term)
+        library.videos.filter { video in
+            video.matchesInAnySession { AnalyticsCore.video($0, matchesTerm: term) }
+        }
     }
 
     private var allTermVideos: [Video] {
-        rawTermVideos.filter { $0.observedIn(dataScope) }
+        library.videos.compactMap { $0.projected(in: dataScope) }
+            .filter { AnalyticsCore.video($0, matchesTerm: term) }
     }
 
     private var platformVideos: [Video] {

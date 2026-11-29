@@ -126,7 +126,7 @@ struct AdExplorerView: View {
     }
 
     private var allAds: [Video] {
-        library.videos.filter(\.isLikelyAd)
+        library.videos.filter { $0.matchesInAnySession(\.isLikelyAd) }
     }
 
     private var platformAdsUnscoped: [Video] {
@@ -134,7 +134,9 @@ struct AdExplorerView: View {
     }
 
     private var platformAds: [Video] {
-        platformAdsUnscoped.filter { $0.observedIn(dataScope) }
+        library.videos.filter { $0.platform == platformFilter }
+            .compactMap { $0.projected(in: dataScope) }
+            .filter(\.isLikelyAd)
     }
 
     private var topics: [String] {

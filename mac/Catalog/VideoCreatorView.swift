@@ -214,13 +214,14 @@ final class VideoCreatorCoordinator {
 
     func schedulePreviewStage(
         delayNanoseconds: UInt64 = 260_000_000,
-        action: @escaping @MainActor () -> Void
+        currentStoryboard: @escaping @MainActor () -> HyperframesStoryboard?,
+        action: @escaping @MainActor (HyperframesStoryboard) -> Void
     ) {
         stageDebounceTask?.cancel()
         stageDebounceTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: delayNanoseconds)
-            guard !Task.isCancelled else { return }
-            action()
+            guard !Task.isCancelled, let latest = currentStoryboard() else { return }
+            action(latest)
         }
     }
 }
@@ -1162,9 +1163,8 @@ struct VideoCreatorView: View {
         guard var board = storyboard, board.beats.indices.contains(index) else { return }
         mutate(&board.beats[index])
         storyboard = board
-        let snapshot = board
-        coordinator.schedulePreviewStage {
-            commitStoryboard(snapshot, saveDraft: true, preservePlayhead: true)
+        coordinator.schedulePreviewStage(currentStoryboard: { storyboard }) { latest in
+            commitStoryboard(latest, saveDraft: true, preservePlayhead: true)
         }
     }
 
@@ -1244,10 +1244,12 @@ struct VideoCreatorView: View {
         let currentStyle = style
 
         coordinator.runOperation(activity: "Transcribing spoken words on-device for timing sync…") {
-            let words = await VideoWordTranscriber.transcribeWords(
-                from: URL(fileURLWithPath: path),
-                maxDuration: maxDuration
-            )
+            let words: [TimedWord]
+            do {
+                words = try await VideoWordTranscriber.transcribeWords(from: URL(fileURLWithPath: path), maxDuration: maxDuration)
+            } catch {
+                return .failed(error.localizedDescription)
+            }
             if Task.isCancelled { return .idle }
             if words.isEmpty {
                 return .failed("Could not transcribe speech from this clip. Check macOS Speech Recognition permission or paste your script directly.")

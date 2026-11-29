@@ -796,6 +796,7 @@ fn top_100_windows_rank_history_pruning_and_favorite_freeze_rules() {
             "scrapedAt": day2,
             "source": "sync test",
             "prune": true,
+            "complete": true,
             "entries": [
                 {"rank": 5, "creator": "@creator1", "video": {"postId": "vid1", "title": "V1", "views": 140_000}},
                 {"rank": 60, "creator": "@creator2", "video": {"postId": "vid2", "title": "V2", "views": 65_000}},
@@ -889,6 +890,7 @@ fn top_100_windows_rank_history_pruning_and_favorite_freeze_rules() {
             "sessionMode": "authenticated",
             "sessionLabel": "ADHD YouTube",
             "prune": true,
+            "complete": true,
             "entries": [
                 {"rank": 1, "creator": "@auth_creator", "video": {"postId": "auth_vid1", "title": "Auth V1", "views": 90_000}},
                 {"rank": 2, "creator": "@creator4", "video": {"postId": "vid4", "title": "V4", "views": 1_250_000}},
@@ -906,4 +908,255 @@ fn top_100_windows_rank_history_pruning_and_favorite_freeze_rules() {
     assert!(v4_mems.iter().any(|m| m["sessionMode"] == "anonymous" && m["currentRank"] == 12));
     assert!(v4_mems.iter().any(|m| m["sessionMode"] == "authenticated" && m["sessionLabel"] == "ADHD YouTube" && m["currentRank"] == 2));
     assert_eq!(v4_multi["observedSessions"].as_array().unwrap().len(), 2);
+}
+
+fn ranked(post: usize, rank: usize) -> Value {
+    json!({"rank": rank, "creator": "author", "video": {"postId": format!("v{post}"), "views": 100}})
+}
+
+impl Catalog {
+    fn submit_json(&self, command: &str, body: &Value) -> Vec<u8> {
+        let path = self.0.path().join("request.json");
+        fs::write(&path, body.to_string()).unwrap();
+        self.ok(&[command, path.to_str().unwrap()])
+    }
+
+    fn sync(&self, at: i64, entries: Vec<Value>, options: Value) -> Value {
+        let mut body = json!({"term": "topic", "window": "youtube_long", "source": "test",
+                              "scrapedAt": at, "entries": entries});
+        body.as_object_mut()
+            .unwrap()
+            .extend(options.as_object().unwrap().clone());
+        serde_json::from_slice(&self.submit_json("sync-window", &body)).unwrap()
+    }
+}
+
+#[test]
+fn only_a_complete_valid_window_prunes_missing_posts() {
+    let db = Catalog::new();
+    let hundred = || (1..=100).map(|i| ranked(i, i)).collect();
+    db.sync(1000, hundred(), json!({}));
+    let partial = db.sync(
+        2000,
+        (1..=10).map(|i| ranked(i, i)).collect(),
+        json!({"prune": true}),
+    );
+    assert_eq!(partial["prunedCount"], 0);
+    assert_eq!(
+        db.json(&["library"])["videos"].as_array().unwrap().len(),
+        100
+    );
+
+    let mut next: Vec<_> = (1..100).map(|i| ranked(i, i)).collect();
+    next.push(ranked(101, 100));
+    let interrupted = db.sync(3000, next.clone(), json!({"complete": false}));
+    assert_eq!(interrupted["prunedCount"], 0);
+    let mut invalid = next.clone();
+    invalid[0]["creator"] = json!("wrong_author");
+    let rejected = db.sync(3500, invalid, json!({"complete": true}));
+    assert_eq!(rejected["errors"].as_array().unwrap().len(), 1);
+    assert_eq!(rejected["prunedCount"], 0);
+    assert_eq!(db.sync(4000, next, json!({}))["prunedCount"], 1);
+    let videos = db.json(&["library"])["videos"].as_array().unwrap().clone();
+    assert_eq!(videos.len(), 100);
+    assert!(!videos.iter().any(|v| v["postId"] == "v100"));
+}
+
+#[test]
+fn rejected_owner_never_becomes_an_accepted_retry() {
+    let db = Catalog::new();
+    db.sync(1000, vec![ranked(1, 1)], json!({}));
+    let mut invalid = ranked(1, 20);
+    invalid["creator"] = json!("wrong_author");
+    for _ in 0..2 {
+        let report = db.sync(2000, vec![invalid.clone(), ranked(2, 2)], json!({}));
+        assert_eq!(report["errors"].as_array().unwrap().len(), 1);
+        assert_eq!(report["saved"], 1);
+    }
+    let lib = db.json(&["library"]);
+    let video = lib["videos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["postId"] == "v1")
+        .unwrap();
+    assert_eq!(video["windowMemberships"][0]["currentRank"], 1);
+    assert_eq!(video["observationCount"], 1);
+    let sql = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+    let checks: i64 = sql
+        .query_row(
+            "SELECT COUNT(*) FROM account_check WHERE handle='wrong_author'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(checks, 0);
+}
+
+#[test]
+fn late_windows_preserve_current_membership_and_pruning() {
+    for order in [[1000, 2000], [2000, 1000]] {
+        let db = Catalog::new();
+        for at in order {
+            let entries = if at == 1000 {
+                vec![ranked(1, 70)]
+            } else {
+                vec![ranked(1, 4), ranked(2, 1)]
+            };
+            db.sync(at, entries, json!({"prune": true, "complete": true}));
+        }
+        let lib = db.json(&["library"]);
+        let videos = lib["videos"].as_array().unwrap();
+        assert_eq!(videos.len(), 2);
+        let video = videos.iter().find(|v| v["postId"] == "v1").unwrap();
+        let m = &video["windowMemberships"][0];
+        assert_eq!(
+            (m["firstSeenAt"].as_i64(), m["lastSeenAt"].as_i64()),
+            (Some(1000), Some(2000))
+        );
+        assert_eq!(
+            (m["currentRank"].as_i64(), m["status"].as_str()),
+            (Some(4), Some("top50"))
+        );
+        assert_eq!(video["rankHistory"].as_array().unwrap().len(), 2);
+        db.ok(&[
+            "set-favorite",
+            "v1",
+            "--platform",
+            "youtube",
+            "--favorite",
+            "true",
+        ]);
+        db.sync(
+            3000,
+            vec![ranked(3, 1)],
+            json!({"prune": true, "complete": true}),
+        );
+        db.sync(
+            2500,
+            vec![ranked(1, 2), ranked(2, 1)],
+            json!({"prune": true, "complete": true}),
+        );
+        let after = db.json(&["library"]);
+        let videos = after["videos"].as_array().unwrap();
+        assert_eq!(videos.len(), 2);
+        assert!(!videos.iter().any(|v| v["postId"] == "v2"));
+        assert_eq!(
+            videos.iter().find(|v| v["postId"] == "v1").unwrap()["windowMemberships"][0]["status"],
+            "dropped"
+        );
+    }
+}
+
+#[test]
+fn session_metrics_are_computed_before_chart_truncation() {
+    let db = Catalog::new();
+    let observed = |at, label: Option<&str>, views| {
+        let mut input = check(at, json!([{"postId": "123", "views": views}]));
+        if let Some(label) = label {
+            input["sessionMode"] = json!("authenticated");
+            input["sessionLabel"] = json!(label);
+        }
+        db.save(&input);
+    };
+    observed(1000, None, 100);
+    observed(2000, Some("Work"), 900);
+    for n in 0..65 {
+        observed(3000 + n, Some("Personal"), 1000 + n);
+    }
+    let lib = db.json(&["library"]);
+    let video = &lib["videos"][0];
+    assert_eq!(video["snapshots"].as_array().unwrap().len(), 60);
+    let scopes = video["scopedMetrics"].as_array().unwrap();
+    let anon = scopes
+        .iter()
+        .find(|s| s["sessionMode"] == "anonymous")
+        .unwrap();
+    assert_eq!(anon["snapshots"][0]["views"], 100);
+    assert_eq!(anon["observationCount"], 1);
+    assert!(anon["previousViews"].is_null());
+    let work = scopes
+        .iter()
+        .find(|s| s["sessionLabel"] == "Work" && s["allAccounts"] == false)
+        .unwrap();
+    assert_eq!(work["snapshots"][0]["views"], 900);
+    assert!(work["previousViews"].is_null());
+    let accounts = scopes.iter().find(|s| s["allAccounts"] == true).unwrap();
+    assert_eq!(accounts["firstObservedAt"], 2000);
+    assert_eq!(accounts["observationCount"], 66);
+    assert_eq!(accounts["previousViews"], 1063);
+    assert_eq!(accounts["snapshots"].as_array().unwrap().len(), 60);
+}
+
+#[test]
+fn named_niche_refreshes_replace_only_their_own_rows() {
+    let db = Catalog::new();
+    for (label, unique) in [
+        ("Work", "old"),
+        ("Personal", "private"),
+        ("work", "updated"),
+    ] {
+        db.submit_json("niche-save", &json!({"platform": "tiktok", "query": "coffee",
+            "sessionMode": "authenticated", "sessionLabel": label, "suggestions": ["shared", unique],
+            "creators": [{"handle": "shared"}, {"handle": unique}]}));
+    }
+    let lib = db.json(&["library"]);
+    for (key, field) in [
+        ("nicheSuggestions", "suggestion"),
+        ("nicheCreators", "handle"),
+    ] {
+        let rows = lib[key].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        assert!(
+            rows.iter()
+                .any(|r| r["sessionLabel"] == "work" && r[field] == "updated")
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r["sessionLabel"] == "Personal" && r[field] == "private")
+        );
+        assert_eq!(rows.iter().filter(|r| r[field] == "shared").count(), 2);
+    }
+}
+
+#[test]
+fn upgrading_v11_preserves_scope_and_recovers_chronological_rank() {
+    let db = Catalog::new();
+    db.sync(1000, vec![ranked(1, 70)], json!({}));
+    db.sync(2000, vec![ranked(1, 4)], json!({}));
+    let path = db.0.path().join("creators.sqlite3");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        // These are the tables whose layout differs from v11. The remaining tables
+        // contain real observations, including the two historical rank snapshots.
+        conn.execute_batch(
+            "DROP TABLE window_sync_time;
+             DROP TABLE niche_suggestion;
+             DROP TABLE niche_creator;
+             CREATE TABLE niche_suggestion(platform TEXT, query TEXT, session_mode TEXT,
+                 session_label TEXT, suggestion TEXT, position INTEGER, scraped_at INTEGER,
+                 PRIMARY KEY(platform,query,session_mode,suggestion));
+             CREATE TABLE niche_creator(platform TEXT, query TEXT, session_mode TEXT,
+                 session_label TEXT, handle TEXT, display_name TEXT, followers TEXT, bio TEXT,
+                 position INTEGER, scraped_at INTEGER, PRIMARY KEY(platform,query,session_mode,handle));
+             INSERT INTO niche_suggestion VALUES ('youtube','topic','anonymous',NULL,'one',0,1000);
+             INSERT INTO niche_creator VALUES ('youtube','topic','authenticated','Work','one',NULL,NULL,NULL,0,1000);
+             UPDATE window_membership SET status='top100',current_rank=70,first_seen_at=2000;
+             PRAGMA user_version=11;",
+        ).unwrap();
+    }
+    let lib = db.json(&["library"]);
+    assert!(lib["nicheSuggestions"][0]["sessionLabel"].is_null());
+    assert_eq!(lib["nicheCreators"][0]["sessionLabel"], "Work");
+    let m = &lib["videos"][0]["windowMemberships"][0];
+    assert_eq!(m["status"], "top50");
+    assert_eq!(m["currentRank"], 4);
+    assert_eq!(m["firstSeenAt"], 1000);
+    assert_eq!(m["lastSeenAt"], 2000);
+    db.submit_json("niche-save", &json!({"platform":"youtube","query":"topic","sessionMode":"authenticated",
+        "sessionLabel":"Personal","creators":[{"handle":"one"}]}));
+    assert_eq!(db.json(&["library"])["nicheCreators"].as_array().unwrap().len(), 2);
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+    assert_eq!(version, 12);
 }

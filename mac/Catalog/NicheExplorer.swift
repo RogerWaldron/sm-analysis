@@ -936,7 +936,7 @@ struct NicheExplorerView: View {
     @Binding var query: String
     @Binding var platformFilter: Platform
     let onImport: ([NichePost], String, String, SessionContext) async throws -> Int
-    var onSyncWindow: (([NichePost], String, RankingWindow, String, SessionContext) async throws -> SyncWindowReport)? = nil
+    var onSyncWindow: ((RankingWindowScrape, String, RankingWindow, String, SessionContext) async throws -> SyncWindowReport)? = nil
     var onToggleFavorite: ((Video, Bool) async throws -> Void)? = nil
     let onSaveNiche: (String, Platform, SessionContext, [String]?, [ScrapedNicheUser]?) async throws -> Void
     let onSetTracking: (CreatorHandle, Platform, Bool, Bool) async throws -> Void
@@ -1031,13 +1031,16 @@ struct NicheExplorerView: View {
     private var rawQueryVideos: [Video] {
         let q = normalizedQuery
         guard !q.isEmpty else { return [] }
-        return AnalyticsCore.videos(in: library, matchingTerm: q, includeHandle: true)
+        return library.videos.filter { video in
+            video.matchesInAnySession { AnalyticsCore.video($0, matchesTerm: q, includeHandle: true) }
+        }
     }
 
     private var ownDBWindowSplit: WindowPartition {
         let q = normalizedQuery
         guard !q.isEmpty else { return .empty }
-        let matching = rawQueryVideos.filter { $0.observedIn(dataScope) }
+        let matching = library.videos.compactMap { $0.projected(in: dataScope) }
+            .filter { AnalyticsCore.video($0, matchesTerm: q, includeHandle: true) }
         return library.windowPartition(forTerm: q, window: selectedWindow, videos: matching, scope: dataScope)
     }
 
@@ -2499,7 +2502,7 @@ struct NicheExplorerView: View {
         resolved: ResolvedResearchSession
     ) async throws -> String {
         let frozenIDs = library.frozenFavoritePostIDs(forTerm: topic, window: window)
-        let posts: [NichePost]
+        let scrape: RankingWindowScrape
         switch window {
         case .tiktok:
             let outcome = try await FirecrawlLocalScraper.scrapeTopicVideosResult(
@@ -2512,9 +2515,9 @@ struct NicheExplorerView: View {
             if let profileID = resolved.profile?.id {
                 outcome.sessionHealth.apply(to: profileID)
             }
-            posts = outcome.posts
+            scrape = outcome.windowScrape
         case .youtubeShorts, .youtubeLong:
-            posts = try await YouTubeLocalScraper.scrapeWindowVideos(
+            scrape = try await YouTubeLocalScraper.scrapeWindowVideos(
                 topic: topic,
                 window: window,
                 targetCount: RankingWindow.trackedLimit,
@@ -2524,11 +2527,11 @@ struct NicheExplorerView: View {
             )
         }
         if let onSyncWindow {
-            let report = try await onSyncWindow(posts, topic, window, "Firecrawl Local \(window.displayName) search", resolved.context)
+            let report = try await onSyncWindow(scrape, topic, window, "Firecrawl Local \(window.displayName) search", resolved.context)
             let prunedPart = report.prunedCount > 0 ? ", pruned \(report.prunedCount)" : ""
             return "\(window.shortLabel): \(report.top50Count) top50 / \(report.saved) tracked\(prunedPart)"
         }
-        let saved = try await onImport(posts, topic, "Firecrawl Local \(window.displayName) search", resolved.context)
+        let saved = try await onImport(scrape.posts, topic, "Firecrawl Local \(window.displayName) search", resolved.context)
         return "\(window.shortLabel): \(saved) saved"
     }
 
@@ -3080,6 +3083,11 @@ enum FirecrawlLocalScraper {
     struct TikTokScrapeOutcome: Sendable {
         let posts: [NichePost]
         let sessionHealth: TikTokSessionHealth
+        let observedAt: Date
+        let collectionSucceeded: Bool
+        var windowScrape: RankingWindowScrape {
+            RankingWindowScrape(posts: posts, window: .tiktok, observedAt: observedAt, collectionSucceeded: collectionSucceeded)
+        }
     }
 
     static func scrapeTopicVideos(
@@ -3112,12 +3120,14 @@ enum FirecrawlLocalScraper {
         guard !trimmed.isEmpty else {
             throw FirecrawlError.apiError("Enter a topic to scrape videos and tags.")
         }
-        let ts = String(Int(Date().timeIntervalSince1970 * 1000))
+        let observedAt = Date()
+        let ts = String(Int(observedAt.timeIntervalSince1970 * 1000))
         let isAuthenticated = !(authHeader?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
 
         var collected: [NichePost] = []
         var seenIDs = Set<String>()
         var lastError: Error?
+        var missedDiscoverPage = false
         var sawLoginWallWhileAuthenticated = false
 
         func merge(_ batch: [NichePost]) -> Int {
@@ -3229,7 +3239,7 @@ enum FirecrawlLocalScraper {
                 let slice = Array(slugs[offset..<min(slugs.count, offset + batchSize)])
                 offset += batchSize
 
-                let batchResults: [(Int, [NichePost])] = await withTaskGroup(of: (Int, [NichePost]).self) { group in
+                let batchResults: [(Int, [NichePost]?)] = await withTaskGroup(of: (Int, [NichePost]?).self) { group in
                     for (idx, slug) in slice.enumerated() {
                         let discoverURL = tiktokURL(path: "/discover/\(slug)", queryItems: [])
                         group.addTask {
@@ -3240,18 +3250,19 @@ enum FirecrawlLocalScraper {
                                 scrollPasses: 0,
                                 httpLoader: httpLoader
                             ) else {
-                                return (idx, [])
+                                return (idx, nil)
                             }
                             return (idx, parseTopicVideos(from: page))
                         }
                     }
-                    var out: [(Int, [NichePost])] = []
+                    var out: [(Int, [NichePost]?)] = []
                     for await pair in group { out.append(pair) }
                     return out.sorted { $0.0 < $1.0 }
                 }
 
                 var addedInBatch = 0
                 for (_, posts) in batchResults {
+                    guard let posts else { missedDiscoverPage = true; continue }
                     addedInBatch += merge(posts)
                     if collected.count >= targetCount { break }
                 }
@@ -3268,14 +3279,15 @@ enum FirecrawlLocalScraper {
             throw lastError
         }
         guard !collected.isEmpty else {
-            return TikTokScrapeOutcome(posts: [], sessionHealth: sessionHealth)
+            return TikTokScrapeOutcome(posts: [], sessionHealth: sessionHealth, observedAt: observedAt, collectionSucceeded: false)
         }
 
         let ranked = collected.prefix(targetCount).enumerated().map { idx, post in
             post.withRank(idx + 1)
         }
         let enriched = await enrichTikTokPosts(ranked, authHeader: authHeader, skipEnrichmentIDs: skipEnrichmentIDs, httpLoader: httpLoader)
-        return TikTokScrapeOutcome(posts: enriched, sessionHealth: sessionHealth)
+        try Task.checkCancellation()
+        return TikTokScrapeOutcome(posts: enriched, sessionHealth: sessionHealth, observedAt: observedAt, collectionSucceeded: lastError == nil && !missedDiscoverPage && !sawLoginWallWhileAuthenticated)
     }
 
     private static func parseTopicVideos(from page: PageResult) -> [NichePost] {

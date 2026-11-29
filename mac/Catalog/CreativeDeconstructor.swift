@@ -116,10 +116,8 @@ enum CreativeDeconstructor {
               recognizer.isAvailable else {
             return ""
         }
-        let request = SFSpeechURLRecognitionRequest(url: url)
-        request.shouldReportPartialResults = false
-        if recognizer.supportsOnDeviceRecognition {
-            request.requiresOnDeviceRecognition = true
+        guard let request = try? VideoWordTranscriber.localRequest(for: url, supported: recognizer.supportsOnDeviceRecognition) else {
+            return ""
         }
         let holder = SpeechRecognitionBox()
         return await withTaskCancellationHandler {

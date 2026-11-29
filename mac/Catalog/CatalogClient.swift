@@ -83,6 +83,7 @@ struct SyncWindowPayload: Encodable, Sendable {
     let sessionMode: String
     let sessionLabel: String?
     let prune: Bool
+    let complete: Bool
     let entries: [SyncWindowEntryPayload]
 }
 
@@ -302,6 +303,7 @@ enum CatalogClient {
         source: String,
         session: SessionContext,
         prune: Bool = true,
+        complete: Bool = false,
         now: Date = Date(),
         runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
     ) async throws -> SyncWindowReport {
@@ -348,7 +350,8 @@ enum CatalogClient {
             source: source,
             sessionMode: session.modeKey,
             sessionLabel: session.label,
-            prune: prune && !entries.isEmpty,
+            prune: prune && complete,
+            complete: complete && entries.count == RankingWindow.trackedLimit,
             entries: entries
         )
         return try await withTempJSONFile(payload) { file in

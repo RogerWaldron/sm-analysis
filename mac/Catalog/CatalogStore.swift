@@ -344,8 +344,7 @@ final class CatalogStore {
     func importNichePosts(_ posts: [NichePost], topic: String, source: String, session: SessionContext) async throws -> Int {
         // Carry forward already-known stats when a newer search-card scrape omits them
         // so re-scraping never blanks out previously synced likes, views, or publish dates.
-        let existingByKey = Dictionary(library.videos.map { ($0.postKey, $0) }, uniquingKeysWith: { _, latest in latest })
-        let mergedPosts: [NichePost] = mergeWithExistingStats(posts, existingByKey: existingByKey)
+        let mergedPosts = mergeWithExistingStats(posts, session: session)
 
         let saved = try await mutateAndReload {
             try await CatalogClient.recordChecks(
@@ -366,25 +365,17 @@ final class CatalogStore {
 
     /// Atomically syncs a Top-100 ranking window (`tiktok`, `youtube_shorts`, `youtube_long`),
     /// updates Top-50 visible + `#51–100` background stats & rank history,
-    /// prunes non-favorites that dropped out of Top 100 (when scrape is sufficiently large),
+    /// prunes non-favorites after a complete Top 100 scrape,
     /// and preserves dropped favorites frozen unless back in Top 50.
     func syncWindowPosts(
-        _ posts: [NichePost],
+        _ scrape: RankingWindowScrape,
         topic: String,
         window: RankingWindow,
         source: String,
         session: SessionContext,
-        pruneIfSufficient: Bool = true
+        allowPruning: Bool = true
     ) async throws -> SyncWindowReport {
-        let existingByKey = Dictionary(library.videos.map { ($0.postKey, $0) }, uniquingKeysWith: { _, latest in latest })
-        let scoped = posts.filter { $0.platform == window.platform }
-            .uniqued(by: \.postId)
-            .prefix(RankingWindow.trackedLimit)
-            .enumerated()
-            .map { idx, post in post.withRank(idx + 1) }
-        let merged = mergeWithExistingStats(Array(scoped), existingByKey: existingByKey)
-        let shouldPrune = pruneIfSufficient && merged.count >= 10
-
+        let merged = mergeWithExistingStats(scrape.posts, session: session)
         let report = try await mutateAndReload {
             try await CatalogClient.syncWindow(
                 term: topic,
@@ -392,8 +383,9 @@ final class CatalogStore {
                 posts: merged,
                 source: source,
                 session: session,
-                prune: shouldPrune,
-                now: now(),
+                prune: allowPruning,
+                complete: scrape.isComplete,
+                now: scrape.observedAt,
                 runner: cliRunner
             )
         }
@@ -408,9 +400,12 @@ final class CatalogStore {
         }
     }
 
-    private func mergeWithExistingStats(_ posts: [NichePost], existingByKey: [PostKey: Video]) -> [NichePost] {
-        posts.map { post in
+    private func mergeWithExistingStats(_ posts: [NichePost], session: SessionContext) -> [NichePost] {
+        let scope = SessionDataScope(session: session)
+        let existingByKey = Dictionary(library.videos.map { ($0.postKey, $0) }, uniquingKeysWith: { _, latest in latest })
+        return posts.map { post in
             guard let existing = existingByKey[post.postKey] else { return post }
+            let previous = existing.projected(in: scope)
             let resolvedHandle = post.handle.isPlaceholder && !existing.handle.isPlaceholder ? existing.handle : post.handle
             return NichePost(
                 rank: post.rank,
@@ -418,15 +413,15 @@ final class CatalogStore {
                 postId: post.postId,
                 handle: resolvedHandle,
                 session: post.session,
-                caption: (post.caption.isEmpty || post.caption == "Post \(post.postId)") ? (existing.title ?? post.caption) : post.caption,
+                caption: (post.caption.isEmpty || post.caption == "Post \(post.postId)") ? (previous?.title ?? post.caption) : post.caption,
                 postUrl: post.postUrl,
                 thumbnailUrl: post.thumbnailUrl ?? existing.thumbnailUrl,
-                publishedAt: post.publishedAt ?? existing.publishedAt.map { Date(timeIntervalSince1970: $0) },
-                hashtags: post.hashtags.isEmpty ? existing.hashtags : post.hashtags,
-                views: post.views ?? existing.views,
-                likes: post.likes ?? existing.likes,
-                comments: post.comments ?? existing.comments,
-                shares: post.shares ?? existing.shares,
+                publishedAt: post.publishedAt ?? previous?.publishedAt.map { Date(timeIntervalSince1970: $0) },
+                hashtags: post.hashtags.isEmpty ? (previous?.hashtags ?? []) : post.hashtags,
+                views: post.views ?? previous?.views,
+                likes: post.likes ?? previous?.likes,
+                comments: post.comments ?? previous?.comments,
+                shares: post.shares ?? previous?.shares,
                 adOverride: post.adOverride ?? existing.adOverride
             )
         }

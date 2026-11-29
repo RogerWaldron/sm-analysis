@@ -40,7 +40,7 @@ pub(super) struct SavedComment {
     scraped_at: i64,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct VideoSnapshot {
     checked_at: i64,
@@ -48,6 +48,106 @@ pub(super) struct VideoSnapshot {
     likes: Option<i64>,
     comments: Option<i64>,
     shares: Option<i64>,
+}
+
+struct SessionObservation {
+    snapshot: VideoSnapshot,
+    mode: String,
+    label: Option<String>,
+    published: Option<i64>,
+    title: Option<String>,
+    topic: Option<String>,
+    tags: Option<Vec<String>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScopedMetrics {
+    all_accounts: bool,
+    session_mode: String,
+    session_label: Option<String>,
+    first_observed_at: i64,
+    observation_count: usize,
+    previous_views: Option<i64>,
+    previous_views_at: Option<i64>,
+    views_per_day: Option<f64>,
+    published_at: Option<i64>,
+    title: Option<String>,
+    topic: Option<String>,
+    hashtags: Vec<String>,
+    snapshots: Vec<VideoSnapshot>,
+}
+
+// Rows arrive in (checked, check_id) order. Compute each scope before limiting its chart history.
+fn metrics_by_scope(history: &[SessionObservation], now: i64) -> Vec<ScopedMetrics> {
+    let mut groups: BTreeMap<(&str, String), Vec<&SessionObservation>> = BTreeMap::new();
+    for row in history {
+        let label = row.label.as_deref().unwrap_or("Logged in").to_lowercase();
+        groups.entry((&row.mode, label)).or_default().push(row);
+    }
+    if groups.len() <= 1 {
+        return Vec::new(); // The global metrics already describe this single scope.
+    }
+    let accounts = history
+        .iter()
+        .filter(|row| row.mode == "authenticated")
+        .collect();
+    groups.insert(("allAccounts", String::new()), accounts);
+    groups
+        .into_iter()
+        .filter_map(|((mode, _), rows)| {
+            let first = rows.first()?.snapshot.checked_at;
+            let latest = rows.last()?;
+            let first_views = rows
+                .iter()
+                .map(|row| &row.snapshot)
+                .find(|s| s.views.is_some());
+            let previous = rows[..rows.len() - 1]
+                .iter()
+                .rev()
+                .map(|row| &row.snapshot)
+                .find(|s| s.views.is_some());
+            let published = rows.iter().rev().find_map(|row| row.published);
+            Some(ScopedMetrics {
+                all_accounts: mode == "allAccounts",
+                session_mode: latest.mode.clone(),
+                session_label: latest.label.clone(),
+                first_observed_at: first,
+                observation_count: rows.len(),
+                previous_views: previous.and_then(|s| s.views),
+                previous_views_at: previous.map(|s| s.checked_at),
+                views_per_day: compute_views_per_day(
+                    latest.snapshot.views,
+                    published,
+                    first_views.and_then(|s| s.views),
+                    first_views.map(|s| s.checked_at),
+                    latest.snapshot.checked_at,
+                    now,
+                ),
+                published_at: published,
+                title: rows
+                    .iter()
+                    .rev()
+                    .find_map(|row| row.title.as_ref())
+                    .cloned(),
+                topic: rows
+                    .iter()
+                    .rev()
+                    .find_map(|row| row.topic.as_ref())
+                    .cloned(),
+                hashtags: rows
+                    .iter()
+                    .rev()
+                    .find_map(|row| row.tags.as_ref())
+                    .cloned()
+                    .unwrap_or_default(),
+                snapshots: rows[rows.len().saturating_sub(60)..]
+                    .iter()
+                    .map(|row| row.snapshot.clone())
+                    .collect(),
+            })
+        })
+        .collect()
 }
 
 #[derive(Serialize)]
@@ -125,6 +225,7 @@ pub(super) struct Video {
     saved_comments: Vec<SavedComment>,
     snapshots: Vec<VideoSnapshot>,
     observed_sessions: Vec<ObservedSession>,
+    scoped_metrics: Vec<ScopedMetrics>,
     window_memberships: Vec<WindowMembership>,
     rank_history: Vec<RankSnapshot>,
 }
@@ -410,6 +511,7 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
                 saved_comments: Vec::new(),
                 snapshots: Vec::new(),
                 observed_sessions: Vec::new(),
+                scoped_metrics: Vec::new(),
                 window_memberships: Vec::new(),
                 rank_history: Vec::new(),
             })
@@ -417,19 +519,26 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
     let mut snap_stmt = db.prepare(
-        "SELECT platform,post,checked,views,likes,comments,shares FROM observed_video ORDER BY checked ASC, check_id ASC",
+        "SELECT platform,post,checked,views,likes,comments,shares,session_mode,session_label,published,title,topic,
+                CASE WHEN tags_known THEN (SELECT json_group_array(tag ORDER BY tag) FROM hashtag h
+                     WHERE h.check_id=o.check_id AND h.platform=o.platform AND h.post=o.post) END
+         FROM observed_video o ORDER BY checked ASC, check_id ASC",
     )?;
-    let mut snapshots_by_video: BTreeMap<(Platform, String), Vec<VideoSnapshot>> = BTreeMap::new();
+    let mut snapshots_by_video: BTreeMap<(Platform, String), Vec<SessionObservation>> = BTreeMap::new();
     for row in snap_stmt.query_map([], |r| {
         Ok((
             parse_platform_col(r, 0)?,
             r.get::<_, String>(1)?,
-            VideoSnapshot {
-                checked_at: r.get(2)?,
-                views: r.get(3)?,
-                likes: r.get(4)?,
-                comments: r.get(5)?,
-                shares: r.get(6)?,
+            SessionObservation {
+                snapshot: VideoSnapshot {
+                    checked_at: r.get(2)?, views: r.get(3)?, likes: r.get(4)?,
+                    comments: r.get(5)?, shares: r.get(6)?,
+                },
+                mode: r.get(7)?, label: r.get(8)?, published: r.get(9)?,
+                title: r.get(10)?, topic: r.get(11)?,
+                tags: r.get::<_, Option<String>>(12)?.map(|json| serde_json::from_str(&json))
+                    .transpose().map_err(|e| rusqlite::Error::FromSqlConversionFailure(
+                        12, rusqlite::types::Type::Text, Box::new(e)))?,
             },
         ))
     })? {
@@ -536,12 +645,10 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
         if let Some(list) = comments_by_video.remove(&key) {
             v.saved_comments = list;
         }
-        if let Some(mut history) = snapshots_by_video.remove(&key) {
-            if history.len() > 60 {
-                let start = history.len() - 60;
-                history = history.split_off(start);
-            }
-            v.snapshots = history;
+        if let Some(history) = snapshots_by_video.remove(&key) {
+            v.scoped_metrics = metrics_by_scope(&history, now_ts);
+            let start = history.len().saturating_sub(60);
+            v.snapshots = history.into_iter().skip(start).map(|row| row.snapshot).collect();
         }
         let mut session_set = sessions_by_video.remove(&key).unwrap_or_default();
         let mut rank_list = ranks_by_video.remove(&key).unwrap_or_default();
@@ -625,7 +732,7 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
 
     let outliers = outliers(&videos);
     let mut sug_stmt = db.prepare(
-        "SELECT platform,query,session_mode,session_label,suggestion,position,scraped_at FROM niche_suggestion ORDER BY platform,query,session_mode,position",
+        "SELECT platform,query,session_mode,NULLIF(session_label,''),suggestion,position,scraped_at FROM niche_suggestion ORDER BY platform,query,session_mode,session_label,position",
     )?;
     let niche_suggestions = sug_stmt
         .query_map([], |r| {
@@ -641,7 +748,7 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut creator_niche_stmt = db.prepare(
-        "SELECT platform,query,session_mode,session_label,handle,display_name,followers,bio,position,scraped_at FROM niche_creator ORDER BY platform,query,session_mode,position",
+        "SELECT platform,query,session_mode,NULLIF(session_label,''),handle,display_name,followers,bio,position,scraped_at FROM niche_creator ORDER BY platform,query,session_mode,session_label,position",
     )?;
     let niche_creators = creator_niche_stmt
         .query_map([], |r| {

@@ -465,7 +465,7 @@ fn handle(raw: &str) -> Result<String> {
 }
 
 fn ensure_creator_account(
-    tx: &rusqlite::Transaction,
+    tx: &Connection,
     platform: Platform,
     raw_handle: &str,
     creator_id: Option<&str>,
@@ -548,18 +548,13 @@ fn save_niche(db: &mut Connection, file: &Path) -> Result<()> {
     ensure!(!query.is_empty(), "niche query cannot be blank");
     let platform = input.platform.as_str();
     let session_mode = input.session_mode.as_str();
-    let session_label = input
-        .session_label
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let session_label = normalize_session_label_key(input.session_mode, input.session_label.as_deref());
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now: i64 = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
     if let Some(suggestions) = input.suggestions {
         tx.execute(
-            "DELETE FROM niche_suggestion WHERE platform=?1 AND query=?2 AND session_mode=?3",
-            params![platform, &query, session_mode],
+            "DELETE FROM niche_suggestion WHERE platform=?1 AND query=?2 AND session_mode=?3 AND session_label=?4",
+            params![platform, &query, session_mode, &session_label],
         )?;
         let mut seen = std::collections::HashSet::new();
         let mut position: i64 = 0;
@@ -577,8 +572,8 @@ fn save_niche(db: &mut Connection, file: &Path) -> Result<()> {
     }
     if let Some(creators) = input.creators {
         tx.execute(
-            "DELETE FROM niche_creator WHERE platform=?1 AND query=?2 AND session_mode=?3",
-            params![platform, &query, session_mode],
+            "DELETE FROM niche_creator WHERE platform=?1 AND query=?2 AND session_mode=?3 AND session_label=?4",
+            params![platform, &query, session_mode, &session_label],
         )?;
         let mut seen = std::collections::HashSet::new();
         let mut position: i64 = 0;
@@ -741,6 +736,7 @@ fn delete_topic(db: &mut Connection, raw_term: &str) -> Result<usize> {
     tx.execute("DELETE FROM topic_state WHERE LOWER(TRIM(term)) = ?1", [&term])?;
     tx.execute("DELETE FROM opportunity_keyword WHERE LOWER(TRIM(term)) = ?1", [&term])?;
     tx.execute("DELETE FROM window_membership WHERE LOWER(TRIM(term)) = ?1", [&term])?;
+    tx.execute("DELETE FROM window_sync_time WHERE term = ?1", [&term])?;
     tx.execute("DELETE FROM rank_snapshot WHERE LOWER(TRIM(term)) = ?1", [&term])?;
 
     for (platform, post) in &posts {
@@ -817,6 +813,8 @@ struct SyncWindowInput {
     session_label: Option<String>,
     #[serde(default = "default_true")]
     prune: bool,
+    // A caller may attest that a shorter source was exhausted. Legacy input needs all 100 ranks.
+    complete: Option<bool>,
     entries: Vec<SyncWindowEntry>,
 }
 
@@ -877,7 +875,14 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
     let session_mode_str = input.session_mode.as_str();
     let session_label_key = normalize_session_label_key(input.session_mode, input.session_label.as_deref());
 
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+    let window_key = params![&term, window_str, session_mode_str, &session_label_key];
+    let (latest_at, last_pruned_at): (i64, i64) = tx.query_row(
+        "SELECT latest_at, last_pruned_at FROM window_sync_time
+         WHERE term=?1 AND window=?2 AND session_mode=?3 AND session_label=?4",
+        window_key, |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?.unwrap_or((0, 0));
 
     let mut saved = 0usize;
     let mut skipped_frozen_favorites = 0usize;
@@ -886,6 +891,8 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
     let mut errors: Vec<String> = Vec::new();
     let mut seen_posts: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
+    let entry_count = input.entries.len();
+    let mut seen_ranks = std::collections::BTreeSet::new();
     for entry in input.entries {
         if entry.rank < 1 || entry.rank > TOP_TRACKED_RANK {
             continue;
@@ -894,6 +901,8 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
         if post_id.is_empty() || !seen_posts.insert(post_id.clone()) {
             continue;
         }
+
+        seen_ranks.insert(entry.rank);
 
         // Check whether this video is a favorited post that previously dropped out of Top 100 in this session.
         // Rule: once a favorited video drops out of Top 100, do NOT update its stats unless it reappears in Top 50.
@@ -905,17 +914,22 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
             )
             .optional()?
             .unwrap_or(false);
-        let prior_membership: Option<(String, i64)> = tx
+        let prior_membership: Option<String> = tx
             .query_row(
-                "SELECT status, first_seen_at FROM window_membership
+                "SELECT status FROM window_membership
                  WHERE term=?1 AND window=?2 AND session_mode=?3 AND session_label=?4 AND platform=?5 AND post=?6",
                 params![&term, window_str, session_mode_str, &session_label_key, platform_str, &post_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.get(0),
             )
             .optional()?;
 
+        // An older result cannot resurrect a post already removed by a complete window.
+        if input.scraped_at < last_pruned_at && prior_membership.is_none() {
+            continue;
+        }
         if existing_favorite
-            && prior_membership.as_ref().is_some_and(|(s, _)| s == "dropped")
+            && prior_membership.as_deref() == Some("dropped")
+            && input.scraped_at >= last_pruned_at
             && entry.rank > TOP_VISIBLE_RANK
         {
             skipped_frozen_favorites += 1;
@@ -946,8 +960,10 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
             videos: vec![video],
         };
 
-        match store_check(&tx, check, base) {
+        let entry_tx = tx.savepoint()?;
+        match store_check(&entry_tx, check, base) {
             Ok(()) => {
+                entry_tx.commit()?;
                 saved += 1;
                 let status = if entry.rank <= TOP_VISIBLE_RANK {
                     top50_count += 1;
@@ -956,7 +972,6 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
                     top100_count += 1;
                     "top100"
                 };
-                let first_seen = prior_membership.map(|(_, f)| f).unwrap_or(input.scraped_at);
                 tx.execute(
                     "INSERT INTO rank_snapshot(term, window, session_mode, session_label, platform, post, scraped_at, rank)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -967,21 +982,30 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
                     "INSERT INTO window_membership(term, window, session_mode, session_label, platform, post, status, current_rank, first_seen_at, last_seen_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                      ON CONFLICT(term, window, session_mode, session_label, platform, post) DO UPDATE SET
-                        status=excluded.status,
-                        current_rank=excluded.current_rank,
+                        status=CASE WHEN excluded.last_seen_at >= MAX(window_membership.last_seen_at, ?11)
+                                    THEN excluded.status ELSE window_membership.status END,
+                        current_rank=CASE WHEN excluded.last_seen_at >= MAX(window_membership.last_seen_at, ?11)
+                                          THEN excluded.current_rank ELSE window_membership.current_rank END,
                         first_seen_at=MIN(window_membership.first_seen_at, excluded.first_seen_at),
                         last_seen_at=MAX(window_membership.last_seen_at, excluded.last_seen_at)",
-                    params![&term, window_str, session_mode_str, &session_label_key, platform_str, &post_id, status, entry.rank, first_seen, input.scraped_at],
+                    params![&term, window_str, session_mode_str, &session_label_key, platform_str, &post_id, status, entry.rank, input.scraped_at, input.scraped_at, last_pruned_at],
                 )?;
             }
-            Err(e) => errors.push(e.to_string()),
+            Err(e) => {
+                entry_tx.finish()?;
+                errors.push(e.to_string());
+            }
         }
     }
 
     let mut pruned_count = 0usize;
     let mut dropped_favorites = 0usize;
 
-    if input.prune && !seen_posts.is_empty() {
+    let valid_window = !seen_posts.is_empty() && seen_posts.len() == entry_count
+        && seen_ranks.len() == entry_count && errors.is_empty();
+    let complete = input.complete.unwrap_or(seen_ranks.len() == TOP_TRACKED_RANK as usize);
+    let should_prune = input.prune && complete && valid_window && input.scraped_at >= latest_at;
+    if should_prune {
         // Collect all videos previously tracked in this EXACT (term, window, session_mode, session_label) slice
         // so Anonymous and Account scrapes never overwrite or prune each other.
         let mut prior_posts: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -1121,6 +1145,17 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
         }
     }
 
+    if saved > 0 || skipped_frozen_favorites > 0 {
+        tx.execute(
+            "INSERT INTO window_sync_time(term,window,session_mode,session_label,latest_at,last_pruned_at)
+             VALUES (?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(term,window,session_mode,session_label) DO UPDATE SET
+                 latest_at=MAX(latest_at,excluded.latest_at),
+                 last_pruned_at=MAX(last_pruned_at,excluded.last_pruned_at)",
+            params![&term, window_str, session_mode_str, &session_label_key, input.scraped_at,
+                    if should_prune { input.scraped_at } else { 0 }],
+        )?;
+    }
     tx.commit()?;
     if let Some(root) = media::configured(db)?
         && root.is_dir()
@@ -1174,7 +1209,7 @@ fn record_batch(db: &mut Connection, file: &Path) -> Result<BatchRecordReport> {
     let base = file.parent().context("check batch must be a file")?;
     let mut topic_platforms: std::collections::BTreeSet<(String, String)> =
         std::collections::BTreeSet::new();
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut saved = 0usize;
     let mut errors: Vec<String> = Vec::new();
     for check in checks {
@@ -1187,14 +1222,17 @@ fn record_batch(db: &mut Connection, file: &Path) -> Result<BatchRecordReport> {
             .filter(|t| !t.is_empty())
             .map(str::to_owned)
             .collect();
-        match store_check(&tx, check, base) {
+        let entry_tx = tx.savepoint()?;
+        match store_check(&entry_tx, check, base) {
             Ok(()) => {
+                entry_tx.commit()?;
                 saved += 1;
                 for t in check_topics {
                     topic_platforms.insert((t, plat.clone()));
                 }
             }
             Err(e) => {
+                entry_tx.finish()?;
                 errors.push(e.to_string());
             }
         }
@@ -1378,7 +1416,7 @@ fn normalize_check(mut check: Check, base: &Path) -> Result<NormalizedCheck> {
     })
 }
 
-fn store_check(tx: &rusqlite::Transaction, check: Check, base: &Path) -> Result<()> {
+fn store_check(tx: &Connection, check: Check, base: &Path) -> Result<()> {
     let NormalizedCheck {
         check,
         digest,
@@ -1510,7 +1548,7 @@ fn connect(path: &Path) -> Result<Connection> {
         )?;
         ensure!(empty, "selected database already contains other tables");
         tx.execute_batch(include_str!("schema.sql"))?;
-    } else if app == CREATOR_DB_APP_ID && (1..=11).contains(&version) {
+    } else if app == CREATOR_DB_APP_ID && (1..=12).contains(&version) {
         if version < 2 {
             tx.execute_batch(
                 "ALTER TABLE account_check ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated'));
@@ -1729,6 +1767,9 @@ fn connect(path: &Path) -> Result<Connection> {
                 }
             }
             tx.execute_batch("PRAGMA user_version = 11;")?;
+        }
+        if version < 12 {
+            tx.execute_batch(include_str!("migrate_v12.sql"))?;
         }
     } else {
         bail!(

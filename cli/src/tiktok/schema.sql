@@ -114,25 +114,25 @@ CREATE TABLE niche_suggestion (
     platform TEXT NOT NULL DEFAULT 'tiktok',
     query TEXT NOT NULL,
     session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated')),
-    session_label TEXT,
+    session_label TEXT NOT NULL DEFAULT '' COLLATE NOCASE,
     suggestion TEXT NOT NULL,
     position INTEGER NOT NULL,
     scraped_at INTEGER NOT NULL,
-    PRIMARY KEY(platform, query, session_mode, suggestion)
+    PRIMARY KEY(platform, query, session_mode, session_label, suggestion)
 );
 
 CREATE TABLE niche_creator (
     platform TEXT NOT NULL DEFAULT 'tiktok',
     query TEXT NOT NULL,
     session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated')),
-    session_label TEXT,
+    session_label TEXT NOT NULL DEFAULT '' COLLATE NOCASE,
     handle TEXT NOT NULL,
     display_name TEXT,
     followers TEXT,
     bio TEXT,
     position INTEGER NOT NULL,
     scraped_at INTEGER NOT NULL,
-    PRIMARY KEY(platform, query, session_mode, handle)
+    PRIMARY KEY(platform, query, session_mode, session_label, handle)
 );
 
 CREATE TABLE video_comment (
@@ -194,4 +194,14 @@ CREATE TABLE window_membership (
 CREATE INDEX window_membership_lookup ON window_membership(term, window, session_mode, session_label, status, current_rank);
 
 PRAGMA application_id = 1397576780;
-PRAGMA user_version = 11;
+CREATE TABLE window_sync_time (
+    term TEXT NOT NULL,
+    window TEXT NOT NULL,
+    session_mode TEXT NOT NULL,
+    session_label TEXT NOT NULL,
+    latest_at INTEGER NOT NULL,
+    last_pruned_at INTEGER NOT NULL,
+    PRIMARY KEY(term, window, session_mode, session_label)
+);
+
+PRAGMA user_version = 12;

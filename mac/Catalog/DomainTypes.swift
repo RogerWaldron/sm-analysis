@@ -122,6 +122,23 @@ enum WindowMembershipStatus: String, Codable, Hashable, Sendable {
     case dropped
 }
 
+/// The ordered, distinct posts actually collected for one ranking window.
+struct RankingWindowScrape: Sendable {
+    let posts: [NichePost]
+    let isComplete: Bool
+    let observedAt: Date
+
+    init(posts: [NichePost], window: RankingWindow, observedAt: Date, collectionSucceeded: Bool) {
+        self.observedAt = observedAt
+        self.posts = posts.filter { $0.platform == window.platform }
+            .uniqued(by: \.postId)
+            .prefix(RankingWindow.trackedLimit)
+            .enumerated()
+            .map { $0.element.withRank($0.offset + 1) }
+        isComplete = collectionSucceeded && self.posts.count == RankingWindow.trackedLimit
+    }
+}
+
 /// Normalized creator handle value object.
 /// Preserves display casing in `rawValue` (without leading `@`) while hashing and comparing case-insensitively on `canonical`.
 struct CreatorHandle: Hashable, Codable, Comparable, Sendable, CustomStringConvertible {

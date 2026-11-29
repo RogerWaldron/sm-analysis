@@ -10,6 +10,13 @@ enum SessionDataScope: Hashable, Sendable {
     case allAccounts
     case account(String)
 
+    init(session: SessionContext) {
+        switch session {
+        case .anonymous: self = .anonymous
+        case .authenticated(let label): self = .account(label ?? "Logged in")
+        }
+    }
+
     func matches(_ session: SessionContext) -> Bool {
         switch self {
         case .anonymous:

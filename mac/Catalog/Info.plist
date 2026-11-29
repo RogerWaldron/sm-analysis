@@ -9,5 +9,6 @@
 <key>CFBundleVersion</key><string>1</string>
 <key>CFBundleShortVersionString</key><string>0.1</string>
 <key>LSMinimumSystemVersion</key><string>26.0</string>
+<key>NSSpeechRecognitionUsageDescription</key><string>SM Analysis uses on-device speech recognition to transcribe clips you select.</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>

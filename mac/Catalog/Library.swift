@@ -206,15 +206,15 @@ struct Library: Decodable, Sendable {
         )
     }
 
-    func filteringVideos(_ predicate: (Video) -> Bool) -> Library {
+    func scoped(to scope: SessionDataScope) -> Library {
         Library(
             mediaFolder: mediaFolder,
             playlists: playlists,
             creators: creators,
-            videos: videos.filter(predicate),
-            outliers: outliers,
-            nicheSuggestions: nicheSuggestions,
-            nicheCreators: nicheCreators,
+            videos: videos.compactMap { $0.projected(in: scope) },
+            outliers: [], // Global cohort outliers are invalid for a scoped population.
+            nicheSuggestions: nicheSuggestions.filter { scope.matches($0.session) },
+            nicheCreators: nicheCreators.filter { scope.matches($0.session) },
             savedNiches: savedNiches,
             archivedTopics: archivedTopics,
             opportunityKeywords: opportunityKeywords
@@ -228,7 +228,7 @@ struct SavedNicheSuggestion: Decodable, Identifiable, Sendable {
     let session: SessionContext
     let position: Int
     let scrapedAt: Double
-    var id: String { "\(platform.rawValue):\(query):\(session.modeKey):\(suggestion)" }
+    var id: String { "\(platform.rawValue):\(query):\(session.modeKey):\(session.label ?? ""):\(suggestion)" }
 
     private enum CodingKeys: String, CodingKey {
         case platform, query, suggestion, sessionMode, sessionLabel, position, scrapedAt
@@ -257,7 +257,7 @@ struct SavedNicheCreator: Decodable, Identifiable, Sendable {
     let position: Int
     let scrapedAt: Double
     var accountKey: AccountKey { AccountKey(platform: platform, handle: handle) }
-    var id: String { "\(platform.rawValue):\(query):\(session.modeKey):\(handle.canonical)" }
+    var id: String { "\(platform.rawValue):\(query):\(session.modeKey):\(session.label ?? ""):\(handle.canonical)" }
 
     private enum CodingKeys: String, CodingKey {
         case platform, query, handle, sessionMode, sessionLabel
@@ -454,27 +454,47 @@ struct Video: Decodable, Identifiable, Sendable {
     let platform: Platform
     let postId, creatorId: String
     let handle: CreatorHandle
-    let session: SessionContext
-    let title, topic, thumbnailPath, thumbnailUrl: String?
+    private(set) var session: SessionContext
+    private(set) var title, topic: String?
+    let thumbnailPath, thumbnailUrl: String?
     let localMedia: LocalMedia
     let brand, creativeFormat, hookType, ctaText: String?
     let deconstruction: CreativeDeconstruction?
-    let checkedAt: Double
-    let firstObservedAt: Double?
-    let daysActive: Int?
-    let observationCount: Int?
-    let viewsPerDay: Double?
-    let momentum: ViewMomentum?
+    private(set) var checkedAt: Double
+    private(set) var firstObservedAt: Double?
+    private(set) var daysActive: Int?
+    private(set) var observationCount: Int?
+    private(set) var viewsPerDay: Double?
+    private(set) var momentum: ViewMomentum?
     let adOverrideState: AdOverrideState
     let favorite: Bool
-    let publishedAt: Double?
-    let hashtags: [String]
-    let metrics: EngagementMetrics
+    private(set) var publishedAt: Double?
+    private(set) var hashtags: [String]
+    private(set) var metrics: EngagementMetrics
     let savedComments: [SavedComment]?
-    let snapshots: [VideoSnapshot]?
-    let observedSessions: [SessionContext]
-    let windowMemberships: [WindowMembership]
-    let rankHistory: [RankSnapshot]
+    private(set) var snapshots: [VideoSnapshot]?
+    private(set) var observedSessions: [SessionContext]
+    private(set) var windowMemberships: [WindowMembership]
+    private(set) var rankHistory: [RankSnapshot]
+
+    private struct ScopedMetrics: Decodable, Sendable {
+        let allAccounts: Bool
+        let sessionMode: String
+        let sessionLabel: String?
+        let firstObservedAt: Double
+        let observationCount: Int
+        let previousViews: Int?
+        let previousViewsAt: Double?
+        let viewsPerDay: Double?
+        let publishedAt: Double?
+        let title, topic: String?
+        let hashtags: [String]
+        let snapshots: [VideoSnapshot]
+
+        var session: SessionContext { SessionContext(mode: sessionMode, label: sessionLabel) }
+    }
+
+    private let scopedMetrics: [ScopedMetrics]
 
     private struct WireObservedSession: Decodable {
         let sessionMode: String?
@@ -490,7 +510,7 @@ struct Video: Decodable, Identifiable, Sendable {
         case previousViews, previousViewsAt, viewsDelta, viewsDeltaPercent
         case adOverride, favorite, publishedAt, hashtags
         case likes, comments, shares, views
-        case savedComments, snapshots, observedSessions, windowMemberships, rankHistory
+        case savedComments, snapshots, observedSessions, windowMemberships, rankHistory, scopedMetrics
     }
 
     init(from decoder: Decoder) throws {
@@ -549,6 +569,7 @@ struct Video: Decodable, Identifiable, Sendable {
         )
         savedComments = try c.decodeIfPresent([SavedComment].self, forKey: .savedComments)
         snapshots = try c.decodeIfPresent([VideoSnapshot].self, forKey: .snapshots)
+        scopedMetrics = try c.decodeIfPresent([ScopedMetrics].self, forKey: .scopedMetrics) ?? []
         let wireSessions = try c.decodeIfPresent([WireObservedSession].self, forKey: .observedSessions) ?? []
         let decodedSessions = wireSessions.map { SessionContext(mode: $0.sessionMode, label: $0.sessionLabel) }
         observedSessions = decodedSessions.isEmpty ? [session] : decodedSessions
@@ -609,6 +630,57 @@ struct Video: Decodable, Identifiable, Sendable {
 
     func observedIn(_ scope: SessionDataScope) -> Bool {
         allObservedSessions.contains { scope.matches($0) }
+    }
+
+    /// Include a post in the scope picker when any session's title, topic or metrics match the screen.
+    func matchesInAnySession(_ predicate: (Video) -> Bool) -> Bool {
+        if predicate(self) { return true }
+        return scopedMetrics.contains { series in
+            !series.allAccounts && projected(in: SessionDataScope(session: series.session)).map(predicate) == true
+        }
+    }
+
+    func projected(in scope: SessionDataScope) -> Video? {
+        guard observedIn(scope) else { return nil }
+        if allObservedSessions.allSatisfy(scope.matches) { return self }
+        var result = self
+        result.observedSessions = observedSessions.filter(scope.matches)
+        result.windowMemberships = windowMemberships.filter { scope.matches($0.session) }
+        result.rankHistory = rankHistory.filter { scope.matches($0.session) }
+
+        let series = scopedMetrics.first {
+            $0.allAccounts == (scope == .allAccounts) && scope.matches($0.session)
+        }
+        if let series, let latest = series.snapshots.last {
+            result.session = series.session
+            result.title = series.title
+            result.topic = series.topic
+            result.hashtags = series.hashtags
+            result.publishedAt = series.publishedAt
+            result.checkedAt = latest.checkedAt
+            result.firstObservedAt = series.firstObservedAt
+            result.daysActive = Int((latest.checkedAt - series.firstObservedAt) / 86_400)
+            result.observationCount = series.observationCount
+            result.viewsPerDay = series.viewsPerDay
+            result.metrics = EngagementMetrics(views: latest.views, likes: latest.likes, comments: latest.comments, shares: latest.shares)
+            let delta = latest.views.flatMap { views in series.previousViews.map { views - $0 } }
+            let percent = series.previousViews.flatMap { previous in
+                previous > 0 ? delta.map { Double($0) / Double(previous) } : nil
+            }
+            result.momentum = ViewMomentum(previousViews: series.previousViews, previousViewsAt: series.previousViewsAt,
+                                           viewsDelta: delta, viewsDeltaPercent: percent)
+            result.snapshots = series.snapshots
+        } else {
+            // Older CLI payloads identify the latest observation but do not label its history.
+            guard scope.matches(session) else { return nil }
+            result.momentum = nil
+            result.viewsPerDay = nil
+            result.snapshots = nil
+            result.firstObservedAt = nil
+            result.daysActive = nil
+            result.observationCount = nil
+        }
+        return result
     }
 
     func membership(forTerm term: String, window: RankingWindow, scope: SessionDataScope? = nil) -> WindowMembership? {

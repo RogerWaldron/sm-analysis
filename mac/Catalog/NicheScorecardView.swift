@@ -42,7 +42,7 @@ struct NicheScorecardView: View {
     @State private var dataScope: SessionDataScope = .anonymous
 
     private var scopedLibrary: Library {
-        library.filteringVideos { $0.observedIn(dataScope) }
+        library.scoped(to: dataScope)
     }
 
     private var candidateTerms: [String] {
@@ -54,12 +54,9 @@ struct NicheScorecardView: View {
         }
     }
 
-    private func buildRow(for term: String) -> NicheScorecardRow {
-        AnalyticsCore.buildScorecardRow(for: term, library: scopedLibrary, savedNiches: savedNiches)
-    }
-
     private var rows: [NicheScorecardRow] {
-        let built = candidateTerms.map(buildRow)
+        let scoped = scopedLibrary
+        let built = candidateTerms.map { AnalyticsCore.buildScorecardRow(for: $0, library: scoped, savedNiches: savedNiches) }
         let activeFormat = formatFilter
         switch sort {
         case .opportunity:

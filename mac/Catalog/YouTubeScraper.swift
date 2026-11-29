@@ -121,7 +121,7 @@ enum YouTubeLocalScraper {
         skipEnrichmentIDs: Set<String> = [],
         now: Date = Date(),
         httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
-    ) async throws -> [NichePost] {
+    ) async throws -> RankingWindowScrape {
         let trimmed = topic.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw FirecrawlError.apiError("Enter a topic to scrape YouTube videos.")
@@ -138,7 +138,7 @@ enum YouTubeLocalScraper {
                 URLQueryItem(name: "search_query", value: trimmed),
                 URLQueryItem(name: "sp", value: "EgIQAQ=="),
             ]
-        guard let searchURL = components.url else { return [] }
+        guard let searchURL = components.url else { throw URLError(.badURL) }
 
         // Try direct Safari-UA fetch first (fast and preserves full Innertube API key + continuation tokens);
         // fall back to Firecrawl Local when direct HTTP fails or omits ytInitialData.
@@ -155,6 +155,7 @@ enum YouTubeLocalScraper {
             firstPagePosts = parseVideos(from: fcPage, now: now)
         }
 
+        var paginationFailed = false
         var collected: [NichePost] = []
         var seenIDs = Set<String>()
 
@@ -181,7 +182,10 @@ enum YouTubeLocalScraper {
                         token: nextToken,
                         authHeader: authHeader,
                         httpLoader: httpLoader
-                    ) else { break }
+                    ) else {
+                        paginationFailed = true
+                        break
+                    }
                     let beforeCount = collected.count
                     absorb(parseVideos(fromJSONRoot: contJSON, now: now))
                     guard let newToken = extractContinuationToken(from: contJSON),
@@ -211,7 +215,9 @@ enum YouTubeLocalScraper {
         }
 
         let capped = Array(collected.prefix(targetCount))
-        return await finalizeParsedPosts(capped, skipEnrichmentIDs: skipEnrichmentIDs, httpLoader: httpLoader)
+        let posts = await finalizeParsedPosts(capped, skipEnrichmentIDs: skipEnrichmentIDs, httpLoader: httpLoader)
+        try Task.checkCancellation()
+        return RankingWindowScrape(posts: posts, window: window, observedAt: now, collectionSucceeded: !paginationFailed)
     }
 
     private static func fetchDirectHTML(
