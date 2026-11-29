@@ -114,6 +114,23 @@ struct HyperframesPromptPreset: Identifiable, Equatable, Sendable {
     ]
 }
 
+enum PointGraphicSymbol: String, CaseIterable, Codable, Equatable, Sendable {
+    case spark
+    case target
+    case bolt
+    case layers
+    case check
+    case flame
+
+    static let palette: [PointGraphicSymbol] = [.spark, .target, .bolt, .layers, .check, .flame]
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self))?.lowercased() ?? ""
+        self = PointGraphicSymbol(rawValue: raw) ?? .spark
+    }
+}
+
 enum TeaserBeatKind: String, CaseIterable, Identifiable, Codable, Sendable {
     case hookTitle = "Hook Title"
     case keywordTitle = "Keyword Title"
@@ -139,9 +156,39 @@ struct TeaserBeat: Identifiable, Codable, Equatable, Sendable {
     var keyword: String
     var subtitle: String
     var pointNumber: Int?
-    var graphicSymbol: String
+    var graphicSymbol: PointGraphicSymbol
 
     var end: Double { start + duration }
+
+    /// Pure smart constructor that enforces beat invariants (positive duration, non-negative start,
+    /// `pointNumber >= 1` iff `.numberedPoint`).
+    static func make(
+        id: String,
+        kind: TeaserBeatKind,
+        start: Double,
+        duration: Double,
+        headline: String,
+        keyword: String,
+        subtitle: String,
+        pointNumber: Int? = nil,
+        graphicSymbol: PointGraphicSymbol = .spark
+    ) -> TeaserBeat {
+        let normalizedPointNumber: Int? = switch kind {
+        case .numberedPoint: max(1, pointNumber ?? 1)
+        case .hookTitle, .keywordTitle, .ctaCard: nil
+        }
+        return TeaserBeat(
+            id: id,
+            kind: kind,
+            start: max(0, start),
+            duration: max(0.25, duration),
+            headline: headline,
+            keyword: keyword,
+            subtitle: subtitle,
+            pointNumber: normalizedPointNumber,
+            graphicSymbol: graphicSymbol
+        )
+    }
 }
 
 struct PunchInCue: Identifiable, Codable, Equatable, Sendable {
@@ -394,25 +441,27 @@ enum HyperframesPromptParser {
 
     static func parse(_ prompt: String) -> HyperframesPromptDirectives {
         let lower = prompt.lowercased()
+        let isEmpty = prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let duration = parseDuration(from: lower) ?? 30.0
-        let keywordTitles = lower.contains("keyword")
-            || lower.contains("title")
-            || lower.contains("timed to")
-            || lower.contains("caption")
-            || lower.contains("kinetic")
-            || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let numberedGraphics = lower.contains("numbered")
-            || lower.contains("graphic")
-            || lower.contains("point")
-            || lower.contains("callout")
-            || lower.contains("step")
-            || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let punchIns = lower.contains("punch-in")
-            || lower.contains("punch in")
-            || lower.contains("punchin")
-            || lower.contains("zoom")
-            || lower.contains("push-in")
-            || lower.contains("push in")
+
+        let keywordTitles = matchDirective(
+            in: lower,
+            positiveTerms: ["keyword", "title", "timed to", "caption", "kinetic"],
+            negativeTerms: ["no keyword", "without keyword", "no title", "without title", "no caption", "without caption", "skip title"],
+            defaultWhenEmpty: isEmpty
+        )
+        let numberedGraphics = matchDirective(
+            in: lower,
+            positiveTerms: ["numbered", "graphic", "point", "callout", "step"],
+            negativeTerms: ["no numbered", "without numbered", "no graphic", "without graphic", "skip graphic", "no callout"],
+            defaultWhenEmpty: isEmpty
+        )
+        let punchIns = matchDirective(
+            in: lower,
+            positiveTerms: ["punch-in", "punch in", "punchin", "zoom", "push-in", "push in"],
+            negativeTerms: ["no punch-in", "no punch in", "without punch-in", "without punch in", "no zoom", "without zoom", "no push-in", "without push-in", "skip zoom"],
+            defaultWhenEmpty: false
+        )
         let noTerminal = lower.contains("no terminal")
             || lower.contains("no preview")
             || lower.contains("no render")
@@ -429,6 +478,17 @@ enum HyperframesPromptParser {
             noTerminalMode: noTerminal,
             isOpener: isOpener
         )
+    }
+
+    private static func matchDirective(
+        in lower: String,
+        positiveTerms: [String],
+        negativeTerms: [String],
+        defaultWhenEmpty: Bool
+    ) -> Bool {
+        if defaultWhenEmpty { return true }
+        if negativeTerms.contains(where: { lower.contains($0) }) { return false }
+        return positiveTerms.contains(where: { lower.contains($0) })
     }
 
     private static func parseDuration(from lower: String) -> Double? {
@@ -479,9 +539,7 @@ enum HyperframesStoryboardGenerator {
         "more", "most", "very", "really", "actually", "literally", "because", "than",
     ]
 
-    private static let pointSymbols: [String] = [
-        "spark", "target", "bolt", "layers", "check", "flame",
-    ]
+    private static let pointSymbols: [PointGraphicSymbol] = PointGraphicSymbol.palette
 
     /// Generates word-level timings across the target duration when no spoken transcript timestamps are supplied.
     static func synthesizeWordTimings(script: String, targetDuration: Double) -> [TimedWord] {
@@ -584,7 +642,8 @@ enum HyperframesStoryboardGenerator {
         aspect: VideoAspectRatio = .vertical9x16,
         style: TeaserVisualStyle = .swissEditorial,
         sourceVideoPath: String? = nil,
-        transcribedWords: [TimedWord] = []
+        transcribedWords: [TimedWord] = [],
+        id: String = UUID().uuidString
     ) async -> HyperframesStoryboard {
         let base = deterministicStoryboard(
             script: script,
@@ -593,7 +652,8 @@ enum HyperframesStoryboardGenerator {
             aspect: aspect,
             style: style,
             sourceVideoPath: sourceVideoPath,
-            transcribedWords: transcribedWords
+            transcribedWords: transcribedWords,
+            id: id
         )
 
         let model = SystemLanguageModel.default
@@ -857,41 +917,68 @@ enum HyperframesStoryboardGenerator {
     ) -> [TeaserBeat] {
         guard !segments.isEmpty else { return [] }
 
-        let wordCounts: [Double] = segments.map { seg in
+        let safeDuration = max(4.0, totalDuration)
+        let count = segments.count
+        let minSlot = min(1.5, safeDuration / Double(count))
+
+        let rawWeights: [Double] = segments.map { seg in
             let words = seg.rawText.split(separator: " ").count
             let bonus: Double = seg.kind == .numberedPoint ? 3.0 : (seg.kind == .hookTitle ? 2.0 : 1.0)
             return max(3.0, Double(words) + bonus)
         }
-        let totalWeight = max(1.0, wordCounts.reduce(0, +))
-        let safeDuration = max(4.0, totalDuration)
+        let totalWeight = max(1.0, rawWeights.reduce(0, +))
+
+        // Allocate strictly positive durations summing exactly to `safeDuration`, guaranteeing every
+        // beat gets at least `minSlot` even on very short durations (e.g. 8 beats in 6s).
+        let slack = max(0.0, safeDuration - minSlot * Double(count))
+        let plannedDurations: [Double] = rawWeights.map { w in
+            minSlot + slack * (w / totalWeight)
+        }
 
         var cursor = 0.0
         var beats: [TeaserBeat] = []
         var symbolIdx = 0
 
         for (idx, seg) in segments.enumerated() {
-            let share = (wordCounts[idx] / totalWeight) * safeDuration
+            let remainingAfter = Double(count - idx - 1) * minSlot
+            let maxAllowedEnd = safeDuration - remainingAfter
+            let plannedDur = plannedDurations[idx]
+
             let start: Double
             if idx == 0 {
                 start = 0.0
             } else if directives.keywordTitlesTimedToWords,
-                      let matchedWord = findWordAnchor(for: seg.keyword, after: cursor - 0.8, before: min(safeDuration - 1.2, cursor + share * 0.45), in: timedWords) {
-                start = max(cursor, matchedWord.start - 0.12)
+                      let matchedWord = findWordAnchor(
+                          for: seg.keyword,
+                          after: cursor - 0.4,
+                          before: min(maxAllowedEnd - minSlot, cursor + plannedDur * 0.3),
+                          in: timedWords
+                      ) {
+                let anchored = max(cursor, min(maxAllowedEnd - minSlot, matchedWord.start - 0.10))
+                start = anchored
             } else {
                 start = cursor
             }
 
-            let isLast = idx == segments.count - 1
-            let dur = isLast ? max(1.2, safeDuration - start) : max(1.5, min(share, safeDuration - start - 0.8))
-            let symbol = seg.kind == .numberedPoint ? pointSymbols[symbolIdx % pointSymbols.count] : "title"
+            let isLast = idx == count - 1
+            let rawEnd = isLast ? safeDuration : min(maxAllowedEnd, start + plannedDur)
+            let dur = max(0.25, rawEnd - start)
+            let symbol: PointGraphicSymbol = seg.kind == .numberedPoint
+                ? pointSymbols[symbolIdx % pointSymbols.count]
+                : .spark
             if seg.kind == .numberedPoint { symbolIdx += 1 }
 
+            let roundedStart = (start * 100).rounded() / 100
+            let roundedDur = isLast
+                ? max(0.25, ((safeDuration - roundedStart) * 100).rounded() / 100)
+                : max(0.25, (dur * 100).rounded() / 100)
+
             beats.append(
-                TeaserBeat(
+                TeaserBeat.make(
                     id: "beat-\(idx + 1)",
                     kind: seg.kind,
-                    start: (start * 100).rounded() / 100,
-                    duration: (dur * 100).rounded() / 100,
+                    start: roundedStart,
+                    duration: roundedDur,
                     headline: seg.headline,
                     keyword: seg.keyword,
                     subtitle: seg.subtitle,
@@ -899,14 +986,9 @@ enum HyperframesStoryboardGenerator {
                     graphicSymbol: symbol
                 )
             )
-            cursor = start + dur
+            cursor = min(safeDuration, roundedStart + roundedDur)
         }
 
-        // Normalize last beat to end cleanly at totalDuration.
-        if var last = beats.last {
-            last.duration = max(1.0, ((safeDuration - last.start) * 100).rounded() / 100)
-            beats[beats.count - 1] = last
-        }
         return beats
     }
 
@@ -916,6 +998,7 @@ enum HyperframesStoryboardGenerator {
         before maxTime: Double,
         in words: [TimedWord]
     ) -> TimedWord? {
+        guard maxTime >= minTime else { return nil }
         let needle = keyword.lowercased().trimmingCharacters(in: .punctuationCharacters)
         guard needle.count >= 3 else { return nil }
         return words.first { word in
@@ -926,64 +1009,56 @@ enum HyperframesStoryboardGenerator {
     }
 
     private static func buildPunchInCues(for beats: [TeaserBeat], totalDuration: Double) -> [PunchInCue] {
-        var cues: [PunchInCue] = []
-        for (idx, beat) in beats.enumerated() {
+        let limit = max(0.5, totalDuration)
+        func clampedCue(id: String, start: Double, desiredDuration: Double, scale: Double, focusY: Double, reason: String) -> PunchInCue? {
+            let s = max(0, min(limit - 0.3, (start * 100).rounded() / 100))
+            let maxDur = limit - s
+            guard maxDur >= 0.3 else { return nil }
+            let d = (min(maxDur, max(0.3, desiredDuration)) * 100).rounded() / 100
+            return PunchInCue(id: id, start: s, duration: d, scale: scale, focusYPercent: focusY, reason: reason)
+        }
+
+        return beats.enumerated().compactMap { idx, beat in
             switch beat.kind {
             case .hookTitle:
-                let start = min(max(0.25, beat.start + 0.25), max(0.25, totalDuration - 1.5))
-                let dur = min(2.4, max(1.2, beat.duration * 0.65))
-                cues.append(
-                    PunchInCue(
-                        id: "punch-\(idx + 1)",
-                        start: (start * 100).rounded() / 100,
-                        duration: (dur * 100).rounded() / 100,
-                        scale: 1.12,
-                        focusYPercent: 42,
-                        reason: "Hook emphasis punch-in"
-                    )
+                return clampedCue(
+                    id: "punch-\(idx + 1)",
+                    start: beat.start + min(0.25, beat.duration * 0.2),
+                    desiredDuration: min(2.4, beat.duration * 0.65),
+                    scale: 1.12,
+                    focusY: 42,
+                    reason: "Hook emphasis punch-in"
                 )
             case .numberedPoint:
-                let dur = min(2.2, max(1.1, beat.duration * 0.55))
-                cues.append(
-                    PunchInCue(
-                        id: "punch-\(idx + 1)",
-                        start: (beat.start * 100).rounded() / 100,
-                        duration: (dur * 100).rounded() / 100,
-                        scale: idx.isMultiple(of: 2) ? 1.10 : 1.14,
-                        focusYPercent: 44,
-                        reason: "Point \(beat.pointNumber ?? idx) reveal"
-                    )
+                return clampedCue(
+                    id: "punch-\(idx + 1)",
+                    start: beat.start,
+                    desiredDuration: min(2.2, beat.duration * 0.55),
+                    scale: idx.isMultiple(of: 2) ? 1.10 : 1.14,
+                    focusY: 44,
+                    reason: "Point \(beat.pointNumber ?? (idx + 1)) reveal"
                 )
             case .ctaCard:
-                let dur = min(2.4, max(1.0, beat.duration * 0.7))
-                cues.append(
-                    PunchInCue(
-                        id: "punch-\(idx + 1)",
-                        start: (beat.start * 100).rounded() / 100,
-                        duration: (dur * 100).rounded() / 100,
-                        scale: 1.11,
-                        focusYPercent: 46,
-                        reason: "Closing payoff push-in"
-                    )
+                return clampedCue(
+                    id: "punch-\(idx + 1)",
+                    start: beat.start,
+                    desiredDuration: min(2.4, beat.duration * 0.7),
+                    scale: 1.11,
+                    focusY: 46,
+                    reason: "Closing payoff push-in"
                 )
             case .keywordTitle:
-                // Place punch-in on alternating keyword beats to avoid over-zooming.
-                if idx.isMultiple(of: 2) {
-                    let dur = min(1.8, max(1.0, beat.duration * 0.5))
-                    cues.append(
-                        PunchInCue(
-                            id: "punch-\(idx + 1)",
-                            start: (beat.start * 100).rounded() / 100,
-                            duration: (dur * 100).rounded() / 100,
-                            scale: 1.09,
-                            focusYPercent: 45,
-                            reason: "Keyword emphasis: \(beat.keyword)"
-                        )
-                    )
-                }
+                guard idx.isMultiple(of: 2) else { return nil }
+                return clampedCue(
+                    id: "punch-\(idx + 1)",
+                    start: beat.start,
+                    desiredDuration: min(1.8, beat.duration * 0.5),
+                    scale: 1.09,
+                    focusY: 45,
+                    reason: "Keyword emphasis: \(beat.keyword)"
+                )
             }
         }
-        return cues
     }
 
     private static func deriveTitle(from beats: [TeaserBeat], topic: String?) -> String {
@@ -1693,17 +1768,19 @@ enum HyperframesHTMLCompiler {
         return escapedText
     }
 
-    private static func svgIcon(for symbol: String, accent: String) -> String {
+    private static func svgIcon(for symbol: PointGraphicSymbol, accent: String) -> String {
         switch symbol {
-        case "target":
+        case .target:
             return "<svg width=\"42\" height=\"42\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"\(accent)\" stroke-width=\"2\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><circle cx=\"12\" cy=\"12\" r=\"5\"/><circle cx=\"12\" cy=\"12\" r=\"1.5\" fill=\"\(accent)\"/></svg>"
-        case "bolt":
+        case .bolt:
             return "<svg width=\"42\" height=\"42\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"\(accent)\" stroke-width=\"2\"><polygon points=\"13 2 3 14 12 14 11 22 21 10 12 10 13 2\"/></svg>"
-        case "layers":
+        case .layers:
             return "<svg width=\"42\" height=\"42\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"\(accent)\" stroke-width=\"2\"><polygon points=\"12 2 2 7 12 12 22 7 12 2\"/><polyline points=\"2 17 12 22 22 17\"/><polyline points=\"2 12 12 17 22 12\"/></svg>"
-        case "check":
+        case .check:
             return "<svg width=\"42\" height=\"42\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"\(accent)\" stroke-width=\"2.2\"><polyline points=\"20 6 9 17 4 12\"/></svg>"
-        default:
+        case .flame:
+            return "<svg width=\"42\" height=\"42\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"\(accent)\" stroke-width=\"2\"><path d=\"M12 2c2.5 3.5 5 6.2 5 10a5 5 0 1 1-10 0c0-2.4 1.3-4.6 2.8-6.4.2 1.8 1.2 2.9 2.2 3.4-.3-2.5-.1-4.8 0-7z\"/></svg>"
+        case .spark:
             return "<svg width=\"42\" height=\"42\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"\(accent)\" stroke-width=\"2\"><path d=\"M12 2l2.6 6.8L21 12l-6.4 3.2L12 22l-2.6-6.8L3 12l6.4-3.2L12 2z\"/></svg>"
         }
     }
@@ -1926,10 +2003,37 @@ enum VideoCreatorWorkspaceIO {
             .appending(path: "Movies/SM Analysis/VideoCreator", directoryHint: .isDirectory)
     }
 
+    private final class ProcessBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var process: Process?
+        private var cancelled = false
+
+        func attach(_ process: Process) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if cancelled { return false }
+            self.process = process
+            return true
+        }
+
+        func terminate() {
+            lock.lock()
+            cancelled = true
+            let p = process
+            lock.unlock()
+            if let p, p.isRunning { p.terminate() }
+        }
+    }
+
     /// Optional one-click MP4 render via `npx hyperframes render` (only invoked when the user clicks Render MP4).
-    static func renderMP4(projectDir: URL, outputFilename: String) async throws -> URL {
+    /// Drains stdout/stderr concurrently without blocking Swift concurrency threads and honors `Task` cancellation.
+    static func renderMP4(
+        projectDir: URL,
+        outputFilename: String,
+        fileManager: FileManager = .default
+    ) async throws -> URL {
         let outputURL = projectDir.appending(path: outputFilename)
-        guard let npxPath = findExecutable("npx") else {
+        guard let npxPath = findExecutable("npx", fileManager: fileManager) else {
             throw NSError(
                 domain: "VideoCreator",
                 code: 1,
@@ -1937,7 +2041,9 @@ enum VideoCreatorWorkspaceIO {
             )
         }
 
-        return try await Task.detached(priority: .userInitiated) {
+        let box = ProcessBox()
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
             let process = Process()
             process.executableURL = URL(fileURLWithPath: npxPath)
             process.arguments = ["--yes", "hyperframes", "render", "--output", outputURL.path]
@@ -1957,38 +2063,71 @@ enum VideoCreatorWorkspaceIO {
             let errPipe = Pipe()
             process.standardOutput = outPipe
             process.standardError = errPipe
-            try process.run()
-            process.waitUntilExit()
 
-            if process.terminationStatus == 0 && FileManager.default.fileExists(atPath: outputURL.path) {
+            guard box.attach(process) else {
+                throw CancellationError()
+            }
+
+            let exitStatus: Int32
+            let rawOut: Data
+            let rawErr: Data
+            do {
+                let outTask = Task.detached(priority: .utility) {
+                    outPipe.fileHandleForReading.readDataToEndOfFile()
+                }
+                let errTask = Task.detached(priority: .utility) {
+                    errPipe.fileHandleForReading.readDataToEndOfFile()
+                }
+                exitStatus = try await withCheckedThrowingContinuation { continuation in
+                    process.terminationHandler = { proc in
+                        continuation.resume(returning: proc.terminationStatus)
+                    }
+                    do {
+                        try process.run()
+                    } catch {
+                        process.terminationHandler = nil
+                        outPipe.fileHandleForWriting.closeFile()
+                        errPipe.fileHandleForWriting.closeFile()
+                        continuation.resume(throwing: error)
+                    }
+                }
+                rawOut = await outTask.value
+                rawErr = await errTask.value
+            }
+
+            if Task.isCancelled {
+                throw CancellationError()
+            }
+            if exitStatus == 0 && FileManager.default.fileExists(atPath: outputURL.path) {
                 return outputURL
             }
-            let errText = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            let errText = String(decoding: rawErr, as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let outText = String(decoding: outPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            let outText = String(decoding: rawOut, as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let detail = errText.isEmpty ? outText : errText
             throw NSError(
                 domain: "VideoCreator",
-                code: Int(process.terminationStatus),
-                userInfo: [NSLocalizedDescriptionKey: detail.isEmpty ? "HyperFrames render exited with status \(process.terminationStatus)." : String(detail.prefix(320))]
+                code: Int(exitStatus),
+                userInfo: [NSLocalizedDescriptionKey: detail.isEmpty ? "HyperFrames render exited with status \(exitStatus)." : String(detail.prefix(320))]
             )
-        }.value
+        } onCancel: {
+            box.terminate()
+        }
     }
 
-    private static func findExecutable(_ name: String) -> String? {
-        let fm = FileManager.default
+    static func findExecutable(_ name: String, fileManager: FileManager = .default) -> String? {
         var candidates: [String] = [
             "/opt/homebrew/bin/\(name)",
             "/usr/local/bin/\(name)",
             "/usr/bin/\(name)",
         ]
-        let nvmRoot = fm.homeDirectoryForCurrentUser.appending(path: ".nvm/versions/node")
-        if let versions = try? fm.contentsOfDirectory(atPath: nvmRoot.path) {
+        let nvmRoot = fileManager.homeDirectoryForCurrentUser.appending(path: ".nvm/versions/node")
+        if let versions = try? fileManager.contentsOfDirectory(atPath: nvmRoot.path) {
             for v in versions.sorted().reversed() {
                 candidates.append(nvmRoot.appending(path: "\(v)/bin/\(name)").path)
             }
         }
-        return candidates.first { fm.isExecutableFile(atPath: $0) }
+        return candidates.first { fileManager.isExecutableFile(atPath: $0) }
     }
 }

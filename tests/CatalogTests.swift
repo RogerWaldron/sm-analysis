@@ -1797,9 +1797,73 @@ struct CatalogTests {
         try expect(directives.noTerminalMode, "Must detect no-terminal mode")
         try expect(directives.isOpener, "Must detect opener intent")
 
-        let quickDirectives = HyperframesPromptParser.parse("create a 15s hook teaser without zooms")
+        let quickDirectives = HyperframesPromptParser.parse("create a 15s hook teaser without zooms and no numbered graphics")
         try expectEqual(quickDirectives.targetDurationSeconds, 15.0)
+        try expect(!quickDirectives.punchInsEnabled, "Negated 'without zooms' must disable punch-ins")
+        try expect(!quickDirectives.numberedPointGraphics, "Negated 'no numbered graphics' must disable numbered graphics")
         try expect(!quickDirectives.noTerminalMode, "Should not enable noTerminalMode unless requested")
+
+        let noPunchDirectives = HyperframesPromptParser.parse("edit 20 seconds opener with keyword titles, no punch-ins")
+        try expectEqual(noPunchDirectives.targetDurationSeconds, 20.0)
+        try expect(!noPunchDirectives.punchInsEnabled, "Negated 'no punch-ins' must disable punch-ins")
+        try expect(noPunchDirectives.keywordTitlesTimedToWords, "Affirmative keyword titles must remain enabled")
+
+        // 2. Short-duration 8-beat timeline partition & punch-in clamping invariants
+        let denseScript = """
+        Hook line that grabs attention immediately.
+        1. First insight about short-form retention.
+        2. Second insight about visual contrast.
+        3. Third insight about sound cues.
+        4. Fourth insight about pacing.
+        5. Fifth insight about pattern interrupts.
+        6. Sixth insight about proof frames.
+        Follow for the complete teardown today.
+        """
+        let shortBoard = HyperframesStoryboardGenerator.deterministicStoryboard(
+            script: denseScript,
+            prompt: "edit the first 6 seconds opener with keyword titles, numbered graphics, punch-ins",
+            id: "short-6s"
+        )
+        try expectEqual(shortBoard.durationSeconds, 6.0)
+        try expectEqual(shortBoard.beats.count, 8, "Should keep up to 8 beats")
+        try expectEqual(shortBoard.beats.first?.start, 0.0)
+        try expect(abs((shortBoard.beats.last?.end ?? 0) - 6.0) < 0.05, "Last beat must end cleanly at 6.0s")
+        for idx in shortBoard.beats.indices {
+            let b = shortBoard.beats[idx]
+            try expect(b.duration > 0, "Every beat must have positive duration")
+            try expect(b.end <= 6.05, "Every beat must stay within totalDuration")
+            if idx + 1 < shortBoard.beats.count {
+                try expect(b.end <= shortBoard.beats[idx + 1].start + 0.02, "Beats must be monotonically non-overlapping")
+            }
+        }
+        for cue in shortBoard.punchIns {
+            try expect(cue.start >= 0 && cue.duration > 0 && cue.end <= 6.05, "Every punch-in cue must stay within [0, totalDuration]")
+        }
+
+        // 3. Smart constructor & PointGraphicSymbol closed enum invariants
+        let normalizedHook = TeaserBeat.make(id: "b1", kind: .hookTitle, start: -2, duration: 0, headline: "Hi", keyword: "Hi", subtitle: "", pointNumber: 9, graphicSymbol: .bolt)
+        try expectEqual(normalizedHook.start, 0)
+        try expect(normalizedHook.duration >= 0.25, "Duration must clamp above zero")
+        try expectEqual(normalizedHook.pointNumber, nil, "Non-numbered beat must strip pointNumber")
+        let normalizedPoint = TeaserBeat.make(id: "b2", kind: .numberedPoint, start: 1, duration: 2, headline: "P1", keyword: "P1", subtitle: "", pointNumber: nil, graphicSymbol: .target)
+        try expectEqual(normalizedPoint.pointNumber, 1, "Numbered beat must default pointNumber >= 1")
+        let fallbackSymbol = try JSONDecoder().decode(PointGraphicSymbol.self, from: Data(#""legacy-unknown""#.utf8))
+        try expectEqual(fallbackSymbol, .spark, "Unknown legacy graphic symbol must decode safely to .spark")
+
+        // 4. VideoCreatorCoordinator cancels stale operation when replaced
+        let coordinator = await MainActor.run { VideoCreatorCoordinator() }
+        await MainActor.run {
+            coordinator.runOperation(activity: "Stale run") {
+                try? await Task.sleep(for: .seconds(5))
+                return .succeeded("stale")
+            }
+            coordinator.runOperation(activity: "Fresh run") {
+                return .succeeded("fresh")
+            }
+        }
+        try await Task.sleep(for: .milliseconds(80))
+        let finalCoordStatus = await MainActor.run { coordinator.status }
+        try expectEqual(finalCoordStatus, .succeeded("fresh"), "Replacement operation must win over cancelled stale operation")
 
         // 2. Deterministic storyboard with numbered points, word timing & punch-ins
         let script = """
