@@ -563,6 +563,7 @@ struct SearchTermDashboardView: View {
 
                 HStack(spacing: 8) {
                     SessionAssignmentMenu(platform: .tiktok, target: .topic(term))
+                    SessionAssignmentMenu(platform: .youtube, target: .topic(term))
 
                     if !isArchived {
                         Button {

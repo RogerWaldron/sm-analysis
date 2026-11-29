@@ -52,12 +52,14 @@ struct CreatorCRMHeader: View {
                     onChange: onSetTracking
                 )
 
+                let creatorTopics = videos.compactMap(\.topic).uniqued()
                 SessionAssignmentMenu(
                     platform: .tiktok,
-                    target: .creator(
-                        id: creator.id,
-                        topics: videos.compactMap(\.topic).uniqued()
-                    )
+                    target: .creator(id: creator.id, topics: creatorTopics)
+                )
+                SessionAssignmentMenu(
+                    platform: .youtube,
+                    target: .creator(id: creator.id, topics: creatorTopics)
                 )
 
                 Button("Link Account", action: onLinkPlatform)

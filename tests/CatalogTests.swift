@@ -1689,5 +1689,49 @@ struct CatalogTests {
         try expectEqual(reranked.likes, 45)
         try expectEqual(reranked.adOverride, true, "updating() must preserve adOverride and untouched fields")
         try expectEqual(reranked.session, .authenticated(label: "ADHD Account"))
+
+        // 10. Dual-platform (TikTok + YouTube) niche switching: adhd -> adhd logins, asl -> asl logins
+        let adhdYTPath = try ResearchSessionStore.saveCookieHeader("SAPISID=adhd_yt_cookie", forProfileID: "adhd-yt", directory: tempDir)
+        let aslYTPath = try ResearchSessionStore.saveCookieHeader("SAPISID=asl_yt_cookie", forProfileID: "asl-yt", directory: tempDir)
+        let dualProfiles: [ResearchSessionProfile] = [
+            ResearchSessionProfile(id: "adhd-tt", name: "ADHD TikTok", platform: .tiktok, authFilePath: adhdPath, assignedKeywords: ["adhd"]),
+            ResearchSessionProfile(id: "adhd-yt", name: "ADHD YouTube", platform: .youtube, authFilePath: adhdYTPath, assignedKeywords: ["adhd"]),
+            ResearchSessionProfile(id: "asl-tt", name: "ASL TikTok", platform: .tiktok, authFilePath: aslPath, assignedKeywords: ["asl"]),
+            ResearchSessionProfile(id: "asl-yt", name: "ASL YouTube", platform: .youtube, authFilePath: aslYTPath, assignedKeywords: ["asl"]),
+        ]
+        ResearchSessionStore.saveProfiles(dualProfiles, defaults: defaults)
+
+        let adhdTT = ResearchSessionStore.resolveSession(forPlatform: .tiktok, term: "adhd", defaults: defaults)
+        let adhdYT = ResearchSessionStore.resolveSession(forPlatform: .youtube, term: "adhd", defaults: defaults)
+        try expectEqual(adhdTT.profile?.id, "adhd-tt")
+        try expectEqual(adhdTT.authHeader, "sessionid=adhd_secret_cookie; sid_tt=def")
+        try expectEqual(adhdYT.profile?.id, "adhd-yt")
+        try expectEqual(adhdYT.authHeader, "SAPISID=adhd_yt_cookie")
+
+        let aslTT = ResearchSessionStore.resolveSession(forPlatform: .tiktok, term: "asl", defaults: defaults)
+        let aslYT = ResearchSessionStore.resolveSession(forPlatform: .youtube, term: "asl", defaults: defaults)
+        try expectEqual(aslTT.profile?.id, "asl-tt")
+        try expectEqual(aslTT.authHeader, "sessionid=asl_secret_cookie; sid_tt=abc")
+        try expectEqual(aslYT.profile?.id, "asl-yt")
+        try expectEqual(aslYT.authHeader, "SAPISID=asl_yt_cookie")
+
+        // Verify YouTubeLocalScraper.scrapeWindowVideos forwards the resolved Cookie header on direct YouTube requests
+        let recordedCookies = RecordingBox<String>()
+        _ = try await YouTubeLocalScraper.scrapeWindowVideos(
+            topic: "adhd",
+            window: .youtubeLong,
+            targetCount: 10,
+            localBaseURL: "http://localhost:3002",
+            authHeader: adhdYT.authHeader,
+            httpLoader: { req in
+                if let cookie = req.value(forHTTPHeaderField: "Cookie") {
+                    await recordedCookies.append(cookie)
+                }
+                let html = #"<html><script>var ytInitialData = {"contents":[]};</script></html>"#
+                return (Data(html.utf8), makeHTTPResponse(url: req.url!, status: 200))
+            }
+        )
+        let sentYTCookies = await recordedCookies.snapshot()
+        try expect(sentYTCookies.contains("SAPISID=adhd_yt_cookie"), "YouTube scraper must send the ADHD YouTube Cookie header")
     }
 }

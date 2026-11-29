@@ -142,7 +142,7 @@ enum YouTubeLocalScraper {
 
         // Try direct Safari-UA fetch first (fast and preserves full Innertube API key + continuation tokens);
         // fall back to Firecrawl Local when direct HTTP fails or omits ytInitialData.
-        var html = await fetchDirectHTML(url: searchURL, httpLoader: httpLoader) ?? ""
+        var html = await fetchDirectHTML(url: searchURL, authHeader: authHeader, httpLoader: httpLoader) ?? ""
         var firstPagePosts: [NichePost] = []
         if extractYTInitialData(from: html) == nil {
             let fcPage = try await FirecrawlLocalScraper.scrapePage(
@@ -194,6 +194,7 @@ enum YouTubeLocalScraper {
                         apiKey: apiKey,
                         clientVersion: clientVersion,
                         token: nextToken,
+                        authHeader: authHeader,
                         httpLoader: httpLoader
                     ) else { break }
                     let beforeCount = collected.count
@@ -218,7 +219,7 @@ enum YouTubeLocalScraper {
             genComp.path = "/results"
             genComp.queryItems = [URLQueryItem(name: "search_query", value: trimmed)]
             if let genURL = genComp.url,
-               let genHTML = await fetchDirectHTML(url: genURL, httpLoader: httpLoader),
+               let genHTML = await fetchDirectHTML(url: genURL, authHeader: authHeader, httpLoader: httpLoader),
                let genData = extractYTInitialData(from: genHTML) {
                 absorb(parseVideos(fromJSONRoot: genData, now: now))
             }
@@ -228,7 +229,11 @@ enum YouTubeLocalScraper {
         return await finalizeParsedPosts(capped, skipEnrichmentIDs: skipEnrichmentIDs, httpLoader: httpLoader)
     }
 
-    private static func fetchDirectHTML(url: URL, httpLoader: HTTPDataLoader) async -> String? {
+    private static func fetchDirectHTML(
+        url: URL,
+        authHeader: String? = nil,
+        httpLoader: HTTPDataLoader
+    ) async -> String? {
         var req = URLRequest(url: url)
         req.timeoutInterval = 10
         req.setValue(
@@ -236,6 +241,9 @@ enum YouTubeLocalScraper {
             forHTTPHeaderField: "User-Agent"
         )
         req.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+        if let authHeader = authHeader?.trimmingCharacters(in: .whitespacesAndNewlines), !authHeader.isEmpty {
+            req.setValue(authHeader, forHTTPHeaderField: "Cookie")
+        }
         guard let (data, resp) = try? await httpLoader(req),
               let http = resp as? HTTPURLResponse,
               (200...299).contains(http.statusCode) else {
@@ -269,6 +277,7 @@ enum YouTubeLocalScraper {
         apiKey: String,
         clientVersion: String,
         token: String,
+        authHeader: String? = nil,
         httpLoader: HTTPDataLoader
     ) async -> Any? {
         guard let url = URL(string: "https://www.youtube.com/youtubei/v1/search?key=\(apiKey)") else { return nil }
@@ -280,6 +289,9 @@ enum YouTubeLocalScraper {
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
             forHTTPHeaderField: "User-Agent"
         )
+        if let authHeader = authHeader?.trimmingCharacters(in: .whitespacesAndNewlines), !authHeader.isEmpty {
+            req.setValue(authHeader, forHTTPHeaderField: "Cookie")
+        }
         let body: [String: Any] = [
             "context": [
                 "client": [
