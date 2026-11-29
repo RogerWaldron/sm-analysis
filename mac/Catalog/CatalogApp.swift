@@ -71,10 +71,7 @@ struct CatalogView: View {
 
     private var tags: [String] {
         let base = filter.searchTerm.map { term in
-            filter.scope(library).filter {
-                $0.topic?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    .caseInsensitiveCompare(term) == .orderedSame
-            }
+            filter.scope(library).filter { $0.hasSearchTerm(term) }
         } ?? filter.scope(library)
         return Set(base.flatMap(\.hashtags)).sorted()
     }

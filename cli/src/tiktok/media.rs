@@ -8,7 +8,7 @@ use std::{
 
 // Resolve existing parent directories (including macOS /var aliases), retaining
 // missing components while a volume is offline. Never follow the final file link.
-fn file_location(path: &Path) -> Option<PathBuf> {
+pub(super) fn file_location(path: &Path) -> Option<PathBuf> {
     let parent = path.parent()?;
     for ancestor in parent.ancestors() {
         if let Ok(base) = ancestor.canonicalize() {
@@ -30,7 +30,7 @@ pub(super) fn file_identity(path: &Path) -> io::Result<Option<String>> {
     use std::os::unix::fs::MetadataExt;
     let metadata = match fs::symlink_metadata(path) {
         Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => return Ok(None),
         Err(e) => return Err(e),
     };
     Ok(metadata.is_file().then(|| {
@@ -60,11 +60,16 @@ pub(super) fn remember_path(
     post: &str,
     path: &Path,
 ) -> Result<()> {
-    if file_location(path).is_some_and(|file| file.starts_with(root)) {
+    if let Some(path) = file_location(path).filter(|file| file.starts_with(root)) {
+        let identity = observed_identity(&path)?;
+        if identity.is_some() {
+            db.execute("DELETE FROM managed_media_file WHERE platform=?1 AND post=?2
+                AND path!=?3 AND catalog_media_path(path)=?3", rusqlite::params![platform,post,path.to_str()])?;
+        }
         db.execute("INSERT INTO managed_media_file(platform,post,path,root,identity) VALUES (?1,?2,?3,?4,?5)
             ON CONFLICT(platform,post,path) DO UPDATE SET discovered=0, root=excluded.root,
             identity=COALESCE(excluded.identity,managed_media_file.identity)",
-            rusqlite::params![platform,post,path.to_str(),root.to_str(),observed_identity(path)?])?;
+            rusqlite::params![platform,post,path.to_str(),root.to_str(),identity])?;
     }
     Ok(())
 }
@@ -188,8 +193,11 @@ fn recorded_identity(
 ) -> Result<Option<Option<String>>> {
     Ok(db
         .query_row(
-            "SELECT identity FROM managed_media_file WHERE platform=?1 AND post=?2 AND path=?3",
-            rusqlite::params![key.0, key.1, path.to_str()],
+            // An alias unresolved during an offline upgrade may resolve on this drive now.
+            "SELECT CASE WHEN COUNT(identity)=COUNT(*) AND MIN(identity)=MAX(identity) THEN MIN(identity) END
+             FROM managed_media_file WHERE platform=?1 AND post=?2 AND (path=?3 OR catalog_media_path(path)=?3)
+             HAVING COUNT(*)>0",
+            rusqlite::params![key.0, key.1, file_location(path).as_deref().unwrap_or(path).to_str()],
             |r| r.get(0),
         )
         .optional()?)
@@ -336,30 +344,27 @@ fn scan_discoveries(
     )?;
     for key in inspected {
         let (platform, post) = key;
-        let path = matches
-            .get(key)
-            .and_then(Option::as_ref)
-            .filter(|p| !stored.contains(*p));
+        let candidate = matches.get(key).and_then(Option::as_ref);
+        let discovery = candidate.filter(|path| !stored.contains(*path));
         retire.execute(rusqlite::params![
             platform,
             post,
             root.to_str(),
-            path.and_then(|p| p.to_str())
+            discovery.and_then(|p| p.to_str())
         ])?;
-        if let Some(path) = path {
+        if let Some(path) = candidate {
             let identity = observed_identity(path)?;
-            if recorded_identity(db, key, path)?.is_some_and(|old| old.is_some() && old != identity)
-            {
-                matches.insert(key.clone(), None);
-                continue;
+            if let Some(original) = recorded_identity(db, key, path)? {
+                // Path-only legacy claims remain viewable until an explicit attachment verifies them.
+                if original.is_none() { continue; }
+                if original != identity {
+                    matches.insert(key.clone(), None);
+                    continue;
+                }
             }
-            remember.execute(rusqlite::params![
-                platform,
-                post,
-                path.to_str(),
-                root.to_str(),
-                identity
-            ])?;
+            if discovery.is_some() {
+                remember.execute(rusqlite::params![platform, post, path.to_str(), root.to_str(), identity])?;
+            }
         }
     }
     Ok(matches)
@@ -370,6 +375,33 @@ pub(super) fn configured(db: &Connection) -> Result<Option<PathBuf>> {
         .query_row("SELECT path FROM media_folder WHERE id=1", [], |r| r.get(0))
         .optional()?;
     Ok(folder.map(PathBuf::from))
+}
+
+// The selected root can finish a verified attachment’s cleanup even when its
+// original root was a parent or child. Keep offline and replacement files unclaimed.
+pub(super) fn adopt_overlapping_claims(db: &Connection, selected: &Path) -> Result<()> {
+    let claims = db.prepare("SELECT root,path,identity FROM managed_media_file
+        WHERE NOT discovered AND identity IS NOT NULL AND root!=?1
+        UNION SELECT root,path,identity FROM pending_media_cleanup WHERE identity IS NOT NULL AND root!=?1")?
+        .query_map([selected.to_str()], |r| Ok((
+            PathBuf::from(r.get::<_, String>(0)?),
+            PathBuf::from(r.get::<_, String>(1)?),
+            r.get::<_, String>(2)?,
+        )))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (old_root, path, identity) in claims {
+        if !old_root.starts_with(selected) && !selected.starts_with(&old_root) {
+            continue;
+        }
+        let Some(file) = file_location(&path) else { continue };
+        if !file.starts_with(selected) || !file.starts_with(&old_root) || observed_identity(&file)?.as_ref() != Some(&identity) {
+            continue;
+        }
+        let key = rusqlite::params![selected.to_str(), old_root.to_str(), path.to_str(), identity];
+        db.execute("UPDATE managed_media_file SET root=?1 WHERE root=?2 AND path=?3 AND identity=?4 AND NOT discovered", key)?;
+        db.execute("UPDATE OR IGNORE pending_media_cleanup SET root=?1 WHERE root=?2 AND path=?3 AND identity=?4", key)?;
+    }
+    Ok(())
 }
 
 pub(super) fn configure(db: &mut Connection, database: &Path, path: &Path) -> Result<()> {
@@ -384,7 +416,9 @@ pub(super) fn configure(db: &mut Connection, database: &Path, path: &Path) -> Re
         if previous.is_dir() {
             let posts = catalog_posts(&tx)?;
             scan_discoveries(&tx, &previous, &missing_movies(&tx, &posts)?, &posts, true)?;
-        } else if configured(&tx)?.is_some() {
+        } else if configured(&tx)?.is_some() || tx.prepare(
+            "SELECT 1 FROM used_default_media_root WHERE path=?1 UNION ALL SELECT 1 FROM managed_media_file WHERE root=?1 LIMIT 1"
+        )?.exists([previous.to_str()])? {
             tx.execute(
                 "INSERT OR IGNORE INTO deferred_media_scan(root) VALUES (?1)",
                 [previous.to_str()],
@@ -397,6 +431,7 @@ pub(super) fn configure(db: &mut Connection, database: &Path, path: &Path) -> Re
         tx.execute("INSERT OR IGNORE INTO deferred_root_export SELECT ?1,term,platform FROM pending_hashtag_export",
             [previous.to_str().context("invalid previous media folder path")?])?;
     }
+    adopt_overlapping_claims(&tx, &root)?;
     tx.execute(
         "INSERT INTO media_folder(id,path) VALUES (1,?) ON CONFLICT(id) DO UPDATE SET path=excluded.path",
         [root_key],
@@ -581,24 +616,16 @@ pub(super) fn finish_pending_cleanup(db: &mut Connection) -> Result<()> {
             .flatten(),
     );
     for (path, recording, identity, sidecar_identity) in paths {
-        let restored = recording
-            .split_once(':')
-            .context("invalid pending recording ID")?;
-        if !tx
-            .prepare("SELECT 1 FROM video WHERE platform=?1 AND post=?2")?
-            .exists([restored.0, restored.1])?
-        {
-            if let Err(error) = remove_retired_file(
-                &root,
-                &path,
-                &recording,
-                identity.as_deref(),
-                &sidecar_identity,
-                &retained,
-            ) {
-                errors.push(format!("cleaning {}: {error}", path.display()));
-                continue;
-            }
+        if let Err(error) = remove_retired_file(
+            &root,
+            &path,
+            &recording,
+            identity.as_deref(),
+            &sidecar_identity,
+            &retained,
+        ) {
+            errors.push(format!("cleaning {}: {error}", path.display()));
+            continue;
         }
         tx.execute(
             "DELETE FROM pending_media_cleanup WHERE root=?1 AND path=?2 AND recording=?3",

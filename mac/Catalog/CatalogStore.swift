@@ -77,7 +77,6 @@ final class CatalogStore {
 
     var allSearchTerms: [String] {
         let candidates = GalleryFilter().searchTerms(in: library)
-            + library.videos.flatMap(\.observedTopics)
             + library.nicheSuggestions.map(\.query)
             + library.nicheCreators.map(\.query)
         return candidates

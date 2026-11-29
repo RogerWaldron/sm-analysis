@@ -454,6 +454,9 @@ struct Observation {
     topic: Option<String>,
     #[serde(default)]
     creative_format: Option<String>,
+    // Confidence can be refined on replay without changing the measurement digest.
+    #[serde(default, skip_serializing)]
+    format_confirmed: bool,
     thumbnail_path: Option<PathBuf>,
     thumbnail_url: Option<String>,
     movie_path: Option<PathBuf>,
@@ -796,9 +799,9 @@ fn delete_topic(db: &mut Connection, raw_term: &str) -> Result<usize> {
             tx.execute("INSERT OR REPLACE INTO pending_media_cleanup(root,path,recording,identity)
                 SELECT root,path,?1||':'||?2,identity FROM managed_media_file
                 WHERE platform=?1 AND post=?2 AND (path IN (
-                    SELECT movie FROM active_observation WHERE platform=?1 AND post=?2
-                    UNION SELECT thumbnail FROM active_observation WHERE platform=?1 AND post=?2
-                    UNION SELECT attached_movie FROM video WHERE platform=?1 AND post=?2) OR (discovered AND discovery_active))",
+                    SELECT catalog_media_path(movie) FROM active_observation WHERE platform=?1 AND post=?2
+                    UNION SELECT catalog_media_path(thumbnail) FROM active_observation WHERE platform=?1 AND post=?2
+                    UNION SELECT catalog_media_path(attached_movie) FROM video WHERE platform=?1 AND post=?2) OR (discovered AND discovery_active))",
                 key)?;
             tx.execute("DELETE FROM hashtag WHERE platform=?1 AND post=?2", key)?;
             tx.execute("DELETE FROM observation WHERE platform=?1 AND post=?2", key)?;
@@ -1215,12 +1218,7 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
                 }
                 if platform == Platform::Youtube {
                     let format = if window == RankingWindowArg::YoutubeShorts { "YouTube Short" } else { "YouTube Long-Form" };
-                    entry_tx.execute("UPDATE video SET creative_format=?1,format_observed_at=?2,format_confirmed=?3
-                        WHERE platform=?4 AND post=?5 AND format_observed_at IS NOT NULL
-                        AND creative_format IN ('YouTube Short','YouTube Long-Form')
-                        AND (creative_format=?1 OR ?3) AND format_confirmed<=?3 AND (format_observed_at<?2 OR (format_observed_at=?2 AND
-                            (creative_format=?1 OR format_confirmed<?3)))",
-                        params![format,input.scraped_at,entry.format_confirmed,platform_str,post_id])?;
+                    observe_format(&entry_tx, platform_str, &post_id, format, input.scraped_at, entry.format_confirmed)?;
                 }
                 entry_tx.commit()?;
                 tx.execute(
@@ -1609,6 +1607,18 @@ fn store_check(tx: &Connection, check: Check, base: &Path) -> Result<i64> {
     store_check_with_window(tx, check, base, None)
 }
 
+fn observe_format(db: &Connection, platform: &str, post: &str, format: &str, at: i64, confirmed: bool) -> Result<()> {
+    // Confirmed evidence outranks inferences. Within a confidence level prefer
+    // the latest observation, then long-form on a tie. A NULL time protects a manual edit.
+    db.execute("UPDATE video SET creative_format=?1,format_observed_at=?2,format_confirmed=?3
+        WHERE platform=?4 AND post=?5 AND (creative_format IS NULL OR
+            (?4='youtube' AND ?1 IN ('YouTube Short','YouTube Long-Form')
+             AND creative_format IN ('YouTube Short','YouTube Long-Form') AND format_observed_at IS NOT NULL
+             AND (?3,?2,?1='YouTube Long-Form') > (format_confirmed,format_observed_at,creative_format='YouTube Long-Form')))",
+        params![format, at, confirmed, platform, post])?;
+    Ok(())
+}
+
 fn store_window_check(tx: &Connection, check: Check, base: &Path, term: &str, window: &str) -> Result<i64> {
     store_check_with_window(tx, check, base, Some((term, window)))
 }
@@ -1630,7 +1640,7 @@ fn validate_recovery(
     ];
     let records = db
         .prepare(
-            "SELECT handle,session_label,digest FROM window_recovery
+            "SELECT handle,session_label,digest,digest_topic FROM window_recovery
         WHERE (platform,scope,checked,session_mode,session_key)=(?1,?2,?3,?4,?5)",
         )?
         .query_map(key, |r| {
@@ -1638,6 +1648,7 @@ fn validate_recovery(
                 r.get::<_, String>(0)?,
                 r.get::<_, Option<String>>(1)?,
                 r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1663,13 +1674,23 @@ fn validate_recovery(
     let mut spellings = vec![check.videos[0].topic.clone()];
     if let Some(raw) = &check.videos[0].topic {
         let canonical = topic_key(raw);
+        // A pre-v24 topic deletion may already have erased the stored spelling.
+        // Each candidate still has to match the complete original check digest.
+        for spelling in [
+            icu_normalizer::DecomposingNormalizerBorrowed::new_nfd().normalize(raw),
+            icu_normalizer::ComposingNormalizerBorrowed::new_nfc().normalize(raw),
+        ] {
+            if spelling != raw.as_str() {
+                spellings.push(Some(spelling.into_owned()));
+            }
+        }
         let mut stmt = db.prepare("SELECT alias FROM topic_export_alias WHERE term=?1")?;
         for alias in stmt.query_map([&canonical], |r| r.get::<_, String>(0))? {
             spellings.push(Some(alias?));
         }
         spellings.push(Some(canonical));
     }
-    for (owner, label, digest) in records {
+    for (owner, label, digest, bound_topic) in records {
         if owner != check.creator {
             continue;
         }
@@ -1683,16 +1704,20 @@ fn validate_recovery(
             && topic_key(raw) == topic_key(incoming) {
             spellings.push(Some(raw.clone()));
         }
+        if let (Some(raw), Some(incoming)) = (&bound_topic, &check.videos[0].topic)
+            && topic_key(raw) == topic_key(incoming) {
+            spellings.push(Some(raw.clone()));
+        }
         for topic in &spellings {
             candidate.videos[0].topic.clone_from(topic);
             for spelling in [&label, &check.session_label] {
                 candidate.session_label.clone_from(spelling);
                 if check_digest(&candidate)? == digest {
-                    if spelling != &label {
-                        db.execute("UPDATE window_recovery SET session_label=?1 WHERE platform=?2 AND scope=?3
+                    if spelling != &label || topic != &bound_topic {
+                        db.execute("UPDATE window_recovery SET session_label=?1,digest_topic=?9 WHERE platform=?2 AND scope=?3
                             AND checked=?4 AND session_mode=?5 AND session_key=?6 AND handle=?7 AND digest=?8",
                             params![spelling,check.platform.as_str(),scope,check.checked_at,
-                                check.session_mode.as_str(),session_key,owner,digest])?;
+                                check.session_mode.as_str(),session_key,owner,digest,topic])?;
                     }
                     return Ok(original.map(|(id, _)| id));
                 }
@@ -1727,21 +1752,26 @@ fn store_check_with_window(tx: &Connection, check: Check, base: &Path, window: O
         )
         .optional()?;
     if let Some((id, old, original_label)) = existing {
-        if old == digest { return Ok(id); }
-        check.session_label = original_label;
-        // A v16 window digest may contain the original Unicode spelling of its topic.
-        if window.is_some() && let Some(video) = check.videos.first_mut() {
-            let original: Option<String> = tx.query_row("SELECT topic FROM observation WHERE check_id=?1 AND platform=?2 AND post=?3",
-                params![id,platform_str,video.post_id], |r| r.get(0)).optional()?.flatten();
-            if let (Some(raw), Some(topic)) = (original, &video.topic) && topic_key(&raw) == topic_key(topic) {
-                video.topic = Some(raw);
+        if old != digest {
+            check.session_label = original_label;
+            // A v16 window digest may contain the original Unicode spelling of its topic.
+            if window.is_some() && let Some(video) = check.videos.first_mut() {
+                let original: Option<String> = tx.query_row("SELECT topic FROM observation WHERE check_id=?1 AND platform=?2 AND post=?3",
+                    params![id,platform_str,video.post_id], |r| r.get(0)).optional()?.flatten();
+                if let (Some(raw), Some(topic)) = (original, &video.topic) && topic_key(&raw) == topic_key(topic) {
+                    video.topic = Some(raw);
+                }
+            }
+            ensure!(old == check_digest(&check)?, "different data already exists for this creator, scope and check time");
+        }
+        if window.is_none() {
+            for v in &check.videos {
+                if v.format_confirmed && let Some(format) = v.creative_format.as_deref().map(str::trim)
+                    && matches!(format, "YouTube Short" | "YouTube Long-Form") && platform == Platform::Youtube {
+                    observe_format(tx, platform_str, &v.post_id, format, check.checked_at, true)?;
+                }
             }
         }
-        let original_spelling = check_digest(&check)?;
-        ensure!(
-            old == original_spelling,
-            "different data already exists for this creator, scope and check time"
-        );
         return Ok(id);
     }
     if let Some((term, _)) = window {
@@ -1763,10 +1793,10 @@ fn store_check_with_window(tx: &Connection, check: Check, base: &Path, window: O
             let candidate_digest = check_digest(&candidate)?;
             if original_digest == digest || original_digest == candidate_digest {
                 // The original remains a single-post check. Bind its digest to the window for future retries.
-                let bound_label = if original_digest == digest { &check.session_label } else { &candidate.session_label };
-                tx.execute("INSERT OR IGNORE INTO window_recovery
-                    SELECT ?1,platform,?2,checked,session_mode,session_key,handle,?4,digest
-                    FROM account_check WHERE id=?3", params![term,scope,id,bound_label])?;
+                let bound = if original_digest == digest { &check } else { &candidate };
+                tx.execute("INSERT OR IGNORE INTO window_recovery(term,platform,scope,checked,session_mode,session_key,handle,session_label,digest,digest_topic)
+                    SELECT ?1,platform,?2,checked,session_mode,session_key,handle,?4,digest,?5
+                    FROM account_check WHERE id=?3", params![term,scope,id,bound.session_label,bound.videos[0].topic])?;
                 return Ok(id);
             }
         }
@@ -1841,11 +1871,9 @@ fn store_check_with_window(tx: &Connection, check: Check, base: &Path, window: O
                 );
             }
         }
-        if let Some(format) = v.creative_format.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            tx.execute(
-                "UPDATE video SET creative_format=?1, format_observed_at=?4 WHERE platform=?2 AND post=?3 AND creative_format IS NULL",
-                params![format, platform_str, &v.post_id, check.checked_at],
-            )?;
+        if let Some(format) = v.creative_format.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && (platform != Platform::Youtube || window.is_none() || !matches!(format, "YouTube Short" | "YouTube Long-Form")) {
+            observe_format(tx, platform_str, &v.post_id, format, check.checked_at, v.format_confirmed)?;
         }
         tx.execute(
             "INSERT INTO observation(check_id,platform,post,published,title,topic,thumbnail,cover_url,movie,tags_known,likes,comments,shares,views) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -1993,6 +2021,10 @@ fn connect(path: &Path) -> Result<Connection> {
     }
     let mut db = Connection::open(path)?;
     db.busy_timeout(Duration::from_secs(5))?;
+    db.create_scalar_function("catalog_media_path", 1, rusqlite::functions::FunctionFlags::SQLITE_UTF8, |ctx| {
+        Ok(ctx.get::<Option<String>>(0)?.map(|raw| media::file_location(Path::new(&raw))
+            .and_then(|path| path.into_os_string().into_string().ok()).unwrap_or(raw)))
+    })?;
     db.create_scalar_function("catalog_session_key", 2, rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
         Ok(session_identity(&ctx.get::<String>(0)?, ctx.get::<Option<String>>(1)?.as_deref()))
     })?;
@@ -2028,7 +2060,7 @@ fn connect(path: &Path) -> Result<Connection> {
         )?;
         ensure!(empty, "selected database already contains other tables");
         tx.execute_batch(include_str!("schema.sql"))?;
-    } else if app == CREATOR_DB_APP_ID && (1..=23).contains(&version) {
+    } else if app == CREATOR_DB_APP_ID && (1..=24).contains(&version) {
         if version < 2 {
             tx.execute_batch(
                 "ALTER TABLE account_check ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated'));
@@ -2281,7 +2313,7 @@ fn connect(path: &Path) -> Result<Connection> {
     }
     tx.commit()?;
     db.pragma_update(None, "foreign_keys", true)?;
-    if version < 23 {
+    if version < 24 {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prior: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if prior < 20 {
@@ -2313,7 +2345,23 @@ fn connect(path: &Path) -> Result<Connection> {
             media::remember_deferred_identities(&tx)?;
             tx.execute_batch("PRAGMA user_version=23;")?;
         }
+        if prior < 24 {
+            if !tx.prepare("SELECT 1 FROM pragma_table_info('window_recovery') WHERE name='digest_topic'")?.exists([])? {
+                tx.execute_batch("ALTER TABLE window_recovery ADD COLUMN digest_topic TEXT;")?;
+            }
+            tx.execute_batch(include_str!("migrate_v24.sql"))?;
+            let selected = playlist::selected_root(&tx)?;
+            if selected.is_dir() {
+                media::adopt_overlapping_claims(&tx, &selected)?;
+            }
+        }
         tx.commit()?;
+    }
+    if media::configured(&db)?.is_none() {
+        let root = playlist::selected_root(&db)?;
+        if root.is_dir() {
+            db.execute("INSERT OR IGNORE INTO used_default_media_root(path) VALUES (?1)", [root.to_str()])?;
+        }
     }
     Ok(db)
 }

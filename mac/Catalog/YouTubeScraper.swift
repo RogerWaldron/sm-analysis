@@ -721,7 +721,7 @@ enum YouTubeLocalScraper {
                     videoId: post.postId,
                     handle: post.handle.rawValue,
                     title: post.caption,
-                    isShort: post.isYouTubeShort,
+                    isShort: post.knownYouTubeShort == true,
                     views: post.views,
                     publishedAt: post.publishedAt,
                     thumbnailUrl: post.thumbnailUrl,
@@ -894,21 +894,40 @@ enum YouTubeLocalScraper {
                       url.queryItems?.first(where: { $0.name == "v" })?.value == videoID else { return nil }
                 return false
             }
+            if parts.first == "embed" || parts.first == "v" || parts.first == "live" {
+                guard parts.count == 2, parts[1] == videoID else { return nil }
+                return reel != nil
+            }
+            return nil
         }
         return reel != nil
     }
 
     private static func exceedsShortDuration(_ renderer: [String: Any]) -> Bool {
-        if exceedsShortDuration(length: renderer["lengthText"] as? [String: Any]) { return true }
+        func durationText(_ value: Any?) -> String? {
+            ((value as? [String: Any])?["simpleText"] as? String) ?? runsText(value)
+        }
+        if exceedsShortDuration(durationText(renderer["lengthText"])) { return true }
         let overlays = renderer["thumbnailOverlays"] as? [[String: Any]] ?? []
-        return overlays.contains { overlay in
+        if overlays.contains(where: { overlay in
             let status = overlay["thumbnailOverlayTimeStatusRenderer"] as? [String: Any]
-            return exceedsShortDuration(length: status?["text"] as? [String: Any])
+            return exceedsShortDuration(durationText(status?["text"]))
+        }) { return true }
+        let image = renderer["contentImage"] as? [String: Any]
+        let thumbnail = image?["thumbnailViewModel"] as? [String: Any]
+        let badges = thumbnail?["overlays"] as? [[String: Any]] ?? []
+        return badges.contains { overlay in
+            let group = overlay["thumbnailOverlayBadgeViewModel"] as? [String: Any]
+            let items = group?["thumbnailBadges"] as? [[String: Any]] ?? []
+            return items.contains { item in
+                let badge = item["thumbnailBadgeViewModel"] as? [String: Any]
+                return exceedsShortDuration(badge?["text"] as? String)
+            }
         }
     }
 
-    private static func exceedsShortDuration(length: [String: Any]?) -> Bool {
-        guard let text = (length?["simpleText"] as? String) ?? runsText(length) else { return false }
+    private static func exceedsShortDuration(_ text: String?) -> Bool {
+        guard let text else { return false }
         let fields = text.split(separator: ":", omittingEmptySubsequences: false)
         let numbers = fields.compactMap { Int($0) }
         guard (2...3).contains(fields.count), numbers.count == fields.count,
@@ -931,19 +950,21 @@ enum YouTubeLocalScraper {
         var posts: [NichePost] = []
 
         func push(
+            renderer: [String: Any],
             videoId: String,
             handle rawHandle: String,
             title: String,
             isShort: Bool,
             views: Int?,
             publishedAt: Date?,
-            thumbnailUrl: String?,
-            knownYouTubeShort: Bool? = nil
+            thumbnailUrl: String?
         ) {
-            guard validVideoID(videoId) else {
+            let tooLong = exceedsShortDuration(renderer)
+            guard validVideoID(videoId), !(isShort && tooLong) else {
                 identifiedAll = false
                 return
             }
+            let knownYouTubeShort: Bool? = tooLong ? false : (isShort ? true : nil)
             let safeHandle = validatedHandle(rawHandle) ?? (isShort ? "youtube_shorts" : "youtube_creator")
             let tags = Array(Set(
                 title.matches(of: /#([\p{L}\p{M}\p{N}_]+)/)
@@ -970,7 +991,7 @@ enum YouTubeLocalScraper {
                 likes: nil,
                 comments: nil,
                 shares: nil,
-                knownYouTubeShort: knownYouTubeShort ?? (isShort ? true : nil)
+                knownYouTubeShort: knownYouTubeShort
             ))
         }
 
@@ -991,21 +1012,19 @@ enum YouTubeLocalScraper {
                     ?? runsText(r["publishedTimeText"])
                     ?? ""
                 let thumb = (((r["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]])?.last?["url"] as? String)
-                let tooLongForShorts = exceedsShortDuration(r)
-                guard let isReel = shortDestination(in: r["navigationEndpoint"] as? [String: Any], videoID: videoId),
-                      !(isReel && tooLongForShorts) else {
+                guard let isReel = shortDestination(in: r["navigationEndpoint"] as? [String: Any], videoID: videoId) else {
                     identifiedAll = false
                     continue
                 }
                 push(
+                    renderer: r,
                     videoId: videoId,
                     handle: handle,
                     title: title,
                     isShort: isReel,
                     views: parseCompactCount(viewsText),
                     publishedAt: parseRelativeDate(publishedText, now: now),
-                    thumbnailUrl: thumb,
-                    knownYouTubeShort: tooLongForShorts ? false : nil
+                    thumbnailUrl: thumb
                 )
             } else if let r = item["reelItemRenderer"] as? [String: Any] {
                 let videoId = r["videoId"] as? String ?? ""
@@ -1016,7 +1035,7 @@ enum YouTubeLocalScraper {
                 let title = ((r["headline"] as? [String: Any])?["simpleText"] as? String) ?? runsText(r["headline"]) ?? ""
                 let viewsText = ((r["viewCountText"] as? [String: Any])?["simpleText"] as? String) ?? runsText(r["viewCountText"]) ?? ""
                 let thumb = (((r["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]])?.last?["url"] as? String)
-                push(videoId: videoId, handle: "youtube_shorts", title: title, isShort: true, views: parseCompactCount(viewsText), publishedAt: nil, thumbnailUrl: thumb)
+                push(renderer: r, videoId: videoId, handle: "youtube_shorts", title: title, isShort: true, views: parseCompactCount(viewsText), publishedAt: nil, thumbnailUrl: thumb)
             } else if let lockup = item["lockupViewModel"] as? [String: Any] {
                 let context = lockup["rendererContext"] as? [String: Any]
                 let commands = context?["commandContext"] as? [String: Any]
@@ -1042,7 +1061,7 @@ enum YouTubeLocalScraper {
                 }
                 let metadata = (lockup["metadata"] as? [String: Any])?["lockupMetadataViewModel"] as? [String: Any]
                 let title = (metadata?["title"] as? [String: Any])?["content"] as? String ?? ""
-                push(videoId: id, handle: "", title: title, isShort: isShort,
+                push(renderer: lockup, videoId: id, handle: "", title: title, isShort: isShort,
                      views: nil, publishedAt: nil, thumbnailUrl: nil)
             } else if let r = item["shortsLockupViewModel"] as? [String: Any] {
                 let entityId = (r["entityId"] as? String) ?? ""
@@ -1050,7 +1069,7 @@ enum YouTubeLocalScraper {
                 let entityVideo = entityId.hasPrefix(prefix) ? String(entityId.dropFirst(prefix.count)) : entityId
                 let tap = r["onTap"] as? [String: Any]
                 let command = tap?["innertubeCommand"] as? [String: Any]
-                let endpoint = command?["reelWatchEndpoint"] as? [String: Any]
+                let endpoint = command?["reelWatchEndpoint"] as? [String: Any] ?? command?["watchEndpoint"] as? [String: Any]
                 let navigationVideo = endpoint?["videoId"] as? String ?? ""
                 if validVideoID(entityVideo), validVideoID(navigationVideo), entityVideo != navigationVideo {
                     identifiedAll = false
@@ -1068,7 +1087,7 @@ enum YouTubeLocalScraper {
                     ?? (r["accessibilityText"] as? String) ?? ""
                 let views = viewsText.lowercased().firstMatch(of: /([0-9][0-9.,]*\s*[kmb]?)\s+views/)
                     .flatMap { parseCompactCount(String($0.1)) }
-                push(videoId: videoId, handle: "youtube_shorts", title: title, isShort: true, views: views, publishedAt: nil, thumbnailUrl: nil)
+                push(renderer: r, videoId: videoId, handle: "youtube_shorts", title: title, isShort: true, views: views, publishedAt: nil, thumbnailUrl: nil)
             } else {
                 identifiedAll = false
             }

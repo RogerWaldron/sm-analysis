@@ -141,3 +141,13 @@
 | FP-150–151, FP-157 | Check thumbnail durations and conflicts at reel navigation endpoints. Track automatic format evidence separately from manual edits and test corrected ranks through the scorecard. |
 | FP-152–153 | Make new session digests reproducible and try original spellings on replay. Check exact and equivalent retries, including measurements from earlier catalogs. |
 | FP-159 | Match the combined account scorecard against included account projections. Check both account orders and individual counts. |
+
+## FP-160 through FP-170
+
+| Findings | Repair and verification |
+| --- | --- |
+| FP-160, FP-170 | Apply one deterministic format-evidence rule to ranked and ordinary observations. Exercise order permutations, conflicting evidence and manual edits. |
+| FP-161–163, FP-168 | Normalize media ownership keys, service verified attachments from overlapping roots, and resolve restored posts by file reference. Retain reconciliation for a previously used adjacent folder. Repeat the review’s replacement, deletion, and folder-switch cases. |
+| FP-164 | Preserve verified topic spelling independently of the editable observation. Retry after topic deletion, including a changed measurement. |
+| FP-165–167 | Resolve navigation identity and duration across video, reel and lockup cards. Exercise complete and conflicting top-100 results through the CLI. |
+| FP-169 | Use session-aware term membership for combined counts and exact gallery filters. Compare both account orders, individual scopes and unrelated terms. |

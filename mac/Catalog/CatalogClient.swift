@@ -6,6 +6,7 @@ struct VideoCheckPayload: Encodable, Sendable {
     let title: String?
     let topic: String?
     let creativeFormat: String?
+    var formatConfirmed: Bool? = nil
     let thumbnailUrl: String?
     let hashtags: [String]?
     let likes: Int?
@@ -178,6 +179,7 @@ enum CatalogClient {
                 title: post.displayTitle,
                 topic: topic,
                 creativeFormat: format,
+                formatConfirmed: post.platform == .youtube && post.knownYouTubeShort != nil ? true : nil,
                 thumbnailUrl: thumb,
                 hashtags: post.hashtags,
                 likes: post.likes.flatMap { $0 >= 0 ? $0 : nil },

@@ -51,7 +51,8 @@ INSERT OR IGNORE INTO unverifiable_window_entry SELECT term,scope,checked,sessio
     FROM rank_choice WHERE winner IS NULL;
 INSERT OR IGNORE INTO window_check_review SELECT c.id FROM rank_candidate c
     JOIN rank_choice r USING(platform,scope,checked,session_mode,session_key) WHERE r.winner IS NULL;
-INSERT INTO window_recovery SELECT r.term,c.platform,r.scope,c.checked,c.session_mode,c.session_key,c.handle,c.session_label,c.digest
+INSERT INTO window_recovery(term,platform,scope,checked,session_mode,session_key,handle,session_label,digest)
+    SELECT r.term,c.platform,r.scope,c.checked,c.session_mode,c.session_key,c.handle,c.session_label,c.digest
     FROM rank_choice r JOIN account_check c ON c.id=r.winner;
 
 -- A favorite linked directly to its single-post check provides positive evidence

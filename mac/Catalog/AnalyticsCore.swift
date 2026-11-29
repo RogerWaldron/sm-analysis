@@ -323,7 +323,9 @@ enum AnalyticsCore {
     }
 
     static func videos(in library: Library, matchingTerm term: String, includeHandle: Bool = false) -> [Video] {
-        library.videos.filter { video($0, matchesTerm: term, includeHandle: includeHandle) }
+        library.videos.filter { post in
+            post.matchesInAnySession { video($0, matchesTerm: term, includeHandle: includeHandle) }
+        }
     }
 
     static func effectiveViewsPerDay(for video: Video, now: Date) -> Double? {

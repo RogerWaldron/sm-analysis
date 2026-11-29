@@ -270,6 +270,16 @@ struct CatalogTests {
         let conflictingTap: [String: Any] = ["shortsLockupViewModel": ["entityId": "shorts-shelf-item-" + firstID,
             "onTap": ["innertubeCommand": ["reelWatchEndpoint": ["videoId": firstID],
                 "commandMetadata": ["webCommandMetadata": ["url": "/shorts/" + ids[4]]]]]]]
+        let watchTap: [String: Any] = ["watchEndpoint": ["videoId": firstID],
+            "commandMetadata": ["webCommandMetadata": ["url": "/shorts/" + firstID]]]
+        let watchLockup = ["shortsLockupViewModel": ["onTap": ["innertubeCommand": watchTap]]]
+        let longReel = ["reelItemRenderer": ["videoId": firstID, "lengthText": ["simpleText": "26:04"]]] as [String: Any]
+        let badge = ["thumbnailBadgeViewModel": ["text": "26:04"]]
+        let overlay = ["thumbnailOverlayBadgeViewModel": ["thumbnailBadges": [badge]]]
+        let badgeLong: [String: Any] = ["lockupViewModel": ["contentId": firstID,
+            "contentImage": ["thumbnailViewModel": ["overlays": [overlay]]],
+            "rendererContext": ["commandContext": ["onTap": ["innertubeCommand": ["watchEndpoint": ["videoId": firstID]]]]],
+            "metadata": ["lockupMetadataViewModel": ["title": ["content": "Workshop #shorts"]]]]]
         let newRenderer: [String: Any] = ["newCard": ["onTap": command]]
         let unknown: [String: Any] = ["unrecognizedContainer": ["item": modern]]
         let undecoded: [String: Any] = ["lockupViewModel": ["contentType": "LOCKUP_CONTENT_TYPE_VIDEO"]]
@@ -283,6 +293,10 @@ struct CatalogTests {
             ([modern] + reels, expected), (head + [unknown] + reels, Array(ids.prefix(3))),
             (head + [conflicting] + reels, Array(ids.prefix(3))), ([taggedLong] + reels, ids),
             ([overlayLong] + reels, ids), (head + [conflictingTap] + reels, Array(ids.prefix(3))),
+            ([badgeLong] + reels, ids), ([watchLockup] + reels, expected),
+            ([longReel] + reels, []), ([webCard("/playlist?list=PLsample")] + reels, []),
+            ([webCard("/channel/UCsample")] + reels, []),
+            ([webCard("/embed/" + firstID)] + reels, ids), ([webCard("/live/" + ids[4])] + reels, []),
             (head + [conflictingReel] + reels, Array(ids.prefix(3))),
             ([playlistLockup(preview: true), playlistLockup(preview: false)] + reels, ids),
             (head + [undecoded] + reels, Array(ids.prefix(3)))]
@@ -590,6 +604,10 @@ struct CatalogTests {
             let library = Library(videos: [post]).scoped(to: scope)
             let row = AnalyticsCore.buildScorecardRow(for: "coffee", library: library, savedNiches: [], scope: scope)
             try expectEqual(row.tiktokSlice.videoCount, expected)
+            try expectEqual(AnalyticsCore.videos(in: library, matchingTerm: "coffee").count, expected)
+            try expectEqual(GalleryFilter().searchTerms(in: library).contains("coffee"), expected == 1)
+            try expectEqual(GalleryFilter(searchTerm: "COFFEE").apply(to: library).count, expected)
+            try expectEqual(GalleryFilter(searchTerm: "cof").apply(to: library).count, 0)
         }
         try expectEqual(AnalyticsCore.parseCompactCount("99999999999999999999"), nil)
         try expectEqual(AnalyticsCore.parseCompactCount(String(Int.max)), Int.max)
@@ -938,7 +956,8 @@ struct CatalogTests {
             views: 9_000,
             likes: 450,
             comments: 20,
-            shares: nil
+            shares: nil,
+            knownYouTubeShort: true
         )
 
         let report = try await CatalogClient.recordChecks(
@@ -966,6 +985,7 @@ struct CatalogTests {
         try expectEqual(decoded?.first?["sessionLabel"] as? String, "Persona A")
         let videos = decoded?.first?["videos"] as? [[String: Any]]
         try expectEqual(videos?.first?["creativeFormat"] as? String, "YouTube Short")
+        try expectEqual(videos?.first?["formatConfirmed"] as? Bool, true)
 
         // setTracking CLI args
         try await CatalogClient.setTracking(

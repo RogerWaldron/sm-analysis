@@ -515,8 +515,16 @@ struct Video: Decodable, Identifiable, Sendable {
         var session: SessionContext { SessionContext(mode: sessionMode, label: sessionLabel) }
     }
 
-    private let scopedMetrics: [ScopedMetrics]
-    var observedTopics: [String] { scopedMetrics.compactMap(\.topic) }
+    private var scopedMetrics: [ScopedMetrics]
+    var searchTerms: [String] {
+        ([topic].compactMap { $0 } + scopedMetrics.filter { !$0.allAccounts }.compactMap(\.topic) + windowMemberships.map(\.term))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    func hasSearchTerm(_ term: String) -> Bool {
+        searchTerms.contains { $0.caseInsensitiveCompare(term) == .orderedSame }
+    }
 
     private struct WireObservedSession: Decodable {
         let sessionMode: String?
@@ -669,6 +677,7 @@ struct Video: Decodable, Identifiable, Sendable {
         guard observedIn(scope) else { return nil }
         if allObservedSessions.allSatisfy(scope.matches) { return self }
         var result = self
+        result.scopedMetrics = scopedMetrics.filter { scope.matches($0.session) && (!$0.allAccounts || scope == .allAccounts) }
         result.observedSessions = observedSessions.filter(scope.matches)
         result.windowMemberships = windowMemberships.filter { scope.matches($0.session) }
         result.rankHistory = rankHistory.filter { scope.matches($0.session) }
@@ -827,9 +836,7 @@ struct GalleryFilter {
 
     func searchTerms(in library: Library) -> [String] {
         scope(library)
-            .flatMap { [$0.topic].compactMap { $0 } + $0.windowMemberships.map(\.term) }
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+            .flatMap(\.searchTerms)
             .uniqued { $0.lowercased() }
             .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
     }
@@ -846,10 +853,7 @@ struct GalleryFilter {
             case .ytShorts: video.platform == .youtube && video.isYouTubeShort
             case .ytLong: video.platform == .youtube && !video.isYouTubeShort
             }
-            let termMatches = searchTerm.map { term in
-                video.windowMemberships.contains { $0.term.caseInsensitiveCompare(term) == .orderedSame }
-                    || video.topic?.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(term) == .orderedSame
-            } ?? true
+            let termMatches = searchTerm.map(video.hasSearchTerm) ?? true
             let queryMatches: Bool
             if query.isEmpty {
                 queryMatches = true

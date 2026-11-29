@@ -724,6 +724,7 @@ pub(super) fn download_url(
                 session_mode: SessionMode::Authenticated,
                 session_label: None,
                 videos: vec![Observation {
+                    format_confirmed: false,
                     post_id: link.post_id.clone(),
                     published_at: None,
                     title: None,
@@ -999,6 +1000,7 @@ pub(super) fn download_youtube_url(
                 },
                 session_label: None,
                 videos: vec![Observation {
+                    format_confirmed: false,
                     post_id: link.post_id.clone(),
                     published_at: None,
                     title: None,
@@ -1106,6 +1108,7 @@ fn import_disk_lessons(db: &mut Connection, root: &Path) -> Result<()> {
                 session_mode: SessionMode::Anonymous,
                 session_label: None,
                 videos: vec![Observation {
+                    format_confirmed: false,
                     post_id: post_id.to_owned(),
                     published_at: None,
                     title: None,
