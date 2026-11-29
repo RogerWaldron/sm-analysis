@@ -516,6 +516,7 @@ struct Video: Decodable, Identifiable, Sendable {
     }
 
     private let scopedMetrics: [ScopedMetrics]
+    var observedTopics: [String] { scopedMetrics.compactMap(\.topic) }
 
     private struct WireObservedSession: Decodable {
         let sessionMode: String?

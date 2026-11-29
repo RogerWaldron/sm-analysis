@@ -899,7 +899,15 @@ enum YouTubeLocalScraper {
     }
 
     private static func exceedsShortDuration(_ renderer: [String: Any]) -> Bool {
-        let length = renderer["lengthText"] as? [String: Any]
+        if exceedsShortDuration(length: renderer["lengthText"] as? [String: Any]) { return true }
+        let overlays = renderer["thumbnailOverlays"] as? [[String: Any]] ?? []
+        return overlays.contains { overlay in
+            let status = overlay["thumbnailOverlayTimeStatusRenderer"] as? [String: Any]
+            return exceedsShortDuration(length: status?["text"] as? [String: Any])
+        }
+    }
+
+    private static func exceedsShortDuration(length: [String: Any]?) -> Bool {
         guard let text = (length?["simpleText"] as? String) ?? runsText(length) else { return false }
         let fields = text.split(separator: ":", omittingEmptySubsequences: false)
         let numbers = fields.compactMap { Int($0) }
@@ -1001,6 +1009,10 @@ enum YouTubeLocalScraper {
                 )
             } else if let r = item["reelItemRenderer"] as? [String: Any] {
                 let videoId = r["videoId"] as? String ?? ""
+                guard shortDestination(in: r["navigationEndpoint"] as? [String: Any], videoID: videoId) != nil else {
+                    identifiedAll = false
+                    continue
+                }
                 let title = ((r["headline"] as? [String: Any])?["simpleText"] as? String) ?? runsText(r["headline"]) ?? ""
                 let viewsText = ((r["viewCountText"] as? [String: Any])?["simpleText"] as? String) ?? runsText(r["viewCountText"]) ?? ""
                 let thumb = (((r["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]])?.last?["url"] as? String)
@@ -1045,6 +1057,10 @@ enum YouTubeLocalScraper {
                     continue
                 }
                 let videoId = validVideoID(navigationVideo) ? navigationVideo : entityVideo
+                guard shortDestination(in: command, videoID: videoId) != nil else {
+                    identifiedAll = false
+                    continue
+                }
                 let overlay = r["overlayMetadata"] as? [String: Any]
                 let title = ((overlay?["primaryText"] as? [String: Any])?["content"] as? String)
                     ?? (r["accessibilityText"] as? String) ?? ""

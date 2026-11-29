@@ -1167,7 +1167,7 @@ fn upgrading_v11_preserves_scope_and_recovers_chronological_rank() {
     assert_eq!(db.json(&["library"])["nicheCreators"].as_array().unwrap().len(), 2);
     let conn = rusqlite::Connection::open(path).unwrap();
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 22);
+    assert_eq!(version, 23);
 }
 
 #[test]
@@ -3269,10 +3269,11 @@ fn reused_checks_survive_session_aliases_and_legacy_cross_topic_ranks() {
     for legacy in [false, true] {
         for altered_first in [false, true] {
             let db = Catalog::new();
-            let video = json!({"postId":"p","views":100,"topic":"other","creativeFormat":"YouTube Long-Form"});
+            let video = json!({"postId":"p","views":100,"topic":"Cafe\u{301}","creativeFormat":"YouTube Long-Form"});
             db.save(&json!({"platform":"youtube","creator":"author","source":"test","status":"complete","singlePost":true,
-                "checkedAt":1000,"sessionMode":"authenticated","sessionLabel":"Work","videos":[video]}));
-            let original = json!({"rank":1,"creator":"author","video":video});
+                "checkedAt":1000,"sessionMode":"authenticated","sessionLabel":" Work ","videos":[video]}));
+            let mut original = json!({"rank":1,"creator":"author","video":video});
+            original["video"]["topic"] = json!("Café");
             let mut options = json!({"term":"coffee","complete":true,"sessionMode":"authenticated","sessionLabel":"work"});
             assert_eq!(
                 db.sync(1000, vec![original.clone()], options.clone())["saved"],
@@ -3642,11 +3643,13 @@ fn retry_removes_only_the_sidecar_fingerprinted_before_the_movie_was_deleted() {
         let first: Value = serde_json::from_slice(&result.stdout).unwrap();
         assert!(first["publicationError"].is_string());
         assert!(!movie.exists());
+        fs::write(&movie, b"new footage").unwrap();
         if replace {
             fs::rename(&sidecar, lesson.join("old.json")).unwrap();
             fs::write(&sidecar, b"unrelated document").unwrap();
         }
         assert!(db.json(&["delete-topic", "tea"])["publicationError"].is_null());
+        assert_eq!(fs::read(&movie).unwrap(), b"new footage");
         assert_eq!(sidecar.exists(), replace);
         if replace {
             assert_eq!(fs::read(sidecar).unwrap(), b"unrelated document");
@@ -3660,4 +3663,133 @@ fn retry_removes_only_the_sidecar_fingerprinted_before_the_movie_was_deleted() {
                 .unwrap()
         );
     }
+}
+
+#[test]
+fn ranked_format_corrections_respect_manual_edits_time_and_evidence() {
+    for manual in [false, true] {
+        let db = Catalog::new();
+        let entry = ranked(1, 1);
+        let shorts = json!({"window":"youtube_shorts"});
+        db.sync(1000, vec![entry.clone()], shorts.clone());
+        if manual {
+            db.ok(&[
+                "tag-video",
+                "v1",
+                "--platform",
+                "youtube",
+                "--format",
+                "YouTube Short",
+            ]);
+        }
+        let mut confirmed = entry.clone();
+        confirmed["formatConfirmed"] = json!(true);
+        db.sync(
+            2000,
+            vec![confirmed.clone()],
+            json!({"window":"youtube_long"}),
+        );
+        db.sync(1500, vec![confirmed], shorts.clone());
+        db.sync(3000, vec![entry], shorts);
+        assert_eq!(
+            db.json(&["library"])["videos"][0]["creativeFormat"],
+            if manual {
+                "YouTube Short"
+            } else {
+                "YouTube Long-Form"
+            }
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn returning_before_deletion_preserves_a_replacement_seen_during_partial_discovery() {
+    use std::os::unix::fs::PermissionsExt;
+    let db = Catalog::new();
+    let old = db.0.path().join("old");
+    let new = db.0.path().join("new");
+    let hidden = old.join("hidden");
+    fs::create_dir_all(&hidden).unwrap();
+    fs::create_dir(&new).unwrap();
+    db.ok(&["media-folder", old.to_str().unwrap()]);
+    db.save(&check(1000, json!([{"postId":"42","topic":"tea"}])));
+    let movie = old.join("42.mp4");
+    fs::write(&movie, b"original").unwrap();
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0)).unwrap();
+    let switched = db.cmd(&["media-folder", new.to_str().unwrap()]);
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(switched.status.success());
+    fs::rename(&movie, old.join("original.mov")).unwrap();
+    fs::write(&movie, b"replacement").unwrap();
+    db.ok(&["media-folder", old.to_str().unwrap()]);
+    assert_eq!(db.json(&["library"])["videos"][0]["downloaded"], false);
+    db.ok(&["delete-topic", "tea"]);
+    assert_eq!(fs::read(movie).unwrap(), b"replacement");
+}
+
+#[test]
+fn discovering_the_same_movie_from_a_nested_root_cleans_it_in_that_root() {
+    let db = Catalog::new();
+    let parent = db.0.path().join("media");
+    let child = parent.join("movies");
+    fs::create_dir_all(&child).unwrap();
+    let movie = child.join("42.mp4");
+    fs::write(&movie, b"original").unwrap();
+    db.ok(&["media-folder", parent.to_str().unwrap()]);
+    db.save(&check(1000, json!([{"postId":"42","topic":"tea"}])));
+    assert_eq!(db.json(&["library"])["videos"][0]["downloaded"], true);
+    db.ok(&["media-folder", child.to_str().unwrap()]);
+    db.ok(&["delete-topic", "tea"]);
+    assert!(!movie.exists());
+}
+
+#[test]
+fn switching_away_from_an_offline_folder_keeps_unseen_candidates_for_review() {
+    let db = Catalog::new();
+    let root = db.0.path().join("media");
+    let offline = db.0.path().join("offline");
+    let next = db.0.path().join("other");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&next).unwrap();
+    db.ok(&["media-folder", root.to_str().unwrap()]);
+    db.save(&check(1000, json!([{"postId":"42","topic":"tea"}])));
+    let unseen = root.join("42.mp4");
+    fs::write(&unseen, b"unknown").unwrap();
+    fs::rename(&root, &offline).unwrap();
+    db.ok(&["media-folder", next.to_str().unwrap()]);
+    db.ok(&["delete-topic", "tea"]);
+    fs::rename(offline, &root).unwrap();
+    let result = db.json(&["media-folder", root.to_str().unwrap()]);
+    assert!(
+        result["publicationError"]
+            .as_str()
+            .unwrap()
+            .contains("42.mp4")
+    );
+    assert_eq!(fs::read(&unseen).unwrap(), b"unknown");
+    fs::rename(unseen, root.join("archived.mov")).unwrap();
+    assert!(db.json(&["delete-topic", "tea"])["publicationError"].is_null());
+}
+
+#[test]
+fn cleanup_uses_the_same_discovery_identity_as_the_library() {
+    let db = Catalog::new();
+    let root = db.0.path().join("media");
+    fs::create_dir(&root).unwrap();
+    db.ok(&["media-folder", root.to_str().unwrap()]);
+    let movie = root.join("42.mp4");
+    fs::write(&movie, b"first post").unwrap();
+    db.save(&check(1000, json!([{"postId":"42","topic":"tea"}])));
+    assert_eq!(db.json(&["library"])["videos"][0]["downloaded"], true);
+    fs::rename(&movie, root.join("original.mov")).unwrap();
+    fs::write(&movie, b"second post").unwrap();
+    db.save(&check(
+        2000,
+        json!([{"postId":"41","topic":"coffee","moviePath":movie}]),
+    ));
+    db.ok(&["delete-topic", "coffee"]);
+    assert_eq!(db.json(&["library"])["videos"][0]["downloaded"], false);
+    assert!(!movie.exists());
+    assert_eq!(fs::read(root.join("original.mov")).unwrap(), b"first post");
 }

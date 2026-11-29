@@ -199,10 +199,13 @@ enum AnalyticsCore {
     static func buildScorecardRow(
         for term: String,
         library: Library,
-        savedNiches: Set<String>
+        savedNiches: Set<String>,
+        scope: SessionDataScope = .allAccounts
     ) -> NicheScorecardRow {
         let q = normalizedTerm(term)
-        let videos = videos(in: library, matchingTerm: term)
+        // The caller supplies the scoped library. Each post contributes its scoped metrics once,
+        // even when several included accounts match the term.
+        let videos = library.videos.filter { $0.matchesTerm(term, in: scope) }
         let tiktok = videos.filter { $0.platform == .tiktok }
         let ytShorts = videos.filter { $0.platform == .youtube && $0.isYouTubeShort }
         let ytLong = videos.filter { $0.platform == .youtube && !$0.isYouTubeShort }

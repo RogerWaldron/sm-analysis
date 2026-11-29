@@ -75,6 +75,7 @@ struct BatchRecordReport: Decodable, Sendable {
 }
 
 struct SyncWindowEntryPayload: Encodable, Sendable {
+    let formatConfirmed: Bool
     let rank: Int
     let creator: String
     let video: VideoCheckPayload
@@ -391,6 +392,7 @@ enum CatalogClient {
                     views: post.views.flatMap { $0 >= 0 ? $0 : nil }
                 )
                 return SyncWindowEntryPayload(
+                    formatConfirmed: post.knownYouTubeShort.map { $0 == (window == .youtubeShorts) } == true && window.platform == .youtube,
                     rank: rankValue,
                     creator: post.handle.rawValue,
                     video: videoPayload

@@ -262,6 +262,14 @@ struct CatalogTests {
         let taggedLong: [String: Any] = ["videoWithContextRenderer": ["videoId": firstID,
             "title": ["simpleText": "Workshop #shorts"], "lengthText": ["simpleText": "26:04"],
             "navigationEndpoint": ["watchEndpoint": ["videoId": firstID]]]]
+        let overlayLong: [String: Any] = ["videoRenderer": ["videoId": firstID,
+            "title": ["simpleText": "Workshop #shorts"], "thumbnailOverlays": [
+                ["thumbnailOverlayTimeStatusRenderer": ["text": ["simpleText": "26:04"]]]]]]
+        let conflictingReel: [String: Any] = ["reelItemRenderer": ["videoId": firstID,
+            "navigationEndpoint": ["reelWatchEndpoint": ["videoId": ids[4]]]]]
+        let conflictingTap: [String: Any] = ["shortsLockupViewModel": ["entityId": "shorts-shelf-item-" + firstID,
+            "onTap": ["innertubeCommand": ["reelWatchEndpoint": ["videoId": firstID],
+                "commandMetadata": ["webCommandMetadata": ["url": "/shorts/" + ids[4]]]]]]]
         let newRenderer: [String: Any] = ["newCard": ["onTap": command]]
         let unknown: [String: Any] = ["unrecognizedContainer": ["item": modern]]
         let undecoded: [String: Any] = ["lockupViewModel": ["contentType": "LOCKUP_CONTENT_TYPE_VIDEO"]]
@@ -274,6 +282,8 @@ struct CatalogTests {
             ([contextual] + reels, expected), (head + [newRenderer] + reels, Array(ids.prefix(3))),
             ([modern] + reels, expected), (head + [unknown] + reels, Array(ids.prefix(3))),
             (head + [conflicting] + reels, Array(ids.prefix(3))), ([taggedLong] + reels, ids),
+            ([overlayLong] + reels, ids), (head + [conflictingTap] + reels, Array(ids.prefix(3))),
+            (head + [conflictingReel] + reels, Array(ids.prefix(3))),
             ([playlistLockup(preview: true), playlistLockup(preview: false)] + reels, ids),
             (head + [undecoded] + reels, Array(ids.prefix(3)))]
         for (rows, wanted) in fixtures {
@@ -565,6 +575,22 @@ struct CatalogTests {
     }
 
     private static func testReviewProjections() async throws {
+        let labels = ["Home", "Work"]
+        let accounts = labels.map { ["sessionMode": "authenticated", "sessionLabel": $0] }
+        let series: [[String: Any]] = labels.map { label in
+            ["allAccounts": false, "sessionMode": "authenticated", "sessionLabel": label,
+             "topic": label == "Work" ? "coffee" : "tea", "hashtags": [],
+             "firstObservedAt": 1000, "observationCount": 1, "snapshots": [["checkedAt": 1000, "views": 20]]]
+        }
+        let multiAccount: [String: Any] = ["platform": "tiktok", "postId": "42", "creatorId": "author",
+            "handle": "author", "topic": "tea", "checkedAt": 1000, "views": 20,
+            "sessionMode": "authenticated", "sessionLabel": "Home", "observedSessions": accounts, "scopedMetrics": series]
+        let post = try JSONDecoder().decode(Video.self, from: JSONSerialization.data(withJSONObject: multiAccount))
+        for (scope, expected) in [(SessionDataScope.account("Home"), 0), (.account("Work"), 1), (.allAccounts, 1)] {
+            let library = Library(videos: [post]).scoped(to: scope)
+            let row = AnalyticsCore.buildScorecardRow(for: "coffee", library: library, savedNiches: [], scope: scope)
+            try expectEqual(row.tiktokSlice.videoCount, expected)
+        }
         try expectEqual(AnalyticsCore.parseCompactCount("99999999999999999999"), nil)
         try expectEqual(AnalyticsCore.parseCompactCount(String(Int.max)), Int.max)
         try expectEqual(AnalyticsCore.parseCompactCount("42.5K"), 42_500)

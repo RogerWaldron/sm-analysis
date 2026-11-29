@@ -321,6 +321,7 @@ fn scan_discoveries(
                 WHERE deferred_media_post.identity IS NULL AND excluded.identity IS NOT NULL",
                 rusqlite::params![root.to_str(),key.0,key.1,path.and_then(Path::to_str),identity])?;
         }
+        remember_deferred_identities(db)?;
         return Ok(HashMap::new());
     }
     let mut retire = db.prepare(
@@ -329,7 +330,8 @@ fn scan_discoveries(
     )?;
     let mut remember = db.prepare(
         "INSERT INTO managed_media_file(platform,post,path,root,discovered,identity)
-        VALUES (?1,?2,?3,?4,1,?5) ON CONFLICT(platform,post,path) DO UPDATE SET discovery_active=(managed_media_file.identity=excluded.identity)
+        VALUES (?1,?2,?3,?4,1,?5) ON CONFLICT(platform,post,path) DO UPDATE SET
+        root=excluded.root, discovery_active=(managed_media_file.identity=excluded.identity)
         WHERE discovered AND managed_media_file.identity IS NOT NULL AND excluded.identity IS NOT NULL",
     )?;
     for key in inspected {
@@ -382,6 +384,15 @@ pub(super) fn configure(db: &mut Connection, database: &Path, path: &Path) -> Re
         if previous.is_dir() {
             let posts = catalog_posts(&tx)?;
             scan_discoveries(&tx, &previous, &missing_movies(&tx, &posts)?, &posts, true)?;
+        } else if configured(&tx)?.is_some() {
+            tx.execute(
+                "INSERT OR IGNORE INTO deferred_media_scan(root) VALUES (?1)",
+                [previous.to_str()],
+            )?;
+            for (platform, post) in missing_movies(&tx, &catalog_posts(&tx)?)? {
+                tx.execute("INSERT OR IGNORE INTO deferred_media_post(root,platform,post) VALUES (?1,?2,?3)",
+                    rusqlite::params![previous.to_str(),platform,post])?;
+            }
         }
         tx.execute("INSERT OR IGNORE INTO deferred_root_export SELECT ?1,term,platform FROM pending_hashtag_export",
             [previous.to_str().context("invalid previous media folder path")?])?;
@@ -507,6 +518,15 @@ fn reconcile_deferred(db: &Connection, root: &Path) -> Result<Vec<String>> {
     Ok(errors)
 }
 
+// Retain a partial scan's evidence immediately, even if another selected root overlaps it.
+pub(super) fn remember_deferred_identities(db: &Connection) -> Result<()> {
+    db.execute("INSERT OR IGNORE INTO managed_media_file(platform,post,path,root,discovered,identity,discovery_active)
+        SELECT d.platform,d.post,d.path,d.root,1,d.identity,0 FROM deferred_media_post d
+        JOIN video v USING(platform,post) WHERE d.path IS NOT NULL AND d.identity IS NOT NULL
+        ORDER BY d.root", [])?;
+    Ok(())
+}
+
 pub(super) fn finish_pending_cleanup(db: &mut Connection) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let selected = super::playlist::selected_root(&tx)?;
@@ -554,15 +574,12 @@ pub(super) fn finish_pending_cleanup(db: &mut Connection) -> Result<()> {
             }
         }
     }
-    visit_sources(
-        &tx,
-        &root,
-        &missing_movies(&tx, &catalog_posts(&tx)?)?,
-        |_, path, _| {
-            retained.insert(path);
-        },
-        |_| {},
-    )?;
+    let missing = missing_movies(&tx, &catalog_posts(&tx)?)?;
+    retained.extend(
+        discover_and_remember(&tx, &root, &missing, &missing)?
+            .into_values()
+            .flatten(),
+    );
     for (path, recording, identity, sidecar_identity) in paths {
         let restored = recording
             .split_once(':')
@@ -660,15 +677,27 @@ fn remove_retired_file(
         Err(e) => return Err(e.into()),
     };
     let file = parent.join(name);
-    if !parent.starts_with(root) || retained.contains(&file) || file.is_symlink() {
+    if !parent.starts_with(root) {
         return Ok(());
     }
     let current = file_identity(&file)?;
-    if identity.is_none() || (current.is_some() && current.as_deref() != identity) {
+    if identity.is_none() {
         return Ok(());
     }
+    let owned_movie = current.is_some() && current.as_deref() == identity;
     let sidecar = parent.join("lesson.json");
-    if current.is_none()
+    if retained.contains(&file) {
+        ensure!(
+            owned_movie
+                || sidecar_identity.is_empty()
+                || retained.contains(&sidecar)
+                || file_identity(&sidecar)?.as_deref() != Some(sidecar_identity),
+            "review {}: its original sidecar remains beside a movie used by another post",
+            sidecar.display()
+        );
+        return Ok(());
+    }
+    if !owned_movie
         && (sidecar_identity.is_empty()
             || file_identity(&sidecar)?.as_deref() != Some(sidecar_identity))
     {
@@ -695,11 +724,8 @@ fn remove_retired_file(
             return Ok(());
         }
     }
-    match fs::symlink_metadata(&file) {
-        Ok(metadata) if metadata.is_file() => fs::remove_file(&file)?,
-        Ok(_) => return Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-        Err(e) => return Err(e.into()),
+    if owned_movie && file_identity(&file)?.as_deref() == identity {
+        fs::remove_file(&file)?;
     }
     if owner == Some(recording)
         && !retained.contains(&sidecar)

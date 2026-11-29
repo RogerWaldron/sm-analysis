@@ -56,7 +56,7 @@ struct NicheScorecardView: View {
 
     private var rows: [NicheScorecardRow] {
         let scoped = scopedLibrary
-        let built = candidateTerms.map { AnalyticsCore.buildScorecardRow(for: $0, library: scoped, savedNiches: savedNiches) }
+        let built = candidateTerms.map { AnalyticsCore.buildScorecardRow(for: $0, library: scoped, savedNiches: savedNiches, scope: dataScope) }
         let activeFormat = formatFilter
         switch sort {
         case .opportunity:

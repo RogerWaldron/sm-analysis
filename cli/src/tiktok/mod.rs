@@ -874,6 +874,8 @@ fn default_true() -> bool {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SyncWindowEntry {
+    #[serde(default)]
+    format_confirmed: bool,
     rank: i64,
     creator: String,
     video: Observation,
@@ -1211,6 +1213,15 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
                     entry_tx.finish()?;
                     continue;
                 }
+                if platform == Platform::Youtube {
+                    let format = if window == RankingWindowArg::YoutubeShorts { "YouTube Short" } else { "YouTube Long-Form" };
+                    entry_tx.execute("UPDATE video SET creative_format=?1,format_observed_at=?2,format_confirmed=?3
+                        WHERE platform=?4 AND post=?5 AND format_observed_at IS NOT NULL
+                        AND creative_format IN ('YouTube Short','YouTube Long-Form')
+                        AND (creative_format=?1 OR ?3) AND format_confirmed<=?3 AND (format_observed_at<?2 OR (format_observed_at=?2 AND
+                            (creative_format=?1 OR format_confirmed<?3)))",
+                        params![format,input.scraped_at,entry.format_confirmed,platform_str,post_id])?;
+                }
                 entry_tx.commit()?;
                 tx.execute(
                     "INSERT INTO rank_snapshot(term, window, session_mode, session_label, platform, post, scraped_at, rank, check_id)
@@ -1489,6 +1500,10 @@ fn record(db: &mut Connection, file: &Path) -> Result<()> {
     publish_when_connected(db)
 }
 
+fn check_digest(check: &Check) -> Result<String> {
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(check)?)))
+}
+
 struct NormalizedCheck {
     check: Check,
     digest: String,
@@ -1573,7 +1588,7 @@ fn normalize_check(mut check: Check, base: &Path) -> Result<NormalizedCheck> {
             *path = base.join(&*path);
         }
     }
-    let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&check)?));
+    let digest = check_digest(&check)?;
     let scope = if check.single_post {
         ensure!(
             check.playlist_url.is_none() && check.videos.len() == 1,
@@ -1658,17 +1673,30 @@ fn validate_recovery(
         if owner != check.creator {
             continue;
         }
-        candidate.session_label = label;
+        let original: Option<(i64, Option<String>)> = db.query_row(
+            "SELECT c.id,o.topic FROM account_check c JOIN observation o ON c.id=o.check_id
+             WHERE c.platform=?1 AND c.checked=?3 AND c.session_mode=?4 AND c.session_key=?5 AND c.digest=?6
+             AND (c.scope=?2 OR c.scope='post:'||o.post) AND o.post=?7 ORDER BY c.id LIMIT 1",
+            params![check.platform.as_str(),scope,check.checked_at,check.session_mode.as_str(),session_key,
+                    digest,check.videos[0].post_id], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+        if let (Some((_, Some(raw))), Some(incoming)) = (&original, &check.videos[0].topic)
+            && topic_key(raw) == topic_key(incoming) {
+            spellings.push(Some(raw.clone()));
+        }
         for topic in &spellings {
             candidate.videos[0].topic.clone_from(topic);
-            if format!("{:x}", Sha256::digest(serde_json::to_vec(&candidate)?)) == digest {
-                // The same fingerprint may have supplied this rank through a single-post check.
-                let original = db.query_row("SELECT c.id FROM account_check c JOIN observation o ON c.id=o.check_id
-                    WHERE c.platform=?1 AND c.checked=?3 AND c.session_mode=?4 AND c.session_key=?5 AND c.digest=?6
-                    AND (c.scope=?2 OR c.scope='post:'||o.post) AND o.post=?7 ORDER BY c.id LIMIT 1",
-                    params![check.platform.as_str(),scope,check.checked_at,check.session_mode.as_str(),session_key,
-                        digest,check.videos[0].post_id], |r| r.get(0)).optional()?;
-                return Ok(original);
+            for spelling in [&label, &check.session_label] {
+                candidate.session_label.clone_from(spelling);
+                if check_digest(&candidate)? == digest {
+                    if spelling != &label {
+                        db.execute("UPDATE window_recovery SET session_label=?1 WHERE platform=?2 AND scope=?3
+                            AND checked=?4 AND session_mode=?5 AND session_key=?6 AND handle=?7 AND digest=?8",
+                            params![spelling,check.platform.as_str(),scope,check.checked_at,
+                                check.session_mode.as_str(),session_key,owner,digest])?;
+                    }
+                    return Ok(original.map(|(id, _)| id));
+                }
+                if label == check.session_label { break; }
             }
         }
     }
@@ -1709,7 +1737,7 @@ fn store_check_with_window(tx: &Connection, check: Check, base: &Path, window: O
                 video.topic = Some(raw);
             }
         }
-        let original_spelling = format!("{:x}", Sha256::digest(serde_json::to_vec(&check)?));
+        let original_spelling = check_digest(&check)?;
         ensure!(
             old == original_spelling,
             "different data already exists for this creator, scope and check time"
@@ -1719,21 +1747,26 @@ fn store_check_with_window(tx: &Connection, check: Check, base: &Path, window: O
     if let Some((term, _)) = window {
         let legacy_scope = format!("post:{}", check.videos[0].post_id);
         let legacy = tx.query_row(
-            "SELECT c.id,c.digest,c.session_label FROM account_check c JOIN observation o ON o.check_id=c.id
+            "SELECT c.id,c.digest,c.session_label,o.topic FROM account_check c JOIN observation o ON o.check_id=c.id
              WHERE c.platform=?1 AND c.handle=?2 AND c.checked=?3 AND c.scope=?4 AND c.session_mode=?5
              AND c.session_key=?6 AND o.post=?7",
             params![platform_str,&check.creator,check.checked_at,legacy_scope,check.session_mode.as_str(),session_key,check.videos[0].post_id],
-            |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?)),
+            |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?)),
         ).optional()?;
-        if let Some((id, original_digest, label)) = legacy {
+        if let Some((id, original_digest, label, original_topic)) = legacy {
             let mut candidate = check.clone();
             candidate.session_label = label;
-            let candidate_digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&candidate)?));
+            if let (Some(raw), Some(incoming)) = (&original_topic, &candidate.videos[0].topic)
+                && topic_key(raw) == topic_key(incoming) {
+                candidate.videos[0].topic = original_topic;
+            }
+            let candidate_digest = check_digest(&candidate)?;
             if original_digest == digest || original_digest == candidate_digest {
                 // The original remains a single-post check. Bind its digest to the window for future retries.
+                let bound_label = if original_digest == digest { &check.session_label } else { &candidate.session_label };
                 tx.execute("INSERT OR IGNORE INTO window_recovery
-                    SELECT ?1,platform,?2,checked,session_mode,session_key,handle,session_label,digest
-                    FROM account_check WHERE id=?3", params![term,scope,id])?;
+                    SELECT ?1,platform,?2,checked,session_mode,session_key,handle,?4,digest
+                    FROM account_check WHERE id=?3", params![term,scope,id,bound_label])?;
                 return Ok(id);
             }
         }
@@ -1745,6 +1778,10 @@ fn store_check_with_window(tx: &Connection, check: Check, base: &Path, window: O
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let digest = if check.session_label != session_label {
+        check.session_label.clone_from(&session_label);
+        check_digest(&check)?
+    } else { digest };
     tx.execute(
         "INSERT INTO account_check(platform,handle,checked,scope,status,reason,source,digest,session_mode,session_label,session_key) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
         params![
@@ -1806,8 +1843,8 @@ fn store_check_with_window(tx: &Connection, check: Check, base: &Path, window: O
         }
         if let Some(format) = v.creative_format.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             tx.execute(
-                "UPDATE video SET creative_format = COALESCE(creative_format, ?1) WHERE platform=?2 AND post=?3",
-                params![format, platform_str, &v.post_id],
+                "UPDATE video SET creative_format=?1, format_observed_at=?4 WHERE platform=?2 AND post=?3 AND creative_format IS NULL",
+                params![format, platform_str, &v.post_id, check.checked_at],
             )?;
         }
         tx.execute(
@@ -1991,7 +2028,7 @@ fn connect(path: &Path) -> Result<Connection> {
         )?;
         ensure!(empty, "selected database already contains other tables");
         tx.execute_batch(include_str!("schema.sql"))?;
-    } else if app == CREATOR_DB_APP_ID && (1..=22).contains(&version) {
+    } else if app == CREATOR_DB_APP_ID && (1..=23).contains(&version) {
         if version < 2 {
             tx.execute_batch(
                 "ALTER TABLE account_check ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated'));
@@ -2244,7 +2281,7 @@ fn connect(path: &Path) -> Result<Connection> {
     }
     tx.commit()?;
     db.pragma_update(None, "foreign_keys", true)?;
-    if version < 22 {
+    if version < 23 {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prior: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if prior < 20 {
@@ -2268,7 +2305,13 @@ fn connect(path: &Path) -> Result<Connection> {
         }
         if prior < 22 {
             media::upgrade_cleanup(&tx)?;
-            tx.execute_batch("PRAGMA user_version=22;")?;
+        }
+        if prior < 23 {
+            if !tx.prepare("SELECT 1 FROM pragma_table_info('video') WHERE name='format_observed_at'")?.exists([])? {
+                tx.execute_batch(include_str!("migrate_v23.sql"))?;
+            }
+            media::remember_deferred_identities(&tx)?;
+            tx.execute_batch("PRAGMA user_version=23;")?;
         }
         tx.commit()?;
     }
@@ -2635,6 +2678,7 @@ pub fn run(args: CatalogArgs) -> Result<()> {
                 "UPDATE video
                  SET brand = COALESCE(?1, brand),
                      creative_format = COALESCE(?2, creative_format),
+                     format_observed_at = CASE WHEN ?2 IS NULL THEN format_observed_at END,
                      hook_type = COALESCE(?3, hook_type),
                      cta_text = COALESCE(?4, cta_text),
                      deconstruction_json = COALESCE(?5, deconstruction_json)

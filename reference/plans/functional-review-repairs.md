@@ -132,3 +132,12 @@
 | FP-139–140 | Preserve a surviving recorded digest and compare single-post checks using the original session spelling. Exercise both replay orders and an unbound ambiguity. |
 | FP-143–146 | Check card type and ID, accept verified non-video results before pagination and carry duration through ranking. Verify synthetic pages and their CLI sync results. |
 | FP-147 | Select the latest nonblank topic for library and session projections. Compare omitted, space and tab inputs against scorecards and exports. |
+
+## FP-149 through FP-159
+
+| Findings | Repair and verification |
+| --- | --- |
+| FP-149, FP-154–156, FP-158 | Carry deferred identities into live discovery, reconcile disconnected and overlapping roots, apply discovery eligibility to surviving owners, and resolve sidecars independently. Repeat the review’s folder and file replacement sequences. |
+| FP-150–151, FP-157 | Check thumbnail durations and conflicts at reel navigation endpoints. Track automatic format evidence separately from manual edits and test corrected ranks through the scorecard. |
+| FP-152–153 | Make new session digests reproducible and try original spellings on replay. Check exact and equivalent retries, including measurements from earlier catalogs. |
+| FP-159 | Match the combined account scorecard against included account projections. Check both account orders and individual counts. |
