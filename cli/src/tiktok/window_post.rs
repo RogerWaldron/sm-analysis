@@ -27,6 +27,10 @@ impl WindowPost<'_> {
     /// Remove this membership through the complete scrape's observation time.
     /// A later sighting starts a new membership with its own rank history.
     pub(super) fn prune(&self, tx: &Connection, at: i64) -> Result<bool> {
+        tx.execute("INSERT INTO window_removal(term,window,session_mode,session_label,platform,post,removed_at)
+            VALUES (?1,?2,?3,?4,?5,?6,?7)
+            ON CONFLICT(term,window,session_mode,session_label,platform,post) DO UPDATE SET removed_at=MAX(removed_at,excluded.removed_at)",
+            params![self.term,self.window,self.mode,self.label,self.platform,self.post,at])?;
         let timed_key = params![
             self.term,
             self.window,
@@ -51,7 +55,7 @@ impl WindowPost<'_> {
              OR EXISTS(SELECT 1 FROM playlist_entry WHERE platform=?5 AND post=?6)
              OR EXISTS(SELECT 1 FROM observation o JOIN account_check c ON c.id=o.check_id
                  WHERE o.platform=?5 AND o.post=?6 AND
-                 (LOWER(TRIM(COALESCE(o.topic,''))),c.session_mode,COALESCE(c.session_label,''))!=(?1,?3,?4))",
+                 (LOWER(TRIM(COALESCE(o.topic,''))),c.session_mode,catalog_session_key(c.session_mode,c.session_label))!=(?1,?3,catalog_session_key(?3,?4)))",
             self.key(), |row| row.get(0))?;
         if shared {
             return Ok(false);
@@ -146,7 +150,7 @@ impl WindowPost<'_> {
         // Pre-window observations may have no rank snapshots at all.
         let (legacy_first, legacy_last): (Option<i64>, Option<i64>) = tx.query_row(
             "SELECT MIN(checked),MAX(checked) FROM observed_video WHERE platform=?1 AND post=?2
-             AND session_mode=?3 AND COALESCE(session_label,'')=?4 AND LOWER(TRIM(topic))=?5
+             AND session_mode=?3 AND catalog_session_key(session_mode,session_label)=catalog_session_key(?3,?4) AND LOWER(TRIM(topic))=?5
              AND NOT EXISTS (SELECT 1 FROM rank_snapshot r WHERE r.platform=?1 AND r.post=?2
                              AND r.scraped_at=observed_video.checked AND r.term=?5 AND r.window=?6
                              AND r.session_mode=?3 AND r.session_label=?4)",

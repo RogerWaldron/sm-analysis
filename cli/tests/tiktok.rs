@@ -1167,7 +1167,7 @@ fn upgrading_v11_preserves_scope_and_recovers_chronological_rank() {
     assert_eq!(db.json(&["library"])["nicheCreators"].as_array().unwrap().len(), 2);
     let conn = rusqlite::Connection::open(path).unwrap();
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 13);
+    assert_eq!(version, 14);
 }
 
 #[test]
@@ -1366,4 +1366,106 @@ fn niche_lists_use_the_same_unicode_identity_after_upgrade_and_refresh() {
             assert_eq!(lib[key][0][field], value);
         }
     }
+}
+
+#[test]
+fn account_aliases_share_ranking_and_removal_state() {
+    let db = Catalog::new();
+    let alias = |label: &str| json!({"sessionMode":"authenticated","sessionLabel":label});
+    db.sync(1000, vec![ranked(1, 1)], alias("CAFÉ"));
+    db.sync(2000, vec![ranked(2, 1)], json!({"sessionMode":"authenticated","sessionLabel":"café","complete":true}));
+    let lib = db.json(&["library"]);
+    assert!(!lib["videos"].as_array().unwrap().iter().any(|v| v["postId"]=="v1"));
+    db.sync(3000, vec![ranked(2, 4)], alias("CAFE\u{301}"));
+    let lib = db.json(&["library"]);
+    let card = &lib["videos"][0];
+    assert_eq!(card["windowMemberships"].as_array().unwrap().len(),1);
+    assert_eq!(card["windowMemberships"][0]["currentRank"],4);
+    assert_eq!(card["rankHistory"].as_array().unwrap().len(),2);
+}
+
+#[test]
+fn shared_post_removal_survives_restart_and_allows_reentry() {
+    let db = Catalog::new();
+    db.sync(1000, vec![ranked(1, 1)], json!({}));
+    db.sync(2000, vec![ranked(1, 1)], json!({"sessionMode":"authenticated","sessionLabel":"Work"}));
+    db.sync(3000, vec![ranked(2, 1)], json!({"complete":true}));
+    let lib = db.json(&["library"]);
+    let card = lib["videos"].as_array().unwrap().iter().find(|v| v["postId"]=="v1").unwrap();
+    assert_eq!(card["windowMemberships"].as_array().unwrap().len(),1);
+    assert_eq!(card["windowRemovals"].as_array().unwrap().len(),1);
+    assert_eq!(card["windowRemovals"][0]["sessionMode"],"anonymous");
+    db.sync(4000, vec![ranked(1, 3)], json!({}));
+    let lib = db.json(&["library"]);
+    let card = lib["videos"].as_array().unwrap().iter().find(|v| v["postId"]=="v1").unwrap();
+    assert_eq!(card["windowRemovals"].as_array().unwrap().len(),0);
+    assert_eq!(card["windowMemberships"].as_array().unwrap().len(),2);
+}
+
+#[test]
+fn same_second_overlapping_topics_are_independent_and_idempotent() {
+    for order in [["coffee","food"],["food","coffee"]] {
+        let db = Catalog::new();
+        for _ in 0..2 {
+            for term in order {
+                let report = db.sync(1000, vec![ranked(1, 1)], json!({"term":term}));
+                assert_eq!(report["errors"],json!([]));
+            }
+        }
+        let card = &db.json(&["library"])["videos"][0];
+        assert_eq!(card["observationCount"],2);
+        assert_eq!(card["windowMemberships"].as_array().unwrap().len(),2);
+        let mut changed = ranked(1,1);
+        changed["video"]["views"] = json!(200);
+        let report = db.sync(1000, vec![changed], json!({"term":"coffee"}));
+        assert_eq!(report["saved"],0);
+        assert_eq!(report["errors"].as_array().unwrap().len(),1);
+    }
+}
+
+#[test]
+fn upgrade_v13_merges_account_aliases_without_losing_history() {
+    let db = Catalog::new();
+    db.sync(1000, vec![ranked(1,1)], json!({"sessionMode":"authenticated","sessionLabel":"CAFÉ"}));
+    let path = db.0.path().join("creators.sqlite3");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("DROP TABLE window_removal;
+            INSERT INTO window_sync_time VALUES ('topic','youtube_long','authenticated','café',2000,0);
+            INSERT INTO rank_snapshot(term,window,session_mode,session_label,platform,post,scraped_at,rank)
+                VALUES ('topic','youtube_long','authenticated','café','youtube','v1',2000,4);
+            INSERT INTO window_membership(term,window,session_mode,session_label,platform,post,status,current_rank,first_seen_at,last_seen_at,removed_through)
+                VALUES ('topic','youtube_long','authenticated','café','youtube','v1','top50',4,2000,2000,0);
+            PRAGMA user_version=13;").unwrap();
+    }
+    let lib = db.json(&["library"]);
+    let card=&lib["videos"][0];
+    assert_eq!(card["windowMemberships"].as_array().unwrap().len(),1);
+    assert_eq!(card["windowMemberships"][0]["firstSeenAt"],1000);
+    assert_eq!(card["windowMemberships"][0]["currentRank"],4);
+    assert_eq!(card["rankHistory"].as_array().unwrap().len(),2);
+    let conn=rusqlite::Connection::open(path).unwrap();
+    assert!(!conn.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
+    assert_eq!(conn.query_row("PRAGMA integrity_check",[],|r| r.get::<_,String>(0)).unwrap(),"ok");
+    drop(conn);
+    db.sync(3000,vec![ranked(2,1)],json!({"sessionMode":"authenticated","sessionLabel":"CAFE\u{301}","complete":true}));
+    assert!(!db.json(&["library"])["videos"].as_array().unwrap().iter().any(|v| v["postId"]=="v1"));
+}
+
+#[test]
+fn upgrading_v13_recovers_shared_post_removal() {
+    let db=Catalog::new();
+    db.sync(1000,vec![ranked(1,1)],json!({}));
+    db.sync(2000,vec![ranked(1,1)],json!({"sessionMode":"authenticated","sessionLabel":"Work"}));
+    db.sync(3000,vec![ranked(2,1)],json!({"complete":true}));
+    let path=db.0.path().join("creators.sqlite3");
+    {
+        let conn=rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("DROP TABLE window_removal; PRAGMA user_version=13;").unwrap();
+    }
+    let lib=db.json(&["library"]);
+    let card=lib["videos"].as_array().unwrap().iter().find(|v| v["postId"]=="v1").unwrap();
+    assert_eq!(card["windowRemovals"][0]["sessionMode"],"anonymous");
+    assert_eq!(card["windowRemovals"][0]["window"],"youtube_long");
+    assert_eq!(card["windowMemberships"][0]["sessionLabel"],"Work");
 }

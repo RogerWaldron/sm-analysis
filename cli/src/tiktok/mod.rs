@@ -741,6 +741,7 @@ fn delete_topic(db: &mut Connection, raw_term: &str) -> Result<usize> {
     tx.execute("DELETE FROM opportunity_keyword WHERE LOWER(TRIM(term)) = ?1", [&term])?;
     tx.execute("DELETE FROM window_membership WHERE LOWER(TRIM(term)) = ?1", [&term])?;
     tx.execute("DELETE FROM favorite_drop WHERE term = ?1", [&term])?;
+    tx.execute("DELETE FROM window_removal WHERE term = ?1", [&term])?;
     tx.execute("DELETE FROM window_sync_time WHERE term = ?1", [&term])?;
     tx.execute("DELETE FROM rank_snapshot WHERE LOWER(TRIM(term)) = ?1", [&term])?;
 
@@ -887,10 +888,20 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
     let platform = window.platform();
     let platform_str = platform.as_str();
     let session_mode_str = input.session_mode.as_str();
-    let session_label_key = normalize_session_label_key(input.session_mode, input.session_label.as_deref());
+    let requested_label = normalize_session_label_key(input.session_mode, input.session_label.as_deref());
 
     let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
+    let session_key = session_identity(session_mode_str, Some(&requested_label));
+    let session_label_key: String = tx.query_row(
+        "SELECT session_label FROM (
+          SELECT session_label,latest_at AS stamp FROM window_sync_time WHERE session_mode=?1
+          UNION ALL SELECT session_label,last_seen_at FROM window_membership WHERE session_mode=?1
+          UNION ALL SELECT session_label,scraped_at FROM rank_snapshot WHERE session_mode=?1
+          UNION ALL SELECT session_label,dropped_at FROM favorite_drop WHERE session_mode=?1
+        ) WHERE catalog_session_key(?1,session_label)=?2 ORDER BY stamp DESC LIMIT 1",
+        params![session_mode_str,session_key], |r| r.get(0)
+    ).optional()?.unwrap_or(requested_label);
     let window_key = params![&term, window_str, session_mode_str, &session_label_key];
     let last_pruned_at: i64 = tx.query_row(
         "SELECT last_pruned_at FROM window_sync_time
@@ -966,7 +977,7 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
         };
 
         let entry_tx = tx.savepoint()?;
-        match store_check(&entry_tx, check, base) {
+        match store_window_check(&entry_tx, check, base, &term, window_str) {
             Ok(check_id) => {
                 entry_tx.commit()?;
                 tx.execute(
@@ -985,6 +996,9 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
                         continue;
                     }
                 }
+                tx.execute(
+                    "DELETE FROM window_removal WHERE (term,window,session_mode,session_label,platform,post)=(?1,?2,?3,?4,?5,?6) AND removed_at<?7",
+                    params![&term,window_str,session_mode_str,&session_label_key,platform_str,&post_id,input.scraped_at])?;
                 saved += 1;
                 let status = if entry.rank <= TOP_VISIBLE_RANK {
                     top50_count += 1;
@@ -1046,7 +1060,7 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
                  WHERE v.platform=?1
                    AND LOWER(TRIM(COALESCE(o.topic, ''))) = ?2
                    AND o.session_mode = ?3
-                   AND COALESCE(o.session_label, '') = ?4 AND o.checked<=?5",
+                   AND catalog_session_key(o.session_mode,o.session_label)=catalog_session_key(?3,?4) AND o.checked<=?5",
             )?;
             for row in stmt.query_map(
                 params![platform_str, &term, session_mode_str, &session_label_key, input.scraped_at],
@@ -1386,6 +1400,14 @@ fn normalize_check(mut check: Check, base: &Path) -> Result<NormalizedCheck> {
 }
 
 fn store_check(tx: &Connection, check: Check, base: &Path) -> Result<i64> {
+    store_check_with_window(tx, check, base, None)
+}
+
+fn store_window_check(tx: &Connection, check: Check, base: &Path, term: &str, window: &str) -> Result<i64> {
+    store_check_with_window(tx, check, base, Some((term, window)))
+}
+
+fn store_check_with_window(tx: &Connection, check: Check, base: &Path, window: Option<(&str, &str)>) -> Result<i64> {
     let NormalizedCheck {
         mut check,
         digest,
@@ -1394,6 +1416,9 @@ fn store_check(tx: &Connection, check: Check, base: &Path) -> Result<i64> {
     let platform = check.platform;
     let platform_str = platform.as_str();
     let session_key = session_identity(check.session_mode.as_str(), check.session_label.as_deref());
+    let scope = if let Some((term, window)) = window {
+        format!("{scope}:window:{}:{window}:{term}", window.len())
+    } else { scope };
     let existing: Option<(i64, String, Option<String>)> = tx
         .query_row(
             "SELECT id,digest,session_label FROM account_check WHERE platform=?1 AND handle=?2 AND checked=?3 AND scope=?4 AND session_mode=?5 AND session_key=?6",
@@ -1410,6 +1435,14 @@ fn store_check(tx: &Connection, check: Check, base: &Path) -> Result<i64> {
             "different data already exists for this creator, scope and check time"
         );
         return Ok(id);
+    }
+    if window.is_some() {
+        let legacy_scope = format!("post:{}", check.videos[0].post_id);
+        let legacy: Option<i64> = tx.query_row(
+            "SELECT id FROM account_check WHERE platform=?1 AND handle=?2 AND checked=?3 AND scope=?4 AND session_mode=?5 AND session_key=?6 AND digest=?7",
+            params![platform_str,&check.creator,check.checked_at,legacy_scope,check.session_mode.as_str(),session_key,digest],
+            |r| r.get(0)).optional()?;
+        if let Some(id) = legacy { return Ok(id); }
     }
     ensure_creator_account(tx, platform, &check.creator, None, None, !check.single_post)?;
     let session_label = check
@@ -1526,7 +1559,7 @@ fn connect(path: &Path) -> Result<Connection> {
         )?;
         ensure!(empty, "selected database already contains other tables");
         tx.execute_batch(include_str!("schema.sql"))?;
-    } else if app == CREATOR_DB_APP_ID && (1..=13).contains(&version) {
+    } else if app == CREATOR_DB_APP_ID && (1..=14).contains(&version) {
         if version < 2 {
             tx.execute_batch(
                 "ALTER TABLE account_check ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated'));
@@ -1756,6 +1789,10 @@ fn connect(path: &Path) -> Result<Connection> {
     }
     if version < 13 {
         tx.execute_batch(include_str!("migrate_v13.sql"))?;
+        ensure!(!tx.prepare("PRAGMA foreign_key_check")?.exists([])?, "catalog migration left broken references");
+    }
+    if version < 14 {
+        tx.execute_batch(include_str!("migrate_v14.sql"))?;
         ensure!(!tx.prepare("PRAGMA foreign_key_check")?.exists([])?, "catalog migration left broken references");
     }
     tx.commit()?;

@@ -177,7 +177,7 @@ struct Library: Decodable, Sendable {
                         droppedFavs.append(video)
                     }
                 }
-            } else if video.rankingWindow == window {
+            } else if video.rankingWindow == window && !video.wasRemoved(forTerm: normalized, window: window, scope: scope) {
                 // Legacy observations before first Top-100 window sync still appear up to 50.
                 visible.append(video)
             }
@@ -477,6 +477,16 @@ struct Video: Decodable, Identifiable, Sendable {
     private(set) var windowMemberships: [WindowMembership]
     private(set) var rankHistory: [RankSnapshot]
 
+    private struct WindowRemoval: Decodable, Sendable {
+        let term: String
+        let window: RankingWindow
+        let sessionMode: String
+        let sessionLabel: String?
+        var session: SessionContext { SessionContext(mode: sessionMode, label: sessionLabel) }
+    }
+
+    private var windowRemovals: [WindowRemoval]
+
     private struct ScopedMetrics: Decodable, Sendable {
         let allAccounts: Bool
         let sessionMode: String
@@ -510,7 +520,7 @@ struct Video: Decodable, Identifiable, Sendable {
         case previousViews, previousViewsAt, viewsDelta, viewsDeltaPercent
         case adOverride, favorite, publishedAt, hashtags
         case likes, comments, shares, views
-        case savedComments, snapshots, observedSessions, windowMemberships, rankHistory, scopedMetrics
+        case savedComments, snapshots, observedSessions, windowMemberships, windowRemovals, rankHistory, scopedMetrics
     }
 
     init(from decoder: Decoder) throws {
@@ -574,6 +584,7 @@ struct Video: Decodable, Identifiable, Sendable {
         let decodedSessions = wireSessions.map { SessionContext(mode: $0.sessionMode, label: $0.sessionLabel) }
         observedSessions = decodedSessions.isEmpty ? [session] : decodedSessions
         windowMemberships = try c.decodeIfPresent([WindowMembership].self, forKey: .windowMemberships) ?? []
+        windowRemovals = try c.decodeIfPresent([WindowRemoval].self, forKey: .windowRemovals) ?? []
         rankHistory = try c.decodeIfPresent([RankSnapshot].self, forKey: .rankHistory) ?? []
     }
 
@@ -681,6 +692,14 @@ struct Video: Decodable, Identifiable, Sendable {
             result.observationCount = nil
         }
         return result
+    }
+
+    func wasRemoved(forTerm term: String, window: RankingWindow, scope: SessionDataScope?) -> Bool {
+        windowRemovals.contains { removal in
+            AnalyticsCore.normalizedTerm(removal.term) == AnalyticsCore.normalizedTerm(term)
+                && removal.window == window
+                && (scope.map { $0.matches(removal.session) } ?? true)
+        }
     }
 
     func membership(forTerm term: String, window: RankingWindow, scope: SessionDataScope? = nil) -> WindowMembership? {

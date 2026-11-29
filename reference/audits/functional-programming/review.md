@@ -84,3 +84,23 @@ Reviewed 29 November 2026. The original regression tests still pass. The followi
 The migration uses the ranking evidence retained by the installed catalog. Earlier releases discarded some frozen observations and pruned data. Those historical values cannot be reconstructed. Migration checks used disposable catalogs. Speech and external scraping tests used controlled dependencies.
 
 Final verification passed the signed app build, playlist probe, 21 Rust integration tests, 25 Swift catalog test groups and five Rust unit tests. The app bundle passed strict code-signature verification. A separate CLI probe ran all 24 delivery orders of the four favorite events and compared the resulting membership, rank history, observation count and metrics.
+
+## Review of bf1c9e6
+
+Reviewed 30 November 2026. The repository suite passed, including 21 Rust integration tests and 25 Swift catalog test groups. The following findings remain open.
+
+- **FP-22 · P1 · Account aliases split ranking state.** The v13 check and niche keys use Unicode case folding, while `normalize_session_label_key` at `cli/src/tiktok/mod.rs:862` retains the original spelling for ranking tables. I synced v1 under CAFÉ and a complete replacement under café. The CLI retained v1 at rank 1 under CAFÉ and v2 at rank 1 under café. Swift treats the labels as one account, so the refresh leaves stale rankings in the selected account. Canonicalize ranking identity consistently and migrate existing window rows, with a regression for case and canonical Unicode changes.
+- **FP-23 · P2 · A pruned post can reappear in the same account’s Top 50.** `WindowPost::prune` returns early when the post has another account’s membership, leaving the removed account’s observations. In a disposable database I recorded v1 in Anonymous and Work, then refreshed Anonymous with a complete window omitting v1. The resulting payload retained Anonymous’s observation and topic, with only a Work membership. `Library.windowPartition` at `mac/Catalog/Library.swift:180` treats the missing Anonymous membership as a legacy post and displays it if fewer than 50 ranked posts precede it. Preserve shared post data while distinguishing a pruned membership from a legacy observation. Test the Swift partition after pruning a shared post in one scope.
+- **FP-24 · P2 · Overlapping topic scrapes collide within the same second.** The v13 check key at `cli/src/tiktok/mod.rs:1399` includes account identity but the single-post scope includes only the post ID. Syncing the same post for coffee and food at timestamp 1000 saved the first observation and rejected the second with “different data already exists for this creator, scope and check time”. Both are independent research windows, and timestamps are truncated to seconds. Include the relevant observation identity in idempotency or represent separate topic memberships without conflicting check payloads. Verify both arrival orders, retries, and same-topic conflicting data.
+
+The three database examples ran through the production CLI against temporary catalogs. The display consequence in FP-23 was traced through the Swift projection and partition code. Live platform scrapes were outside this review.
+
+### Repairs for FP-22 through FP-24
+
+- **FP-22** — Window sync resolves equivalent account labels to one persisted ranking identity. Schema v14 merges existing aliases and retained rank histories. Regressions cover case and canonical Unicode variants, collisions during v13 upgrade, chronological rank, and SQLite integrity.
+- **FP-23** — Per-window removal records survive reload and prevent the legacy fallback from displaying a pruned post. A later sighting clears the removal. Rust tests cover a shared post and re-entry, and a Swift test checks both account partitions and a genuine legacy post.
+- **FP-24** — Window check identities include the topic and window. Exact retries of prior single-post checks remain compatible. The regression sends two topics in both orders, retries both, and rejects changed data for the same topic and timestamp.
+
+Schema v13 did not record explicit removal events. The v14 migration infers a prior removal only when an older observation lacks a membership, another account retains the same topic and window, and the post format identifies that window. This inference can hide a pre-window legacy observation matching those conditions. Cases without sufficient retained format or account evidence are left unchanged.
+
+Final verification passed the app build, playlist probe, 26 Rust integration tests, 25 Swift catalog test groups, and five Rust unit tests. Strict app code-signature verification also passed.

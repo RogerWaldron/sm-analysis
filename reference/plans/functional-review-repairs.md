@@ -16,3 +16,7 @@
 | FP-15, FP-17 | Bound metric carry-forward by collection time and chart history by the selected series. | Replay sparse older observations and add 120 ranks from another account. |
 | FP-16 | Carry rejected-entry details and saved counts into refresh outcomes. | Exercise partial acceptance and total rejection through refresh completion. |
 | FP-18, FP-21 | Validate editor inputs after each suspension and propagate preview staging failures. | Change inputs while recognition or generation is pending and inject a failed stage. |
+
+| FP-22 | Unify equivalent account labels in ranking state during upgrade and when applying a sync. | Upgrade colliding labels and refresh with case and canonical Unicode variants. |
+| FP-23 | Persist per-window removal decisions and apply them during Swift partitioning. | Prune a post shared across accounts, reload, and verify scoped visibility and later re-entry. |
+| FP-24 | Give window observations an identity that includes the topic and window, while accepting retries of legacy checks. | Submit overlapping topic scrapes in both orders, replay them, and reject changed data for one identity. |

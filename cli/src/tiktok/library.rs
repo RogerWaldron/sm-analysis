@@ -170,6 +170,15 @@ pub(super) struct RankSnapshot {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct WindowRemoval {
+    term: String,
+    window: RankingWindowArg,
+    session_mode: String,
+    session_label: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct WindowMembership {
     term: String,
     window: RankingWindowArg,
@@ -227,6 +236,7 @@ pub(super) struct Video {
     observed_sessions: Vec<ObservedSession>,
     scoped_metrics: Vec<ScopedMetrics>,
     window_memberships: Vec<WindowMembership>,
+    window_removals: Vec<WindowRemoval>,
     rank_history: Vec<RankSnapshot>,
 }
 
@@ -513,6 +523,7 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
                 observed_sessions: Vec::new(),
                 scoped_metrics: Vec::new(),
                 window_memberships: Vec::new(),
+                window_removals: Vec::new(),
                 rank_history: Vec::new(),
             })
         })?
@@ -640,8 +651,27 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
         memberships_by_video.entry((plat, post)).or_default().push(entry);
     }
 
+    let mut removals_by_video: BTreeMap<(Platform, String), Vec<WindowRemoval>> = BTreeMap::new();
+    let mut removal_stmt = db.prepare(
+        "SELECT platform,post,term,window,session_mode,session_label FROM window_removal"
+    )?;
+    for row in removal_stmt.query_map([], |r| {
+        let raw: String = r.get(3)?;
+        let window = RankingWindowArg::parse_db(&raw).map_err(|e|
+            rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, e.into()))?;
+        let label: String = r.get(5)?;
+        Ok((parse_platform_col(r,0)?,r.get::<_,String>(1)?,WindowRemoval {
+            term:r.get(2)?,window,session_mode:r.get(4)?,
+            session_label:if label.is_empty() { None } else { Some(label) }
+        }))
+    })? {
+        let (platform,post,removal) = row?;
+        removals_by_video.entry((platform,post)).or_default().push(removal);
+    }
+
     for v in &mut videos {
         let key = (v.platform, v.post_id.clone());
+        v.window_removals = removals_by_video.remove(&key).unwrap_or_default();
         if let Some(list) = comments_by_video.remove(&key) {
             v.saved_comments = list;
         }

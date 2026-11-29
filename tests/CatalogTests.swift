@@ -1412,6 +1412,28 @@ struct CatalogTests {
         try expectEqual(topVid.daysSeen(forTerm: "adhd", window: .tiktok), 4)
         try expectEqual(topVid.rankHistory(forTerm: "adhd", window: .tiktok).count, 2)
 
+        let shared = """
+        {"platform":"tiktok","postId":"shared","creatorId":"c","handle":"creator","topic":"adhd",
+         "checkedAt":1700000000,"hashtags":["adhd"],"downloaded":false,
+         "sessionMode":"anonymous","observedSessions":[{"sessionMode":"anonymous"},{"sessionMode":"authenticated","sessionLabel":"Work"}],
+         "windowMemberships":[{"term":"adhd","window":"tiktok","status":"top50","currentRank":1,
+          "firstSeenAt":1000,"lastSeenAt":2000,"daysSeen":1,"sessionMode":"authenticated","sessionLabel":"Work"}],
+         "windowRemovals":[{"term":"adhd","window":"tiktok","sessionMode":"anonymous"}],
+         "scopedMetrics":[{"allAccounts":false,"sessionMode":"authenticated","sessionLabel":"Work",
+          "firstObservedAt":1000,"observationCount":1,"hashtags":["adhd"],"snapshots":[{"checkedAt":2000}]}]}
+        """
+        let sharedVideo = try JSONDecoder().decode(Video.self, from: Data(shared.utf8))
+        let sharedLib = Library(videos: [sharedVideo])
+        guard let anonymous = sharedVideo.projected(in: .anonymous),
+              let work = sharedVideo.projected(in: .account("Work")) else {
+            throw TestFailure(description: "Expected both account projections")
+        }
+        try expect(sharedLib.windowPartition(forTerm: "adhd", window: .tiktok, videos: [anonymous], scope: .anonymous).visibleTop50.isEmpty,
+                   "A pruned post must stay out of Anonymous")
+        try expectEqual(sharedLib.windowPartition(forTerm: "adhd", window: .tiktok, videos: [work], scope: .account("Work")).visibleTop50.map(\.postId), ["shared"])
+        let legacy = try decodeVideo(platform: "tiktok", postId: "legacy", handle: "creator")
+        try expectEqual(sharedLib.windowPartition(forTerm: "adhd", window: .tiktok, videos: [legacy], scope: .anonymous).visibleTop50.map(\.postId), ["legacy"])
+
         // 2. CatalogClient.setFavorite & syncWindow CLI invocation + report decoding
         let cliCalls = RecordingBox<[String]>()
         try await CatalogClient.setFavorite(video: topVid, favorite: true) { args in
