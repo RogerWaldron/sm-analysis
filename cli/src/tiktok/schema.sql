@@ -1,3 +1,4 @@
+-- Bootstrap through v12. connect applies migrate_v13.sql to both new and existing catalogs.
 CREATE TABLE creator (
     id TEXT PRIMARY KEY,
     display_name TEXT NOT NULL,

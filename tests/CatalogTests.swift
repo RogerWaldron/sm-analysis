@@ -151,6 +151,7 @@ struct CatalogTests {
             ("RisingFeedBuilder, BatchDeconstructionRunner & CreatorOutreachDrafter", testRisingFeedBatchDeconAndOutreach),
             ("BatchRefreshRunner happy path & momentum deltas", testBatchRefreshHappyPath),
             ("BatchRefreshRunner partial failure continues cleanly", testBatchRefreshPartialFailure),
+            ("Window refresh account identity, rejected entries and observation time", testWindowRefreshEvidence),
             ("BatchRefreshRunner structured Task cancellation", testBatchRefreshCancellation),
             ("NicheExplorerCoordinator cancels stale analysis race", testNicheExplorerAnalysisCancellation),
             ("Top 100 windows, Top 50 partitioning, rank history & favorite freeze rules", testTop100WindowsPartitioningAndPagination),
@@ -427,10 +428,10 @@ struct CatalogTests {
         try expectEqual(plan.plannedStepsCount, 3)
 
         let deps = BatchRefreshDependencies(
-            scrapeTikTok: { _, _ in
+            scrapeTikTok: { _, _, _ in
                 [NichePost(rank: 1, platform: .tiktok, postId: "100", handle: CreatorHandle("Alice"), session: .anonymous, caption: "ASL Intro", postUrl: "https://www.tiktok.com/@Alice/video/100", thumbnailUrl: nil, publishedAt: nil, hashtags: ["asl"], views: 2_500, likes: 120, comments: nil, shares: nil)]
             },
-            scrapeYouTube: { _, _ in [] },
+            scrapeYouTube: { _, _, _ in [] },
             importPosts: { posts, _, _, _ in posts.count },
             fetchFollowers: { _, handles in handles.count },
             latestLibrary: { afterLib },
@@ -467,8 +468,8 @@ struct CatalogTests {
             localBaseURL: "http://localhost:3002"
         )
         let deps = BatchRefreshDependencies(
-            scrapeTikTok: { _, _ in throw FirecrawlError.apiError("TikTok timeout") },
-            scrapeYouTube: { _, _ in
+            scrapeTikTok: { _, _, _ in throw FirecrawlError.apiError("TikTok timeout") },
+            scrapeYouTube: { _, _, _ in
                 [NichePost(rank: 1, platform: .youtube, postId: "yt1", handle: CreatorHandle("Bob"), session: .anonymous, caption: "YT ASL", postUrl: "https://www.youtube.com/watch?v=yt1", thumbnailUrl: nil, publishedAt: nil, hashtags: [], views: 500, likes: nil, comments: nil, shares: nil)]
             },
             importPosts: { posts, _, _, _ in posts.count },
@@ -504,11 +505,11 @@ struct CatalogTests {
             localBaseURL: "http://localhost:3002"
         )
         let deps = BatchRefreshDependencies(
-            scrapeTikTok: { _, _ in
+            scrapeTikTok: { _, _, _ in
                 try await gate.signalStartedAndWait()
                 return []
             },
-            scrapeYouTube: { _, _ in [] },
+            scrapeYouTube: { _, _, _ in [] },
             importPosts: { _, _, _, _ in 0 },
             fetchFollowers: { _, _ in 0 },
             latestLibrary: { Library() },
@@ -1407,7 +1408,7 @@ struct CatalogTests {
         try expectEqual(split.visibleTop50.map(\.postId), ["v1"], "Only status=top50 must be shown in Top 50 window")
         try expectEqual(split.hiddenTop100Count, 1, "Rank #51-100 must be hidden from view but counted")
         try expectEqual(split.droppedFavorites.map(\.postId), ["v3"], "Dropped favorites must be preserved separately")
-        try expectEqual(lib.frozenFavoritePostIDs(forTerm: "adhd", window: .tiktok), ["v3"])
+        try expectEqual(lib.frozenFavoritePostIDs(forTerm: "adhd", window: .tiktok, scope: .anonymous), ["v3"])
         try expectEqual(topVid.daysSeen(forTerm: "adhd", window: .tiktok), 4)
         try expectEqual(topVid.rankHistory(forTerm: "adhd", window: .tiktok).count, 2)
 
@@ -1832,6 +1833,88 @@ struct CatalogTests {
     }
 
     @MainActor
+    private static func testWindowRefreshEvidence() async throws {
+        let json = """
+        {"platform":"youtube","postId":"v","creatorId":"c","handle":"youtube_creator","checkedAt":2000,
+         "views":900,"favorite":true,"hashtags":[],"downloaded":false,"windowMemberships":[
+          {"term":"topic","window":"youtube_shorts","status":"dropped","firstSeenAt":1000,"lastSeenAt":2000,"daysSeen":1},
+          {"term":"topic","window":"youtube_shorts","status":"top100","currentRank":70,"firstSeenAt":1000,
+           "lastSeenAt":2000,"daysSeen":1,"sessionMode":"authenticated","sessionLabel":"Work"}]}
+        """
+        let library = Library(videos: [try JSONDecoder().decode(Video.self, from: Data(json.utf8))])
+        let profile = ResearchSessionProfile(id: "work", name: "Work", platform: .youtube, authFilePath: "")
+        let work = ResolvedResearchSession.authenticated(profile: profile, cookieHeader: "fixture", source: .defaultSession)
+        try expectEqual(library.frozenFavoritePostIDs(forTerm: "topic", window: .youtubeShorts, scope: .anonymous), ["v"])
+        try expectEqual(library.frozenFavoritePostIDs(forTerm: "topic", window: .youtubeShorts, scope: .account("Work")), [])
+        let plan = BatchRefreshPlan(terms: ["topic"], includeTikTok: false, includeYouTube: true,
+                                    includeTrackedCreators: false, trackedCreators: [], localBaseURL: "")
+        for saved in [0, 2] {
+            var recordedRefresh = false
+            var assigned = ResolvedResearchSession.anonymous
+            var stored: [SessionContext] = []
+            let fetched = RecordingBox<SessionContext>()
+            let runner = BatchRefreshRunner()
+            let deps = BatchRefreshDependencies(
+                scrapeTikTok: { _, _, _ in [] }, scrapeYouTube: { _, _, _ in [] },
+                importPosts: { _, _, _, _ in 0 },
+                syncWindow: { _, _, window, _, context in
+                    stored.append(context)
+                    assigned = work
+                    return SyncWindowReport(saved: window == .youtubeLong ? saved : 0, skippedFrozenFavorites: 0,
+                                            prunedCount: 0, droppedFavorites: 0, top50Count: 0, top100Count: 0,
+                                            errors: ["rejected owner"])
+                },
+                scrapeWindow: { _, window, _, skip, session in
+                    await fetched.append(session.context)
+                    if window == .youtubeShorts {
+                        try expectEqual(session.authHeader, "fixture")
+                        try expect(skip.isEmpty, "Work must enrich its tracked favorite")
+                    }
+                    return RankingWindowScrape(posts: [], window: window, observedAt: Date(), collectionSucceeded: false)
+                },
+                fetchFollowers: { _, _ in 0 }, latestLibrary: { library }, recordRefreshNow: { recordedRefresh = true },
+                resolveSession: { _, _ in assigned }
+            )
+            await runner.start(plan: plan, librarySnapshot: library, dependencies: deps)?.value
+            try expectEqual(stored, [.anonymous, work.context])
+            try expectEqual(await fetched.snapshot(), stored)
+            guard case let .finished(_, _, summary, _, logs, _) = runner.state else {
+                throw TestFailure(description: "Batch did not finish")
+            }
+            try expect(!recordedRefresh, "Rejected entries must not advance the refresh schedule")
+            try expect(summary.hasPrefix(saved == 0 ? "Refresh failed" : "Partial refresh"), summary)
+            try expect(summary.contains("\(saved) video snapshot(s) saved") && summary.contains("warning"), summary)
+            try expect(logs.count == 1 && !logs[0].succeeded && logs[0].detail.contains("rejected owner"), "Lost rejection")
+        }
+
+        let empty = Data(#"{"playlists":[],"creators":[],"videos":[],"outliers":[]}"#.utf8)
+        let counts = RecordingBox<Int?>()
+        let suite = UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = CatalogStore(cliRunner: { args in
+            guard args.first == "sync-window" else { return empty }
+            let data = try Data(contentsOf: URL(fileURLWithPath: args[1]))
+            let payload = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            guard let entries = payload?["entries"] as? [[String: Any]], let video = entries.first?["video"] as? [String: Any] else {
+                throw TestFailure(description: "Missing sync entry")
+            }
+            await counts.append(video["views"] as? Int)
+            return Data(#"{"saved":1,"skippedFrozenFavorites":0,"prunedCount":0,"droppedFavorites":0,"top50Count":1,"top100Count":0,"errors":[]}"#.utf8)
+        }, httpLoader: { _ in throw URLError(.notConnectedToInternet) }, defaults: defaults)
+        let sparse = NichePost(rank: 1, platform: .youtube, postId: "v", handle: CreatorHandle("youtube_creator"),
+                               session: .anonymous, caption: "", postUrl: "", thumbnailUrl: nil, publishedAt: nil,
+                               hashtags: [], views: nil, likes: nil, comments: nil, shares: nil)
+        for time in [1000.0, 3000.0] {
+            store.library = library
+            let scrape = RankingWindowScrape(posts: [sparse], window: .youtubeLong,
+                                              observedAt: Date(timeIntervalSince1970: time), collectionSucceeded: false)
+            _ = try await store.syncWindowPosts(scrape, topic: "topic", window: .youtubeLong, source: "test", session: .anonymous)
+        }
+        try expectEqual(await counts.snapshot(), [nil, 900])
+    }
+
+    @MainActor
     private static func testVideoCreatorEffects() async throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
@@ -1852,6 +1935,47 @@ struct CatalogTests {
         )
         board.beats[0].headline = "Edited headline"
         let coordinator = VideoCreatorCoordinator()
+        let words = [TimedWord(word: "hello", start: 0, duration: 1)]
+        for editDuringRecognition in [true, false] {
+            let gate = AsyncGate()
+            var copy = "original"
+            var sourcePath: String? = source.path
+            var generated = false
+            var committed = false
+            let task = Task { @MainActor in
+                await VideoCreatorCoordinator.transcribe(
+                    script: copy, isCurrent: { copy == "original" && sourcePath == source.path },
+                    recognize: {
+                        if editDuringRecognition { try await gate.signalStartedAndWait() }
+                        return words
+                    },
+                    generate: { _, _ in
+                        generated = true
+                        if !editDuringRecognition { try? await gate.signalStartedAndWait() }
+                        return board
+                    },
+                    apply: { _, _, _ in committed = true; return .succeeded("unexpected") }
+                )
+            }
+            await gate.waitUntilStarted()
+            if editDuringRecognition { copy = "replacement" } else { sourcePath = nil }
+            await gate.releaseAll()
+            try expectEqual(await task.value, .idle)
+            try expectEqual(generated, !editDuringRecognition)
+            try expect(!committed, "Stale transcription modified the editor")
+        }
+        var cleared = false
+        let failedStage = await VideoCreatorCoordinator.transcribe(
+            script: "", isCurrent: { true }, recognize: { words }, generate: { _, _ in board },
+            apply: { _, _, _ in
+                coordinator.stagePreview(success: .succeeded("Synced")) {
+                    throw CocoaError(.fileWriteOutOfSpace)
+                } clearPreview: { cleared = true }
+            }
+        )
+        try expect(cleared, "A staging failure must clear the old preview")
+        guard case .failed = failedStage else { throw TestFailure(description: "Staging failure was lost") }
+        try expectEqual(coordinator.status, failedStage)
         let staged: HyperframesStoryboard = await withCheckedContinuation { completion in
             coordinator.schedulePreviewStage(delayNanoseconds: 0, currentStoryboard: { board }) { latest in
                 completion.resume(returning: latest)

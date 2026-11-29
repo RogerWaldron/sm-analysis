@@ -2,6 +2,9 @@ mod library;
 mod media;
 mod playlist;
 mod transfer;
+mod window_post;
+
+use window_post::WindowPost;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand, ValueEnum};
@@ -549,12 +552,13 @@ fn save_niche(db: &mut Connection, file: &Path) -> Result<()> {
     let platform = input.platform.as_str();
     let session_mode = input.session_mode.as_str();
     let session_label = normalize_session_label_key(input.session_mode, input.session_label.as_deref());
+    let session_key = session_identity(session_mode, Some(&session_label));
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now: i64 = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
     if let Some(suggestions) = input.suggestions {
         tx.execute(
-            "DELETE FROM niche_suggestion WHERE platform=?1 AND query=?2 AND session_mode=?3 AND session_label=?4",
-            params![platform, &query, session_mode, &session_label],
+            "DELETE FROM niche_suggestion WHERE platform=?1 AND query=?2 AND session_mode=?3 AND session_key=?4",
+            params![platform, &query, session_mode, &session_key],
         )?;
         let mut seen = std::collections::HashSet::new();
         let mut position: i64 = 0;
@@ -564,16 +568,16 @@ fn save_niche(db: &mut Connection, file: &Path) -> Result<()> {
                 continue;
             }
             tx.execute(
-                "INSERT INTO niche_suggestion(platform,query,session_mode,session_label,suggestion,position,scraped_at) VALUES (?,?,?,?,?,?,?)",
-                params![platform, &query, session_mode, &session_label, text, position, now],
+                "INSERT INTO niche_suggestion(platform,query,session_mode,session_label,suggestion,position,scraped_at,session_key) VALUES (?,?,?,?,?,?,?,?)",
+                params![platform, &query, session_mode, &session_label, text, position, now, &session_key],
             )?;
             position += 1;
         }
     }
     if let Some(creators) = input.creators {
         tx.execute(
-            "DELETE FROM niche_creator WHERE platform=?1 AND query=?2 AND session_mode=?3 AND session_label=?4",
-            params![platform, &query, session_mode, &session_label],
+            "DELETE FROM niche_creator WHERE platform=?1 AND query=?2 AND session_mode=?3 AND session_key=?4",
+            params![platform, &query, session_mode, &session_key],
         )?;
         let mut seen = std::collections::HashSet::new();
         let mut position: i64 = 0;
@@ -585,8 +589,8 @@ fn save_niche(db: &mut Connection, file: &Path) -> Result<()> {
                 continue;
             }
             tx.execute(
-                "INSERT INTO niche_creator(platform,query,session_mode,session_label,handle,display_name,followers,bio,position,scraped_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                params![platform, &query, session_mode, &session_label, &h, u.display_name, u.followers, u.bio, position, now],
+                "INSERT INTO niche_creator(platform,query,session_mode,session_label,handle,display_name,followers,bio,position,scraped_at,session_key) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                params![platform, &query, session_mode, &session_label, &h, u.display_name, u.followers, u.bio, position, now, &session_key],
             )?;
             position += 1;
             if position >= 10 {
@@ -736,6 +740,7 @@ fn delete_topic(db: &mut Connection, raw_term: &str) -> Result<usize> {
     tx.execute("DELETE FROM topic_state WHERE LOWER(TRIM(term)) = ?1", [&term])?;
     tx.execute("DELETE FROM opportunity_keyword WHERE LOWER(TRIM(term)) = ?1", [&term])?;
     tx.execute("DELETE FROM window_membership WHERE LOWER(TRIM(term)) = ?1", [&term])?;
+    tx.execute("DELETE FROM favorite_drop WHERE term = ?1", [&term])?;
     tx.execute("DELETE FROM window_sync_time WHERE term = ?1", [&term])?;
     tx.execute("DELETE FROM rank_snapshot WHERE LOWER(TRIM(term)) = ?1", [&term])?;
 
@@ -845,6 +850,15 @@ struct SyncWindowReport {
 const TOP_VISIBLE_RANK: i64 = 50;
 const TOP_TRACKED_RANK: i64 = 100;
 
+fn session_identity(mode: &str, label: Option<&str>) -> String {
+    if mode == "anonymous" {
+        return String::new();
+    }
+    let label = label.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Logged in");
+    let folded = icu_casemap::CaseMapper::new().fold_string(label);
+    icu_normalizer::ComposingNormalizerBorrowed::new_nfc().normalize(&folded).into_owned()
+}
+
 fn normalize_session_label_key(mode: SessionMode, label: Option<&str>) -> String {
     match mode {
         SessionMode::Anonymous => String::new(),
@@ -878,11 +892,11 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
     let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
     let window_key = params![&term, window_str, session_mode_str, &session_label_key];
-    let (latest_at, last_pruned_at): (i64, i64) = tx.query_row(
-        "SELECT latest_at, last_pruned_at FROM window_sync_time
+    let last_pruned_at: i64 = tx.query_row(
+        "SELECT last_pruned_at FROM window_sync_time
          WHERE term=?1 AND window=?2 AND session_mode=?3 AND session_label=?4",
-        window_key, |row| Ok((row.get(0)?, row.get(1)?)),
-    ).optional()?.unwrap_or((0, 0));
+        window_key, |row| row.get(0),
+    ).optional()?.unwrap_or(0);
 
     let mut saved = 0usize;
     let mut skipped_frozen_favorites = 0usize;
@@ -914,9 +928,9 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
             )
             .optional()?
             .unwrap_or(false);
-        let prior_membership: Option<String> = tx
+        let removed_through: Option<i64> = tx
             .query_row(
-                "SELECT status FROM window_membership
+                "SELECT removed_through FROM window_membership
                  WHERE term=?1 AND window=?2 AND session_mode=?3 AND session_label=?4 AND platform=?5 AND post=?6",
                 params![&term, window_str, session_mode_str, &session_label_key, platform_str, &post_id],
                 |r| r.get(0),
@@ -924,18 +938,9 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
             .optional()?;
 
         // An older result cannot resurrect a post already removed by a complete window.
-        if input.scraped_at < last_pruned_at && prior_membership.is_none() {
+        if input.scraped_at < removed_through.unwrap_or(last_pruned_at) {
             continue;
         }
-        if existing_favorite
-            && prior_membership.as_deref() == Some("dropped")
-            && input.scraped_at >= last_pruned_at
-            && entry.rank > TOP_VISIBLE_RANK
-        {
-            skipped_frozen_favorites += 1;
-            continue;
-        }
-
         let mut video = entry.video;
         if video.topic.as_deref().map(str::trim).is_none_or(str::is_empty) {
             video.topic = Some(term.clone());
@@ -962,8 +967,24 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
 
         let entry_tx = tx.savepoint()?;
         match store_check(&entry_tx, check, base) {
-            Ok(()) => {
+            Ok(check_id) => {
                 entry_tx.commit()?;
+                tx.execute(
+                    "INSERT INTO rank_snapshot(term, window, session_mode, session_label, platform, post, scraped_at, rank, check_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     ON CONFLICT(term, window, session_mode, session_label, platform, post, scraped_at) DO UPDATE SET
+                        rank=excluded.rank,check_id=excluded.check_id,frozen=0",
+                    params![&term, window_str, session_mode_str, &session_label_key, platform_str, &post_id, input.scraped_at, entry.rank,
+                            existing_favorite.then_some(check_id)],
+                )?;
+                if existing_favorite {
+                    let favorite = WindowPost { term: &term, window: window_str, mode: session_mode_str,
+                        label: &session_label_key, platform: platform_str, post: &post_id };
+                    if favorite.reconcile(&tx, input.scraped_at)? {
+                        skipped_frozen_favorites += 1;
+                        continue;
+                    }
+                }
                 saved += 1;
                 let status = if entry.rank <= TOP_VISIBLE_RANK {
                     top50_count += 1;
@@ -972,15 +993,10 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
                     top100_count += 1;
                     "top100"
                 };
+                if existing_favorite { continue; }
                 tx.execute(
-                    "INSERT INTO rank_snapshot(term, window, session_mode, session_label, platform, post, scraped_at, rank)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                     ON CONFLICT(term, window, session_mode, session_label, platform, post, scraped_at) DO UPDATE SET rank=excluded.rank",
-                    params![&term, window_str, session_mode_str, &session_label_key, platform_str, &post_id, input.scraped_at, entry.rank],
-                )?;
-                tx.execute(
-                    "INSERT INTO window_membership(term, window, session_mode, session_label, platform, post, status, current_rank, first_seen_at, last_seen_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                    "INSERT INTO window_membership(term, window, session_mode, session_label, platform, post, status, current_rank, first_seen_at, last_seen_at, removed_through)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                      ON CONFLICT(term, window, session_mode, session_label, platform, post) DO UPDATE SET
                         status=CASE WHEN excluded.last_seen_at >= MAX(window_membership.last_seen_at, ?11)
                                     THEN excluded.status ELSE window_membership.status END,
@@ -1004,7 +1020,7 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
     let valid_window = !seen_posts.is_empty() && seen_posts.len() == entry_count
         && seen_ranks.len() == entry_count && errors.is_empty();
     let complete = input.complete.unwrap_or(seen_ranks.len() == TOP_TRACKED_RANK as usize);
-    let should_prune = input.prune && complete && valid_window && input.scraped_at >= latest_at;
+    let should_prune = input.prune && complete && valid_window;
     if should_prune {
         // Collect all videos previously tracked in this EXACT (term, window, session_mode, session_label) slice
         // so Anonymous and Account scrapes never overwrite or prune each other.
@@ -1012,10 +1028,10 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
         {
             let mut stmt = tx.prepare(
                 "SELECT post FROM window_membership
-                 WHERE term=?1 AND window=?2 AND session_mode=?3 AND session_label=?4 AND platform=?5",
+                 WHERE term=?1 AND window=?2 AND session_mode=?3 AND session_label=?4 AND platform=?5 AND (first_seen_at<=?6 OR EXISTS (SELECT 1 FROM video v WHERE v.platform=?5 AND v.post=window_membership.post AND v.favorite=0))",
             )?;
             for row in stmt.query_map(
-                params![&term, window_str, session_mode_str, &session_label_key, platform_str],
+                params![&term, window_str, session_mode_str, &session_label_key, platform_str, input.scraped_at],
                 |r| r.get::<_, String>(0),
             )? {
                 prior_posts.insert(row?);
@@ -1030,10 +1046,10 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
                  WHERE v.platform=?1
                    AND LOWER(TRIM(COALESCE(o.topic, ''))) = ?2
                    AND o.session_mode = ?3
-                   AND COALESCE(o.session_label, '') = ?4",
+                   AND COALESCE(o.session_label, '') = ?4 AND o.checked<=?5",
             )?;
             for row in stmt.query_map(
-                params![platform_str, &term, session_mode_str, &session_label_key],
+                params![platform_str, &term, session_mode_str, &session_label_key, input.scraped_at],
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
@@ -1068,69 +1084,22 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
                 .optional()?
                 .unwrap_or(false);
 
+            let post = WindowPost { term: &term, window: window_str, mode: session_mode_str,
+                label: &session_label_key, platform: platform_str, post: &post_id };
             if is_fav {
-                let first_seen: i64 = tx
-                    .query_row(
-                        "SELECT COALESCE(
-                            (SELECT first_seen_at FROM window_membership WHERE term=?1 AND window=?2 AND session_mode=?3 AND session_label=?4 AND platform=?5 AND post=?6),
-                            (SELECT MIN(checked) FROM observed_video WHERE platform=?5 AND post=?6 AND session_mode=?3 AND COALESCE(session_label,'')=?4),
-                            ?7
-                         )",
-                        params![&term, window_str, session_mode_str, &session_label_key, platform_str, &post_id, input.scraped_at],
-                        |r| r.get(0),
-                    )?;
-                let last_seen: i64 = tx
-                    .query_row(
-                        "SELECT COALESCE(
-                            (SELECT last_seen_at FROM window_membership WHERE term=?1 AND window=?2 AND session_mode=?3 AND session_label=?4 AND platform=?5 AND post=?6),
-                            (SELECT MAX(checked) FROM observed_video WHERE platform=?5 AND post=?6 AND session_mode=?3 AND COALESCE(session_label,'')=?4),
-                            ?7
-                         )",
-                        params![&term, window_str, session_mode_str, &session_label_key, platform_str, &post_id, input.scraped_at],
-                        |r| r.get(0),
-                    )?;
-                tx.execute(
-                    "INSERT INTO window_membership(term, window, session_mode, session_label, platform, post, status, current_rank, first_seen_at, last_seen_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'dropped', NULL, ?7, ?8)
-                     ON CONFLICT(term, window, session_mode, session_label, platform, post) DO UPDATE SET
-                        status='dropped',
-                        current_rank=NULL",
-                    params![&term, window_str, session_mode_str, &session_label_key, platform_str, &post_id, first_seen, last_seen],
-                )?;
+                post.record_drop(&tx, input.scraped_at)?;
+                post.reconcile(&tx, input.scraped_at)?;
                 dropped_favorites += 1;
-            } else {
-                // Remove from this session's window; only purge video rows if no other window/session/playlist references it.
-                tx.execute(
-                    "DELETE FROM window_membership WHERE term=?1 AND window=?2 AND session_mode=?3 AND session_label=?4 AND platform=?5 AND post=?6",
-                    params![&term, window_str, session_mode_str, &session_label_key, platform_str, &post_id],
-                )?;
-                tx.execute(
-                    "DELETE FROM rank_snapshot WHERE term=?1 AND window=?2 AND session_mode=?3 AND session_label=?4 AND platform=?5 AND post=?6",
-                    params![&term, window_str, session_mode_str, &session_label_key, platform_str, &post_id],
-                )?;
-                let referenced_elsewhere: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM window_membership WHERE platform=?1 AND post=?2)
-                         OR EXISTS(SELECT 1 FROM playlist_entry WHERE platform=?1 AND post=?2)
-                         OR EXISTS(SELECT 1 FROM observed_video WHERE platform=?1 AND post=?2 AND (session_mode != ?3 OR COALESCE(session_label,'') != ?4))",
-                    params![platform_str, &post_id, session_mode_str, &session_label_key],
-                    |r| r.get(0),
-                )?;
-                if !referenced_elsewhere {
-                    tx.execute("DELETE FROM rank_snapshot WHERE platform=?1 AND post=?2", params![platform_str, &post_id])?;
-                    tx.execute("DELETE FROM video_comment WHERE platform=?1 AND post=?2", params![platform_str, &post_id])?;
-                    tx.execute("DELETE FROM hashtag WHERE platform=?1 AND post=?2", params![platform_str, &post_id])?;
-                    tx.execute("DELETE FROM observation WHERE platform=?1 AND post=?2", params![platform_str, &post_id])?;
-                    tx.execute("DELETE FROM video WHERE platform=?1 AND post=?2", params![platform_str, &post_id])?;
-                    pruned_count += 1;
-                }
+            } else if post.prune(&tx, input.scraped_at)? {
+                pruned_count += 1;
             }
         }
 
+        tx.execute(
+            "DELETE FROM account_check WHERE scope LIKE 'post:%' AND NOT EXISTS (SELECT 1 FROM observation o WHERE o.check_id = account_check.id)",
+            [],
+        )?;
         if pruned_count > 0 {
-            tx.execute(
-                "DELETE FROM account_check WHERE scope LIKE 'post:%' AND NOT EXISTS (SELECT 1 FROM observation o WHERE o.check_id = account_check.id)",
-                [],
-            )?;
             tx.execute(
                 "DELETE FROM creator_account WHERE creator_id IN (SELECT id FROM creator WHERE tracked = 0)
                  AND NOT EXISTS (SELECT 1 FROM video v WHERE v.platform = creator_account.platform AND v.handle = creator_account.handle)
@@ -1224,7 +1193,7 @@ fn record_batch(db: &mut Connection, file: &Path) -> Result<BatchRecordReport> {
             .collect();
         let entry_tx = tx.savepoint()?;
         match store_check(&entry_tx, check, base) {
-            Ok(()) => {
+            Ok(_) => {
                 entry_tx.commit()?;
                 saved += 1;
                 for t in check_topics {
@@ -1416,27 +1385,31 @@ fn normalize_check(mut check: Check, base: &Path) -> Result<NormalizedCheck> {
     })
 }
 
-fn store_check(tx: &Connection, check: Check, base: &Path) -> Result<()> {
+fn store_check(tx: &Connection, check: Check, base: &Path) -> Result<i64> {
     let NormalizedCheck {
-        check,
+        mut check,
         digest,
         scope,
     } = normalize_check(check, base)?;
     let platform = check.platform;
     let platform_str = platform.as_str();
-    let existing: Option<String> = tx
+    let session_key = session_identity(check.session_mode.as_str(), check.session_label.as_deref());
+    let existing: Option<(i64, String, Option<String>)> = tx
         .query_row(
-            "SELECT digest FROM account_check WHERE platform=?1 AND handle=?2 AND checked=?3 AND scope=?4",
-            params![platform_str, &check.creator, check.checked_at, &scope],
-            |r| r.get(0),
+            "SELECT id,digest,session_label FROM account_check WHERE platform=?1 AND handle=?2 AND checked=?3 AND scope=?4 AND session_mode=?5 AND session_key=?6",
+            params![platform_str, &check.creator, check.checked_at, &scope, check.session_mode.as_str(), &session_key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    if let Some(old) = existing {
+    if let Some((id, old, original_label)) = existing {
+        if old == digest { return Ok(id); }
+        check.session_label = original_label;
+        let original_spelling = format!("{:x}", Sha256::digest(serde_json::to_vec(&check)?));
         ensure!(
-            old == digest,
+            old == original_spelling,
             "different data already exists for this creator, scope and check time"
         );
-        return Ok(());
+        return Ok(id);
     }
     ensure_creator_account(tx, platform, &check.creator, None, None, !check.single_post)?;
     let session_label = check
@@ -1446,7 +1419,7 @@ fn store_check(tx: &Connection, check: Check, base: &Path) -> Result<()> {
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     tx.execute(
-        "INSERT INTO account_check(platform,handle,checked,scope,status,reason,source,digest,session_mode,session_label) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO account_check(platform,handle,checked,scope,status,reason,source,digest,session_mode,session_label,session_key) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
         params![
             platform_str,
             &check.creator,
@@ -1457,7 +1430,8 @@ fn store_check(tx: &Connection, check: Check, base: &Path) -> Result<()> {
             check.source,
             digest,
             check.session_mode.as_str(),
-            session_label
+            session_label,
+            session_key
         ],
     )?;
     let id = tx.last_insert_rowid();
@@ -1527,7 +1501,7 @@ fn store_check(tx: &Connection, check: Check, base: &Path) -> Result<()> {
             )?;
         }
     }
-    Ok(())
+    Ok(id)
 }
 
 fn connect(path: &Path) -> Result<Connection> {
@@ -1536,7 +1510,11 @@ fn connect(path: &Path) -> Result<Connection> {
     }
     let mut db = Connection::open(path)?;
     db.busy_timeout(Duration::from_secs(5))?;
-    db.pragma_update(None, "foreign_keys", true)?;
+    db.create_scalar_function("catalog_session_key", 2, rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+        Ok(session_identity(&ctx.get::<String>(0)?, ctx.get::<Option<String>>(1)?.as_deref()))
+    })?;
+    // SQLite table rebuilds require FK enforcement disabled outside the migration transaction.
+    db.pragma_update(None, "foreign_keys", false)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let app: i64 = tx.query_row("PRAGMA application_id", [], |r| r.get(0))?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -1548,7 +1526,7 @@ fn connect(path: &Path) -> Result<Connection> {
         )?;
         ensure!(empty, "selected database already contains other tables");
         tx.execute_batch(include_str!("schema.sql"))?;
-    } else if app == CREATOR_DB_APP_ID && (1..=12).contains(&version) {
+    } else if app == CREATOR_DB_APP_ID && (1..=13).contains(&version) {
         if version < 2 {
             tx.execute_batch(
                 "ALTER TABLE account_check ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated'));
@@ -1776,7 +1754,12 @@ fn connect(path: &Path) -> Result<Connection> {
             "unsupported catalog database (app_id={app}, schema version={version}); use a fresh creators.sqlite3 database"
         );
     }
+    if version < 13 {
+        tx.execute_batch(include_str!("migrate_v13.sql"))?;
+        ensure!(!tx.prepare("PRAGMA foreign_key_check")?.exists([])?, "catalog migration left broken references");
+    }
     tx.commit()?;
+    db.pragma_update(None, "foreign_keys", true)?;
     Ok(db)
 }
 
@@ -2016,7 +1999,7 @@ pub fn run(args: CatalogArgs) -> Result<()> {
         CatalogCommand::History { post_id, platform } => {
             let mut statement = db.prepare(
                 "SELECT c.checked,c.source,o.likes,o.comments,o.shares,o.views
-                 FROM observation o
+                 FROM observed_video o
                  JOIN account_check c ON c.id=o.check_id
                  WHERE o.platform=?1 AND o.post=?2
                  ORDER BY c.checked,c.id",

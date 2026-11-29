@@ -9,3 +9,10 @@
 | FP-07 | Derive session metrics from the matching observation history. | Check anonymous, individual-account, and combined-account results, including history beyond the chart limit. |
 | FP-08 | Order current window transitions by scrape time and preserve valid earlier history. | Compare reversed arrivals and try stale pruning against a newer window. |
 | FP-09 | Migrate replacement keys to include account identity. | Open a v11 database and refresh two named accounts independently. |
+| FP-10, FP-12 | Respect other topics and newer per-post evidence when applying a complete window. | Compare delivery orders and retain an unrelated observation after pruning. |
+| FP-13 | Retain timestamped favorite evidence across a freeze and apply eligible observations on re-entry. | Compare rank, history and metrics after late re-entry. |
+| FP-14, FP-19 | Migrate checks and niche data to normalized session keys while retaining display labels. | Replay simultaneous independent checks and replace accented account labels on fresh and upgraded stores. |
+| FP-11, FP-20 | Resolve one session per request and use it for credentials, enrichment, and storage. | Switch accounts between requests and check the selected frozen set and storage account. |
+| FP-15, FP-17 | Bound metric carry-forward by collection time and chart history by the selected series. | Replay sparse older observations and add 120 ranks from another account. |
+| FP-16 | Carry rejected-entry details and saved counts into refresh outcomes. | Exercise partial acceptance and total rejection through refresh completion. |
+| FP-18, FP-21 | Validate editor inputs after each suspension and propagate preview staging failures. | Change inputs while recognition or generation is pending and inject a failed stage. |

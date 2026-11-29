@@ -2501,7 +2501,7 @@ struct NicheExplorerView: View {
         baseURL: String,
         resolved: ResolvedResearchSession
     ) async throws -> String {
-        let frozenIDs = library.frozenFavoritePostIDs(forTerm: topic, window: window)
+        let frozenIDs = library.frozenFavoritePostIDs(forTerm: topic, window: window, scope: SessionDataScope(session: resolved.context))
         let scrape: RankingWindowScrape
         switch window {
         case .tiktok:
@@ -2528,6 +2528,7 @@ struct NicheExplorerView: View {
         }
         if let onSyncWindow {
             let report = try await onSyncWindow(scrape, topic, window, "Firecrawl Local \(window.displayName) search", resolved.context)
+            if !report.errors.isEmpty { throw WindowSyncRejections(saved: report.saved, errors: report.errors) }
             let prunedPart = report.prunedCount > 0 ? ", pruned \(report.prunedCount)" : ""
             return "\(window.shortLabel): \(report.top50Count) top50 / \(report.saved) tracked\(prunedPart)"
         }
@@ -2550,6 +2551,8 @@ struct NicheExplorerView: View {
                     resolved: resolved
                 )
                 return .succeeded("Synced \(summary) for \"\(q)\" [\(resolved.matchedReason)].")
+            } catch let rejection as WindowSyncRejections where rejection.saved > 0 {
+                return .partial(message: "Saved \(rejection.saved) video snapshot(s).", warning: rejection.errors.joined(separator: " · "))
             } catch {
                 return .failed(message: error.localizedDescription)
             }
@@ -2608,6 +2611,9 @@ struct NicheExplorerView: View {
                     resolved: resolved
                 )
                 notes.append(summary)
+            } catch let rejection as WindowSyncRejections where rejection.saved > 0 {
+                notes.append("\(rejection.saved) videos")
+                failures += rejection.errors
             } catch { failures.append("Videos: \(error.localizedDescription)") }
 
             return multiStepScrapeStatus(
@@ -2642,6 +2648,9 @@ struct NicheExplorerView: View {
                         resolved: resolved
                     )
                     notes.append(summary)
+                } catch let rejection as WindowSyncRejections where rejection.saved > 0 {
+                    notes.append("\(win.shortLabel): \(rejection.saved) videos")
+                    failures += rejection.errors
                 } catch {
                     failures.append("\(win.shortLabel): \(error.localizedDescription)")
                 }

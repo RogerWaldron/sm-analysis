@@ -87,6 +87,15 @@ struct SyncWindowPayload: Encodable, Sendable {
     let entries: [SyncWindowEntryPayload]
 }
 
+struct WindowSyncRejections: LocalizedError {
+    let saved: Int
+    let errors: [String]
+
+    var errorDescription: String? {
+        "Saved \(saved) video snapshot(s). " + errors.joined(separator: " · ")
+    }
+}
+
 struct SyncWindowReport: Decodable, Equatable, Sendable {
     let saved: Int
     let skippedFrozenFavorites: Int

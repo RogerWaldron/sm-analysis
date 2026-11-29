@@ -375,7 +375,7 @@ final class CatalogStore {
         session: SessionContext,
         allowPruning: Bool = true
     ) async throws -> SyncWindowReport {
-        let merged = mergeWithExistingStats(scrape.posts, session: session)
+        let merged = mergeWithExistingStats(scrape.posts, session: session, observedAt: scrape.observedAt)
         let report = try await mutateAndReload {
             try await CatalogClient.syncWindow(
                 term: topic,
@@ -390,7 +390,9 @@ final class CatalogStore {
             )
         }
 
-        await backfillMissingFollowers(for: Array(merged.prefix(RankingWindow.visibleLimit)))
+        if report.saved > 0 {
+            await backfillMissingFollowers(for: Array(merged.prefix(RankingWindow.visibleLimit)))
+        }
         return report
     }
 
@@ -400,12 +402,15 @@ final class CatalogStore {
         }
     }
 
-    private func mergeWithExistingStats(_ posts: [NichePost], session: SessionContext) -> [NichePost] {
+    private func mergeWithExistingStats(_ posts: [NichePost], session: SessionContext, observedAt: Date? = nil) -> [NichePost] {
         let scope = SessionDataScope(session: session)
         let existingByKey = Dictionary(library.videos.map { ($0.postKey, $0) }, uniquingKeysWith: { _, latest in latest })
         return posts.map { post in
             guard let existing = existingByKey[post.postKey] else { return post }
-            let previous = existing.projected(in: scope)
+            let previous: Video? = existing.projected(in: scope).flatMap { scoped in
+                if let observedAt, scoped.checkedAt > observedAt.timeIntervalSince1970 { return nil }
+                return scoped
+            }
             let resolvedHandle = post.handle.isPlaceholder && !existing.handle.isPlaceholder ? existing.handle : post.handle
             return NichePost(
                 rank: post.rank,

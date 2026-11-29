@@ -160,6 +160,39 @@ final class VideoCreatorCoordinator {
     private var draftSaveTask: Task<Void, Never>? = nil
     private var stageDebounceTask: Task<Void, Never>? = nil
 
+    static func transcribe(
+        script: String,
+        isCurrent: () -> Bool,
+        recognize: () async throws -> [TimedWord],
+        generate: (String, [TimedWord]) async -> HyperframesStoryboard,
+        apply: (String, [TimedWord], HyperframesStoryboard) -> VideoCreatorStatus
+    ) async -> VideoCreatorStatus {
+        do {
+            let words = try await recognize()
+            guard !Task.isCancelled, isCurrent() else { return .idle }
+            guard !words.isEmpty else { return .failed("Could not transcribe speech from this clip. Check Speech Recognition permission or paste your script.") }
+            let copy = script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? words.map(\.word).joined(separator: " ") : script
+            let board = await generate(copy, words)
+            guard !Task.isCancelled, isCurrent() else { return .idle }
+            return apply(copy, words, board)
+        } catch {
+            return Task.isCancelled || !isCurrent() ? .idle : .failed(error.localizedDescription)
+        }
+    }
+
+    func stagePreview(success: VideoCreatorStatus, stage: () throws -> Void, clearPreview: () -> Void) -> VideoCreatorStatus {
+        do {
+            try stage()
+            return success
+        } catch {
+            clearPreview()
+            let failure = VideoCreatorStatus.failed("Failed to stage the edited preview: \(error.localizedDescription)")
+            status = failure
+            return failure
+        }
+    }
+
     func runOperation(
         activity: String,
         replaceExisting: Bool = true,
@@ -1131,29 +1164,17 @@ struct VideoCreatorView: View {
     }
 
     private func generateTeaser(replaceExisting: Bool = true) {
-        let currentScript = script
-        let currentPrompt = prompt
-        let currentTopic = selectedTopic
-        let currentAspect = aspect
-        let currentStyle = style
-        let currentSource = sourceVideoPath
-        let currentWords = transcribedWords
-
+        let input = draftState
+        let words = transcribedWords
         coordinator.runOperation(activity: "Building HyperFrames opener composition…", replaceExisting: replaceExisting) {
             let board = await HyperframesStoryboardGenerator.generate(
-                script: currentScript,
-                prompt: currentPrompt,
-                topic: currentTopic,
-                aspect: currentAspect,
-                style: currentStyle,
-                sourceVideoPath: currentSource,
-                transcribedWords: currentWords
+                script: input.script, prompt: input.prompt, topic: input.topic, aspect: input.aspect,
+                style: input.style, sourceVideoPath: input.sourceVideoPath, transcribedWords: words
             )
-            if Task.isCancelled { return .idle }
-            commitStoryboard(board, saveDraft: true, preservePlayhead: false)
+            guard !Task.isCancelled, draftState == input, transcribedWords == words else { return .idle }
             let modeLabel = board.generatedByModel ? "Apple Intelligence" : "deterministic HyperFrames"
             let terminalNote = board.directives.noTerminalMode ? " (no terminal commands run)" : ""
-            return .succeeded("Generated \(board.beats.count) beats + \(board.punchIns.count) punch-ins via \(modeLabel)\(terminalNote).")
+            return commitStoryboard(board, success: .succeeded("Generated \(board.beats.count) beats + \(board.punchIns.count) punch-ins via \(modeLabel)\(terminalNote)."))
         }
     }
 
@@ -1168,45 +1189,40 @@ struct VideoCreatorView: View {
         }
     }
 
+    @discardableResult
     private func commitStoryboard(
         _ board: HyperframesStoryboard,
         saveDraft: Bool = true,
-        preservePlayhead: Bool = false
-    ) {
+        preservePlayhead: Bool = false,
+        success: VideoCreatorStatus = .idle
+    ) -> VideoCreatorStatus {
         storyboard = board
-        do {
+        defer { if saveDraft { persistDraftNow() } }
+        return coordinator.stagePreview(success: success) {
             let staged = try VideoCreatorWorkspaceIO.stagePreview(storyboard: board)
             compiledBundle = staged.bundle
             stagedHTMLURL = staged.htmlURL
             stagedAccessURL = staged.readAccessURL
             preservePlayheadOnReload = preservePlayhead
             stageRevision += 1
-        } catch {
-            coordinator.status = .failed("Failed to stage HyperFrames preview: \(error.localizedDescription)")
+        } clearPreview: {
+            compiledBundle = nil
+            stagedHTMLURL = nil
+            stagedAccessURL = nil
         }
-        if saveDraft {
-            persistDraftNow()
-        }
+    }
+
+    private var draftState: VideoCreatorWorkspaceIO.DraftState {
+        .init(prompt: prompt, script: script, topic: selectedTopic, aspect: aspect,
+              style: style, sourceVideoPath: sourceVideoPath, storyboard: storyboard)
     }
 
     private func scheduleDraftSave() {
-        coordinator.scheduleDraftSave {
-            persistDraftNow()
-        }
+        coordinator.scheduleDraftSave { persistDraftNow() }
     }
 
     private func persistDraftNow() {
-        VideoCreatorWorkspaceIO.saveDraft(
-            VideoCreatorWorkspaceIO.DraftState(
-                prompt: prompt,
-                script: script,
-                topic: selectedTopic,
-                aspect: aspect,
-                style: style,
-                sourceVideoPath: sourceVideoPath,
-                storyboard: storyboard
-            )
-        )
+        VideoCreatorWorkspaceIO.saveDraft(draftState)
     }
 
     private func chooseLocalVideoFile() {
@@ -1237,40 +1253,23 @@ struct VideoCreatorView: View {
     private func transcribeAttachedFootage() {
         guard let path = sourceVideoPath else { return }
         let maxDuration = parsedDirectives.targetDurationSeconds + 2.0
-        let currentScript = script
-        let currentPrompt = prompt
-        let currentTopic = selectedTopic
-        let currentAspect = aspect
-        let currentStyle = style
-
+        let input = draftState
         coordinator.runOperation(activity: "Transcribing spoken words on-device for timing sync…") {
-            let words: [TimedWord]
-            do {
-                words = try await VideoWordTranscriber.transcribeWords(from: URL(fileURLWithPath: path), maxDuration: maxDuration)
-            } catch {
-                return .failed(error.localizedDescription)
-            }
-            if Task.isCancelled { return .idle }
-            if words.isEmpty {
-                return .failed("Could not transcribe speech from this clip. Check macOS Speech Recognition permission or paste your script directly.")
-            }
-            transcribedWords = words
-            let effectiveScript = currentScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? words.map(\.word).joined(separator: " ")
-                : currentScript
-            script = effectiveScript
-            let board = await HyperframesStoryboardGenerator.generate(
-                script: effectiveScript,
-                prompt: currentPrompt,
-                topic: currentTopic,
-                aspect: currentAspect,
-                style: currentStyle,
-                sourceVideoPath: path,
-                transcribedWords: words
+            await VideoCreatorCoordinator.transcribe(
+                script: input.script, isCurrent: { draftState == input },
+                recognize: { try await VideoWordTranscriber.transcribeWords(from: URL(fileURLWithPath: path), maxDuration: maxDuration) },
+                generate: { copy, words in
+                    await HyperframesStoryboardGenerator.generate(
+                        script: copy, prompt: input.prompt, topic: input.topic, aspect: input.aspect,
+                        style: input.style, sourceVideoPath: path, transcribedWords: words
+                    )
+                },
+                apply: { copy, words, board in
+                    script = copy
+                    transcribedWords = words
+                    return commitStoryboard(board, success: .succeeded("Synced \(words.count) spoken words across \(board.beats.count) beats."))
+                }
             )
-            if Task.isCancelled { return .idle }
-            commitStoryboard(board, saveDraft: true, preservePlayhead: false)
-            return .succeeded("Synced \(words.count) spoken words across \(board.beats.count) beats.")
         }
     }
 

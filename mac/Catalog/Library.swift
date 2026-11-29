@@ -140,13 +140,13 @@ struct Library: Decodable, Sendable {
         AnalyticsCore.parseCompactCount(raw)
     }
 
-    func frozenFavoritePostIDs(forTerm term: String, window: RankingWindow) -> Set<String> {
+    func frozenFavoritePostIDs(forTerm term: String, window: RankingWindow, scope: SessionDataScope) -> Set<String> {
         let normalized = AnalyticsCore.normalizedTerm(term)
         guard !normalized.isEmpty else { return [] }
         return Set(videos.compactMap { video in
             guard video.favorite,
                   video.platform == window.platform,
-                  let membership = video.membership(forTerm: normalized, window: window),
+                  let membership = video.membership(forTerm: normalized, window: window, scope: scope),
                   membership.status == .dropped else {
                 return nil
             }

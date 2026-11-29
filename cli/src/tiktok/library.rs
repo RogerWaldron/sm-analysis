@@ -82,7 +82,7 @@ struct ScopedMetrics {
 fn metrics_by_scope(history: &[SessionObservation], now: i64) -> Vec<ScopedMetrics> {
     let mut groups: BTreeMap<(&str, String), Vec<&SessionObservation>> = BTreeMap::new();
     for row in history {
-        let label = row.label.as_deref().unwrap_or("Logged in").to_lowercase();
+        let label = super::session_identity(&row.mode, row.label.as_deref());
         groups.entry((&row.mode, label)).or_default().push(row);
     }
     if groups.len() <= 1 {
@@ -586,7 +586,7 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
     }
 
     let mut rank_stmt = db.prepare(
-        "SELECT platform,post,term,window,session_mode,session_label,scraped_at,rank FROM rank_snapshot ORDER BY scraped_at ASC",
+        "SELECT platform,post,term,window,session_mode,session_label,scraped_at,rank FROM rank_snapshot WHERE frozen=0 ORDER BY scraped_at ASC",
     )?;
     let mut ranks_by_video: BTreeMap<(Platform, String), Vec<RankSnapshot>> = BTreeMap::new();
     for row in rank_stmt.query_map([], |r| {
@@ -705,8 +705,15 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
             })
             .collect();
         if rank_list.len() > 120 {
-            let start = rank_list.len() - 120;
-            rank_list = rank_list.split_off(start);
+            let mut series_counts = BTreeMap::new();
+            rank_list.reverse();
+            rank_list.retain(|point| {
+                let key = (point.term.clone(), point.window.as_str(), point.session_mode.clone(), point.session_label.clone());
+                let count = series_counts.entry(key).or_insert(0);
+                *count += 1;
+                *count <= 120
+            });
+            rank_list.reverse();
         }
         v.rank_history = rank_list;
     }

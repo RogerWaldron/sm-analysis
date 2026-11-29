@@ -192,15 +192,15 @@ struct BatchRefreshPlan: Sendable {
 }
 
 struct BatchRefreshDependencies {
-    var scrapeTikTok: @Sendable (String, String) async throws -> [NichePost]
-    var scrapeYouTube: @Sendable (String, String) async throws -> [NichePost]
+    var scrapeTikTok: @Sendable (String, String, ResolvedResearchSession) async throws -> [NichePost]
+    var scrapeYouTube: @Sendable (String, String, ResolvedResearchSession) async throws -> [NichePost]
     var importPosts: @MainActor ([NichePost], String, String, SessionContext) async throws -> Int
     var syncWindow: (@MainActor (RankingWindowScrape, String, RankingWindow, String, SessionContext) async throws -> SyncWindowReport)? = nil
-    var scrapeWindow: (@Sendable (String, RankingWindow, String, Set<String>) async throws -> RankingWindowScrape)? = nil
+    var scrapeWindow: (@Sendable (String, RankingWindow, String, Set<String>, ResolvedResearchSession) async throws -> RankingWindowScrape)? = nil
     var fetchFollowers: @MainActor (Platform, [CreatorHandle]) async throws -> Int
     var latestLibrary: @MainActor () -> Library
     var recordRefreshNow: @MainActor () -> Void
-    var resolveSessionContext: @Sendable (Platform, String) -> SessionContext = { _, _ in .anonymous }
+    var resolveSession: @MainActor (Platform, String) -> ResolvedResearchSession = { _, _ in .anonymous }
 
     static func live(
         onImportPosts: @escaping @MainActor ([NichePost], String, String, SessionContext) async throws -> Int,
@@ -210,8 +210,7 @@ struct BatchRefreshDependencies {
         recordRefreshNow: @escaping @MainActor () -> Void = { BatchRefreshStore.recordRefreshNow() }
     ) -> BatchRefreshDependencies {
         BatchRefreshDependencies(
-            scrapeTikTok: { term, baseURL in
-                let resolved = ResearchSessionStore.resolveSession(forPlatform: .tiktok, term: term)
+            scrapeTikTok: { term, baseURL, resolved in
                 let outcome = try await FirecrawlLocalScraper.scrapeTopicVideosResult(
                     topic: term,
                     localBaseURL: baseURL,
@@ -222,8 +221,7 @@ struct BatchRefreshDependencies {
                 }
                 return outcome.posts
             },
-            scrapeYouTube: { term, baseURL in
-                let resolved = ResearchSessionStore.resolveSession(forPlatform: .youtube, term: term)
+            scrapeYouTube: { term, baseURL, resolved in
                 return try await YouTubeLocalScraper.scrapeTopicVideos(
                     topic: term,
                     localBaseURL: baseURL,
@@ -232,8 +230,7 @@ struct BatchRefreshDependencies {
             },
             importPosts: onImportPosts,
             syncWindow: onSyncWindow,
-            scrapeWindow: { term, window, baseURL, skipIDs in
-                let resolved = ResearchSessionStore.resolveSession(forPlatform: window.platform, term: term)
+            scrapeWindow: { term, window, baseURL, skipIDs, resolved in
                 switch window {
                 case .tiktok:
                     let outcome = try await FirecrawlLocalScraper.scrapeTopicVideosResult(
@@ -261,8 +258,8 @@ struct BatchRefreshDependencies {
             fetchFollowers: onFetchFollowers,
             latestLibrary: latestLibrary,
             recordRefreshNow: recordRefreshNow,
-            resolveSessionContext: { platform, term in
-                ResearchSessionStore.resolveSession(forPlatform: platform, term: term).context
+            resolveSession: { platform, term in
+                ResearchSessionStore.resolveSession(forPlatform: platform, term: term)
             }
         )
     }
@@ -283,7 +280,7 @@ final class BatchRefreshRunner {
 
     private enum StepOutcome {
         case succeeded(Int)
-        case failed
+        case failed(saved: Int)
         case cancelled
     }
 
@@ -304,7 +301,7 @@ final class BatchRefreshRunner {
                 return .cancelled
             }
             state.recordStep(BatchRefreshLogItem(label: label, detail: error.localizedDescription, succeeded: false))
-            return .failed
+            return .failed(saved: (error as? WindowSyncRejections)?.saved ?? 0)
         }
     }
 
@@ -330,7 +327,7 @@ final class BatchRefreshRunner {
             var totalCreatorsUpdated = 0
             var failedCount = 0
 
-            let topicPlatforms: [(platform: Platform, enabled: Bool, activityPrefix: String, source: String, scrape: @Sendable (String, String) async throws -> [NichePost])] = [
+            let topicPlatforms: [(platform: Platform, enabled: Bool, activityPrefix: String, source: String, scrape: @Sendable (String, String, ResolvedResearchSession) async throws -> [NichePost])] = [
                 (.tiktok, plan.includeTikTok, "Scraping TikTok", "Batch refresh (TikTok)", dependencies.scrapeTikTok),
                 (.youtube, plan.includeYouTube, "Scraping YouTube Shorts & Long-Form", "Batch refresh (YouTube)", dependencies.scrapeYouTube),
             ]
@@ -340,7 +337,6 @@ final class BatchRefreshRunner {
                     if Task.isCancelled || self.state.isCancelling { break outerLoop }
                     if let syncWindow = dependencies.syncWindow, let scrapeWindow = dependencies.scrapeWindow {
                         let windows: [RankingWindow] = spec.platform == .tiktok ? [.tiktok] : [.youtubeLong, .youtubeShorts]
-                        let sessionCtx = dependencies.resolveSessionContext(spec.platform, term)
                         let outcome = await self.runStep(
                             label: "\(spec.platform.displayName) · \(term)",
                             activity: "\(spec.activityPrefix) (Top 100) for \"\(term)\"…"
@@ -348,39 +344,51 @@ final class BatchRefreshRunner {
                             var savedInStep = 0
                             var top50Total = 0
                             var prunedTotal = 0
-                            let snapshotLib = dependencies.latestLibrary()
+                            var errors: [String] = []
                             for win in windows {
                                 try Task.checkCancellation()
-                                let frozen = snapshotLib.frozenFavoritePostIDs(forTerm: term, window: win)
-                                let posts = try await scrapeWindow(term, win, plan.localBaseURL, frozen)
-                                try Task.checkCancellation()
-                                let report = try await syncWindow(posts, term, win, "\(spec.source) [\(win.shortLabel)]", sessionCtx)
-                                savedInStep += report.saved
-                                top50Total += report.top50Count
-                                prunedTotal += report.prunedCount
+                                let resolved = dependencies.resolveSession(spec.platform, term)
+                                let frozen = dependencies.latestLibrary().frozenFavoritePostIDs(forTerm: term, window: win, scope: SessionDataScope(session: resolved.context))
+                                do {
+                                    let posts = try await scrapeWindow(term, win, plan.localBaseURL, frozen, resolved)
+                                    try Task.checkCancellation()
+                                    let report = try await syncWindow(posts, term, win, "\(spec.source) [\(win.shortLabel)]", resolved.context)
+                                    savedInStep += report.saved
+                                    top50Total += report.top50Count
+                                    prunedTotal += report.prunedCount
+                                    errors += report.errors.map { "\(win.shortLabel): \($0)" }
+                                } catch {
+                                    if Self.isCancellationError(error) { throw error }
+                                    errors.append("\(win.shortLabel): \(error.localizedDescription)")
+                                }
                             }
+                            if !errors.isEmpty { throw WindowSyncRejections(saved: savedInStep, errors: errors) }
                             return (savedInStep, "Top 50: \(top50Total) · Tracked: \(savedInStep) · Pruned: \(prunedTotal)")
                         }
                         switch outcome {
                         case .succeeded(let saved): totalVideosSaved += saved
-                        case .failed: failedCount += 1
+                        case .failed(let saved):
+                            totalVideosSaved += saved
+                            failedCount += 1
                         case .cancelled: break outerLoop
                         }
                     } else {
-                        let sessionCtx = dependencies.resolveSessionContext(spec.platform, term)
+                        let resolved = dependencies.resolveSession(spec.platform, term)
                         let outcome = await self.runStep(
                             label: "\(spec.platform.displayName) · \(term)",
                             activity: "\(spec.activityPrefix) for \"\(term)\"…"
                         ) {
-                            let posts = try await spec.scrape(term, plan.localBaseURL)
+                            let posts = try await spec.scrape(term, plan.localBaseURL, resolved)
                             try Task.checkCancellation()
-                            let saved = try await dependencies.importPosts(posts, term, spec.source, sessionCtx)
+                            let saved = try await dependencies.importPosts(posts, term, spec.source, resolved.context)
                             let withViews = posts.filter { $0.views != nil }.count
                             return (saved, "Saved \(saved) video(s) (\(withViews) with views)")
                         }
                         switch outcome {
                         case .succeeded(let saved): totalVideosSaved += saved
-                        case .failed: failedCount += 1
+                        case .failed(let saved):
+                            totalVideosSaved += saved
+                            failedCount += 1
                         case .cancelled: break outerLoop
                         }
                     }
@@ -426,13 +434,21 @@ final class BatchRefreshRunner {
                 )
             }.sorted { $0.deltaViews > $1.deltaViews }
 
-            dependencies.recordRefreshNow()
-
             let wasCancelled = Task.isCancelled || self.state.isCancelling
             if wasCancelled {
                 self.state.requestCancel()
             }
-            let statusPrefix = wasCancelled ? "Stopped early" : "Refresh complete"
+            let statusPrefix: String
+            if wasCancelled {
+                statusPrefix = "Stopped early"
+            } else if failedCount == 0 {
+                dependencies.recordRefreshNow()
+                statusPrefix = "Refresh complete"
+            } else if totalVideosSaved == 0 && totalCreatorsUpdated == 0 && failedCount == self.state.logs.count {
+                statusPrefix = "Refresh failed"
+            } else {
+                statusPrefix = "Partial refresh"
+            }
             let creatorNote = totalCreatorsUpdated > 0 ? ", \(totalCreatorsUpdated) creator(s) updated" : ""
             let failNote = failedCount > 0 ? " (\(failedCount) warning\(failedCount == 1 ? "" : "s"))" : ""
             let summary = "\(statusPrefix): \(totalVideosSaved) video snapshot(s) saved\(creatorNote)\(failNote)."
@@ -584,12 +600,13 @@ struct BatchRefreshSheet: View {
                                     .animation(reduceMotion ? nil : SwissMotion.state, value: step)
                             }
                             .transition(SwissMotion.transition(reduceMotion: reduceMotion))
-                        case .finished(let completed, let total, let summary, let cancelled, _, _):
+                        case .finished(let completed, let total, let summary, let cancelled, let logs, _):
+                            let tint = cancelled || logs.contains(where: { !$0.succeeded }) ? SwissColor.caution : SwissColor.positive
                             VStack(alignment: .leading, spacing: 8) {
                                 SwissHairline()
                                 HStack(spacing: 8) {
                                     Rectangle()
-                                        .fill(cancelled ? SwissColor.caution : SwissColor.positive)
+                                        .fill(tint)
                                         .frame(width: 6, height: 6)
                                     Text(summary)
                                         .font(SwissFont.microStrong)
@@ -601,7 +618,7 @@ struct BatchRefreshSheet: View {
                                 }
                                 .padding(.top, 4)
                                 ProgressView(value: Double(completed), total: Double(max(1, total)))
-                                    .tint(cancelled ? SwissColor.caution : SwissColor.positive)
+                                    .tint(tint)
                             }
                             .transition(SwissMotion.transition(reduceMotion: reduceMotion))
                         }
