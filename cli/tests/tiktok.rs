@@ -1167,7 +1167,7 @@ fn upgrading_v11_preserves_scope_and_recovers_chronological_rank() {
     assert_eq!(db.json(&["library"])["nicheCreators"].as_array().unwrap().len(), 2);
     let conn = rusqlite::Connection::open(path).unwrap();
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 17);
+    assert_eq!(version, 18);
 }
 
 #[test]
@@ -2497,5 +2497,297 @@ fn canonical_topic_replaces_all_equivalent_rankings_on_write_and_upgrade() {
                 .exists([])
                 .unwrap()
         );
+    }
+}
+
+/// Restore a second topic's pre-NFC identity after seeding it through the CLI.
+fn restore_v16_alias(db: &Catalog) {
+    let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+    for table in [
+        "window_membership",
+        "rank_snapshot",
+        "completed_ranking",
+        "window_sync_time",
+        "window_removal",
+        "favorite_drop",
+    ] {
+        conn.execute(
+            &format!("UPDATE {table} SET term=?1 WHERE term='alias'"),
+            ["cafe\u{301}"],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "UPDATE account_check SET scope=replace(scope,':youtube_long:alias',?1)
+        WHERE scope LIKE '%:youtube_long:alias'",
+        [":youtube_long:cafe\u{301}"],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE observation SET topic=?1 WHERE topic='alias'",
+        ["cafe\u{301}"],
+    )
+    .unwrap();
+    conn.execute_batch("DELETE FROM pending_hashtag_export; PRAGMA user_version=16")
+        .unwrap();
+}
+
+#[test]
+fn winning_completion_owns_ranks_drops_and_measurements_after_upgrade() {
+    for favorite in [false, true] {
+        let db = Catalog::new();
+        db.sync(500, vec![ranked(1, 1)], json!({"term":"alias"}));
+        if favorite {
+            db.ok(&[
+                "set-favorite",
+                "v1",
+                "--platform",
+                "youtube",
+                "--favorite",
+                "true",
+            ]);
+        }
+        let accepted = vec![ranked(1, 1), ranked(2, 2)];
+        let options = json!({"term":"café","complete":true});
+        db.sync(1000, accepted.clone(), options.clone());
+        let mut conflicting = ranked(2, 2);
+        conflicting["video"]["views"] = json!(999);
+        db.sync(
+            1000,
+            vec![ranked(3, 1), conflicting],
+            json!({"term":"alias","complete":true}),
+        );
+        restore_v16_alias(&db);
+
+        for _ in 0..2 {
+            let lib = db.json(&["library"]);
+            let videos = lib["videos"].as_array().unwrap();
+            assert_eq!(videos.len(), 2);
+            for (id, rank) in [("v1", 1), ("v2", 2)] {
+                let card = videos.iter().find(|v| v["postId"] == id).unwrap();
+                assert_eq!(card["windowMemberships"][0]["currentRank"], rank);
+            }
+            let history = db.json(&["history", "v2", "--platform", "youtube"]);
+            assert_eq!(history.as_array().unwrap().len(), 1);
+            assert_eq!(history[0]["views"], 100);
+            assert_eq!(
+                db.sync(1000, accepted.clone(), options.clone())["errors"],
+                json!([])
+            );
+        }
+        let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+        let retired: i64 = conn
+            .query_row(
+                "SELECT views FROM observation JOIN superseded_window_check USING(check_id)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(retired, 999);
+        assert!(
+            !conn
+                .prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+    }
+}
+
+#[test]
+fn upgrade_applies_completed_rankings_to_legacy_observations_in_their_session() {
+    let db = Catalog::new();
+    let account = |label: &str| json!({"term":"café","sessionMode":"authenticated","sessionLabel":label,"complete":true});
+    for label in ["A", "Z"] {
+        db.save(
+            &json!({"platform":"youtube","creator":"author","checkedAt":500,"source":"test",
+            "status":"complete","sessionMode":"authenticated","sessionLabel":label,
+            "videos":[{"postId":"legacy","topic":"formerly-distinct","hashtags":["legacy"]}]}),
+        );
+    }
+    db.sync(1000, vec![ranked(1, 1)], account("A"));
+    let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+    conn.execute(
+        "UPDATE observation SET topic=?1 WHERE topic='formerly-distinct'",
+        ["cafe\u{301}"],
+    )
+    .unwrap();
+    conn.execute_batch("PRAGMA user_version=17").unwrap();
+    let lib = db.json(&["library"]);
+    let legacy = lib["videos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["postId"] == "legacy")
+        .unwrap();
+    assert_eq!(legacy["windowRemovals"].as_array().unwrap().len(), 1);
+    assert_eq!(legacy["windowRemovals"][0]["sessionLabel"], "A");
+    assert_eq!(
+        db.sync(1000, vec![ranked(1, 1)], account("A"))["errors"],
+        json!([])
+    );
+    db.sync(2000, vec![ranked(1, 1)], account("Z"));
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM window_removal WHERE post='legacy'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 2);
+}
+
+#[test]
+fn export_retries_survive_deletion_and_report_committed_overrides() {
+    let db = Catalog::new();
+    let root = db.0.path().join("media");
+    fs::create_dir(&root).unwrap();
+    db.ok(&["media-folder", root.to_str().unwrap()]);
+    let mut entry = ranked(1, 1);
+    entry["video"]["hashtags"] = json!(["shared"]);
+    db.sync(1000, vec![entry.clone()], json!({"term":"coffee"}));
+    entry["video"]["views"] = json!(800);
+    db.sync(2000, vec![entry], json!({"term":"food"}));
+    let offline = db.0.path().join("disconnected");
+    fs::rename(&root, &offline).unwrap();
+    let args = [
+        "set-ad-override",
+        "v1",
+        "--platform",
+        "youtube",
+        "--state",
+        "ad",
+    ];
+    assert!(db.json(&args)["exportError"].is_string());
+    assert_eq!(db.json(&["library"])["videos"][0]["adOverride"], true);
+    fs::rename(&offline, &root).unwrap();
+    for term in ["coffee", "food"] {
+        db.ok(&["export-hashtags", term, "--platform", "youtube"]);
+    }
+    // A successful override repair must leave no prior work for the deletion to inherit.
+    let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+    assert!(
+        !conn
+            .prepare("SELECT 1 FROM pending_hashtag_export")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+    fs::rename(&root, &offline).unwrap();
+    assert!(!db.cmd(&["delete-topic", "food"]).status.success());
+    assert_eq!(db.json(&["library"])["videos"][0]["views"], 100);
+    fs::rename(&offline, &root).unwrap();
+    // The second deletion has no rows from which to rediscover either topic.
+    db.ok(&["delete-topic", "food"]);
+    for creator in ["", "author"] {
+        let read = |term: &str| -> Value {
+            serde_json::from_slice(
+                &fs::read(root.join(term).join(creator).join("youtube/hashtags.json")).unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(read("food")["totalPosts"], 0);
+        assert_eq!(read("coffee")["hashtags"][0]["totalViews"], 100);
+        assert_eq!(read("coffee")["sponsoredPosts"], 1);
+    }
+    assert!(db.json(&args)["exportError"].is_null());
+}
+
+#[test]
+fn adjacent_library_refreshes_old_and_new_creators_after_relink() {
+    let db = Catalog::new();
+    let root = db.0.path().join("creators.sqlite3.videos");
+    for (i, handle) in ["coffee.lover", "coffee_lover"].into_iter().enumerate() {
+        db.save(
+            &json!({"platform":"youtube","creator":handle,"source":"test","checkedAt":1000,
+            "status":"complete","videos":[{"postId":i.to_string(),"topic":"coffee"}]}),
+        );
+    }
+    assert!(!root.exists());
+    fs::create_dir(&root).unwrap();
+    db.ok(&["organize-media"]);
+    db.ok(&[
+        "link-account",
+        "coffee-lover",
+        "coffee_lover",
+        "--platform",
+        "youtube",
+    ]);
+    let read = |creator: &str| -> Value {
+        serde_json::from_slice(
+            &fs::read(
+                root.join("coffee")
+                    .join(creator)
+                    .join("youtube/hashtags.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(read("coffee-lover")["totalPosts"], 2);
+    assert_eq!(read("coffee-lover-2")["totalPosts"], 0);
+    db.ok(&[
+        "set-ad-override",
+        "1",
+        "--platform",
+        "youtube",
+        "--state",
+        "ad",
+    ]);
+    for (creator, total, ads) in [("", 2, 1), ("coffee-lover", 2, 1), ("coffee-lover-2", 0, 0)] {
+        assert_eq!(read(creator)["totalPosts"], total);
+        assert_eq!(read(creator)["sponsoredPosts"], ads);
+    }
+    db.ok(&["delete-topic", "coffee"]);
+    for creator in ["", "coffee-lover", "coffee-lover-2"] {
+        assert_eq!(read(creator)["totalPosts"], 0);
+    }
+    db.ok(&["export-hashtags", "coffee", "--platform", "youtube"]);
+    assert_eq!(read("")["totalPosts"], 0);
+}
+
+#[test]
+fn unicode_topic_aliases_supply_no_outside_outlier_peers() {
+    let db = Catalog::new();
+    let posts: Vec<_> = (0..6).map(|i| json!({"postId": i.to_string(),"publishedAt":500,
+        "topic":if i == 0 { "café" } else { "cafe\u{301}" }, "views":if i == 0 { 10000 } else { 10 }})).collect();
+    db.save(&check(1000, json!(posts)));
+    assert_eq!(db.json(&["library"])["outliers"], json!([]));
+}
+
+#[test]
+fn v17_recovers_a_missing_winning_rank_from_the_retained_observation_or_replay() {
+    for retained in [false, true] {
+        let db = Catalog::new();
+        let options = json!({"term":"café","complete":true});
+        db.sync(1000, vec![ranked(1, 1)], options.clone());
+        let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+        conn.execute(
+            "INSERT INTO topic_export_alias VALUES ('café',?1)",
+            ["cafe\u{301}"],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "DELETE FROM rank_snapshot; DELETE FROM window_membership; PRAGMA user_version=17;",
+        )
+        .unwrap();
+        if retained {
+            conn.execute("INSERT INTO window_removal VALUES ('café','youtube_long','anonymous','','youtube','v1',1000)", []).unwrap();
+            assert_eq!(
+                db.json(&["library"])["videos"][0]["windowMemberships"][0]["currentRank"],
+                1
+            );
+        } else {
+            conn.execute_batch("DELETE FROM observation; DELETE FROM video;")
+                .unwrap();
+            assert_eq!(db.json(&["library"])["videos"], json!([]));
+        }
+        assert_eq!(
+            db.sync(1000, vec![ranked(1, 1)], options)["errors"],
+            json!([])
+        );
+        let lib = db.json(&["library"]);
+        assert_eq!(lib["videos"][0]["observationCount"], 1);
+        assert_eq!(lib["videos"][0]["windowMemberships"][0]["currentRank"], 1);
     }
 }

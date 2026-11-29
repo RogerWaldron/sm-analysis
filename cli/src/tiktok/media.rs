@@ -42,7 +42,7 @@ pub(super) fn remove_unreferenced_files(
     }
     // Recheck current ownership after commit and exclude competing catalog writers during cleanup.
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if configured(&tx)?
+    if super::playlist::export_root(&tx)?
         .and_then(|p| fs::canonicalize(p).ok())
         .as_deref()
         != Some(root)

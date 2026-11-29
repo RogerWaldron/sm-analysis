@@ -179,9 +179,9 @@ enum YouTubeLocalScraper {
 
         if let initial = extractYTInitialData(from: html) {
             let primary = searchResults(in: initial)
-            verifiedPrimaryResults = primary.ordered
-            let firstPage = parseVideos(fromItems: primary.items, now: now)
-            if firstPage.isEmpty {
+            let decoded = parseVideos(fromItems: primary.items, now: now, stopAtMissingID: true)
+            let firstPage = decoded.posts
+            if firstPage.isEmpty && decoded.identifiedAll {
                 let page = FirecrawlLocalScraper.PageResult(markdown: "", html: html, links: [])
                 let contents = (initial as? [String: Any])?["contents"] as? [Any]
                 guard page.showsNoResults || contents?.isEmpty == true else {
@@ -189,8 +189,9 @@ enum YouTubeLocalScraper {
                 }
             }
             absorb(firstPage)
+            verifiedPrimaryResults = primary.ordered && (decoded.identifiedAll || collected.count >= targetCount)
 
-            if collected.count < targetCount,
+            if decoded.identifiedAll, collected.count < targetCount,
                let apiKey = extractInnertubeAPIKey(from: html),
                var nextToken = primary.nextToken {
                 let clientVersion = extractInnertubeClientVersion(from: html) ?? "2.20261125.00.00"
@@ -208,9 +209,10 @@ enum YouTubeLocalScraper {
                     }
                     let beforeCount = collected.count
                     let page = searchResults(in: contJSON, targets: primary.targets)
-                    verifiedPrimaryResults = verifiedPrimaryResults && page.ordered
-                    absorb(parseVideos(fromItems: page.items, now: now))
-                    guard let newToken = page.nextToken,
+                    let decoded = parseVideos(fromItems: page.items, now: now, stopAtMissingID: true)
+                    absorb(decoded.posts)
+                    verifiedPrimaryResults = verifiedPrimaryResults && page.ordered && (decoded.identifiedAll || collected.count >= targetCount)
+                    guard decoded.identifiedAll, let newToken = page.nextToken,
                           newToken != nextToken,
                           collected.count > beforeCount else {
                         break
@@ -715,7 +717,7 @@ enum YouTubeLocalScraper {
         }
 
         if let initial = extractYTInitialData(from: page.html) {
-            for post in parseVideos(fromItems: searchResults(in: initial).items, now: now) {
+            for post in parseVideos(fromItems: searchResults(in: initial).items, now: now).posts {
                 appendPost(
                     videoId: post.postId,
                     handle: post.handle.rawValue,
@@ -855,7 +857,16 @@ enum YouTubeLocalScraper {
         return page
     }
 
-    private static func parseVideos(fromItems items: [[String: Any]], now: Date) -> [NichePost] {
+    private static func validVideoID(_ id: String) -> Bool {
+        (6...20).contains(id.utf8.count) && id.utf8.allSatisfy {
+            (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
+        }
+    }
+
+    private static func parseVideos(
+        fromItems items: [[String: Any]], now: Date, stopAtMissingID: Bool = false
+    ) -> (posts: [NichePost], identifiedAll: Bool) {
+        var identifiedAll = true
         var posts: [NichePost] = []
         var seen = Set<String>()
 
@@ -868,10 +879,11 @@ enum YouTubeLocalScraper {
             publishedAt: Date?,
             thumbnailUrl: String?
         ) {
-            guard !videoId.isEmpty,
-                  videoId.count >= 6 && videoId.count <= 20,
-                  videoId.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || [45, 95].contains($0) }),
-                  seen.insert(videoId).inserted else { return }
+            guard validVideoID(videoId) else {
+                identifiedAll = false
+                return
+            }
+            guard seen.insert(videoId).inserted else { return }
             let safeHandle = validatedHandle(rawHandle) ?? (isShort ? "youtube_shorts" : "youtube_creator")
             let tags = Array(Set(
                 title.matches(of: /#([\p{L}\p{M}\p{N}_]+)/)
@@ -902,8 +914,10 @@ enum YouTubeLocalScraper {
         }
 
         for item in items {
+            // Later videos can still be discoveries, but their exact ranks are unknown.
+            if stopAtMissingID && !identifiedAll { break }
             if let r = item["videoRenderer"] as? [String: Any] {
-                guard let videoId = r["videoId"] as? String else { continue }
+                let videoId = r["videoId"] as? String ?? ""
                 let title = runsText(r["title"]) ?? ((r["title"] as? [String: Any])?["simpleText"] as? String) ?? ""
                 let canonical = (((((r["ownerText"] as? [String: Any])?["runs"] as? [[String: Any]])?.first?["navigationEndpoint"] as? [String: Any])?["browseEndpoint"] as? [String: Any])?["canonicalBaseUrl"] as? String) ?? ""
                 let handle = canonical.hasPrefix("/@") ? String(canonical.dropFirst(2)) : ""
@@ -927,15 +941,20 @@ enum YouTubeLocalScraper {
                     thumbnailUrl: thumb
                 )
             } else if let r = item["reelItemRenderer"] as? [String: Any] {
-                guard let videoId = r["videoId"] as? String else { continue }
+                let videoId = r["videoId"] as? String ?? ""
                 let title = ((r["headline"] as? [String: Any])?["simpleText"] as? String) ?? runsText(r["headline"]) ?? ""
                 let viewsText = ((r["viewCountText"] as? [String: Any])?["simpleText"] as? String) ?? runsText(r["viewCountText"]) ?? ""
                 let thumb = (((r["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]])?.last?["url"] as? String)
                 push(videoId: videoId, handle: "youtube_shorts", title: title, isShort: true, views: parseCompactCount(viewsText), publishedAt: nil, thumbnailUrl: thumb)
             } else if let r = item["shortsLockupViewModel"] as? [String: Any] {
                 let entityId = (r["entityId"] as? String) ?? ""
-                let videoId = entityId.replacingOccurrences(of: "shorts-shelf-item-", with: "")
-                guard videoId.count >= 8 else { continue }
+                let prefix = "shorts-shelf-item-"
+                let entityVideo = entityId.hasPrefix(prefix) ? String(entityId.dropFirst(prefix.count)) : entityId
+                let tap = r["onTap"] as? [String: Any]
+                let command = tap?["innertubeCommand"] as? [String: Any]
+                let endpoint = command?["reelWatchEndpoint"] as? [String: Any]
+                let navigationVideo = endpoint?["videoId"] as? String ?? ""
+                let videoId = validVideoID(navigationVideo) ? navigationVideo : entityVideo
                 let overlay = r["overlayMetadata"] as? [String: Any]
                 let title = ((overlay?["primaryText"] as? [String: Any])?["content"] as? String)
                     ?? (r["accessibilityText"] as? String) ?? ""
@@ -944,9 +963,11 @@ enum YouTubeLocalScraper {
                 let views = viewsText.lowercased().firstMatch(of: /([0-9][0-9.,]*\s*[kmb]?)\s+views/)
                     .flatMap { parseCompactCount(String($0.1)) }
                 push(videoId: videoId, handle: "youtube_shorts", title: title, isShort: true, views: views, publishedAt: nil, thumbnailUrl: nil)
+            } else {
+                identifiedAll = false
             }
         }
-        return posts
+        return (posts, identifiedAll)
     }
 
     private static func extractYTInitialData(from html: String) -> Any? {

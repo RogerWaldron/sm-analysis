@@ -419,7 +419,8 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
          FROM creator_account a
          LEFT JOIN account_check c ON c.id=(
              SELECT id FROM account_check
-             WHERE platform=a.platform AND handle=a.handle
+             WHERE platform=a.platform AND handle=a.handle AND NOT EXISTS
+                (SELECT 1 FROM superseded_window_check WHERE check_id=account_check.id)
              ORDER BY checked DESC, id DESC LIMIT 1
          )
          ORDER BY a.platform, a.handle",
@@ -939,7 +940,7 @@ fn outliers(videos: &[Video]) -> Vec<Outlier> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            labels.push(("topic", topic.to_lowercase()));
+            labels.push(("topic", super::topic_key(topic)));
         }
         for (metric, count) in [
             ("likes", video.likes),

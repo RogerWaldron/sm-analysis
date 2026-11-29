@@ -223,6 +223,19 @@ struct CatalogTests {
             try expectEqual(scrape.posts.map(\.postId), primaryOnly ? [firstID] + Array(ids.prefix(99)) : [firstID])
             try expectEqual(scrape.isComplete, primaryOnly)
         }
+        for identifiable in [true, false] {
+            let tap: [String: Any] = ["innertubeCommand": ["reelWatchEndpoint": ["videoId": firstID]]]
+            let lockup: [String: Any] = ["shortsLockupViewModel": identifiable ? ["onTap": tap] : [:]]
+            let rows: [[String: Any]] = [lockup] + reels
+            let data = try JSONSerialization.data(withJSONObject: ["contents": rows])
+            let html = "<script>var ytInitialData = " + String(decoding: data, as: UTF8.self) + ";</script>"
+            let scrape = try await YouTubeLocalScraper.scrapeWindowVideos(topic: "coffee", window: .youtubeShorts,
+                localBaseURL: "http://fixture.invalid", skipEnrichmentIDs: Set(ids + [firstID])) { request in
+                    (Data(html.utf8), makeHTTPResponse(url: request.url!))
+                }
+            try expectEqual(scrape.isComplete, identifiable)
+            try expectEqual(scrape.posts.map(\.postId), identifiable ? [firstID] + Array(ids.prefix(99)) : [])
+        }
         let report = try JSONDecoder().decode(BatchRecordReport.self,
             from: Data(#"{"saved":1,"errors":["invalid owner"],"exportError":"unavailable"}"#.utf8))
         try expectEqual(report.saved, 1)
@@ -560,6 +573,18 @@ struct CatalogTests {
         let suite = "SMAnalysis.publication." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
+        let video = try decodeVideo(platform: "youtube", postId: "abc", handle: "author")
+        let store = CatalogStore(cliRunner: { args in
+            switch args.first {
+            case "set-ad-override": return Data(#"{"exportError":"media offline"}"#.utf8)
+            case "library":
+                return Data(#"{"videos":[{"platform":"youtube","postId":"abc","creatorId":"c","handle":"author","checkedAt":1000,"adOverride":true}]}"#.utf8)
+            default: throw TestFailure(description: "Unexpected command")
+            }
+        }, defaults: defaults)
+        try await store.setAdOverride(video, state: .ad)
+        try expectEqual(store.library.videos.first?.adOverride, true)
+        try expect(store.error?.contains("media offline") == true, "The export failure must remain visible after reloading")
         for laterFails in [false, true] {
             let gate = AsyncGate()
             let calls = RecordingBox<Int>()

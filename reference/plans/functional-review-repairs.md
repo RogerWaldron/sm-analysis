@@ -87,3 +87,12 @@
 | FP-85 | Disambiguate default creator IDs while preserving established and explicitly linked accounts. Check independent exports and edits. |
 | FP-86 | Normalize topic identity across storage and export paths and reconcile existing alias rankings. Test both fresh writes and a version 16 upgrade. |
 | FP-88 | Decode the ordered primary results and continuations before admitting a complete window. Exercise mixed renderers and an unrelated secondary shelf. |
+
+## FP-90 through FP-98
+
+| Findings | Repair and verification |
+| --- | --- |
+| FP-90–92 | Choose consistent completion, absence and measurement evidence across topic aliases. Reconcile legacy observations in their account and window. Compare upgrades and fresh catalogs, including same-time conflicts and retries. |
+| FP-93–95, FP-97 | Persist pending exports before deleting topic evidence, publish both creators’ summaries after relinking, resolve the default media folder, and return ad-override publication errors separately from the commit. Disconnect and reconnect the destination and compare generated files. |
+| FP-96 | Use canonical topic keys in peer groups. Check that alternate Unicode spellings alone cannot generate an outlier. |
+| FP-98 | Recover Shorts identity from its navigation endpoint and propagate undecodable primary items into completeness. Pass both outcomes through a seeded CLI sync. |

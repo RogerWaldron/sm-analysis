@@ -603,9 +603,14 @@ final class CatalogStore {
     }
 
     func setAdOverride(_ video: Video, state: AdOverrideState) async throws {
-        try await mutateAndReload {
-            try await CatalogClient.setAdOverride(video: video, state: state, runner: cliRunner)
+        let exportError = try await CatalogClient.setAdOverride(video: video, state: state, runner: cliRunner)
+        do {
+            try await reload()
+        } catch {
+            let details = [exportError, error.localizedDescription].compactMap { $0 }.joined(separator: " · ")
+            throw CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey: "Ad classification saved. " + details])
         }
+        if let exportError { error = "Ad classification saved. Hashtag export failed. " + exportError }
     }
 
     func saveNicheMetadata(

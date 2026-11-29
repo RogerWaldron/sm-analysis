@@ -21,6 +21,10 @@ SELECT catalog_term(term) FROM (
     UNION SELECT term FROM window_sync_time UNION SELECT term FROM legacy_ranking_cutoff
 ) WHERE term!=catalog_term(term) GROUP BY catalog_term(term);
 
+-- v17 catalogs may already have merged ranking keys. Legacy observations can
+-- also be the only record of the spelling which previously escaped a prune.
+INSERT OR IGNORE INTO affected_term SELECT term FROM topic_export_alias WHERE legacy_term(alias)!=term;
+
 INSERT INTO topic_state SELECT catalog_term(term),status,updated_at FROM topic_state
 WHERE term!=catalog_term(term) ORDER BY updated_at,term
 ON CONFLICT(term) DO UPDATE SET status=excluded.status,updated_at=excluded.updated_at
@@ -43,9 +47,38 @@ ON CONFLICT DO UPDATE SET cutoff=MAX(cutoff,excluded.cutoff);
 DELETE FROM legacy_ranking_cutoff WHERE term!=catalog_term(term);
 
 -- For competing complete payloads at the same instant, prefer the already canonical spelling.
+CREATE TEMP TABLE accepted_position (
+    term TEXT,window TEXT,session_mode TEXT,session_label TEXT,scraped_at INTEGER,
+    post TEXT,rank INTEGER,source_term TEXT,
+    PRIMARY KEY(term,window,session_mode,session_label,scraped_at,post)
+) WITHOUT ROWID;
+WITH completions AS (
+    SELECT *,ROW_NUMBER() OVER (PARTITION BY catalog_term(term),window,session_mode,session_label,scraped_at
+        ORDER BY (term=catalog_term(term)) DESC,term) AS winner
+    FROM completed_ranking WHERE catalog_term(term) IN affected_term
+)
+INSERT INTO accepted_position SELECT catalog_term(c.term),c.window,c.session_mode,c.session_label,
+    c.scraped_at,j.key,j.value,c.term FROM completions c,json_each(c.assignments) j WHERE c.winner=1;
 INSERT OR IGNORE INTO completed_ranking SELECT catalog_term(term),window,session_mode,session_label,scraped_at,assignments
 FROM completed_ranking WHERE term!=catalog_term(term) ORDER BY term;
 DELETE FROM completed_ranking WHERE term!=catalog_term(term);
+
+-- Absence in a competing window cannot override a positive assignment in the winner.
+DELETE FROM window_removal AS r WHERE EXISTS (
+    SELECT 1 FROM accepted_position WHERE (term,window,session_mode,session_label,scraped_at,post)=
+        (catalog_term(r.term),r.window,r.session_mode,r.session_label,r.removed_at,r.post));
+DELETE FROM favorite_drop AS d WHERE EXISTS (
+    SELECT 1 FROM accepted_position WHERE (term,window,session_mode,session_label,scraped_at,post)=
+        (catalog_term(d.term),d.window,d.session_mode,d.session_label,d.dropped_at,d.post));
+UPDATE window_membership AS m SET removed_through=COALESCE((
+    SELECT MAX(c.scraped_at) FROM completed_ranking c WHERE
+        (c.term,c.window,c.session_mode,c.session_label)=(catalog_term(m.term),m.window,m.session_mode,m.session_label)
+        AND c.scraped_at<m.removed_through AND NOT EXISTS (
+            SELECT 1 FROM accepted_position a WHERE (a.term,a.window,a.session_mode,a.session_label,a.scraped_at,a.post)=
+                (c.term,c.window,c.session_mode,c.session_label,c.scraped_at,m.post))
+),0) WHERE EXISTS (
+    SELECT 1 FROM accepted_position WHERE (term,window,session_mode,session_label,scraped_at,post)=
+        (catalog_term(m.term),m.window,m.session_mode,m.session_label,m.removed_through,m.post));
 
 INSERT OR IGNORE INTO favorite_drop SELECT catalog_term(term),window,session_mode,session_label,platform,post,dropped_at
 FROM favorite_drop WHERE term!=catalog_term(term);
@@ -71,20 +104,23 @@ DELETE FROM window_membership WHERE term!=catalog_term(term);
 CREATE TEMP TABLE merged_ranks AS
 WITH candidates AS (
     SELECT r.*,catalog_term(r.term) AS canonical,r.rowid AS original_id,
+        a.source_term,
         EXISTS (SELECT 1 FROM favorite_drop d WHERE
             (d.term,d.window,d.session_mode,d.session_label,d.platform,d.post,d.dropped_at)=
             (catalog_term(r.term),r.window,r.session_mode,r.session_label,r.platform,r.post,r.scraped_at)) AS absent
     FROM rank_snapshot r
+    LEFT JOIN accepted_position a ON (a.term,a.window,a.session_mode,a.session_label,a.scraped_at,a.post)=
+        (catalog_term(r.term),r.window,r.session_mode,r.session_label,r.scraped_at,r.post)
     LEFT JOIN completed_ranking c ON (c.term,c.window,c.session_mode,c.session_label,c.scraped_at)=
         (catalog_term(r.term),r.window,r.session_mode,r.session_label,r.scraped_at)
     WHERE catalog_term(r.term) IN affected_term AND
-        (c.assignments IS NULL OR EXISTS (SELECT 1 FROM json_each(c.assignments) WHERE key=r.post AND value=r.rank) OR absent)
+        (c.assignments IS NULL OR a.rank=r.rank OR absent)
 ), by_post AS (
     SELECT *,ROW_NUMBER() OVER (PARTITION BY canonical,window,session_mode,session_label,post,scraped_at
-        ORDER BY (term=canonical) DESC,original_id) AS post_choice FROM candidates
+        ORDER BY (term=source_term) DESC,(term=canonical) DESC,term,original_id) AS post_choice FROM candidates
 ), by_rank AS (
     SELECT *,ROW_NUMBER() OVER (PARTITION BY canonical,window,session_mode,session_label,scraped_at,rank,CASE WHEN absent THEN post END
-        ORDER BY (term=canonical) DESC,original_id) AS rank_choice FROM by_post WHERE post_choice=1
+        ORDER BY (term=source_term) DESC,(term=canonical) DESC,term,original_id) AS rank_choice FROM by_post WHERE post_choice=1
 )
 SELECT canonical,window,session_mode,session_label,platform,post,scraped_at,rank,check_id,frozen FROM by_rank WHERE rank_choice=1;
 DELETE FROM rank_snapshot WHERE catalog_term(term) IN affected_term;

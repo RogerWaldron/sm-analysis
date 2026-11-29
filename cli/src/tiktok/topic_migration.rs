@@ -3,6 +3,12 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, params};
 
 pub(super) fn migrate(tx: &Connection) -> Result<()> {
+    tx.create_scalar_function(
+        "legacy_term",
+        1,
+        rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| Ok(ctx.get::<String>(0)?.trim().to_lowercase()),
+    )?;
     tx.execute_batch(include_str!("migrate_v17.sql"))?;
     // A suggestion/creator refresh replaces a whole ordered list. Retain one complete list.
     for table in ["niche_suggestion", "niche_creator"] {
@@ -36,10 +42,7 @@ pub(super) fn migrate(tx: &Connection) -> Result<()> {
             Ok(scope)
         },
     )?;
-    tx.execute_batch(
-        "UPDATE OR IGNORE account_check SET scope=canonical_window_scope(scope)
-        WHERE scope LIKE 'post:%:window:%' AND scope!=canonical_window_scope(scope);",
-    )?;
+    tx.execute_batch(include_str!("migrate_window_checks.sql"))?;
 
     let mut stmt = tx.prepare("SELECT m.term,m.window,m.session_mode,m.session_label,m.platform,m.post,
         m.first_seen_at,m.last_seen_at,v.favorite FROM window_membership m JOIN video v USING(platform,post)
@@ -83,6 +86,7 @@ pub(super) fn migrate(tx: &Connection) -> Result<()> {
             }
         }
     }
+    reconcile_legacy_observations(tx)?;
     // Rebuild current state from surviving ranks. A partial that lost its only
     // position must also stay out of the per-account legacy fallback.
     tx.execute_batch("CREATE TEMP TABLE rank_bounds AS
@@ -102,15 +106,81 @@ pub(super) fn migrate(tx: &Connection) -> Result<()> {
             SELECT m.rowid AS id,m.* FROM window_membership m JOIN video v USING(platform,post)
             LEFT JOIN rank_bounds b USING(term,window,session_mode,session_label,platform,post)
             WHERE NOT v.favorite AND m.term IN affected_term AND b.last_at IS NULL;
-        INSERT INTO window_removal SELECT term,window,session_mode,session_label,platform,post,last_seen_at FROM lost_rank WHERE true
+        INSERT INTO window_removal SELECT term,window,session_mode,session_label,platform,post,last_seen_at FROM lost_rank l
+            WHERE NOT EXISTS (SELECT 1 FROM accepted_position a WHERE
+                (a.term,a.window,a.session_mode,a.session_label,a.post,a.scraped_at)=
+                (l.term,l.window,l.session_mode,l.session_label,l.post,l.last_seen_at))
             ON CONFLICT DO UPDATE SET removed_at=MAX(removed_at,excluded.removed_at);
         DELETE FROM window_membership WHERE rowid IN (SELECT id FROM lost_rank);
         DROP TABLE lost_rank;
         DROP TABLE rank_bounds;")?;
-    tx.execute_batch("DROP TABLE affected_term; PRAGMA user_version=17;")?;
+    tx.execute_batch(
+        "DELETE FROM account_check WHERE scope LIKE 'post:%:window:%'
+            AND NOT EXISTS (SELECT 1 FROM observation WHERE check_id=account_check.id)
+            AND NOT EXISTS (SELECT 1 FROM rank_snapshot WHERE check_id=account_check.id);
+        CREATE TABLE IF NOT EXISTS pending_hashtag_export (
+            term TEXT NOT NULL, platform TEXT NOT NULL, PRIMARY KEY(term,platform)
+        ) WITHOUT ROWID;
+        INSERT OR IGNORE INTO pending_hashtag_export
+            SELECT term,CASE window WHEN 'tiktok' THEN 'tiktok' ELSE 'youtube' END
+            FROM completed_ranking WHERE term IN affected_term;
+        DROP TABLE accepted_position;
+        DROP TABLE affected_term;
+        PRAGMA user_version=18;",
+    )?;
     ensure!(
         !tx.prepare("PRAGMA foreign_key_check")?.exists([])?,
         "topic migration left broken references"
     );
+    Ok(())
+}
+
+fn reconcile_legacy_observations(tx: &Connection) -> Result<()> {
+    // Apply the same account, time and video-format rules used by a live completion.
+    let completions = tx
+        .prepare(
+            "SELECT term,window,session_mode,session_label,scraped_at,assignments
+        FROM completed_ranking WHERE term IN affected_term ORDER BY scraped_at",
+        )?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (term, window, mode, label, at, assignments) in completions {
+        let ranking = super::RankingWindowArg::parse_db(&window)?;
+        let accepted: std::collections::BTreeMap<String, i64> = serde_json::from_str(&assignments)?;
+        for id in super::legacy_window_posts(tx, &term, ranking, &mode, &label, at)? {
+            if accepted.contains_key(&id) {
+                continue;
+            }
+            let post = WindowPost {
+                term: &term,
+                window: &window,
+                mode: &mode,
+                label: &label,
+                platform: ranking.platform().as_str(),
+                post: &id,
+            };
+            let favorite: bool = tx.query_row(
+                "SELECT favorite FROM video WHERE platform=?1 AND post=?2",
+                [post.platform, post.post],
+                |r| r.get(0),
+            )?;
+            if favorite {
+                post.record_drop(tx, at)?;
+                post.record_later_absences(tx, at)?;
+                post.reconcile(tx, at)?;
+            } else {
+                post.prune(tx, at)?;
+            }
+        }
+    }
     Ok(())
 }

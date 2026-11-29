@@ -319,12 +319,15 @@ enum CatalogClient {
         video: Video,
         state: AdOverrideState,
         runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
-    ) async throws {
-        _ = try await runner([
+    ) async throws -> String? {
+        let data = try await runner([
             "set-ad-override", video.postId,
             "--platform", video.platform.rawValue,
             "--state", state.rawValue,
         ])
+        struct Report: Decodable { let exportError: String? }
+        if data.isEmpty { return nil } // Older CLIs returned an empty success response.
+        return try JSONDecoder().decode(Report.self, from: data).exportError
     }
 
     static func setFavorite(

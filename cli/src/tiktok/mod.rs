@@ -619,13 +619,9 @@ fn save_niche(db: &mut Connection, file: &Path) -> Result<()> {
             }
         }
     }
+    tx.execute("INSERT OR IGNORE INTO pending_hashtag_export VALUES (?1,?2)", params![query,platform])?;
     tx.commit()?;
-    if let Some(root) = media::configured(db)?
-        && root.is_dir()
-    {
-        playlist::write_all_hashtag_metrics_for_topic(db, &root, &query, platform)?;
-    }
-    Ok(())
+    publish_when_connected(db)
 }
 
 #[derive(Deserialize)]
@@ -731,6 +727,17 @@ fn delete_topic(db: &mut Connection, raw_term: &str) -> Result<usize> {
         stmt.query_map([&term], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?
     };
+    let mut changed = BTreeMap::<&str, Vec<String>>::new();
+    for (platform, post) in &posts {
+        changed.entry(platform).or_default().push(post.clone());
+    }
+    // A topic can also have exports from a metadata-only search.
+    tx.execute("INSERT OR IGNORE INTO pending_hashtag_export
+        SELECT ?1,platform FROM niche_suggestion WHERE catalog_term(query)=?1
+        UNION SELECT ?1,platform FROM niche_creator WHERE catalog_term(query)=?1
+        UNION SELECT ?1,platform FROM window_membership WHERE term=?1
+        UNION SELECT ?1,platform FROM observation WHERE catalog_term(topic)=?1", [&term])?;
+    for (platform, ids) in &changed { queue_post_exports(&tx, platform, ids)?; }
     let mut media_paths = Vec::new();
     let mut removed_posts = 0;
 
@@ -834,16 +841,13 @@ fn delete_topic(db: &mut Connection, raw_term: &str) -> Result<usize> {
         "DELETE FROM creator WHERE tracked = 0 AND NOT EXISTS (SELECT 1 FROM creator_account a WHERE a.creator_id = creator.id)",
         [],
     )?;
-    let root = media::configured(&tx)?.and_then(|p| fs::canonicalize(p).ok());
+    for (platform, ids) in &changed { queue_post_exports(&tx, platform, ids)?; }
+    let root = playlist::export_root(&tx).ok().flatten().and_then(|p| fs::canonicalize(p).ok());
     tx.commit()?;
     if let Some(root) = root {
         media::remove_unreferenced_files(db, &root, media_paths)?;
     }
-    let mut changed = BTreeMap::<String, Vec<String>>::new();
-    for (platform, post) in posts {
-        changed.entry(platform).or_default().push(post);
-    }
-    refresh_changed_exports(db, changed, Some(&term))?;
+    publish_pending_exports(db)?;
     Ok(removed_posts)
 }
 
@@ -919,28 +923,33 @@ fn normalize_session_label_key(mode: SessionMode, label: Option<&str>) -> String
     }
 }
 
-// The latest measurements and tags belong to a post. Every topic containing it
-// depends on them, including the previous legacy topic when its metadata changes.
-fn refresh_post_exports(
-    db: &mut Connection,
-    root: &Path,
-    platform: &str,
-    ids: &[String],
-    mut topics: BTreeSet<String>,
-) -> Result<()> {
-    let posts = serde_json::to_string(ids)?;
-    let mut stmt = db.prepare("WITH changed(post) AS (SELECT value FROM json_each(?1))
-        SELECT DISTINCT COALESCE(topic,'Uncategorized') FROM observation JOIN changed USING(post) WHERE platform=?2
-        UNION SELECT term FROM window_membership JOIN changed USING(post) WHERE platform=?2")?;
-    for topic in stmt.query_map(params![posts, platform], |row| row.get::<_, String>(0))? {
-        topics.insert(topic?);
-    }
-    drop(stmt);
+// A post's latest measurements affect every topic containing it. Record the
+// dependencies in the same transaction as the mutation, while they are known.
+fn queue_post_exports(db: &Connection, platform: &str, ids: &[String]) -> Result<()> {
+    db.execute("WITH changed(post) AS (SELECT value FROM json_each(?1))
+        INSERT OR IGNORE INTO pending_hashtag_export(term,platform)
+        SELECT catalog_term(COALESCE(NULLIF(TRIM(topic),''),'Uncategorized')),platform
+            FROM observation JOIN changed USING(post) WHERE platform=?2
+        UNION SELECT term,platform FROM window_membership JOIN changed USING(post) WHERE platform=?2",
+        params![serde_json::to_string(ids)?, platform])?;
+    Ok(())
+}
+
+// Single checks and niche metadata can be saved while a selected drive is offline.
+fn publish_when_connected(db: &mut Connection) -> Result<()> {
+    if media::configured(db)?.is_some_and(|path| !path.is_dir()) { return Ok(()); }
+    publish_pending_exports(db)
+}
+
+fn publish_pending_exports(db: &mut Connection) -> Result<()> {
+    if !db.prepare("SELECT 1 FROM pending_hashtag_export LIMIT 1")?.exists([])? { return Ok(()); }
+    let Some(root) = playlist::export_root(db)? else { return Ok(()) };
+    let pairs = db.prepare("SELECT term,platform FROM pending_hashtag_export ORDER BY platform,term")?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut errors = Vec::new();
-    for topic in topics {
-        if let Err(error) =
-            playlist::write_all_hashtag_metrics_for_topic(db, root, &topic, platform)
-        {
+    for (topic, platform) in pairs {
+        if let Err(error) = playlist::write_all_hashtag_metrics_for_topic(db, &root, &topic, &platform) {
             errors.push(format!("{topic} ({platform}): {error}"));
         }
     }
@@ -948,23 +957,28 @@ fn refresh_post_exports(
     Ok(())
 }
 
-fn refresh_changed_exports(
-    db: &mut Connection,
-    changed: BTreeMap<String, Vec<String>>,
-    deleted_topic: Option<&str>,
-) -> Result<()> {
-    if changed.is_empty() { return Ok(()); }
-    let Some(root) = media::configured(db)? else { return Ok(()) };
-    ensure!(root.is_dir(), "media folder is unavailable: {}", root.display());
-    let mut errors = Vec::new();
-    for (platform, ids) in changed {
-        let topics = deleted_topic.map(str::to_owned).into_iter().collect();
-        if let Err(error) = refresh_post_exports(db, &root, &platform, &ids, topics) {
-            errors.push(error.to_string());
-        }
-    }
-    ensure!(errors.is_empty(), "{}", errors.join("; "));
-    Ok(())
+fn legacy_window_posts(
+    db: &Connection, term: &str, window: RankingWindowArg, mode: &str, label: &str, at: i64,
+) -> Result<BTreeSet<String>> {
+    let mut stmt = db.prepare(
+        "SELECT DISTINCT v.post FROM video v JOIN observed_video o USING(platform,post)
+         WHERE v.platform=?1 AND catalog_term(o.topic)=?2 AND o.session_mode=?3
+           AND catalog_session_key(o.session_mode,o.session_label)=catalog_session_key(?3,?4) AND o.checked<=?5
+           AND NOT EXISTS (SELECT 1 FROM window_membership m WHERE m.platform=v.platform AND m.post=v.post
+               AND m.term=?2 AND m.session_mode=?3 AND m.session_label=?4
+               AND (m.window!=?6 OR m.first_seen_at<=?5))
+           AND catalog_window(v.platform,v.creative_format,v.handle,
+               EXISTS(SELECT 1 FROM hashtag h WHERE h.platform=v.platform AND h.post=v.post
+                   AND h.tag IN ('short','shorts') AND h.check_id=(SELECT check_id FROM observed_video tags
+                   WHERE tags.platform=v.platform AND tags.post=v.post AND tags.tags_known AND tags.checked<=?5
+                     AND tags.session_mode=?3 AND catalog_session_key(?3,tags.session_label)=catalog_session_key(?3,?4)
+                   ORDER BY checked DESC,check_id DESC LIMIT 1)),
+               (SELECT title FROM observed_video ov WHERE ov.platform=v.platform AND ov.post=v.post AND ov.title IS NOT NULL
+                   AND ov.checked<=?5 AND ov.session_mode=?3 AND catalog_session_key(?3,ov.session_label)=catalog_session_key(?3,?4)
+                   ORDER BY ov.checked DESC,ov.check_id DESC LIMIT 1))=?6",
+    )?;
+    Ok(stmt.query_map(params![window.platform().as_str(),term,mode,label,at,window.as_str()], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
@@ -1120,7 +1134,7 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
                 WHERE (term,window,session_mode,session_label,platform,post,dropped_at)=(?1,?2,?3,?4,?5,?6,?7))",
             params![term,window_str,session_mode_str,session_label_key,platform_str,post_id,input.scraped_at],
             |r| r.get(0)).optional()?;
-        if input.scraped_at == last_pruned_at && prior_rank.is_none() {
+        if input.scraped_at == last_pruned_at && prior_rank.is_none() && sealed.is_none() {
             errors.push(format!("{post_id} was absent from the completed window at {}", input.scraped_at));
             continue;
         }
@@ -1181,7 +1195,7 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
                 // Even an obsolete assignment must pass the checks used for a live write
                 // before its presence can authorize pruning another post.
                 let cutoff = removed_through.unwrap_or(if existing_favorite { 0 } else { last_pruned_at });
-                if input.scraped_at < cutoff || (input.scraped_at == cutoff && prior_rank.is_none()) {
+                if input.scraped_at < cutoff || (input.scraped_at == cutoff && prior_rank.is_none() && sealed.is_none()) {
                     entry_tx.finish()?;
                     continue;
                 }
@@ -1262,48 +1276,7 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
                 prior_posts.insert(row?);
             }
         }
-        {
-            let mut stmt = tx.prepare(
-                "SELECT DISTINCT v.post, v.creative_format, v.handle,
-                    EXISTS(SELECT 1 FROM hashtag h WHERE h.platform=v.platform AND h.post=v.post
-                        AND h.tag IN ('short','shorts') AND h.check_id=(SELECT check_id FROM observed_video tags
-                        WHERE tags.platform=v.platform AND tags.post=v.post AND tags.tags_known AND tags.checked<=?5
-                          AND tags.session_mode=?3 AND catalog_session_key(?3,tags.session_label)=catalog_session_key(?3,?4)
-                        ORDER BY checked DESC,check_id DESC LIMIT 1)),
-                    (SELECT title FROM observed_video ov WHERE ov.platform=v.platform AND ov.post=v.post AND ov.title IS NOT NULL AND ov.checked<=?5
-                        AND ov.session_mode=?3 AND catalog_session_key(?3,ov.session_label)=catalog_session_key(?3,?4) ORDER BY ov.checked DESC, ov.check_id DESC LIMIT 1)
-                 FROM video v
-                 JOIN observed_video o ON o.platform=v.platform AND o.post=v.post
-                 WHERE v.platform=?1
-                   AND catalog_term(o.topic) = ?2
-                   AND o.session_mode = ?3
-                   AND catalog_session_key(o.session_mode,o.session_label)=catalog_session_key(?3,?4) AND o.checked<=?5
-                   AND NOT EXISTS (SELECT 1 FROM window_membership m WHERE m.platform=v.platform AND m.post=v.post
-                       AND m.term=?2 AND m.session_mode=?3 AND m.session_label=?4)",
-            )?;
-            for row in stmt.query_map(
-                params![platform_str, &term, session_mode_str, &session_label_key, input.scraped_at],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, Option<String>>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, bool>(3)?,
-                        r.get::<_, Option<String>>(4)?,
-                    ))
-                },
-            )? {
-                let (post_id, fmt, handle_str, short_tag, title_opt) = row?;
-                let matches_window = match window {
-                    RankingWindowArg::Tiktok => true,
-                    RankingWindowArg::YoutubeShorts => is_youtube_short_row(fmt.as_deref(), &handle_str, short_tag, title_opt.as_deref()),
-                    RankingWindowArg::YoutubeLong => !is_youtube_short_row(fmt.as_deref(), &handle_str, short_tag, title_opt.as_deref()),
-                };
-                if matches_window {
-                    prior_posts.insert(post_id);
-                }
-            }
-        }
+        prior_posts.extend(legacy_window_posts(&tx, &term, window, session_mode_str, &session_label_key, input.scraped_at)?);
 
         for post_id in prior_posts {
             if seen_posts.contains(&post_id) {
@@ -1360,14 +1333,10 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
                     if should_prune { input.scraped_at } else { 0 }],
         )?;
     }
+    queue_post_exports(&tx, platform_str, &affected_posts)?;
+    tx.execute("INSERT OR IGNORE INTO pending_hashtag_export VALUES (?1,?2)", params![term,platform_str])?;
     tx.commit()?;
-    let export = media::configured(db).and_then(|root| {
-        if let Some(root) = root {
-            ensure!(root.is_dir(), "media folder is unavailable: {}", root.display());
-            refresh_post_exports(db, &root, platform_str, &affected_posts, BTreeSet::from([term]))?;
-        }
-        Ok(())
-    });
+    let export = publish_pending_exports(db);
 
     Ok(SyncWindowReport {
         saved,
@@ -1448,13 +1417,14 @@ fn record_batch(db: &mut Connection, file: &Path) -> Result<BatchRecordReport> {
             }
         }
     }
+    for (platform, posts) in &changed_posts { queue_post_exports(&tx, platform, posts)?; }
     tx.commit()?;
     if saved == 0
         && let Some(first) = errors.first()
     {
         bail!("{first}");
     }
-    let export_error = refresh_changed_exports(db, changed_posts, None).err().map(|e| e.to_string());
+    let export_error = publish_pending_exports(db).err().map(|e| e.to_string());
     Ok(BatchRecordReport { saved, errors, export_error })
 }
 
@@ -1502,13 +1472,9 @@ fn record(db: &mut Connection, file: &Path) -> Result<()> {
     let posts: Vec<_> = check.videos.iter().map(|v| v.post_id.trim().to_owned()).collect();
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     store_check(&tx, check, file.parent().context("check must be a file")?)?;
+    queue_post_exports(&tx, platform_str, &posts)?;
     tx.commit()?;
-    if let Some(root) = media::configured(db)?
-        && root.is_dir()
-    {
-        refresh_post_exports(db, &root, platform_str, &posts, BTreeSet::new())?;
-    }
-    Ok(())
+    publish_when_connected(db)
 }
 
 struct NormalizedCheck {
@@ -1886,7 +1852,7 @@ fn connect(path: &Path) -> Result<Connection> {
         )?;
         ensure!(empty, "selected database already contains other tables");
         tx.execute_batch(include_str!("schema.sql"))?;
-    } else if app == CREATOR_DB_APP_ID && (1..=17).contains(&version) {
+    } else if app == CREATOR_DB_APP_ID && (1..=18).contains(&version) {
         if version < 2 {
             tx.execute_batch(
                 "ALTER TABLE account_check ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated'));
@@ -2136,9 +2102,9 @@ fn connect(path: &Path) -> Result<Connection> {
     }
     tx.commit()?;
     db.pragma_update(None, "foreign_keys", true)?;
-    if version < 17 {
+    if version < 18 {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 17 {
+        if tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 18 {
             topic_migration::migrate(&tx)?;
         }
         tx.commit()?;
@@ -2205,8 +2171,7 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             println!("{}", saved.display());
         }
         CatalogCommand::ExportHashtags { term, platform } => {
-            let root = media::configured(&db)?.context("no configured media folder")?;
-            ensure!(root.is_dir(), "media folder is unavailable: {}", root.display());
+            let root = playlist::export_root(&db)?.context("no media folder available")?;
             playlist::write_all_hashtag_metrics_for_topic(&mut db, &root, &term, platform.as_str())?;
         }
         CatalogCommand::OrganizeMedia => {
@@ -2287,13 +2252,16 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             platform,
             state,
         } => {
-            let updated = db.execute(
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let updated = tx.execute(
                 "UPDATE video SET ad_override = ?1 WHERE platform = ?2 AND post = ?3",
                 params![state.to_db_value(), platform.as_str(), &post_id],
             )?;
             ensure!(updated == 1, "unknown post ID {post_id} on {}", platform.as_str());
-            let changed = BTreeMap::from([(platform.as_str().to_owned(), vec![post_id])]);
-            refresh_changed_exports(&mut db, changed, None)?;
+            queue_post_exports(&tx, platform.as_str(), &[post_id])?;
+            tx.commit()?;
+            let error = publish_pending_exports(&mut db).err().map(|e| e.to_string());
+            println!("{}", serde_json::json!({"exportError":error}));
         }
         CatalogCommand::SetFavorite {
             post_id,
@@ -2447,7 +2415,12 @@ pub fn run(args: CatalogArgs) -> Result<()> {
                  ON CONFLICT(platform, handle) DO UPDATE SET creator_id=excluded.creator_id",
                 params![platform.as_str(), &h, &creator_id],
             )?;
+            let posts = tx.prepare("SELECT post FROM video WHERE platform=?1 AND handle=?2")?
+                .query_map(params![platform.as_str(),h], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            queue_post_exports(&tx, platform.as_str(), &posts)?;
             tx.commit()?;
+            publish_pending_exports(&mut db).context("account linked, hashtag export failed")?;
         }
         CatalogCommand::SetOutreach {
             creator_id,

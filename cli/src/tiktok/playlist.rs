@@ -397,6 +397,13 @@ fn direct_root(db: &Connection, database: &Path) -> Result<PathBuf> {
     Ok(database.with_file_name(name))
 }
 
+/// Automatic exports use an installed library. Direct downloads may create the adjacent default.
+pub(super) fn export_root(db: &Connection) -> Result<Option<PathBuf>> {
+    let database = db.path().context("catalog has no database path")?;
+    let root = direct_root(db, Path::new(database))?;
+    Ok(root.is_dir().then_some(root))
+}
+
 // Preserve the familiar directory for simple terms. Reserve '~' for hashed names so
 // punctuation, Unicode and arbitrarily long terms cannot collide with a simple term.
 fn topic_folder(raw: &str) -> String {
@@ -733,9 +740,10 @@ pub(super) fn download_url(
         "UPDATE video SET attached_movie=? WHERE platform='tiktok' AND post=?",
         params![movie.to_string_lossy(), link.post_id],
     )?;
+    super::queue_post_exports(&tx, "tiktok", std::slice::from_ref(&link.post_id))?;
+    tx.execute("INSERT OR IGNORE INTO pending_hashtag_export VALUES (catalog_term(?1),'tiktok')", [resolved_topic])?;
     tx.commit()?;
-    super::refresh_post_exports(db, &root, "tiktok", std::slice::from_ref(&link.post_id),
-        std::collections::BTreeSet::from([resolved_topic]))?;
+    super::publish_pending_exports(db)?;
     Ok(movie)
 }
 
@@ -1017,9 +1025,10 @@ pub(super) fn download_youtube_url(
         "UPDATE video SET attached_movie=? WHERE platform='youtube' AND post=?",
         params![movie.to_string_lossy(), link.post_id],
     )?;
+    super::queue_post_exports(&tx, "youtube", std::slice::from_ref(&link.post_id))?;
+    tx.execute("INSERT OR IGNORE INTO pending_hashtag_export VALUES (catalog_term(?1),'youtube')", [resolved_topic])?;
     tx.commit()?;
-    super::refresh_post_exports(db, &root, "youtube", std::slice::from_ref(&link.post_id),
-        std::collections::BTreeSet::from([resolved_topic]))?;
+    super::publish_pending_exports(db)?;
     Ok(movie)
 }
 
@@ -1256,7 +1265,8 @@ pub(super) fn organize_media(db: &mut Connection, database: &Path) -> Result<usi
     }
 
     let mut topic_stmt = db.prepare(
-        "SELECT DISTINCT TRIM(topic), platform FROM observation WHERE topic IS NOT NULL AND TRIM(topic) != ''",
+        "SELECT DISTINCT TRIM(topic), platform FROM observed_video WHERE topic IS NOT NULL AND TRIM(topic) != ''
+         UNION SELECT term,platform FROM pending_hashtag_export",
     )?;
     let topics = topic_stmt
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
@@ -1567,6 +1577,7 @@ pub(super) fn write_all_hashtag_metrics_for_topic(
         return Ok(());
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure!(export_root(&tx)?.as_deref() == Some(root), "media folder changed or is unavailable");
     write_niche_hashtag_metrics(&tx, root, trimmed, platform)?;
     let mut creator_stmt = tx.prepare(&format!(
         "SELECT DISTINCT a.creator_id
@@ -1627,6 +1638,7 @@ pub(super) fn write_all_hashtag_metrics_for_topic(
         write_creator_hashtag_metrics(&tx, root, trimmed, &creator_id, platform)?;
     }
     for file in obsolete { fs::remove_file(file)?; }
+    tx.execute("DELETE FROM pending_hashtag_export WHERE term=catalog_term(?1) AND platform=?2", params![trimmed,platform])?;
     tx.commit()?;
     Ok(())
 }
