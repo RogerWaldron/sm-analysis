@@ -812,6 +812,8 @@ enum YouTubeLocalScraper {
                 return
             }
             guard let object = value as? [String: Any] else { return }
+            if ["playlistRenderer", "channelRenderer", "radioRenderer", "gridPlaylistRenderer",
+                "gridChannelRenderer"].contains(where: { object[$0] != nil }) { return }
             if videoTypes.contains(where: { object[$0] != nil }) {
                 page.items.append(object)
                 return
@@ -850,6 +852,34 @@ enum YouTubeLocalScraper {
         }
         visit(root)
         return page
+    }
+
+    /// A watch endpoint can open either player. Its web destination disambiguates Shorts.
+    private static func shortDestination(in navigation: [String: Any]?, videoID: String) -> Bool? {
+        let reel = navigation?["reelWatchEndpoint"] as? [String: Any]
+        let watch = navigation?["watchEndpoint"] as? [String: Any]
+        for endpoint in [reel, watch] {
+            if let id = endpoint?["videoId"] as? String, id != videoID { return nil }
+        }
+        let metadata = navigation?["commandMetadata"] as? [String: Any]
+        let web = metadata?["webCommandMetadata"] as? [String: Any]
+        if let raw = web?["url"] as? String {
+            guard let url = URLComponents(string: raw),
+                  url.scheme == nil || ["https", "http"].contains(url.scheme?.lowercased() ?? ""),
+                  url.host.map({ $0.lowercased() == "youtube.com" || $0.lowercased().hasSuffix(".youtube.com") }) ?? true
+            else { return nil }
+            let parts = url.path.split(separator: "/")
+            if parts.first == "shorts" {
+                guard parts.count == 2, parts[1] == videoID else { return nil }
+                return true
+            }
+            if url.path == "/watch" {
+                guard reel == nil,
+                      url.queryItems?.first(where: { $0.name == "v" })?.value == videoID else { return nil }
+                return false
+            }
+        }
+        return reel != nil
     }
 
     private static func validVideoID(_ id: String) -> Bool {
@@ -923,7 +953,10 @@ enum YouTubeLocalScraper {
                     ?? runsText(r["publishedTimeText"])
                     ?? ""
                 let thumb = (((r["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]])?.last?["url"] as? String)
-                let isReel = (r["navigationEndpoint"] as? [String: Any])?["reelWatchEndpoint"] != nil
+                guard let isReel = shortDestination(in: r["navigationEndpoint"] as? [String: Any], videoID: videoId) else {
+                    identifiedAll = false
+                    continue
+                }
                 push(
                     videoId: videoId,
                     handle: handle,
@@ -953,9 +986,13 @@ enum YouTubeLocalScraper {
                 }
                 let endpointID = (reel ?? watch)?["videoId"] as? String ?? ""
                 let id = validVideoID(endpointID) ? endpointID : lockup["contentId"] as? String ?? ""
+                guard let isShort = shortDestination(in: command, videoID: id) else {
+                    identifiedAll = false
+                    continue
+                }
                 let metadata = (lockup["metadata"] as? [String: Any])?["lockupMetadataViewModel"] as? [String: Any]
                 let title = (metadata?["title"] as? [String: Any])?["content"] as? String ?? ""
-                push(videoId: id, handle: "", title: title, isShort: reel != nil,
+                push(videoId: id, handle: "", title: title, isShort: isShort,
                      views: nil, publishedAt: nil, thumbnailUrl: nil)
             } else if let r = item["shortsLockupViewModel"] as? [String: Any] {
                 let entityId = (r["entityId"] as? String) ?? ""

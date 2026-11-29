@@ -530,7 +530,7 @@ pub(super) fn ensure_creator_platform_folders(
 fn saved_topic(db: &Connection, platform: &str, post_id: &str) -> Result<Option<String>> {
     let topic: Option<String> = db
         .query_row(
-            "SELECT topic FROM observed_video WHERE platform=?1 AND post=?2 AND topic IS NOT NULL ORDER BY checked DESC, check_id DESC LIMIT 1",
+            "SELECT topic FROM observed_video WHERE platform=?1 AND post=?2 AND catalog_term(topic)!='' ORDER BY checked DESC, check_id DESC LIMIT 1",
             params![platform, post_id],
             |r| r.get(0),
         )
@@ -1211,8 +1211,8 @@ pub(super) fn organize_media(db: &mut Connection, database: &Path) -> Result<usi
         let target_movie = target_lesson.join("source.mp4");
         touched_pairs.insert((term.clone(), platform.clone()));
 
-        super::media::attach(&tx, &platform, &post_id, &target_movie)?;
         if current_movie == target_movie {
+            super::media::attach(&tx, &platform, &post_id, &target_movie)?;
             tx.commit()?;
             continue;
         }
@@ -1239,6 +1239,7 @@ pub(super) fn organize_media(db: &mut Connection, database: &Path) -> Result<usi
                 .with_context(|| format!("cannot move movie to {} without replacing an existing file", target_movie.display()))?;
         }
 
+        super::media::attach(&tx, &platform, &post_id, &target_movie)?;
         tx.commit()?;
         if !shared && current_movie.is_file() {
             let cleanup = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1264,7 +1265,7 @@ pub(super) fn organize_media(db: &mut Connection, database: &Path) -> Result<usi
     }
 
     let mut topic_stmt = db.prepare(
-        "SELECT DISTINCT TRIM(topic), platform FROM observed_video WHERE topic IS NOT NULL AND TRIM(topic) != ''
+        "SELECT DISTINCT catalog_export_term(topic), platform FROM observed_video
          UNION SELECT term,platform FROM pending_hashtag_export",
     )?;
     let topics = topic_stmt
@@ -1413,14 +1414,14 @@ const TOPIC_COHORT: &str = "(
     OR EXISTS (
         SELECT 1 FROM (
             SELECT o.topic,c.session_mode,c.session_key,
-                ROW_NUMBER() OVER (session ORDER BY (o.topic IS NOT NULL) DESC,o.checked DESC,o.check_id DESC) AS topic_order,
+                ROW_NUMBER() OVER (session ORDER BY (catalog_term(o.topic)!='') DESC,o.checked DESC,o.check_id DESC) AS topic_order,
                 FIRST_VALUE(o.title) OVER (session ORDER BY (o.title IS NOT NULL) DESC,o.checked DESC,o.check_id DESC) AS title,
                 FIRST_VALUE(CASE WHEN o.tags_known THEN o.check_id END)
                     OVER (session ORDER BY o.tags_known DESC,o.checked DESC,o.check_id DESC) AS tag_check
             FROM observed_video o JOIN account_check c ON c.id=o.check_id
             WHERE o.platform=v.platform AND o.post=v.post
             WINDOW session AS (PARTITION BY c.session_mode,c.session_key)
-        ) s WHERE s.topic_order=1 AND catalog_term(COALESCE(s.topic,'Uncategorized'))=catalog_term(?2)
+        ) s WHERE s.topic_order=1 AND catalog_export_term(s.topic)=catalog_term(?2)
           AND NOT EXISTS (SELECT 1 FROM window_membership m WHERE m.platform=v.platform AND m.post=v.post
               AND m.term=catalog_term(?2) AND m.session_mode=s.session_mode
               AND catalog_session_key(m.session_mode,m.session_label)=s.session_key)

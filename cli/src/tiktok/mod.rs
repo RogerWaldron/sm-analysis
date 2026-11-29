@@ -793,11 +793,11 @@ fn delete_topic(db: &mut Connection, raw_term: &str) -> Result<usize> {
             continue;
         }
         if !shared && !other_observations {
-            tx.execute("INSERT OR IGNORE INTO pending_media_cleanup
-                SELECT root,path,?1||':'||?2 FROM managed_media_file
+            tx.execute("INSERT OR REPLACE INTO pending_media_cleanup(root,path,recording,identity)
+                SELECT root,path,?1||':'||?2,identity FROM managed_media_file
                 WHERE platform=?1 AND post=?2 AND (path IN (
-                    SELECT movie FROM observation WHERE platform=?1 AND post=?2
-                    UNION SELECT thumbnail FROM observation WHERE platform=?1 AND post=?2
+                    SELECT movie FROM active_observation WHERE platform=?1 AND post=?2
+                    UNION SELECT thumbnail FROM active_observation WHERE platform=?1 AND post=?2
                     UNION SELECT attached_movie FROM video WHERE platform=?1 AND post=?2) OR discovered)",
                 key)?;
             tx.execute("DELETE FROM hashtag WHERE platform=?1 AND post=?2", key)?;
@@ -814,7 +814,7 @@ fn delete_topic(db: &mut Connection, raw_term: &str) -> Result<usize> {
         tx.execute("UPDATE video SET attached_movie=(SELECT movie FROM observed_video WHERE
                 platform=?1 AND post=?2 AND movie IS NOT NULL ORDER BY checked DESC,check_id DESC LIMIT 1)
                 WHERE platform=?1 AND post=?2 AND attached_movie IS NULL AND NOT EXISTS
-                (SELECT 1 FROM observation WHERE platform=?1 AND post=?2 AND catalog_term(topic)!=?3 AND movie IS NOT NULL)",
+                (SELECT 1 FROM active_observation WHERE platform=?1 AND post=?2 AND catalog_term(topic)!=?3 AND movie IS NOT NULL)",
                 params![platform,post,term])?;
         // Legacy retries can link a surviving favorite's rank to the original check.
         tx.execute("UPDATE observation SET topic=NULL WHERE platform=?1 AND post=?2 AND catalog_term(topic)=?3
@@ -926,7 +926,7 @@ fn normalize_session_label_key(mode: SessionMode, label: Option<&str>) -> String
 fn queue_post_exports(db: &Connection, platform: &str, ids: &[String]) -> Result<()> {
     db.execute("WITH changed(post) AS (SELECT value FROM json_each(?1))
         INSERT OR IGNORE INTO pending_hashtag_export(term,platform)
-        SELECT catalog_term(COALESCE(NULLIF(TRIM(topic),''),'Uncategorized')),platform
+        SELECT catalog_export_term(topic),platform
             FROM observation JOIN changed USING(post) WHERE platform=?2
         UNION SELECT term,platform FROM window_membership JOIN changed USING(post) WHERE platform=?2",
         params![serde_json::to_string(ids)?, platform])?;
@@ -1605,7 +1605,7 @@ fn validate_recovery(
     term: &str,
     scope: &str,
     session_key: &str,
-) -> Result<()> {
+) -> Result<Option<i64>> {
     let key = params![
         check.platform.as_str(),
         scope,
@@ -1640,9 +1640,9 @@ fn validate_recovery(
             ])?;
         ensure!(
             !missing,
-            "original window check digest is unavailable; restore the catalog from a backup to recover this observation"
+            "original window check digest is unavailable or ambiguous; inspect marked history or restore a backup to verify this observation"
         );
-        return Ok(());
+        return Ok(None);
     }
     let mut candidate = check.clone();
     let mut spellings = vec![check.videos[0].topic.clone()];
@@ -1662,7 +1662,13 @@ fn validate_recovery(
         for topic in &spellings {
             candidate.videos[0].topic.clone_from(topic);
             if format!("{:x}", Sha256::digest(serde_json::to_vec(&candidate)?)) == digest {
-                return Ok(());
+                // The same fingerprint may have supplied this rank through a single-post check.
+                let original = db.query_row("SELECT c.id FROM account_check c JOIN observation o ON c.id=o.check_id
+                    WHERE c.platform=?1 AND c.checked=?3 AND c.session_mode=?4 AND c.session_key=?5 AND c.digest=?6
+                    AND (c.scope=?2 OR c.scope='post:'||o.post) AND o.post=?7 ORDER BY c.id LIMIT 1",
+                    params![check.platform.as_str(),scope,check.checked_at,check.session_mode.as_str(),session_key,
+                        digest,check.videos[0].post_id], |r| r.get(0)).optional()?;
+                return Ok(original);
             }
         }
     }
@@ -1681,8 +1687,9 @@ fn store_check_with_window(tx: &Connection, check: Check, base: &Path, window: O
     let scope = if let Some((term, window)) = window {
         format!("{scope}:window:{}:{window}:{term}", window.len())
     } else { scope };
-    if let Some((term, _)) = window {
-        validate_recovery(tx, &check, term, &scope, &session_key)?;
+    if let Some((term, _)) = window
+        && let Some(id) = validate_recovery(tx, &check, term, &scope, &session_key)? {
+        return Ok(id);
     }
     let existing: Option<(i64, String, Option<String>)> = tx
         .query_row(
@@ -1946,6 +1953,10 @@ fn connect(path: &Path) -> Result<Connection> {
         rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx| Ok(ctx.get::<Option<String>>(0)?.unwrap_or_default().trim().to_lowercase()),
     )?;
+    db.create_scalar_function("catalog_export_term", 1, rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+        let term = topic_key(&ctx.get::<Option<String>>(0)?.unwrap_or_default());
+        Ok(if term.is_empty() { "uncategorized".to_owned() } else { term })
+    })?;
     db.create_scalar_function("catalog_window", 5, rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
         let platform: String = ctx.get(0)?;
         Ok(if platform == "tiktok" { "tiktok" } else if is_youtube_short_row(
@@ -1965,7 +1976,7 @@ fn connect(path: &Path) -> Result<Connection> {
         )?;
         ensure!(empty, "selected database already contains other tables");
         tx.execute_batch(include_str!("schema.sql"))?;
-    } else if app == CREATOR_DB_APP_ID && (1..=20).contains(&version) {
+    } else if app == CREATOR_DB_APP_ID && (1..=21).contains(&version) {
         if version < 2 {
             tx.execute_batch(
                 "ALTER TABLE account_check ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated'));
@@ -2207,6 +2218,9 @@ fn connect(path: &Path) -> Result<Connection> {
             platform TEXT NOT NULL, post TEXT NOT NULL, PRIMARY KEY(platform,post)
         ) WITHOUT ROWID;")?;
     }
+    if version < 21 {
+        tx.execute_batch(include_str!("active_observation.sql"))?;
+    }
     if version < 15 {
         migrate_v15(&tx)?;
     }
@@ -2215,7 +2229,7 @@ fn connect(path: &Path) -> Result<Connection> {
     }
     tx.commit()?;
     db.pragma_update(None, "foreign_keys", true)?;
-    if version < 20 {
+    if version < 21 {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prior: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if prior < 20 {
@@ -2228,11 +2242,15 @@ fn connect(path: &Path) -> Result<Connection> {
                 check_id INTEGER PRIMARY KEY REFERENCES account_check(id) ON DELETE CASCADE
             );")?;
             if prior < 19 { topic_migration::migrate(&tx)?; }
-            if (17..=19).contains(&prior) {
+        }
+        if prior < 21 {
+            if (17..=20).contains(&prior) {
                 tx.execute_batch(include_str!("repair_merged_checks.sql"))?;
             }
+            tx.execute_batch(include_str!("recover_rank_bindings.sql"))?;
             tx.execute_batch(include_str!("migrate_v20.sql"))?;
-            media::remember_current_files(&tx)?;
+            media::upgrade_ownership(&tx, prior)?;
+            tx.execute_batch("PRAGMA user_version=21;")?;
         }
         tx.commit()?;
     }
@@ -2504,9 +2522,10 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             tx.commit()?;
         }
         CatalogCommand::Library => {
-            let tx = db.transaction()?;
-            println!("{}", serde_json::to_string(&library::read(&tx)?)?);
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let library = library::read(&tx)?;
             tx.commit()?;
+            println!("{}", serde_json::to_string(&library)?);
         }
         CatalogCommand::History { post_id, platform } => {
             let mut statement = db.prepare(

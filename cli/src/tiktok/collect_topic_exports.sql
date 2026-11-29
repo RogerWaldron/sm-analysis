@@ -8,7 +8,7 @@ INSERT OR IGNORE INTO changed_post
     UNION SELECT CASE w.window WHEN 'tiktok' THEN 'tiktok' ELSE 'youtube' END,j.key
         FROM completed_ranking w,json_each(w.assignments) j WHERE catalog_term(w.term) IN affected_term;
 INSERT OR IGNORE INTO pending_hashtag_export
-    SELECT catalog_term(COALESCE(NULLIF(trim(topic),''),'Uncategorized')),platform
+    SELECT catalog_export_term(topic),platform
         FROM observation JOIN changed_post USING(platform,post)
     UNION SELECT catalog_term(term),platform FROM window_membership JOIN changed_post USING(platform,post);
 

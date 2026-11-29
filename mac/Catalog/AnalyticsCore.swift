@@ -162,12 +162,12 @@ enum AnalyticsCore {
 
         let withViews = videos.filter { ($0.views ?? 0) > 0 }
         let byCreator = Dictionary(grouping: withViews, by: \.creatorId)
-        let shares: [(id: String, handle: String, views: Double)] = byCreator.map { id, group in
+        let shares: [(id: String, handle: String, views: Int128)] = byCreator.map { id, group in
             let handle = group.map(\.handle.rawValue).min() ?? ""
-            let views = group.compactMap(\.views).reduce(0.0) { $0 + Double($1) }
+            let views = group.compactMap(\.views).reduce(Int128.zero) { $0 + Int128($1) }
             return (id, handle, views)
         }
-        let totalViews = shares.reduce(0.0) { $0 + $1.views }
+        let totalViews = shares.reduce(Int128.zero) { $0 + $1.views }
         let topCreator = shares.max { a, b in a.views == b.views ? a.id > b.id : a.views < b.views }
         let topShare: Double? = (totalViews > 0)
             ? topCreator.map { Double($0.views) / Double(totalViews) }

@@ -25,6 +25,34 @@ fn file_location(path: &Path) -> Option<PathBuf> {
     None
 }
 
+// A pathname may name a different file when a disconnected volume returns.
+fn file_identity(path: &Path) -> io::Result<Option<String>> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    Ok(metadata.is_file().then(|| {
+        format!(
+            "{}:{}:{}:{}:{}",
+            metadata.dev(),
+            metadata.ino(),
+            metadata.len(),
+            metadata.mtime(),
+            metadata.mtime_nsec()
+        )
+    }))
+}
+
+// An unreadable attachment can still be recorded without authorizing its removal.
+fn observed_identity(path: &Path) -> io::Result<Option<String>> {
+    match file_identity(path) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+        other => other,
+    }
+}
+
 pub(super) fn remember_path(
     db: &Connection,
     root: &Path,
@@ -33,20 +61,39 @@ pub(super) fn remember_path(
     path: &Path,
 ) -> Result<()> {
     if file_location(path).is_some_and(|file| file.starts_with(root)) {
-        db.execute("INSERT INTO managed_media_file(platform,post,path,root) VALUES (?1,?2,?3,?4) ON CONFLICT(platform,post,path) DO UPDATE SET discovered=0, root=excluded.root",
-            rusqlite::params![platform,post,path.to_str(),root.to_str()])?;
+        db.execute("INSERT INTO managed_media_file(platform,post,path,root,identity) VALUES (?1,?2,?3,?4,?5)
+            ON CONFLICT(platform,post,path) DO UPDATE SET discovered=0, root=excluded.root,
+            identity=COALESCE(excluded.identity,managed_media_file.identity)",
+            rusqlite::params![platform,post,path.to_str(),root.to_str(),observed_identity(path)?])?;
     }
     Ok(())
 }
 
-pub(super) fn remember_current_files(db: &Connection) -> Result<()> {
+pub(super) fn upgrade_ownership(db: &Connection, prior: i64) -> Result<()> {
+    for table in ["managed_media_file", "pending_media_cleanup"] {
+        if !db
+            .prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name='identity'")?
+            .exists([table])?
+        {
+            db.execute(&format!("ALTER TABLE {table} ADD COLUMN identity TEXT"), [])?;
+        }
+    }
+    db.execute_batch("CREATE TABLE IF NOT EXISTS deferred_media_scan(root TEXT PRIMARY KEY) WITHOUT ROWID;
+        INSERT OR IGNORE INTO pending_hashtag_export SELECT 'uncategorized',platform FROM observed_video WHERE catalog_term(topic)='';
+        DELETE FROM pending_hashtag_export WHERE term='';
+        INSERT OR IGNORE INTO deferred_root_export SELECT root,'uncategorized',platform FROM deferred_root_export WHERE term='';
+        DELETE FROM deferred_root_export WHERE term='';")?;
     let root = super::playlist::selected_root(db)?;
     let mut paths = db.prepare(
-        "SELECT platform,post,movie FROM observation WHERE movie IS NOT NULL
-        UNION SELECT platform,post,thumbnail FROM observation WHERE thumbnail IS NOT NULL
-        UNION SELECT platform,post,attached_movie FROM video WHERE attached_movie IS NOT NULL",
+        "WITH refs(platform,post,path) AS (
+        SELECT platform,post,movie FROM active_observation WHERE movie IS NOT NULL
+        UNION SELECT platform,post,thumbnail FROM active_observation WHERE thumbnail IS NOT NULL
+        UNION SELECT platform,post,attached_movie FROM video WHERE attached_movie IS NOT NULL)
+        SELECT platform,post,path FROM refs r WHERE ?1<20 OR EXISTS (
+            SELECT 1 FROM managed_media_file m WHERE (m.platform,m.post,m.path,m.root)=
+                (r.platform,r.post,r.path,?2) AND NOT m.discovered)",
     )?;
-    for row in paths.query_map([], |r| {
+    for row in paths.query_map(rusqlite::params![prior, root.to_str()], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
@@ -95,7 +142,7 @@ pub(super) fn attach(db: &Connection, platform: &str, post: &str, path: &Path) -
 
 fn catalog_posts(db: &Connection) -> Result<HashSet<PostKey>> {
     Ok(db
-        .prepare("SELECT platform,post FROM video")?
+        .prepare("SELECT DISTINCT platform,post FROM observed_video")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?)
 }
@@ -112,6 +159,12 @@ pub(super) fn remember_discoveries(
     if posts.is_empty() || !root.is_dir() {
         return Ok(());
     }
+    let missing = missing_movies(db, posts)?;
+    discover_and_remember(db, root, &missing, posts)?;
+    Ok(())
+}
+
+fn missing_movies(db: &Connection, posts: &HashSet<PostKey>) -> Result<HashSet<PostKey>> {
     let mut missing = HashSet::new();
     let mut current_movie = db.prepare(&format!(
         "SELECT {LIBRARY_MOVIE} FROM video v WHERE v.platform=?1 AND v.post=?2"
@@ -122,22 +175,54 @@ pub(super) fn remember_discoveries(
             missing.insert(key.clone());
         }
     }
-    let mut discovered = HashMap::new();
-    visit_sources(db, root, &missing, |key, path, explicit| {
-        // A stored reference already carries its original ownership decision.
-        add_source(&mut discovered, key, (!explicit).then_some(path));
+    Ok(missing)
+}
+
+pub(super) fn discover_and_remember(
+    db: &Connection,
+    root: &Path,
+    missing: &HashSet<PostKey>,
+    inspected: &HashSet<PostKey>,
+) -> Result<HashMap<PostKey, Option<PathBuf>>> {
+    let mut matches = HashMap::new();
+    let mut stored = HashSet::new();
+    visit_sources(db, root, missing, |key, path, explicit| {
+        if explicit {
+            stored.insert(path.clone());
+        }
+        add_source(&mut matches, key, Some(path));
     })?;
-    for (platform, post) in posts {
-        db.execute("DELETE FROM managed_media_file WHERE platform=?1 AND post=?2 AND root=?3 AND discovered",
-            rusqlite::params![platform,post,root.to_str()])?;
-    }
-    for ((platform, post), path) in discovered {
+    let mut forget = db.prepare(
+        "DELETE FROM managed_media_file WHERE platform=?1 AND post=?2 AND root=?3
+        AND discovered AND path IS NOT ?4",
+    )?;
+    let mut remember = db.prepare(
+        "INSERT INTO managed_media_file(platform,post,path,root,discovered,identity)
+        VALUES (?1,?2,?3,?4,1,?5) ON CONFLICT(platform,post,path) DO NOTHING",
+    )?;
+    for key in inspected {
+        let (platform, post) = key;
+        let path = matches
+            .get(key)
+            .and_then(Option::as_ref)
+            .filter(|p| !stored.contains(*p));
+        forget.execute(rusqlite::params![
+            platform,
+            post,
+            root.to_str(),
+            path.and_then(|p| p.to_str())
+        ])?;
         if let Some(path) = path {
-            db.execute("INSERT OR IGNORE INTO managed_media_file(platform,post,path,root,discovered) VALUES (?1,?2,?3,?4,1)",
-                rusqlite::params![platform,post,path.to_str(),root.to_str()])?;
+            remember.execute(rusqlite::params![
+                platform,
+                post,
+                path.to_str(),
+                root.to_str(),
+                observed_identity(path)?
+            ])?;
         }
     }
-    Ok(())
+    Ok(matches)
 }
 
 pub(super) fn configured(db: &Connection) -> Result<Option<PathBuf>> {
@@ -157,7 +242,15 @@ pub(super) fn configure(db: &mut Connection, database: &Path, path: &Path) -> Re
         .context("media folder path must be valid UTF-8")?;
     if previous != root {
         if previous.is_dir() {
-            remember_discoveries(&tx, &previous, &catalog_posts(&tx)?)?;
+            if let Err(error) = remember_discoveries(&tx, &previous, &catalog_posts(&tx)?) {
+                if error.downcast_ref::<io::Error>().is_none() {
+                    return Err(error);
+                }
+                tx.execute(
+                    "INSERT OR IGNORE INTO deferred_media_scan VALUES (?1)",
+                    [previous.to_str()],
+                )?;
+            }
         }
         tx.execute("INSERT OR IGNORE INTO deferred_root_export SELECT ?1,term,platform FROM pending_hashtag_export",
             [previous.to_str().context("invalid previous media folder path")?])?;
@@ -174,11 +267,13 @@ pub(super) fn configure(db: &mut Connection, database: &Path, path: &Path) -> Re
         super::playlist::write_index(&tx, database, &id)?;
     }
     super::playlist::queue_existing_exports(&tx, &root)?;
-    tx.execute_batch("INSERT OR IGNORE INTO pending_hashtag_export
-        SELECT catalog_term(COALESCE(NULLIF(TRIM(topic),''),'Uncategorized')),platform FROM observed_video
+    tx.execute_batch(
+        "INSERT OR IGNORE INTO pending_hashtag_export
+        SELECT catalog_export_term(topic),platform FROM observed_video
         UNION SELECT term,platform FROM window_membership
         UNION SELECT catalog_term(query),platform FROM niche_suggestion
-        UNION SELECT catalog_term(query),platform FROM niche_creator;")?;
+        UNION SELECT catalog_term(query),platform FROM niche_creator;",
+    )?;
     tx.execute("INSERT OR IGNORE INTO pending_hashtag_export SELECT term,platform FROM deferred_root_export WHERE root=?1", [root_key])?;
     tx.execute("DELETE FROM deferred_root_export WHERE root=?1", [root_key])?;
     tx.commit()?;
@@ -189,16 +284,30 @@ pub(super) fn finish_pending_cleanup(db: &mut Connection) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let selected = super::playlist::selected_root(&tx)?;
     let root_key = selected.to_str().context("invalid media folder path")?;
+    if tx
+        .prepare("SELECT 1 FROM deferred_media_scan WHERE root=?1")?
+        .exists([root_key])?
+    {
+        ensure!(
+            selected.is_dir(),
+            "media folder is unavailable: {}",
+            selected.display()
+        );
+        remember_discoveries(&tx, &selected, &catalog_posts(&tx)?)?;
+        tx.execute("DELETE FROM deferred_media_scan WHERE root=?1", [root_key])?;
+    }
     let paths = tx
-        .prepare("SELECT path,recording FROM pending_media_cleanup WHERE root=?1")?
+        .prepare("SELECT path,recording,identity FROM pending_media_cleanup WHERE root=?1")?
         .query_map([root_key], |r| {
             Ok((
                 PathBuf::from(r.get::<_, String>(0)?),
                 r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if paths.is_empty() {
+        tx.commit()?;
         return Ok(());
     }
     ensure!(
@@ -210,8 +319,8 @@ pub(super) fn finish_pending_cleanup(db: &mut Connection) -> Result<()> {
     let mut retained = HashSet::new();
     {
         let mut stmt = tx.prepare(
-            "SELECT movie FROM observation WHERE movie IS NOT NULL
-            UNION SELECT thumbnail FROM observation WHERE thumbnail IS NOT NULL
+            "SELECT movie FROM active_observation WHERE movie IS NOT NULL
+            UNION SELECT thumbnail FROM active_observation WHERE thumbnail IS NOT NULL
             UNION SELECT attached_movie FROM video WHERE attached_movie IS NOT NULL",
         )?;
         for raw in stmt.query_map([], |r| r.get::<_, String>(0))? {
@@ -220,11 +329,16 @@ pub(super) fn finish_pending_cleanup(db: &mut Connection) -> Result<()> {
             }
         }
     }
-    visit_sources(&tx, &root, &catalog_posts(&tx)?, |_, path, _| {
-        retained.insert(path);
-    })?;
+    visit_sources(
+        &tx,
+        &root,
+        &missing_movies(&tx, &catalog_posts(&tx)?)?,
+        |_, path, _| {
+            retained.insert(path);
+        },
+    )?;
     let mut errors = Vec::new();
-    for (path, recording) in paths {
+    for (path, recording, identity) in paths {
         let restored = recording
             .split_once(':')
             .context("invalid pending recording ID")?;
@@ -232,7 +346,9 @@ pub(super) fn finish_pending_cleanup(db: &mut Connection) -> Result<()> {
             .prepare("SELECT 1 FROM video WHERE platform=?1 AND post=?2")?
             .exists([restored.0, restored.1])?
         {
-            if let Err(error) = remove_retired_file(&root, &path, &recording, &retained) {
+            if let Err(error) =
+                remove_retired_file(&root, &path, &recording, identity.as_deref(), &retained)
+            {
                 errors.push(format!("cleaning {}: {error}", path.display()));
                 continue;
             }
@@ -251,6 +367,7 @@ fn remove_retired_file(
     root: &Path,
     path: &Path,
     recording: &str,
+    identity: Option<&str>,
     retained: &HashSet<PathBuf>,
 ) -> Result<()> {
     let (Some(directory), Some(name)) = (path.parent(), path.file_name()) else {
@@ -263,6 +380,9 @@ fn remove_retired_file(
     };
     let file = parent.join(name);
     if !parent.starts_with(root) || retained.contains(&file) || file.is_symlink() {
+        return Ok(());
+    }
+    if identity.is_none() || file_identity(&file)?.as_deref() != identity {
         return Ok(());
     }
     let sidecar = parent.join("lesson.json");
@@ -309,7 +429,7 @@ pub(super) type PostKey = (String, String);
 pub(super) fn movie_references(db: &Connection) -> Result<HashMap<PathBuf, HashSet<PostKey>>> {
     let mut stmt = db.prepare(
         "SELECT platform,post,attached_movie FROM video WHERE attached_movie IS NOT NULL
-        UNION SELECT platform,post,movie FROM observation WHERE movie IS NOT NULL",
+        UNION SELECT platform,post,movie FROM active_observation WHERE movie IS NOT NULL",
     )?;
     let mut owners = HashMap::<_, HashSet<_>>::new();
     for row in stmt.query_map([], |r| Ok(((r.get(0)?, r.get(1)?), r.get::<_, String>(2)?)))? {
@@ -329,7 +449,7 @@ pub(super) fn sources(
 ) -> Result<HashMap<PostKey, Option<PathBuf>>> {
     let mut matches = HashMap::new();
     visit_sources(db, root, missing, |key, path, _| {
-        add_source(&mut matches, key, Some(path));
+        add_source(&mut matches, key, Some(path))
     })?;
     Ok(matches)
 }

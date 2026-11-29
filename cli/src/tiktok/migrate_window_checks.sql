@@ -1,9 +1,3 @@
--- Retain the original measurements and scope for displaced checks, while keeping
--- exactly one active check for each canonical idempotency key.
-CREATE TABLE IF NOT EXISTS superseded_window_check (
-    check_id INTEGER PRIMARY KEY REFERENCES account_check(id) ON DELETE CASCADE,
-    original_scope TEXT NOT NULL
-);
 CREATE TEMP TABLE accepted_check (
     scope TEXT,checked INTEGER,session_mode TEXT,session_key TEXT,
     PRIMARY KEY(scope,checked,session_mode,session_key)

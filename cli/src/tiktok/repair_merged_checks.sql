@@ -9,9 +9,9 @@ WHERE legacy_term(o.topic)!=w.term AND EXISTS (
     SELECT 1 FROM topic_export_alias WHERE term=w.term AND legacy_term(alias)!=term)
     AND COALESCE(s.original_scope,c.scope)='post:'||o.post||':window:'||length(w.window)||':'||w.window||':'||w.term
     AND NOT EXISTS (SELECT 1 FROM json_each(w.assignments) WHERE key=o.post)
-    AND EXISTS (SELECT 1 FROM window_removal r WHERE
+    AND (s.check_id IS NOT NULL OR EXISTS (SELECT 1 FROM window_removal r WHERE
         (r.term,r.window,r.session_mode,r.session_label,r.platform,r.post,r.removed_at)=
-        (w.term,w.window,w.session_mode,w.session_label,o.platform,o.post,c.checked))
+        (w.term,w.window,w.session_mode,w.session_label,o.platform,o.post,c.checked)))
     AND NOT EXISTS (SELECT 1 FROM rank_snapshot WHERE check_id=c.id);
 
 -- Keep both records when another check already occupies the original identity.

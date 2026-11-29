@@ -243,6 +243,13 @@ struct CatalogTests {
             "rendererContext": ["commandContext": ["onTap": command]]]]
         let contextual: [String: Any] = ["videoWithContextRenderer": ["videoId": firstID,
             "navigationEndpoint": ["reelWatchEndpoint": ["videoId": firstID]]]]
+        func webCard(_ destination: String) -> [String: Any] {
+            ["videoWithContextRenderer": ["videoId": firstID, "navigationEndpoint": [
+                "watchEndpoint": ["videoId": firstID],
+                "commandMetadata": ["webCommandMetadata": ["url": destination]]]]]
+        }
+        let playlist: [String: Any] = ["playlistRenderer": ["playlistId": "PLsample",
+            "videos": [["childVideoRenderer": ["navigationEndpoint": ["watchEndpoint": ["videoId": firstID]]]]]]]
         let newRenderer: [String: Any] = ["newCard": ["onTap": command]]
         let unknown: [String: Any] = ["unrecognizedContainer": ["item": modern]]
         let undecoded: [String: Any] = ["lockupViewModel": ["contentType": "LOCKUP_CONTENT_TYPE_VIDEO"]]
@@ -250,6 +257,8 @@ struct CatalogTests {
         let expected = [firstID] + Array(ids.prefix(99))
         let fixtures: [([[String: Any]], [String])] = [
             ([generic, first] + reels, expected), ([first, generic] + reels, expected),
+            ([webCard("/shorts/" + firstID)] + reels, expected), ([playlist] + reels, ids),
+            (head + [webCard("/shorts/conflicting")] + reels, Array(ids.prefix(3))),
             ([contextual] + reels, expected), (head + [newRenderer] + reels, Array(ids.prefix(3))),
             ([modern] + reels, expected), (head + [unknown] + reels, Array(ids.prefix(3))),
             (head + [undecoded] + reels, Array(ids.prefix(3)))]
@@ -1109,6 +1118,14 @@ struct CatalogTests {
         let empty = AnalyticsCore.computeFormatSlice(videos: [], outlierCount: 0)
         try expectEqual(empty.opportunityScore, 0)
         try expectEqual(empty.videoCount, 0)
+
+        let aa = try decodeVideo(platform: "youtube", postId: "a", handle: "aa", views: Int.max - 1)
+        let zz = try decodeVideo(platform: "youtube", postId: "z", handle: "zz", views: Int.max)
+        for videos in [[aa, zz], [zz, aa]] {
+            let slice = AnalyticsCore.computeFormatSlice(videos: videos, outlierCount: 0)
+            try expectEqual(slice.topCreatorHandle, "zz")
+            try expectEqual(slice.topCreatorShare, 0.5)
+        }
 
         // Open, high-reach, commercial TikTok slice vs dominated low-reach YouTube slice
         let ttVideos = [

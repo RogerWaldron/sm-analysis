@@ -114,3 +114,11 @@
 | FP-112–114, FP-117 | Record managed media ownership, use the same discovery rules before and after deletion, and republish current topics when selecting a destination. Repeat the disconnected, switched-root, external attachment and newly claimed movie cases. |
 | FP-119–120 | Decode primary video evidence and keep unordered fallback links out of ranking sync. Submit corrected fixtures at the same timestamp. |
 | FP-121–122 | Use wide totals for creator rankings and widen operands before computing engagement ratios. Check decoded maximum counts, sorting and display. |
+
+## FP-123 through FP-135
+
+| Findings | Repair and verification |
+| --- | --- |
+| FP-123–126, FP-135 | Track file identity from discovery through cleanup, persist observed discoveries, retry incomplete folder scans, and share eligibility and active ownership rules. Repeat the replacement, disconnected, unreadable and archived-file cases with disposable folders. |
+| FP-127–130 | Reconcile sealed ranks with surviving digest and check evidence, return the validated observation on retry, and exclude archived references during pruning. Compare fresh, direct and stepped upgrades with both replay orders and subsequent removals. |
+| FP-131–134 | Classify primary navigation and playlist cards, compare exact scorecard totals and share one export key for blank topics. Run production parser, projection and folder-publication fixtures at the reported boundaries. |

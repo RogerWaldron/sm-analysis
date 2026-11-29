@@ -1167,7 +1167,7 @@ fn upgrading_v11_preserves_scope_and_recovers_chronological_rank() {
     assert_eq!(db.json(&["library"])["nicheCreators"].as_array().unwrap().len(), 2);
     let conn = rusqlite::Connection::open(path).unwrap();
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 20);
+    assert_eq!(version, 21);
 }
 
 #[test]
@@ -2847,6 +2847,9 @@ fn migration_retires_unopposed_losing_measurement_and_republishes_shared_post() 
         vec![ranked(1, 1)],
         json!({"term":"café","complete":true}),
     );
+    let outtake = root.join("outtake.mov");
+    fs::write(&outtake, b"rejected movie").unwrap();
+    q["video"]["moviePath"] = json!(outtake);
     q["video"]["views"] = json!(999);
     db.sync(1000, vec![q], json!({"term":"alias","complete":true}));
     let total = |creator: &str| -> Value {
@@ -2868,7 +2871,12 @@ fn migration_retires_unopposed_losing_measurement_and_republishes_shared_post() 
     let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
     let archived: i64 = conn.query_row("SELECT views FROM superseded_window_check JOIN observation USING(check_id) WHERE post='v2'", [], |r| r.get(0)).unwrap();
     assert_eq!(archived, 999);
+    let library = db.json(&["library"]);
+    let q = library["videos"].as_array().unwrap().iter().find(|v| v["postId"] == "v2").unwrap();
+    assert_eq!(q["downloaded"], false);
+    db.ok(&["organize-media"]);
     assert_eq!(db.json(&["delete-topic", "shared"])["removed"], 1);
+    assert_eq!(fs::read(outtake).unwrap(), b"rejected movie");
     let mut replacement = ranked(2, 1);
     replacement["creator"] = json!("newowner");
     assert_eq!(db.sync(3000, vec![replacement], json!({"term":"new"}))["saved"], 1);
@@ -3077,7 +3085,8 @@ fn merged_alias_partial_history_survives_v18_and_v19_upgrades() {
         )
         .unwrap();
         if version == 19 {
-            conn.execute_batch("INSERT INTO superseded_window_check
+            conn.execute_batch("UPDATE window_removal SET removed_at=3000 WHERE post='v2';
+                INSERT INTO superseded_window_check
                 SELECT id,scope FROM account_check WHERE checked=1000 AND scope LIKE 'post:v2:%';
                 UPDATE account_check SET scope='post:retired-window:'||id WHERE id IN (SELECT check_id FROM superseded_window_check);").unwrap();
         }
@@ -3159,4 +3168,265 @@ fn deletion_preserves_external_attachments_and_ambiguous_discoveries() {
     assert_eq!(db.json(&["library"])["videos"][0]["downloaded"], false);
     assert_eq!(db.json(&["delete-topic", "old"])["removed"], 1);
     assert!(root.join("42.mp4").is_file() && root.join("42.mov").is_file());
+}
+
+#[test]
+fn retired_discoveries_require_the_file_seen_by_the_library() {
+    for disconnect in [false, true] {
+        let db = Catalog::new();
+        let root = db.0.path().join("media");
+        let offline = db.0.path().join("offline");
+        fs::create_dir(&root).unwrap();
+        db.ok(&["media-folder", root.to_str().unwrap()]);
+        let unchanged = root.join("41.mp4");
+        let changed = root.join("42.mp4");
+        fs::write(&unchanged, b"owned").unwrap();
+        fs::write(&changed, b"original").unwrap();
+        db.save(&check(
+            1000,
+            json!([{"postId":"41","topic":"tea"},{"postId":"42","topic":"tea"}]),
+        ));
+        let library = db.json(&["library"]);
+        assert!(
+            library["videos"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|v| v["downloaded"] == true)
+        );
+        fs::rename(&changed, root.join("archive.mov")).unwrap();
+        fs::write(&changed, b"replacement").unwrap();
+        if disconnect {
+            fs::rename(&root, &offline).unwrap();
+        }
+        assert_eq!(db.json(&["delete-topic", "tea"])["removed"], 2);
+        if disconnect {
+            fs::rename(&offline, &root).unwrap();
+            db.ok(&["delete-topic", "tea"]);
+        }
+        assert_eq!(fs::read(changed).unwrap(), b"replacement");
+        assert_eq!(fs::read(root.join("archive.mov")).unwrap(), b"original");
+        assert!(!unchanged.exists());
+    }
+}
+
+#[test]
+fn only_posts_missing_a_movie_can_claim_a_retired_numeric_file() {
+    for missing in [false, true] {
+        let db = Catalog::new();
+        let root = db.0.path().join("media");
+        fs::create_dir(&root).unwrap();
+        db.ok(&["media-folder", root.to_str().unwrap()]);
+        let path = root.join("123.mp4");
+        let own = root.join("attached.mov");
+        fs::write(&path, b"discovery").unwrap();
+        if !missing {
+            fs::write(&own, b"attached").unwrap();
+        }
+        db.save(&check(
+            1000,
+            json!([{"postId":"1","topic":"old","moviePath":path},
+            {"postId":"123","topic":"new","moviePath":own}]),
+        ));
+        assert_eq!(db.json(&["delete-topic", "old"])["removed"], 1);
+        assert_eq!(path.exists(), missing);
+        assert_eq!(db.json(&["library"])["videos"][0]["downloaded"], true);
+    }
+}
+
+#[test]
+fn folder_selection_exports_absent_and_blank_topics_together() {
+    let db = Catalog::new();
+    db.save(&check(
+        1000,
+        json!([{"postId":"1"},{"postId":"2","topic":"  "},
+        {"postId":"3","topic":"\t"},{"postId":"4","topic":"\u{2003}"}]),
+    ));
+    let root = db.0.path().join("media");
+    fs::create_dir(&root).unwrap();
+    db.ok(&["media-folder", root.to_str().unwrap()]);
+    let export: Value =
+        serde_json::from_slice(&fs::read(root.join("uncategorized/tiktok/hashtags.json")).unwrap())
+            .unwrap();
+    assert_eq!(export["totalPosts"], 4);
+    let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+    assert!(
+        !conn
+            .prepare("SELECT 1 FROM pending_hashtag_export")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+}
+
+#[test]
+fn reused_checks_survive_session_aliases_and_legacy_cross_topic_ranks() {
+    for legacy in [false, true] {
+        for altered_first in [false, true] {
+            let db = Catalog::new();
+            let video = json!({"postId":"p","views":100,"topic":"other","creativeFormat":"YouTube Long-Form"});
+            db.save(&json!({"platform":"youtube","creator":"author","source":"test","status":"complete","singlePost":true,
+                "checkedAt":1000,"sessionMode":"authenticated","sessionLabel":"Work","videos":[video]}));
+            let original = json!({"rank":1,"creator":"author","video":video});
+            let mut options = json!({"term":"coffee","complete":true,"sessionMode":"authenticated","sessionLabel":"Work"});
+            assert_eq!(
+                db.sync(1000, vec![original.clone()], options.clone())["saved"],
+                1
+            );
+            if legacy {
+                let conn =
+                    rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+                conn.execute_batch("DELETE FROM window_recovery; PRAGMA user_version=19;")
+                    .unwrap();
+            }
+            options["sessionLabel"] = json!("work");
+            for altered in [altered_first, !altered_first] {
+                let mut entry = original.clone();
+                if altered {
+                    entry["video"]["views"] = json!(999);
+                }
+                assert_eq!(
+                    db.sync(1000, vec![entry], options.clone())["saved"],
+                    if altered { 0 } else { 1 }
+                );
+            }
+            let history = db.json(&["history", "p", "--platform", "youtube"]);
+            assert_eq!(history.as_array().unwrap().len(), 1);
+            assert_eq!(history[0]["views"], 100);
+        }
+    }
+}
+
+#[test]
+fn contradictory_legacy_rank_candidates_need_a_snapshot_link() {
+    for linked in [false, true] {
+        for altered_first in [false, true] {
+            let db = Catalog::new();
+            let mut v = json!({"postId":"p","views":100,"topic":"coffee","creativeFormat":"YouTube Long-Form"});
+            let original = json!({"rank":1,"creator":"author","video":v});
+            db.save(
+                &json!({"platform":"youtube","creator":"author","source":"test","status":"complete",
+                "singlePost":true,"checkedAt":1000,"videos":[v]}),
+            );
+            let options = json!({"term":"coffee","complete":true});
+            assert_eq!(
+                db.sync(1000, vec![original.clone()], options.clone())["saved"],
+                1
+            );
+            v["views"] = json!(999);
+            let altered = json!({"rank":1,"creator":"youtube_creator","video":v});
+            // Schema 19 could insert the altered check after sealing the rank with the single-post check.
+            assert_eq!(
+                db.sync(1000, vec![altered.clone()], json!({"term":"other"}))["saved"],
+                1
+            );
+            let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+            conn.execute_batch("DELETE FROM rank_snapshot WHERE term='other';
+                DELETE FROM window_membership WHERE term='other';
+                DELETE FROM window_recovery;
+                UPDATE account_check SET scope='post:p:window:12:youtube_long:coffee' WHERE scope LIKE '%:youtube_long:other';
+                PRAGMA user_version=19;").unwrap();
+            if linked {
+                conn.execute("UPDATE rank_snapshot SET check_id=(SELECT id FROM account_check WHERE scope='post:p')",[]).unwrap();
+            }
+            for is_altered in [altered_first, !altered_first] {
+                let entry = if is_altered { &altered } else { &original };
+                assert_eq!(
+                    db.sync(1000, vec![entry.clone()], options.clone())["saved"],
+                    if linked && !is_altered { 1 } else { 0 }
+                );
+            }
+            let history = db.json(&["history", "p", "--platform", "youtube"]);
+            let rows = history.as_array().unwrap();
+            assert_eq!(rows.len(), if linked { 1 } else { 2 });
+            assert_eq!(rows[0]["views"], 100);
+            if !linked {
+                assert!(rows.iter().all(|r| r["needsMigrationReview"] == true));
+            }
+        }
+    }
+}
+
+#[test]
+fn automatic_pruning_counts_surviving_observations_after_migration() {
+    for shared in [false, true] {
+        let db = Catalog::new();
+        db.sync(500, vec![ranked(2, 1)], json!({"term":"shared"}));
+        if shared {
+            db.sync(600, vec![ranked(2, 1)], json!({"term":"another"}));
+        }
+        db.sync(
+            1000,
+            vec![ranked(1, 1)],
+            json!({"term":"café","complete":true}),
+        );
+        db.sync(
+            1000,
+            vec![ranked(2, 1)],
+            json!({"term":"alias","complete":true}),
+        );
+        restore_v16_alias(&db);
+        let result = db.sync(
+            2000,
+            vec![ranked(3, 1)],
+            json!({"term":"shared","complete":true,"prune":true}),
+        );
+        assert_eq!(result["prunedCount"], if shared { 0 } else { 1 });
+        assert_eq!(
+            db.json(&["history", "v2", "--platform", "youtube"])
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            !shared
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn selecting_a_folder_defers_an_unreadable_previous_folder() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let db = Catalog::new();
+    let previous = db.0.path().join("media");
+    let next = db.0.path().join("new");
+    let restricted = previous.join("private");
+    fs::create_dir_all(&restricted).unwrap();
+    fs::create_dir(&next).unwrap();
+    db.ok(&["media-folder", previous.to_str().unwrap()]);
+    db.save(&check(1000, json!([{"postId":"42","topic":"tea"}])));
+    let movie = restricted.join("42.mov");
+    fs::write(&movie, b"file").unwrap();
+    fs::set_permissions(&restricted, fs::Permissions::from_mode(0)).unwrap();
+    let inaccessible = fs::read_dir(&restricted).is_err();
+    let switch = db.cmd(&["media-folder", next.to_str().unwrap()]);
+    fs::set_permissions(&restricted, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        switch.status.success(),
+        "{}",
+        String::from_utf8_lossy(&switch.stderr)
+    );
+    let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+    assert_eq!(
+        conn.query_row("SELECT path FROM media_folder", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        next.canonicalize().unwrap().to_str().unwrap()
+    );
+    assert_eq!(
+        conn.prepare("SELECT 1 FROM deferred_media_scan")
+            .unwrap()
+            .exists([])
+            .unwrap(),
+        inaccessible
+    );
+    db.ok(&["media-folder", previous.to_str().unwrap()]);
+    assert!(
+        !conn
+            .prepare("SELECT 1 FROM deferred_media_scan")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+    assert!(conn.prepare("SELECT 1 FROM managed_media_file WHERE post='42' AND discovered AND identity IS NOT NULL").unwrap().exists([]).unwrap());
 }

@@ -53,7 +53,7 @@ impl WindowPost<'_> {
             "SELECT EXISTS(SELECT 1 FROM window_membership WHERE platform=?5 AND post=?6 AND
                  (term,window,session_mode,session_label)!=(?1,?2,?3,?4))
              OR EXISTS(SELECT 1 FROM playlist_entry WHERE platform=?5 AND post=?6)
-             OR EXISTS(SELECT 1 FROM observation o JOIN account_check c ON c.id=o.check_id
+             OR EXISTS(SELECT 1 FROM active_observation o JOIN account_check c ON c.id=o.check_id
                  WHERE o.platform=?5 AND o.post=?6 AND
                  (catalog_term(o.topic),c.session_mode,catalog_session_key(c.session_mode,c.session_label))!=(?1,?3,catalog_session_key(?3,?4)))",
             self.key(), |row| row.get(0))?;
@@ -67,13 +67,17 @@ impl WindowPost<'_> {
         tx.execute("DELETE FROM observation WHERE platform=?1 AND post=?2 AND check_id IN
             (SELECT c.id FROM account_check c JOIN observation o ON c.id=o.check_id WHERE o.platform=?1 AND o.post=?2 AND c.checked<=?3)", cutoff)?;
         let remains: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM observation WHERE platform=?1 AND post=?2)",
+            "SELECT EXISTS(SELECT 1 FROM active_observation WHERE platform=?1 AND post=?2)
+                OR EXISTS(SELECT 1 FROM rank_snapshot WHERE platform=?1 AND post=?2)
+                OR EXISTS(SELECT 1 FROM window_membership WHERE platform=?1 AND post=?2)",
             [self.platform, self.post],
             |r| r.get(0),
         )?;
         if remains {
             return Ok(false);
         }
+        tx.execute("DELETE FROM hashtag WHERE platform=?1 AND post=?2", [self.platform,self.post])?;
+        tx.execute("DELETE FROM observation WHERE platform=?1 AND post=?2", [self.platform,self.post])?;
         tx.execute(
             "DELETE FROM video_comment WHERE platform=?1 AND post=?2",
             [self.platform, self.post],
