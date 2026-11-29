@@ -165,29 +165,33 @@ CREATE TABLE opportunity_keyword (
 CREATE TABLE rank_snapshot (
     term TEXT NOT NULL,
     window TEXT NOT NULL CHECK(window IN ('tiktok', 'youtube_shorts', 'youtube_long')),
+    session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated')),
+    session_label TEXT NOT NULL DEFAULT '',
     platform TEXT NOT NULL CHECK(platform IN ('tiktok', 'youtube')),
     post TEXT NOT NULL,
     scraped_at INTEGER NOT NULL,
     rank INTEGER NOT NULL CHECK(rank >= 1 AND rank <= 100),
-    PRIMARY KEY(term, window, platform, post, scraped_at),
+    PRIMARY KEY(term, window, session_mode, session_label, platform, post, scraped_at),
     FOREIGN KEY(platform, post) REFERENCES video(platform, post)
 );
 CREATE INDEX rank_snapshot_by_post ON rank_snapshot(platform, post, scraped_at);
-CREATE INDEX rank_snapshot_by_window ON rank_snapshot(term, window, scraped_at DESC);
+CREATE INDEX rank_snapshot_by_window ON rank_snapshot(term, window, session_mode, session_label, scraped_at DESC);
 
 CREATE TABLE window_membership (
     term TEXT NOT NULL,
     window TEXT NOT NULL CHECK(window IN ('tiktok', 'youtube_shorts', 'youtube_long')),
+    session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated')),
+    session_label TEXT NOT NULL DEFAULT '',
     platform TEXT NOT NULL CHECK(platform IN ('tiktok', 'youtube')),
     post TEXT NOT NULL,
     status TEXT NOT NULL CHECK(status IN ('top50', 'top100', 'dropped')),
     current_rank INTEGER CHECK(current_rank >= 1 AND current_rank <= 100),
     first_seen_at INTEGER NOT NULL,
     last_seen_at INTEGER NOT NULL,
-    PRIMARY KEY(term, window, platform, post),
+    PRIMARY KEY(term, window, session_mode, session_label, platform, post),
     FOREIGN KEY(platform, post) REFERENCES video(platform, post)
 );
-CREATE INDEX window_membership_lookup ON window_membership(term, window, status, current_rank);
+CREATE INDEX window_membership_lookup ON window_membership(term, window, session_mode, session_label, status, current_rank);
 
 PRAGMA application_id = 1397576780;
-PRAGMA user_version = 9;
+PRAGMA user_version = 10;

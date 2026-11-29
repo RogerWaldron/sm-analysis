@@ -162,22 +162,7 @@ enum YouTubeLocalScraper {
             for post in batch where seenIDs.insert(post.postId).inserted {
                 let matchesWindow = wantShorts ? post.isYouTubeShort : !post.isYouTubeShort
                 guard matchesWindow else { continue }
-                collected.append(NichePost(
-                    rank: collected.count + 1,
-                    platform: post.platform,
-                    postId: post.postId,
-                    handle: post.handle,
-                    session: post.session,
-                    caption: post.caption,
-                    postUrl: post.postUrl,
-                    thumbnailUrl: post.thumbnailUrl,
-                    publishedAt: post.publishedAt,
-                    hashtags: post.hashtags,
-                    views: post.views,
-                    likes: post.likes,
-                    comments: post.comments,
-                    shares: post.shares
-                ))
+                collected.append(post.withRank(collected.count + 1))
             }
         }
 

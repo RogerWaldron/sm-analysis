@@ -134,7 +134,7 @@ struct AdExplorerView: View {
     }
 
     private var platformAds: [Video] {
-        platformAdsUnscoped.filter { dataScope.matches($0.session) }
+        platformAdsUnscoped.filter { $0.observedIn(dataScope) }
     }
 
     private var topics: [String] {
@@ -232,11 +232,12 @@ struct AdExplorerView: View {
     }
 
     var body: some View {
+        let assignedNames = [ResearchSessionStore.resolveProfile(forPlatform: platformFilter, term: selectedTopic).profile?.name].compactMap { $0 }
         VStack(alignment: .leading, spacing: 0) {
             DataSourceBanner(
                 scope: $dataScope,
                 videos: platformAdsUnscoped,
-                assignedAccountName: ResearchSessionStore.resolveSession(forPlatform: platformFilter, term: selectedTopic).profile?.name
+                assignedAccountNames: assignedNames
             )
             SwissHairline()
             headerBar

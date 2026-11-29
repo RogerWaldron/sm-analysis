@@ -876,4 +876,34 @@ fn top_100_windows_rank_history_pruning_and_favorite_freeze_rules() {
     assert_eq!(v4_day4["views"], 1_200_000, "reappearing in Top 50 must resume updating stats");
     assert_eq!(v4_day4["windowMemberships"][0]["status"], "top50");
     assert_eq!(v4_day4["windowMemberships"][0]["currentRank"], 12);
+
+    // Per-session isolation (v10): syncing the same term/window under an authenticated account
+    // must NEVER overwrite or prune Anonymous window memberships or vice versa.
+    let s5_auth = write_sync(
+        "s5_auth.json",
+        json!({
+            "term": "adhd",
+            "window": "youtube_long",
+            "scrapedAt": day4 + 60,
+            "source": "auth sync",
+            "sessionMode": "authenticated",
+            "sessionLabel": "ADHD YouTube",
+            "prune": true,
+            "entries": [
+                {"rank": 1, "creator": "@auth_creator", "video": {"postId": "auth_vid1", "title": "Auth V1", "views": 90_000}},
+                {"rank": 2, "creator": "@creator4", "video": {"postId": "vid4", "title": "V4", "views": 1_250_000}},
+            ]
+        }),
+    );
+    let r5: Value = serde_json::from_slice(&db.ok(&["sync-window", s5_auth.to_str().unwrap()])).unwrap();
+    assert_eq!(r5["prunedCount"], 0, "Authenticated sync must not prune Anonymous window videos");
+
+    let lib5 = db.json(&["library"]);
+    let vids5 = lib5["videos"].as_array().unwrap();
+    let v4_multi = vids5.iter().find(|v| v["postId"] == "vid4").unwrap();
+    let v4_mems = v4_multi["windowMemberships"].as_array().unwrap();
+    assert_eq!(v4_mems.len(), 2, "vid4 must retain separate Anonymous and ADHD YouTube window memberships");
+    assert!(v4_mems.iter().any(|m| m["sessionMode"] == "anonymous" && m["currentRank"] == 12));
+    assert!(v4_mems.iter().any(|m| m["sessionMode"] == "authenticated" && m["sessionLabel"] == "ADHD YouTube" && m["currentRank"] == 2));
+    assert_eq!(v4_multi["observedSessions"].as_array().unwrap().len(), 2);
 }

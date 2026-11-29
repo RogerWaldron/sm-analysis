@@ -208,11 +208,11 @@ struct CatalogTests {
         let anon = SessionContext(mode: "anonymous", label: "ShouldBeIgnored")
         try expectEqual(anon, .anonymous)
         try expectEqual(anon.label, nil)
-        try expect(SessionLensFilter.anonymous.matches(anon), "Anonymous lens matches anonymous session")
+        try expect(SessionDataScope.anonymous.matches(anon), "Anonymous scope matches anonymous session")
         let auth = SessionContext(mode: "authenticated", label: "  ASL Persona ")
         try expectEqual(auth, .authenticated(label: "ASL Persona"))
         try expectEqual(auth.badgeLabel, "Logged in: ASL Persona")
-        try expect(SessionLensFilter.authenticated.matches(auth), "Authenticated lens matches auth session")
+        try expect(SessionDataScope.allAccounts.matches(auth), "All-accounts scope matches auth session")
 
         // EngagementMetrics math
         let metrics = EngagementMetrics(views: 10_000, likes: 500, comments: 50, shares: 50)
@@ -1734,16 +1734,48 @@ struct CatalogTests {
         let sentYTCookies = await recordedCookies.snapshot()
         try expect(sentYTCookies.contains("SAPISID=adhd_yt_cookie"), "YouTube scraper must send the ADHD YouTube Cookie header")
 
-        // 11. SessionDataScope strictly separates Anonymous vs specific named Accounts (no mixed pollution)
+        // 11. SessionDataScope strictly separates Anonymous vs specific named Accounts vs All Accounts (excludes Anonymous)
         try expect(SessionDataScope.anonymous.matches(.anonymous), "Anonymous scope matches anonymous session")
         try expect(!SessionDataScope.anonymous.matches(.authenticated(label: "ADHD TikTok")), "Anonymous scope must reject authenticated data")
+        try expect(SessionDataScope.allAccounts.matches(.authenticated(label: "ADHD TikTok")), "All Accounts matches ADHD TikTok")
+        try expect(SessionDataScope.allAccounts.matches(.authenticated(label: "ADHD YouTube")), "All Accounts matches ADHD YouTube")
+        try expect(!SessionDataScope.allAccounts.matches(.anonymous), "All Accounts must strictly exclude anonymous data")
         try expect(SessionDataScope.account("ADHD TikTok").matches(.authenticated(label: "ADHD TikTok")), "Account scope matches exact account")
         try expect(!SessionDataScope.account("ADHD TikTok").matches(.authenticated(label: "ASL TikTok")), "Account scope must reject other accounts")
         try expect(!SessionDataScope.account("ADHD TikTok").matches(.anonymous), "Account scope must reject anonymous data")
 
         let preferredADHD = SessionDataScope.preferredScope(forPlatform: .tiktok, term: "adhd", defaults: defaults)
-        try expectEqual(preferredADHD, .account("ADHD TikTok"), "Preferred scope for adhd must default to assigned ADHD TikTok account")
+        try expectEqual(preferredADHD, .account("ADHD TikTok"), "Preferred scope for adhd TikTok must default to ADHD TikTok")
+        let preferredCrossPlatformADHD = SessionDataScope.preferredScope(term: "adhd", allowAllAccounts: true, defaults: defaults)
+        try expectEqual(preferredCrossPlatformADHD, .allAccounts, "Cross-platform adhd with TikTok + YouTube accounts must default to .allAccounts")
         let preferredUnassigned = SessionDataScope.preferredScope(forPlatform: .tiktok, term: "cooking", defaults: defaults)
         try expectEqual(preferredUnassigned, .anonymous, "Preferred scope for unassigned term must default to Anonymous")
+
+        // 12. Multi-session Video.observedIn + per-session WindowMembership isolation
+        let dualSessionJSON: [String: Any] = [
+            "platform": "youtube",
+            "postId": "dual1234567",
+            "creatorId": "c1",
+            "handle": "adhdcoach",
+            "checkedAt": 1_700_000_000.0,
+            "sessionMode": "authenticated",
+            "sessionLabel": "ADHD YouTube",
+            "hashtags": ["adhd"],
+            "downloaded": false,
+            "observedSessions": [
+                ["sessionMode": "anonymous"],
+                ["sessionMode": "authenticated", "sessionLabel": "ADHD YouTube"],
+            ],
+            "windowMemberships": [
+                ["term": "adhd", "window": "youtube_long", "sessionMode": "anonymous", "status": "top50", "currentRank": 12, "firstSeenAt": 1.0, "lastSeenAt": 2.0, "daysSeen": 2],
+                ["term": "adhd", "window": "youtube_long", "sessionMode": "authenticated", "sessionLabel": "ADHD YouTube", "status": "top50", "currentRank": 2, "firstSeenAt": 2.0, "lastSeenAt": 2.0, "daysSeen": 1],
+            ],
+        ]
+        let dualVideo = try JSONDecoder().decode(Video.self, from: JSONSerialization.data(withJSONObject: dualSessionJSON))
+        try expect(dualVideo.observedIn(.anonymous), "Video observed in both Anonymous and ADHD YouTube must remain visible in Anonymous")
+        try expect(dualVideo.observedIn(.account("ADHD YouTube")), "Video observed in ADHD YouTube must remain visible in ADHD YouTube")
+        try expect(!dualVideo.observedIn(.account("ASL YouTube")), "Video must not appear in unrelated account")
+        try expectEqual(dualVideo.membership(forTerm: "adhd", window: .youtubeLong, scope: .anonymous)?.currentRank, 12)
+        try expectEqual(dualVideo.membership(forTerm: "adhd", window: .youtubeLong, scope: .account("ADHD YouTube"))?.currentRank, 2)
     }
 }

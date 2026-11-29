@@ -52,9 +52,18 @@ pub(super) struct VideoSnapshot {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub(super) struct ObservedSession {
+    session_mode: String,
+    session_label: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct RankSnapshot {
     term: String,
     window: RankingWindowArg,
+    session_mode: String,
+    session_label: Option<String>,
     scraped_at: i64,
     rank: i64,
 }
@@ -64,6 +73,8 @@ pub(super) struct RankSnapshot {
 pub(super) struct WindowMembership {
     term: String,
     window: RankingWindowArg,
+    session_mode: String,
+    session_label: Option<String>,
     status: String,
     current_rank: Option<i64>,
     previous_rank: Option<i64>,
@@ -113,6 +124,7 @@ pub(super) struct Video {
     views: Option<i64>,
     saved_comments: Vec<SavedComment>,
     snapshots: Vec<VideoSnapshot>,
+    observed_sessions: Vec<ObservedSession>,
     window_memberships: Vec<WindowMembership>,
     rank_history: Vec<RankSnapshot>,
 }
@@ -397,6 +409,7 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
                 views,
                 saved_comments: Vec::new(),
                 snapshots: Vec::new(),
+                observed_sessions: Vec::new(),
                 window_memberships: Vec::new(),
                 rank_history: Vec::new(),
             })
@@ -447,8 +460,24 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
             bucket.push(comment);
         }
     }
+    let mut sessions_stmt = db.prepare(
+        "SELECT DISTINCT platform, post, session_mode, COALESCE(session_label, '') FROM observed_video",
+    )?;
+    let mut sessions_by_video: BTreeMap<(Platform, String), BTreeSet<(String, String)>> = BTreeMap::new();
+    for row in sessions_stmt.query_map([], |r| {
+        Ok((
+            parse_platform_col(r, 0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })? {
+        let (plat, post, mode, label) = row?;
+        sessions_by_video.entry((plat, post)).or_default().insert((mode, label));
+    }
+
     let mut rank_stmt = db.prepare(
-        "SELECT platform,post,term,window,scraped_at,rank FROM rank_snapshot ORDER BY scraped_at ASC",
+        "SELECT platform,post,term,window,session_mode,session_label,scraped_at,rank FROM rank_snapshot ORDER BY scraped_at ASC",
     )?;
     let mut ranks_by_video: BTreeMap<(Platform, String), Vec<RankSnapshot>> = BTreeMap::new();
     for row in rank_stmt.query_map([], |r| {
@@ -456,14 +485,17 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
         let win = RankingWindowArg::parse_db(&raw_win).map_err(|e| {
             rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, e.into())
         })?;
+        let raw_label: String = r.get(5)?;
         Ok((
             parse_platform_col(r, 0)?,
             r.get::<_, String>(1)?,
             RankSnapshot {
                 term: r.get(2)?,
                 window: win,
-                scraped_at: r.get(4)?,
-                rank: r.get(5)?,
+                session_mode: r.get(4)?,
+                session_label: if raw_label.is_empty() { None } else { Some(raw_label) },
+                scraped_at: r.get(6)?,
+                rank: r.get(7)?,
             },
         ))
     })? {
@@ -472,9 +504,9 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
     }
 
     let mut mem_stmt = db.prepare(
-        "SELECT platform,post,term,window,status,current_rank,first_seen_at,last_seen_at FROM window_membership ORDER BY term,window",
+        "SELECT platform,post,term,window,session_mode,session_label,status,current_rank,first_seen_at,last_seen_at FROM window_membership ORDER BY term,window,session_mode,session_label",
     )?;
-    let mut memberships_by_video: BTreeMap<(Platform, String), Vec<(String, RankingWindowArg, String, Option<i64>, i64, i64)>> = BTreeMap::new();
+    let mut memberships_by_video: BTreeMap<(Platform, String), Vec<(String, RankingWindowArg, String, String, String, Option<i64>, i64, i64)>> = BTreeMap::new();
     for row in mem_stmt.query_map([], |r| {
         let raw_win: String = r.get(3)?;
         let win = RankingWindowArg::parse_db(&raw_win).map_err(|e| {
@@ -487,9 +519,11 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
                 r.get::<_, String>(2)?,
                 win,
                 r.get::<_, String>(4)?,
-                r.get::<_, Option<i64>>(5)?,
-                r.get::<_, i64>(6)?,
-                r.get::<_, i64>(7)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, Option<i64>>(7)?,
+                r.get::<_, i64>(8)?,
+                r.get::<_, i64>(9)?,
             ),
         ))
     })? {
@@ -509,14 +543,22 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
             }
             v.snapshots = history;
         }
+        let mut session_set = sessions_by_video.remove(&key).unwrap_or_default();
         let mut rank_list = ranks_by_video.remove(&key).unwrap_or_default();
         if let Some(raw_memberships) = memberships_by_video.remove(&key) {
             v.window_memberships = raw_memberships
                 .into_iter()
-                .map(|(term, window, status, current_rank, first_seen_at, last_seen_at)| {
+                .map(|(term, window, session_mode, session_label_key, status, current_rank, first_seen_at, last_seen_at)| {
+                    session_set.insert((session_mode.clone(), session_label_key.clone()));
+                    let opt_label = if session_label_key.is_empty() { None } else { Some(session_label_key) };
                     let slice: Vec<&RankSnapshot> = rank_list
                         .iter()
-                        .filter(|s| s.term == term && s.window == window)
+                        .filter(|s| {
+                            s.term == term
+                                && s.window == window
+                                && s.session_mode == session_mode
+                                && s.session_label == opt_label
+                        })
                         .collect();
                     let best_rank = slice.iter().map(|s| s.rank).min().or(current_rank);
                     let previous_rank = if slice.len() >= 2 {
@@ -534,6 +576,8 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
                     WindowMembership {
                         term,
                         window,
+                        session_mode,
+                        session_label: opt_label,
                         status,
                         current_rank,
                         previous_rank,
@@ -546,6 +590,13 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
                 })
                 .collect();
         }
+        v.observed_sessions = session_set
+            .into_iter()
+            .map(|(mode, label)| ObservedSession {
+                session_mode: mode,
+                session_label: if label.is_empty() { None } else { Some(label) },
+            })
+            .collect();
         if rank_list.len() > 120 {
             let start = rank_list.len() - 120;
             rank_list = rank_list.split_off(start);

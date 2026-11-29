@@ -42,7 +42,7 @@ struct NicheScorecardView: View {
     @State private var dataScope: SessionDataScope = .anonymous
 
     private var scopedLibrary: Library {
-        library.filteringVideos { dataScope.matches($0.session) }
+        library.filteringVideos { $0.observedIn(dataScope) }
     }
 
     private var candidateTerms: [String] {
@@ -93,7 +93,7 @@ struct NicheScorecardView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            DataSourceBanner(scope: $dataScope, videos: library.videos)
+            DataSourceBanner(scope: $dataScope, videos: library.videos, includeAllAccountsOption: true)
             SwissHairline()
             headerBar
             SwissHairline()
@@ -151,6 +151,7 @@ struct NicheScorecardView: View {
         .navigationTitle("Compare Niches")
         .onAppear {
             scope = savedNiches.count >= 2 ? .keptNiches : .allTopics
+            dataScope = SessionDataScope.preferredScope(videos: library.videos, allowAllAccounts: true)
         }
     }
 

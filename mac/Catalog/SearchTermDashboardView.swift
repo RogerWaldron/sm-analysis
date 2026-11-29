@@ -120,7 +120,7 @@ struct SearchTermDashboardView: View {
     }
 
     private var allTermVideos: [Video] {
-        rawTermVideos.filter { dataScope.matches($0.session) }
+        rawTermVideos.filter { $0.observedIn(dataScope) }
     }
 
     private var platformVideos: [Video] {
@@ -156,14 +156,14 @@ struct SearchTermDashboardView: View {
         }
     }
 
-    private var windowSplit: (visibleTop50: [Video], hiddenTop100Count: Int, droppedFavorites: [Video]) {
+    private var windowSplit: WindowPartition {
         let formatScoped = formatScopedVideos
         if let win = activeRankingWindow {
-            return library.windowPartition(forTerm: term, window: win, videos: formatScoped)
+            return library.windowPartition(forTerm: term, window: win, videos: formatScoped, scope: dataScope)
         }
-        let shorts = library.windowPartition(forTerm: term, window: .youtubeShorts, videos: formatScoped)
-        let long = library.windowPartition(forTerm: term, window: .youtubeLong, videos: formatScoped)
-        return (
+        let shorts = library.windowPartition(forTerm: term, window: .youtubeShorts, videos: formatScoped, scope: dataScope)
+        let long = library.windowPartition(forTerm: term, window: .youtubeLong, videos: formatScoped, scope: dataScope)
+        return WindowPartition(
             visibleTop50: Array((shorts.visibleTop50 + long.visibleTop50).uniqued(by: \.postKey).prefix(RankingWindow.visibleLimit)),
             hiddenTop100Count: shorts.hiddenTop100Count + long.hiddenTop100Count,
             droppedFavorites: (shorts.droppedFavorites + long.droppedFavorites).uniqued(by: \.postKey)
@@ -358,7 +358,9 @@ struct SearchTermDashboardView: View {
 
     private var savedSuggestions: [String] {
         let rows = library.nicheSuggestions.filter {
-            $0.platform == platformFilter && $0.query.caseInsensitiveCompare(term) == .orderedSame
+            $0.platform == platformFilter
+                && $0.query.caseInsensitiveCompare(term) == .orderedSame
+                && dataScope.matches($0.session)
         }
         let unique = rows.map(\.suggestion).uniqued()
         return unique.filter { SwissLanguageFilter.isEnglishSuggestion($0) }
@@ -391,16 +393,15 @@ struct SearchTermDashboardView: View {
     }
 
     var body: some View {
-        let assignedAccountName = ResearchSessionStore.resolveSession(
-            forPlatform: platformFilter,
-            term: term,
-            fallbackToActive: false
-        ).profile?.name
+        let assignedNames = Platform.allCases.compactMap {
+            ResearchSessionStore.resolveProfile(forPlatform: $0, term: term, fallbackToActive: false).profile?.name
+        }
         VStack(alignment: .leading, spacing: 0) {
             DataSourceBanner(
                 scope: $dataScope,
                 videos: rawTermVideos,
-                assignedAccountName: assignedAccountName
+                assignedAccountNames: assignedNames,
+                includeAllAccountsOption: true
             )
             SwissHairline()
             headerBar
@@ -470,13 +471,13 @@ struct SearchTermDashboardView: View {
             .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
             .background(SwissColor.canvas)
             .onAppear {
-                dataScope = SessionDataScope.preferredScope(forPlatform: platformFilter, term: term, videos: rawTermVideos)
+                dataScope = SessionDataScope.preferredScope(term: term, videos: rawTermVideos, allowAllAccounts: true)
             }
             .onChange(of: term) { _, newTerm in
-                dataScope = SessionDataScope.preferredScope(forPlatform: platformFilter, term: newTerm, videos: rawTermVideos)
+                dataScope = SessionDataScope.preferredScope(term: newTerm, videos: rawTermVideos, allowAllAccounts: true)
             }
-            .onChange(of: platformFilter) { _, newPlatform in
-                dataScope = SessionDataScope.preferredScope(forPlatform: newPlatform, term: term, videos: rawTermVideos)
+            .onReceive(NotificationCenter.default.publisher(for: ResearchSessionStore.didChangeNotification)) { _ in
+                dataScope = SessionDataScope.preferredScope(term: term, videos: rawTermVideos, allowAllAccounts: true)
             }
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)

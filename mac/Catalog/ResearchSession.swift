@@ -3,33 +3,23 @@ import Foundation
 import SwiftUI
 import WebKit
 
-enum SessionLensFilter: String, CaseIterable, Identifiable {
-    case all = "All lenses"
-    case anonymous = "Anonymous"
-    case authenticated = "Logged in"
-
-    var id: String { rawValue }
-    func matches(_ session: SessionContext) -> Bool {
-        switch self {
-        case .all: true
-        case .anonymous: !session.isAuthenticated
-        case .authenticated: session.isAuthenticated
-        }
-    }
-}
-
 /// Strict per-source data scope so Anonymous and Account observations never silently mix and pollute metrics.
+/// `.allAccounts` combines logged-in accounts for cross-platform / cross-niche views while strictly excluding `.anonymous`.
 enum SessionDataScope: Hashable, Sendable {
     case anonymous
+    case allAccounts
     case account(String)
 
     func matches(_ session: SessionContext) -> Bool {
         switch self {
         case .anonymous:
             return !session.isAuthenticated
+        case .allAccounts:
+            return session.isAuthenticated
         case .account(let name):
             guard session.isAuthenticated else { return false }
-            let label = session.label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Logged in"
+            let trimmed = session.label?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let label = trimmed.flatMap { $0.isEmpty ? nil : $0 } ?? "Logged in"
             return label.caseInsensitiveCompare(name) == .orderedSame
         }
     }
@@ -37,38 +27,53 @@ enum SessionDataScope: Hashable, Sendable {
     var displayName: String {
         switch self {
         case .anonymous: "Anonymous"
+        case .allAccounts: "All Accounts"
         case .account(let name): name
         }
     }
 
     var isAccount: Bool {
-        if case .account = self { true } else { false }
+        switch self {
+        case .anonymous: false
+        case .allAccounts, .account: true
+        }
     }
 
     /// Discovers distinct data sources present in a slice of videos (Anonymous + named accounts).
     static func availableScopes(
         in videos: [Video],
-        assignedAccountName: String? = nil
+        assignedAccountNames: [String] = [],
+        includeAllAccountsOption: Bool = false
     ) -> [(scope: SessionDataScope, count: Int)] {
-        let anonCount = videos.filter { !$0.session.isAuthenticated }.count
+        let anonCount = videos.filter { $0.observedIn(.anonymous) }.count
         var accountCounts: [String: (display: String, count: Int)] = [:]
-        for v in videos where v.session.isAuthenticated {
-            let label = v.session.label?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let display = (label?.isEmpty == false) ? label! : "Logged in"
-            let key = display.lowercased()
-            let prev = accountCounts[key]?.count ?? 0
-            accountCounts[key] = (accountCounts[key]?.display ?? display, prev + 1)
+        for v in videos {
+            var seenForVideo = Set<String>()
+            for s in v.allObservedSessions where s.isAuthenticated {
+                let trimmed = s.label?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let display = trimmed.flatMap { $0.isEmpty ? nil : $0 } ?? "Logged in"
+                let key = display.lowercased()
+                guard seenForVideo.insert(key).inserted else { continue }
+                let prev = accountCounts[key]?.count ?? 0
+                accountCounts[key] = (accountCounts[key]?.display ?? display, prev + 1)
+            }
         }
-        if let assigned = assignedAccountName?.trimmingCharacters(in: .whitespacesAndNewlines), !assigned.isEmpty {
-            let key = assigned.lowercased()
+        for rawName in assignedAccountNames {
+            let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let key = trimmed.lowercased()
             if accountCounts[key] == nil {
-                accountCounts[key] = (assigned, 0)
+                accountCounts[key] = (trimmed, 0)
             }
         }
         var result: [(SessionDataScope, Int)] = []
         let sortedAccounts = accountCounts.values.sorted { lhs, rhs in
             if lhs.count != rhs.count { return lhs.count > rhs.count }
             return lhs.display.localizedCaseInsensitiveCompare(rhs.display) == .orderedAscending
+        }
+        if includeAllAccountsOption && sortedAccounts.count >= 2 {
+            let authCount = videos.filter { $0.observedIn(.allAccounts) }.count
+            result.append((.allAccounts, authCount))
         }
         for entry in sortedAccounts {
             result.append((.account(entry.display), entry.count))
@@ -79,46 +84,86 @@ enum SessionDataScope: Hashable, Sendable {
         return result
     }
 
-    /// Picks the cleanest isolated default scope: assigned account if configured, else Anonymous (never mixed).
+    /// Pure functional core picking the cleanest isolated default scope (never mixing Anonymous with Accounts).
+    static func preferredScope(
+        assignedAccountNames: [String],
+        videos: [Video],
+        allowAllAccounts: Bool = false
+    ) -> SessionDataScope {
+        let cleanAssigned = assignedAccountNames
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .uniqued { $0.lowercased() }
+        if allowAllAccounts && cleanAssigned.count >= 2 {
+            return .allAccounts
+        }
+        if let firstAssigned = cleanAssigned.first {
+            return .account(firstAssigned)
+        }
+        let anonCount = videos.filter { $0.observedIn(.anonymous) }.count
+        let authCount = videos.filter { $0.observedIn(.allAccounts) }.count
+        if authCount > 0 {
+            let distinctAccounts = availableScopes(in: videos, includeAllAccountsOption: false)
+                .filter { $0.scope.isAccount && $0.count > 0 }
+            if allowAllAccounts && distinctAccounts.count >= 2 {
+                return .allAccounts
+            }
+            if anonCount == 0, let topAccount = distinctAccounts.first {
+                return topAccount.scope
+            }
+        }
+        if anonCount > 0 { return .anonymous }
+        return .anonymous
+    }
+
+    /// Shell convenience resolving assigned account names without reading cookie files off disk.
     static func preferredScope(
         forPlatform platform: Platform? = nil,
         term: String? = nil,
         videos: [Video] = [],
+        allowAllAccounts: Bool = false,
         defaults: UserDefaults = .standard
     ) -> SessionDataScope {
-        if let platform {
-            let resolved = ResearchSessionStore.resolveSession(
-                forPlatform: platform,
+        let platforms: [Platform] = platform.map { [$0] } ?? (allowAllAccounts ? Platform.allCases : [])
+        let assignedNames: [String] = platforms.compactMap { p in
+            let match = ResearchSessionStore.resolveProfile(
+                forPlatform: p,
                 term: term,
                 fallbackToActive: true,
                 defaults: defaults
             )
-            if case .authenticated(let profile, _, _) = resolved {
-                return .account(profile.name)
-            }
+            guard let profile = match.profile, profile.isFileReadable() else { return nil }
+            return profile.name
         }
-        let anonCount = videos.filter { !$0.session.isAuthenticated }.count
-        if anonCount > 0 { return .anonymous }
-        if let firstAuth = videos.first(where: { $0.session.isAuthenticated }) {
-            let label = firstAuth.session.label?.trimmingCharacters(in: .whitespacesAndNewlines)
-            return .account((label?.isEmpty == false) ? label! : "Logged in")
-        }
-        return .anonymous
+        return preferredScope(assignedAccountNames: assignedNames, videos: videos, allowAllAccounts: allowAllAccounts)
     }
 }
 
-/// Top-of-screen banner clearly showing which isolated data source (Anonymous vs specific Account) is being viewed.
+/// Top-of-screen banner clearly showing which isolated data source (Anonymous vs Account) is being viewed.
 struct DataSourceBanner: View {
     @Binding var scope: SessionDataScope
     let videos: [Video]
-    var assignedAccountName: String? = nil
+    var assignedAccountNames: [String] = []
+    var includeAllAccountsOption: Bool = false
 
     private var options: [(scope: SessionDataScope, count: Int)] {
-        SessionDataScope.availableScopes(in: videos, assignedAccountName: assignedAccountName)
+        SessionDataScope.availableScopes(
+            in: videos,
+            assignedAccountNames: assignedAccountNames,
+            includeAllAccountsOption: includeAllAccountsOption
+        )
     }
 
     private var activeCount: Int {
-        videos.filter { scope.matches($0.session) }.count
+        videos.filter { $0.observedIn(scope) }.count
+    }
+
+    private var sourceDescription: String {
+        switch scope {
+        case .anonymous: "Anonymous (Logged-Out)"
+        case .allAccounts: "All Logged-In Accounts (Excludes Anonymous)"
+        case .account(let name): "\(name) (Account)"
+        }
     }
 
     var body: some View {
@@ -131,7 +176,7 @@ struct DataSourceBanner: View {
                 Text("DATA SOURCE:")
                     .font(SwissFont.kicker)
                     .foregroundStyle(SwissColor.inkTertiary)
-                Text(isAccount ? "\(scope.displayName) (Account)" : "Anonymous (Logged-Out)")
+                Text(sourceDescription)
                     .font(SwissFont.microStrong)
                     .foregroundStyle(isAccount ? SwissColor.positive : SwissColor.ink)
                 Text("· \(activeCount) video\(activeCount == 1 ? "" : "s")")
@@ -671,6 +716,30 @@ enum ResearchSessionStore {
             out[String(k.dropFirst(prefix.count))] = v
         }
         return out
+    }
+
+    /// Lightweight metadata-only resolution (never reads `.cookie` files off disk) — safe to call from SwiftUI `body`.
+    static func resolveProfile(
+        forPlatform platform: Platform,
+        term: String? = nil,
+        creatorID: String? = nil,
+        creatorTopics: [String] = [],
+        fallbackToActive: Bool = true,
+        defaults: UserDefaults = .standard
+    ) -> (profile: ResearchSessionProfile?, source: SessionResolutionSource) {
+        let resolved = resolveSession(
+            forPlatform: platform,
+            term: term,
+            creatorID: creatorID,
+            creatorTopics: creatorTopics,
+            profiles: loadProfiles(defaults: defaults),
+            topicAssignments: allTopicAssignments(for: platform, defaults: defaults),
+            creatorAssignments: allCreatorAssignments(for: platform, defaults: defaults),
+            defaultProfileID: activeProfileID(for: platform, defaults: defaults),
+            fallbackToActive: fallbackToActive,
+            loadCookie: { _ in nil }
+        )
+        return (resolved.profile, resolved.source)
     }
 
     /// Imperative shell wrapper reading persisted profiles/assignments and loading cookie files.

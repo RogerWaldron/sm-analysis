@@ -142,7 +142,7 @@ struct RisingFeedView: View {
     @State private var dataScope: SessionDataScope = .anonymous
 
     private var scopedLibrary: Library {
-        library.filteringVideos { dataScope.matches($0.session) }
+        library.filteringVideos { $0.observedIn(dataScope) }
     }
 
     private var allItems: [RisingFeedItem] {
@@ -164,7 +164,7 @@ struct RisingFeedView: View {
         let unread = items.filter(\.isUnread).count
 
         VStack(alignment: .leading, spacing: 0) {
-            DataSourceBanner(scope: $dataScope, videos: library.videos)
+            DataSourceBanner(scope: $dataScope, videos: library.videos, includeAllAccountsOption: true)
             SwissHairline()
             VStack(alignment: .leading, spacing: 14) {
                 HStack(alignment: .bottom, spacing: 12) {
@@ -375,5 +375,8 @@ struct RisingFeedView: View {
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         .background(SwissColor.canvas)
         .navigationTitle("Rising Feed")
+        .onAppear {
+            dataScope = SessionDataScope.preferredScope(videos: library.videos, allowAllAccounts: true)
+        }
     }
 }

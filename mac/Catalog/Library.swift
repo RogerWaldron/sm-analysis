@@ -1,5 +1,14 @@
 import Foundation
 
+/// Named algebraic partition of a Top-100 ranking window into Top-50 visible, `#51–100` hidden, and dropped favorites.
+struct WindowPartition: Sendable {
+    let visibleTop50: [Video]
+    let hiddenTop100Count: Int
+    let droppedFavorites: [Video]
+
+    static let empty = WindowPartition(visibleTop50: [], hiddenTop100Count: 0, droppedFavorites: [])
+}
+
 struct CustomOpportunityKeyword: Decodable, Identifiable, Equatable, Hashable, Sendable {
     let term: String
     let category: OpportunityCategory
@@ -148,15 +157,16 @@ struct Library: Decodable, Sendable {
     func windowPartition(
         forTerm term: String,
         window: RankingWindow,
-        videos: [Video]
-    ) -> (visibleTop50: [Video], hiddenTop100Count: Int, droppedFavorites: [Video]) {
+        videos: [Video],
+        scope: SessionDataScope? = nil
+    ) -> WindowPartition {
         let normalized = AnalyticsCore.normalizedTerm(term)
         var visible: [Video] = []
         var hiddenCount = 0
         var droppedFavs: [Video] = []
 
         for video in videos {
-            if let membership = video.membership(forTerm: normalized, window: window) {
+            if let membership = video.membership(forTerm: normalized, window: window, scope: scope) {
                 switch membership.status {
                 case .top50:
                     visible.append(video)
@@ -174,8 +184,8 @@ struct Library: Decodable, Sendable {
         }
 
         visible.sort { lhs, rhs in
-            let lRank = lhs.membership(forTerm: normalized, window: window)?.currentRank
-            let rRank = rhs.membership(forTerm: normalized, window: window)?.currentRank
+            let lRank = lhs.membership(forTerm: normalized, window: window, scope: scope)?.currentRank
+            let rRank = rhs.membership(forTerm: normalized, window: window, scope: scope)?.currentRank
             switch (lRank, rRank) {
             case let (l?, r?):
                 if l != r { return l < r }
@@ -189,7 +199,7 @@ struct Library: Decodable, Sendable {
             return (lhs.views ?? -1) > (rhs.views ?? -1)
         }
 
-        return (
+        return WindowPartition(
             visibleTop50: Array(visible.prefix(RankingWindow.visibleLimit)),
             hiddenTop100Count: hiddenCount,
             droppedFavorites: droppedFavs
@@ -333,16 +343,34 @@ struct VideoSnapshot: Decodable, Equatable, Identifiable, Sendable {
 struct RankSnapshot: Decodable, Equatable, Identifiable, Sendable {
     let term: String
     let window: RankingWindow
+    let session: SessionContext
     let scrapedAt: Double
     let rank: Int
 
-    var id: String { "\(term):\(window.rawValue):\(Int(scrapedAt)):\(rank)" }
+    private enum CodingKeys: String, CodingKey {
+        case term, window, sessionMode, sessionLabel, scrapedAt, rank
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        term = try c.decode(String.self, forKey: .term)
+        window = try c.decode(RankingWindow.self, forKey: .window)
+        session = SessionContext(
+            mode: try c.decodeIfPresent(String.self, forKey: .sessionMode),
+            label: try c.decodeIfPresent(String.self, forKey: .sessionLabel)
+        )
+        scrapedAt = try c.decode(Double.self, forKey: .scrapedAt)
+        rank = try c.decode(Int.self, forKey: .rank)
+    }
+
+    var id: String { "\(term):\(window.rawValue):\(session.modeKey):\(session.label ?? ""):\(Int(scrapedAt)):\(rank)" }
     var date: Date { Date(timeIntervalSince1970: scrapedAt) }
 }
 
 struct WindowMembership: Decodable, Equatable, Identifiable, Sendable {
     let term: String
     let window: RankingWindow
+    let session: SessionContext
     let status: WindowMembershipStatus
     let currentRank: Int?
     let previousRank: Int?
@@ -352,7 +380,31 @@ struct WindowMembership: Decodable, Equatable, Identifiable, Sendable {
     let lastSeenAt: Double
     let daysSeen: Int
 
-    var id: String { "\(term):\(window.rawValue)" }
+    private enum CodingKeys: String, CodingKey {
+        case term, window, sessionMode, sessionLabel, status
+        case currentRank, previousRank, rankDelta, bestRank
+        case firstSeenAt, lastSeenAt, daysSeen
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        term = try c.decode(String.self, forKey: .term)
+        window = try c.decode(RankingWindow.self, forKey: .window)
+        session = SessionContext(
+            mode: try c.decodeIfPresent(String.self, forKey: .sessionMode),
+            label: try c.decodeIfPresent(String.self, forKey: .sessionLabel)
+        )
+        status = try c.decode(WindowMembershipStatus.self, forKey: .status)
+        currentRank = try c.decodeIfPresent(Int.self, forKey: .currentRank)
+        previousRank = try c.decodeIfPresent(Int.self, forKey: .previousRank)
+        rankDelta = try c.decodeIfPresent(Int.self, forKey: .rankDelta)
+        bestRank = try c.decodeIfPresent(Int.self, forKey: .bestRank)
+        firstSeenAt = try c.decode(Double.self, forKey: .firstSeenAt)
+        lastSeenAt = try c.decode(Double.self, forKey: .lastSeenAt)
+        daysSeen = try c.decode(Int.self, forKey: .daysSeen)
+    }
+
+    var id: String { "\(term):\(window.rawValue):\(session.modeKey):\(session.label ?? "")" }
 }
 
 struct Creator: Decodable, Identifiable, Sendable {
@@ -420,8 +472,14 @@ struct Video: Decodable, Identifiable, Sendable {
     let metrics: EngagementMetrics
     let savedComments: [SavedComment]?
     let snapshots: [VideoSnapshot]?
+    let observedSessions: [SessionContext]
     let windowMemberships: [WindowMembership]
     let rankHistory: [RankSnapshot]
+
+    private struct WireObservedSession: Decodable {
+        let sessionMode: String?
+        let sessionLabel: String?
+    }
 
     private enum CodingKeys: String, CodingKey {
         case platform, postId, creatorId, handle
@@ -432,7 +490,7 @@ struct Video: Decodable, Identifiable, Sendable {
         case previousViews, previousViewsAt, viewsDelta, viewsDeltaPercent
         case adOverride, favorite, publishedAt, hashtags
         case likes, comments, shares, views
-        case savedComments, snapshots, windowMemberships, rankHistory
+        case savedComments, snapshots, observedSessions, windowMemberships, rankHistory
     }
 
     init(from decoder: Decoder) throws {
@@ -491,6 +549,9 @@ struct Video: Decodable, Identifiable, Sendable {
         )
         savedComments = try c.decodeIfPresent([SavedComment].self, forKey: .savedComments)
         snapshots = try c.decodeIfPresent([VideoSnapshot].self, forKey: .snapshots)
+        let wireSessions = try c.decodeIfPresent([WireObservedSession].self, forKey: .observedSessions) ?? []
+        let decodedSessions = wireSessions.map { SessionContext(mode: $0.sessionMode, label: $0.sessionLabel) }
+        observedSessions = decodedSessions.isEmpty ? [session] : decodedSessions
         windowMemberships = try c.decodeIfPresent([WindowMembership].self, forKey: .windowMemberships) ?? []
         rankHistory = try c.decodeIfPresent([RankSnapshot].self, forKey: .rankHistory) ?? []
     }
@@ -539,23 +600,35 @@ struct Video: Decodable, Identifiable, Sendable {
         }
     }
 
-    func membership(forTerm term: String, window: RankingWindow) -> WindowMembership? {
+    var allObservedSessions: [SessionContext] {
+        (observedSessions + [session] + windowMemberships.map(\.session)).uniqued()
+    }
+
+    func observedIn(_ scope: SessionDataScope) -> Bool {
+        allObservedSessions.contains { scope.matches($0) }
+    }
+
+    func membership(forTerm term: String, window: RankingWindow, scope: SessionDataScope? = nil) -> WindowMembership? {
         let normalized = AnalyticsCore.normalizedTerm(term)
-        return windowMemberships.first {
-            AnalyticsCore.normalizedTerm($0.term) == normalized && $0.window == window
+        return windowMemberships.first { m in
+            AnalyticsCore.normalizedTerm(m.term) == normalized
+                && m.window == window
+                && (scope.map { $0.matches(m.session) } ?? true)
         }
     }
 
-    func rankHistory(forTerm term: String, window: RankingWindow) -> [RankSnapshot] {
+    func rankHistory(forTerm term: String, window: RankingWindow, scope: SessionDataScope? = nil) -> [RankSnapshot] {
         let normalized = AnalyticsCore.normalizedTerm(term)
-        return rankHistory.filter {
-            AnalyticsCore.normalizedTerm($0.term) == normalized && $0.window == window
+        return rankHistory.filter { snap in
+            AnalyticsCore.normalizedTerm(snap.term) == normalized
+                && snap.window == window
+                && (scope.map { $0.matches(snap.session) } ?? true)
         }
         .sorted { $0.scrapedAt < $1.scrapedAt }
     }
 
-    func daysSeen(forTerm term: String, window: RankingWindow) -> Int {
-        if let m = membership(forTerm: term, window: window) {
+    func daysSeen(forTerm term: String, window: RankingWindow, scope: SessionDataScope? = nil) -> Int {
+        if let m = membership(forTerm: term, window: window, scope: scope) {
             return max(1, m.daysSeen)
         }
         return max(1, (daysActive ?? 0) + 1)

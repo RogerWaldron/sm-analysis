@@ -1034,11 +1034,11 @@ struct NicheExplorerView: View {
         return AnalyticsCore.videos(in: library, matchingTerm: q, includeHandle: true)
     }
 
-    private var ownDBWindowSplit: (visibleTop50: [Video], hiddenTop100Count: Int, droppedFavorites: [Video]) {
+    private var ownDBWindowSplit: WindowPartition {
         let q = normalizedQuery
-        guard !q.isEmpty else { return ([], 0, []) }
-        let matching = rawQueryVideos.filter { dataScope.matches($0.session) }
-        return library.windowPartition(forTerm: q, window: selectedWindow, videos: matching)
+        guard !q.isEmpty else { return .empty }
+        let matching = rawQueryVideos.filter { $0.observedIn(dataScope) }
+        return library.windowPartition(forTerm: q, window: selectedWindow, videos: matching, scope: dataScope)
     }
 
     private var ownDBResponse: NicheSearchResponse? {
@@ -1052,7 +1052,7 @@ struct NicheExplorerView: View {
         }
         let posts = sourceVideos.enumerated().map { idx, v in
             let url = AnalyticsCore.postURL(for: v)?.absoluteString ?? "https://www.tiktok.com/@\(v.handle)/video/\(v.postId)"
-            let rank = v.membership(forTerm: q, window: selectedWindow)?.currentRank ?? (idx + 1)
+            let rank = v.membership(forTerm: q, window: selectedWindow, scope: dataScope)?.currentRank ?? (idx + 1)
             return NichePost(
                 rank: rank,
                 platform: v.platform,
@@ -1086,11 +1086,7 @@ struct NicheExplorerView: View {
     private var activeResponse: NicheSearchResponse? {
         guard let base = baseResponse else { return nil }
         let filtered = base.posts.filter { post in
-            guard post.platform == platformFilter else { return false }
-            if sourceMode == .ownDB {
-                return dataScope.matches(post.session)
-            }
-            return true
+            post.platform == platformFilter
         }.enumerated().map { idx, post in
             post.withRank(idx + 1)
         }
@@ -1193,10 +1189,11 @@ struct NicheExplorerView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if sourceMode == .ownDB {
+                let assignedNames = [ResearchSessionStore.resolveProfile(forPlatform: platformFilter, term: query, fallbackToActive: true).profile?.name].compactMap { $0 }
                 DataSourceBanner(
                     scope: $dataScope,
-                    videos: rawQueryVideos,
-                    assignedAccountName: resolvedSession(for: platformFilter).profile?.name
+                    videos: rawQueryVideos.filter { $0.platform == platformFilter },
+                    assignedAccountNames: assignedNames
                 )
                 SwissHairline()
             }
@@ -1228,6 +1225,7 @@ struct NicheExplorerView: View {
         .onReceive(NotificationCenter.default.publisher(for: ResearchSessionStore.didChangeNotification)) { _ in
             sessionProfiles = ResearchSessionStore.loadProfiles()
             activeSessionID = ResearchSessionStore.activeProfileID(for: platformFilter)
+            dataScope = SessionDataScope.preferredScope(forPlatform: platformFilter, term: query, videos: rawQueryVideos.filter { $0.platform == platformFilter })
         }
         .sheet(item: $generatedBrief) { brief in
             CreativeBriefSheet(brief: brief)
