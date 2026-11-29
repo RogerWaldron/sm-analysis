@@ -563,33 +563,43 @@ struct AdExplorerView: View {
         .frame(width: 470)
     }
 
-    @discardableResult
-    private func ensureCookieFile() -> String? {
+    private func requireTikTokAuthOrPromptSignIn() -> String? {
         if let path = activeDownloadAuthPath { return path }
-        pickCookieFile()
-        return activeDownloadAuthPath
+        coordinator.status = .failed("TikTok downloads require a signed-in TikTok account (ads save automatically into your media folder's Ads subfolder). Sign in to TikTok or choose a Cookie File.")
+        showSessionSheet = true
+        return nil
     }
 
     private func pickCookieFile() {
         let panel = NSOpenPanel()
         panel.title = "Select TikTok Cookie File"
+        panel.message = "Choose a TikTok session cookie file (.txt or .json) for authenticating downloads. Ads save automatically into your media folder's Ads subfolder."
+        panel.prompt = "Use Cookie File"
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url {
-            cookieFilePath = url.path
-            UserDefaults.standard.set(url.path, forKey: "SMAnalysis.tiktokAuthFile")
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                cookieFilePath = url.path
+                UserDefaults.standard.set(url.path, forKey: "SMAnalysis.tiktokAuthFile")
+            }
         }
     }
 
     private func chooseMovie(for ad: Video) {
         let panel = NSOpenPanel()
+        panel.title = "Attach Local Video"
+        panel.message = "Choose a local video file to attach to @\(ad.handle)."
         if let mediaFolder = library.mediaFolder {
             panel.directoryURL = URL(fileURLWithPath: mediaFolder, isDirectory: true)
         }
         panel.allowedContentTypes = [.movie]
         panel.canChooseDirectories = false
-        if panel.runModal() == .OK, let url = panel.url {
-            onAttachMovie(ad.postId, url)
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                onAttachMovie(ad.postId, url)
+            }
         }
     }
 
@@ -603,7 +613,7 @@ struct AdExplorerView: View {
             if let resolved = resolvedDownloadAuthPath(for: ad) {
                 cookiePath = resolved
             } else {
-                guard let ensured = ensureCookieFile() else { return }
+                guard let ensured = requireTikTokAuthOrPromptSignIn() else { return }
                 cookiePath = ensured
             }
         }
@@ -625,7 +635,7 @@ struct AdExplorerView: View {
         let needsFallbackTikTokCookie = posts.contains { $0.platform == .tiktok && resolvedDownloadAuthPath(for: $0) == nil }
         var fallbackTikTokCookiePath: String?
         if needsFallbackTikTokCookie {
-            guard let ensured = ensureCookieFile() else { return }
+            guard let ensured = requireTikTokAuthOrPromptSignIn() else { return }
             fallbackTikTokCookiePath = ensured
         }
         coordinator.runOperation(activity: "Starting ad downloads…") {
@@ -663,7 +673,7 @@ struct AdExplorerView: View {
         if MediaDownloadAuthHelper.isYouTubeURL(url) {
             cookiePath = activeSessionProfile?.isFileReadable() == true ? activeSessionProfile?.authFilePath : nil
         } else {
-            guard let ensured = ensureCookieFile() else { return }
+            guard let ensured = requireTikTokAuthOrPromptSignIn() else { return }
             cookiePath = ensured
         }
         let topic = directTopic.trimmingCharacters(in: .whitespacesAndNewlines)

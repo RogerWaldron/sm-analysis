@@ -65,6 +65,8 @@ enum MediaDownloadAuthHelper {
     private static func pickAndStoreCookieFile(defaults: UserDefaults) -> String? {
         let panel = NSOpenPanel()
         panel.title = "Select TikTok Cookie File"
+        panel.message = "TikTok downloads require a session cookie file (.txt or .json). Videos save automatically into your configured media folder."
+        panel.prompt = "Use Cookie File"
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let picked = panel.url {
