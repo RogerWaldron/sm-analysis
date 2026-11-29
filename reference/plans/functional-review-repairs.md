@@ -122,3 +122,13 @@
 | FP-123–126, FP-135 | Track file identity from discovery through cleanup, persist observed discoveries, retry incomplete folder scans, and share eligibility and active ownership rules. Repeat the replacement, disconnected, unreadable and archived-file cases with disposable folders. |
 | FP-127–130 | Reconcile sealed ranks with surviving digest and check evidence, return the validated observation on retry, and exclude archived references during pruning. Compare fresh, direct and stepped upgrades with both replay orders and subsequent removals. |
 | FP-131–134 | Classify primary navigation and playlist cards, compare exact scorecard totals and share one export key for blank topics. Run production parser, projection and folder-publication fixtures at the reported boundaries. |
+
+## FP-136 through FP-148
+
+| Findings | Repair and verification |
+| --- | --- |
+| FP-136–138, FP-141 | Keep file identities when discoveries become inactive, check them during organization, preserve legacy path-only attachments and retire implicit claims across roots. Compare file contents after replacement, upgrades, folder switches and deletion. |
+| FP-142, FP-148 | Save affected posts when discovery is incomplete and save sidecar identity before unlinking the movie. Retry after deleting a post and after a sidecar failure, including replacement of the sidecar. |
+| FP-139–140 | Preserve a surviving recorded digest and compare single-post checks using the original session spelling. Exercise both replay orders and an unbound ambiguity. |
+| FP-143–146 | Check card type and ID, accept verified non-video results before pagination and carry duration through ranking. Verify synthetic pages and their CLI sync results. |
+| FP-147 | Select the latest nonblank topic for library and session projections. Compare omitted, space and tab inputs against scorecards and exports. |

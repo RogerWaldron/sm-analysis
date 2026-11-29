@@ -165,7 +165,7 @@ fn metrics_by_scope(history: &[SessionObservation], now: i64) -> Vec<ScopedMetri
                 topic: rows
                     .iter()
                     .rev()
-                    .find_map(|row| row.topic.as_ref())
+                    .find_map(|row| row.topic.as_ref().filter(|topic| !topic.trim().is_empty()))
                     .cloned(),
                 hashtags: rows
                     .iter()
@@ -482,7 +482,8 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
          ORDER BY o.checked DESC,v.platform,v.post",
         latest("published"),
         latest("title"),
-        latest("topic"),
+        "(SELECT topic FROM observed_video WHERE platform=v.platform AND post=v.post AND catalog_term(topic)!=''
+            ORDER BY checked DESC,check_id DESC LIMIT 1)",
         latest("thumbnail"),
         super::media::LIBRARY_MOVIE,
         latest("cover_url")

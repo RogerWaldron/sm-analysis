@@ -18,6 +18,7 @@ struct NichePost: Identifiable, Sendable {
     let comments: Int?
     let shares: Int?
     var adOverride: Bool? = nil
+    var knownYouTubeShort: Bool? = nil
 
     var postKey: PostKey { PostKey(platform: platform, postId: postId) }
     var accountKey: AccountKey { AccountKey(platform: platform, handle: handle) }
@@ -26,7 +27,7 @@ struct NichePost: Identifiable, Sendable {
     var metrics: EngagementMetrics { EngagementMetrics(views: views, likes: likes, comments: comments, shares: shares) }
 
     var isYouTubeShort: Bool {
-        ContentClassifier.isYouTubeShort(
+        knownYouTubeShort ?? ContentClassifier.isYouTubeShort(
             platform: platform,
             handle: handle,
             hashtags: hashtags,
@@ -98,7 +99,8 @@ struct NichePost: Identifiable, Sendable {
             likes: likes ?? self.likes,
             comments: comments ?? self.comments,
             shares: shares ?? self.shares,
-            adOverride: adOverride
+            adOverride: adOverride,
+            knownYouTubeShort: knownYouTubeShort
         )
     }
 }
@@ -1064,7 +1066,8 @@ struct NicheExplorerView: View {
                 likes: v.likes,
                 comments: v.comments,
                 shares: v.shares,
-                adOverride: v.adOverride
+                adOverride: v.adOverride,
+                knownYouTubeShort: v.platform == .youtube ? v.isYouTubeShort : nil
             )
         }
         return NicheSearchResponse(

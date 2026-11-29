@@ -438,7 +438,8 @@ final class CatalogStore {
                 likes: post.likes ?? previous?.likes,
                 comments: post.comments ?? previous?.comments,
                 shares: post.shares ?? previous?.shares,
-                adOverride: post.adOverride ?? existing.adOverride
+                adOverride: post.adOverride ?? existing.adOverride,
+                knownYouTubeShort: post.knownYouTubeShort
             )
         }
     }

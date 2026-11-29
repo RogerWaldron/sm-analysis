@@ -1178,6 +1178,7 @@ pub(super) fn organize_media(db: &mut Connection, database: &Path) -> Result<usi
                 _ => continue,
             },
         };
+        let Some(source_identity) = super::media::verified_source(db, &key, &current_movie)? else { continue };
         let current_movie = fs::canonicalize(current_movie)?;
         let rel = match current_movie.strip_prefix(&root) {
             Ok(rel) => rel,
@@ -1211,6 +1212,9 @@ pub(super) fn organize_media(db: &mut Connection, database: &Path) -> Result<usi
         let target_movie = target_lesson.join("source.mp4");
         touched_pairs.insert((term.clone(), platform.clone()));
 
+        if super::media::file_identity(&current_movie)?.as_ref() != Some(&source_identity) {
+            continue;
+        }
         if current_movie == target_movie {
             super::media::attach(&tx, &platform, &post_id, &target_movie)?;
             tx.commit()?;
@@ -1244,7 +1248,7 @@ pub(super) fn organize_media(db: &mut Connection, database: &Path) -> Result<usi
         if !shared && current_movie.is_file() {
             let cleanup = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let current_version: i64 = cleanup.query_row("PRAGMA data_version", [], |r| r.get(0))?;
-            if current_version == data_version {
+            if current_version == data_version && super::media::file_identity(&current_movie)?.as_ref() == Some(&source_identity) {
                 fs::remove_file(&current_movie)?;
             }
             cleanup.commit()?;

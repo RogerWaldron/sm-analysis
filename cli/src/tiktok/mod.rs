@@ -798,7 +798,7 @@ fn delete_topic(db: &mut Connection, raw_term: &str) -> Result<usize> {
                 WHERE platform=?1 AND post=?2 AND (path IN (
                     SELECT movie FROM active_observation WHERE platform=?1 AND post=?2
                     UNION SELECT thumbnail FROM active_observation WHERE platform=?1 AND post=?2
-                    UNION SELECT attached_movie FROM video WHERE platform=?1 AND post=?2) OR discovered)",
+                    UNION SELECT attached_movie FROM video WHERE platform=?1 AND post=?2) OR (discovered AND discovery_active))",
                 key)?;
             tx.execute("DELETE FROM hashtag WHERE platform=?1 AND post=?2", key)?;
             tx.execute("DELETE FROM observation WHERE platform=?1 AND post=?2", key)?;
@@ -1718,17 +1718,24 @@ fn store_check_with_window(tx: &Connection, check: Check, base: &Path, window: O
     }
     if let Some((term, _)) = window {
         let legacy_scope = format!("post:{}", check.videos[0].post_id);
-        let legacy: Option<i64> = tx.query_row(
-            "SELECT id FROM account_check WHERE platform=?1 AND handle=?2 AND checked=?3 AND scope=?4 AND session_mode=?5 AND session_key=?6 AND digest=?7",
-            params![platform_str,&check.creator,check.checked_at,legacy_scope,check.session_mode.as_str(),session_key,digest],
-            |r| r.get(0)).optional()?;
-        if let Some(id) = legacy {
-            // The underlying check retains its single-post scope. Bind its fingerprint
-            // to this window as well, so changing the handle cannot create a second check.
-            tx.execute("INSERT OR IGNORE INTO window_recovery
-                SELECT ?1,platform,?2,checked,session_mode,session_key,handle,session_label,digest
-                FROM account_check WHERE id=?3", params![term,scope,id])?;
-            return Ok(id);
+        let legacy = tx.query_row(
+            "SELECT c.id,c.digest,c.session_label FROM account_check c JOIN observation o ON o.check_id=c.id
+             WHERE c.platform=?1 AND c.handle=?2 AND c.checked=?3 AND c.scope=?4 AND c.session_mode=?5
+             AND c.session_key=?6 AND o.post=?7",
+            params![platform_str,&check.creator,check.checked_at,legacy_scope,check.session_mode.as_str(),session_key,check.videos[0].post_id],
+            |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?)),
+        ).optional()?;
+        if let Some((id, original_digest, label)) = legacy {
+            let mut candidate = check.clone();
+            candidate.session_label = label;
+            let candidate_digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&candidate)?));
+            if original_digest == digest || original_digest == candidate_digest {
+                // The original remains a single-post check. Bind its digest to the window for future retries.
+                tx.execute("INSERT OR IGNORE INTO window_recovery
+                    SELECT ?1,platform,?2,checked,session_mode,session_key,handle,session_label,digest
+                    FROM account_check WHERE id=?3", params![term,scope,id])?;
+                return Ok(id);
+            }
         }
     }
     ensure_creator_account(tx, platform, &check.creator, None, None, !check.single_post)?;
@@ -1824,6 +1831,14 @@ fn store_check_with_window(tx: &Connection, check: Check, base: &Path, window: O
         )?;
         if v.movie_path.is_some() || v.thumbnail_path.is_some() {
             let root = playlist::selected_root(tx)?;
+            if v.movie_path.is_some() {
+                let current: Option<String> = tx.prepare_cached(&format!(
+                    "SELECT {} FROM video v WHERE v.platform=?1 AND v.post=?2", media::LIBRARY_MOVIE
+                ))?.query_row(params![platform_str, v.post_id], |r| r.get(0))?;
+                if current.as_deref().is_some_and(|p| Path::new(p).is_file()) {
+                    media::retire_discoveries(tx, platform_str, &v.post_id)?;
+                }
+            }
             for path in [v.movie_path.as_deref(), v.thumbnail_path.as_deref()].into_iter().flatten() {
                 media::remember_path(tx, &root, platform_str, &v.post_id, path)?;
             }
@@ -1976,7 +1991,7 @@ fn connect(path: &Path) -> Result<Connection> {
         )?;
         ensure!(empty, "selected database already contains other tables");
         tx.execute_batch(include_str!("schema.sql"))?;
-    } else if app == CREATOR_DB_APP_ID && (1..=21).contains(&version) {
+    } else if app == CREATOR_DB_APP_ID && (1..=22).contains(&version) {
         if version < 2 {
             tx.execute_batch(
                 "ALTER TABLE account_check ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated'));
@@ -2229,7 +2244,7 @@ fn connect(path: &Path) -> Result<Connection> {
     }
     tx.commit()?;
     db.pragma_update(None, "foreign_keys", true)?;
-    if version < 21 {
+    if version < 22 {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prior: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if prior < 20 {
@@ -2250,7 +2265,10 @@ fn connect(path: &Path) -> Result<Connection> {
             tx.execute_batch(include_str!("recover_rank_bindings.sql"))?;
             tx.execute_batch(include_str!("migrate_v20.sql"))?;
             media::upgrade_ownership(&tx, prior)?;
-            tx.execute_batch("PRAGMA user_version=21;")?;
+        }
+        if prior < 22 {
+            media::upgrade_cleanup(&tx)?;
+            tx.execute_batch("PRAGMA user_version=22;")?;
         }
         tx.commit()?;
     }

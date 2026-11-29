@@ -250,6 +250,18 @@ struct CatalogTests {
         }
         let playlist: [String: Any] = ["playlistRenderer": ["playlistId": "PLsample",
             "videos": [["childVideoRenderer": ["navigationEndpoint": ["watchEndpoint": ["videoId": firstID]]]]]]]
+        func playlistLockup(preview: Bool) -> [String: Any] {
+            let endpoint = preview ? ["playlistId": "PLsample", "videoId": firstID] : ["playlistId": "PLsample"]
+            return ["lockupViewModel": ["contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST", "contentId": "PLsample",
+                "metadata": ["lockupMetadataViewModel": ["title": ["content": "Preview #shorts"]]],
+                "rendererContext": ["commandContext": ["onTap": ["innertubeCommand": ["watchEndpoint": endpoint]]]]]]
+        }
+        let conflicting: [String: Any] = ["lockupViewModel": [
+            "contentType": "LOCKUP_CONTENT_TYPE_VIDEO", "contentId": ids[4],
+            "rendererContext": ["commandContext": ["onTap": command]]]]
+        let taggedLong: [String: Any] = ["videoWithContextRenderer": ["videoId": firstID,
+            "title": ["simpleText": "Workshop #shorts"], "lengthText": ["simpleText": "26:04"],
+            "navigationEndpoint": ["watchEndpoint": ["videoId": firstID]]]]
         let newRenderer: [String: Any] = ["newCard": ["onTap": command]]
         let unknown: [String: Any] = ["unrecognizedContainer": ["item": modern]]
         let undecoded: [String: Any] = ["lockupViewModel": ["contentType": "LOCKUP_CONTENT_TYPE_VIDEO"]]
@@ -261,6 +273,8 @@ struct CatalogTests {
             (head + [webCard("/shorts/conflicting")] + reels, Array(ids.prefix(3))),
             ([contextual] + reels, expected), (head + [newRenderer] + reels, Array(ids.prefix(3))),
             ([modern] + reels, expected), (head + [unknown] + reels, Array(ids.prefix(3))),
+            (head + [conflicting] + reels, Array(ids.prefix(3))), ([taggedLong] + reels, ids),
+            ([playlistLockup(preview: true), playlistLockup(preview: false)] + reels, ids),
             (head + [undecoded] + reels, Array(ids.prefix(3)))]
         for (rows, wanted) in fixtures {
             let data = try JSONSerialization.data(withJSONObject: ["contents": rows])
@@ -282,7 +296,18 @@ struct CatalogTests {
             throw TestFailure(description: "Discovery links alone must not produce ranked posts")
         } catch FirecrawlError.invalidResponse { }
         let next: [String: Any] = ["continuationItemRenderer": ["continuationEndpoint": ["continuationCommand": ["token": "NEXT"]]]]
-        let initial = try JSONSerialization.data(withJSONObject: ["contents": [generic, next] as [[String: Any]]])
+        let longRows = [playlistLockup(preview: true), playlistLockup(preview: false), taggedLong] + reels
+        let longData = try JSONSerialization.data(withJSONObject: ["contents": longRows])
+        let longHTML = "<script>var ytInitialData = " + String(decoding: longData, as: UTF8.self) + ";</script>"
+        let longWindow = try await YouTubeLocalScraper.scrapeWindowVideos(topic: "coffee", window: .youtubeLong,
+            localBaseURL: "http://fixture.invalid", skipEnrichmentIDs: Set(ids + [firstID])) { request in
+                (Data(longHTML.utf8), makeHTTPResponse(url: request.url!))
+            }
+        try expectEqual(longWindow.posts.map(\.postId), [firstID])
+        try expectEqual(longWindow.posts.first?.isYouTubeShort, false)
+        try expectEqual(longWindow.posts.first?.postUrl, "https://www.youtube.com/watch?v=" + firstID)
+        try expectEqual(longWindow.posts.first?.hashtags, ["shorts"])
+        let initial = try JSONSerialization.data(withJSONObject: ["contents": [playlist, next]])
         let pagedHTML = #"<script>"INNERTUBE_API_KEY":"TESTKEY";var ytInitialData = "# + String(decoding: initial, as: UTF8.self) + ";</script>"
         let continued = try JSONSerialization.data(withJSONObject: ["onResponseReceivedCommands": [
             ["appendContinuationItemsAction": ["targetId": "search-feed", "continuationItems": [modern] + reels]]]])

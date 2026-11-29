@@ -183,7 +183,7 @@ enum YouTubeLocalScraper {
             if firstPage.isEmpty && decoded.identifiedAll {
                 let page = FirecrawlLocalScraper.PageResult(markdown: "", html: html, links: [])
                 let contents = (initial as? [String: Any])?["contents"] as? [Any]
-                guard page.showsNoResults || contents?.isEmpty == true else {
+                guard primary.skippedNonVideo || page.showsNoResults || contents?.isEmpty == true else {
                     throw FirecrawlError.invalidResponse("Could not identify YouTube search results.")
                 }
             }
@@ -346,7 +346,8 @@ enum YouTubeLocalScraper {
                 views: details.views ?? post.views,
                 likes: details.likes ?? post.likes,
                 comments: post.comments,
-                shares: post.shares
+                shares: post.shares,
+                knownYouTubeShort: post.knownYouTubeShort
             )
         }
 
@@ -372,7 +373,8 @@ enum YouTubeLocalScraper {
                 views: post.views,
                 likes: post.likes,
                 comments: post.comments,
-                shares: post.shares
+                shares: post.shares,
+                knownYouTubeShort: post.knownYouTubeShort
             )
         }
     }
@@ -676,7 +678,8 @@ enum YouTubeLocalScraper {
             isShort: Bool = false,
             views: Int? = nil,
             publishedAt: Date? = nil,
-            thumbnailUrl: String? = nil
+            thumbnailUrl: String? = nil,
+            knownYouTubeShort: Bool? = nil
         ) {
             guard !videoId.isEmpty,
                   videoId.count >= 6 && videoId.count <= 20,
@@ -688,7 +691,7 @@ enum YouTubeLocalScraper {
                     .map { String($0.1).lowercased() }
                     .filter { !$0.isEmpty }
             )).sorted()
-            let detectedShort = isShort || tags.contains("shorts") || tags.contains("short")
+            let detectedShort = knownYouTubeShort ?? (isShort || tags.contains("shorts") || tags.contains("short"))
             let postUrl = detectedShort
                 ? "https://www.youtube.com/shorts/\(videoId)"
                 : "https://www.youtube.com/watch?v=\(videoId)"
@@ -707,7 +710,8 @@ enum YouTubeLocalScraper {
                 views: views,
                 likes: nil,
                 comments: nil,
-                shares: nil
+                shares: nil,
+                knownYouTubeShort: knownYouTubeShort ?? (isShort ? true : nil)
             ))
         }
 
@@ -720,7 +724,8 @@ enum YouTubeLocalScraper {
                     isShort: post.isYouTubeShort,
                     views: post.views,
                     publishedAt: post.publishedAt,
-                    thumbnailUrl: post.thumbnailUrl
+                    thumbnailUrl: post.thumbnailUrl,
+                    knownYouTubeShort: post.knownYouTubeShort
                 )
             }
         }
@@ -792,6 +797,7 @@ enum YouTubeLocalScraper {
     private struct SearchResults {
         var items: [[String: Any]] = []
         var nextToken: String?
+        var skippedNonVideo = false
         var targets: Set<String>
     }
 
@@ -813,7 +819,17 @@ enum YouTubeLocalScraper {
             }
             guard let object = value as? [String: Any] else { return }
             if ["playlistRenderer", "channelRenderer", "radioRenderer", "gridPlaylistRenderer",
-                "gridChannelRenderer"].contains(where: { object[$0] != nil }) { return }
+                "gridChannelRenderer"].contains(where: { object[$0] != nil }) {
+                page.skippedNonVideo = true
+                return
+            }
+            if let lockup = object["lockupViewModel"] as? [String: Any],
+               let type = lockup["contentType"] as? String,
+               ["LOCKUP_CONTENT_TYPE_PLAYLIST", "LOCKUP_CONTENT_TYPE_CHANNEL", "LOCKUP_CONTENT_TYPE_ALBUM",
+                "LOCKUP_CONTENT_TYPE_PODCAST"].contains(type) {
+                page.skippedNonVideo = true
+                return
+            }
             if videoTypes.contains(where: { object[$0] != nil }) {
                 page.items.append(object)
                 return
@@ -882,6 +898,18 @@ enum YouTubeLocalScraper {
         return reel != nil
     }
 
+    private static func exceedsShortDuration(_ renderer: [String: Any]) -> Bool {
+        let length = renderer["lengthText"] as? [String: Any]
+        guard let text = (length?["simpleText"] as? String) ?? runsText(length) else { return false }
+        let fields = text.split(separator: ":", omittingEmptySubsequences: false)
+        let numbers = fields.compactMap { Int($0) }
+        guard (2...3).contains(fields.count), numbers.count == fields.count,
+              numbers.allSatisfy({ $0 >= 0 }), numbers.dropFirst().allSatisfy({ $0 < 60 })
+        else { return false }
+        let minutes = numbers[numbers.count - 2]
+        return (numbers.count == 3 && numbers[0] > 0) || minutes > 3 || (minutes == 3 && numbers.last != 0)
+    }
+
     private static func validVideoID(_ id: String) -> Bool {
         (6...20).contains(id.utf8.count) && id.utf8.allSatisfy {
             (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
@@ -901,7 +929,8 @@ enum YouTubeLocalScraper {
             isShort: Bool,
             views: Int?,
             publishedAt: Date?,
-            thumbnailUrl: String?
+            thumbnailUrl: String?,
+            knownYouTubeShort: Bool? = nil
         ) {
             guard validVideoID(videoId) else {
                 identifiedAll = false
@@ -913,7 +942,7 @@ enum YouTubeLocalScraper {
                     .map { String($0.1).lowercased() }
                     .filter { !$0.isEmpty }
             )).sorted()
-            let detectedShort = isShort || tags.contains("shorts") || tags.contains("short")
+            let detectedShort = knownYouTubeShort ?? (isShort || tags.contains("shorts") || tags.contains("short"))
             let postUrl = detectedShort
                 ? "https://www.youtube.com/shorts/\(videoId)"
                 : "https://www.youtube.com/watch?v=\(videoId)"
@@ -932,7 +961,8 @@ enum YouTubeLocalScraper {
                 views: views,
                 likes: nil,
                 comments: nil,
-                shares: nil
+                shares: nil,
+                knownYouTubeShort: knownYouTubeShort ?? (isShort ? true : nil)
             ))
         }
 
@@ -953,7 +983,9 @@ enum YouTubeLocalScraper {
                     ?? runsText(r["publishedTimeText"])
                     ?? ""
                 let thumb = (((r["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]])?.last?["url"] as? String)
-                guard let isReel = shortDestination(in: r["navigationEndpoint"] as? [String: Any], videoID: videoId) else {
+                let tooLongForShorts = exceedsShortDuration(r)
+                guard let isReel = shortDestination(in: r["navigationEndpoint"] as? [String: Any], videoID: videoId),
+                      !(isReel && tooLongForShorts) else {
                     identifiedAll = false
                     continue
                 }
@@ -964,7 +996,8 @@ enum YouTubeLocalScraper {
                     isShort: isReel,
                     views: parseCompactCount(viewsText),
                     publishedAt: parseRelativeDate(publishedText, now: now),
-                    thumbnailUrl: thumb
+                    thumbnailUrl: thumb,
+                    knownYouTubeShort: tooLongForShorts ? false : nil
                 )
             } else if let r = item["reelItemRenderer"] as? [String: Any] {
                 let videoId = r["videoId"] as? String ?? ""
@@ -985,7 +1018,12 @@ enum YouTubeLocalScraper {
                     continue
                 }
                 let endpointID = (reel ?? watch)?["videoId"] as? String ?? ""
-                let id = validVideoID(endpointID) ? endpointID : lockup["contentId"] as? String ?? ""
+                let cardID = lockup["contentId"] as? String ?? ""
+                if validVideoID(cardID), validVideoID(endpointID), cardID != endpointID {
+                    identifiedAll = false
+                    continue
+                }
+                let id = validVideoID(endpointID) ? endpointID : cardID
                 guard let isShort = shortDestination(in: command, videoID: id) else {
                     identifiedAll = false
                     continue
@@ -1002,6 +1040,10 @@ enum YouTubeLocalScraper {
                 let command = tap?["innertubeCommand"] as? [String: Any]
                 let endpoint = command?["reelWatchEndpoint"] as? [String: Any]
                 let navigationVideo = endpoint?["videoId"] as? String ?? ""
+                if validVideoID(entityVideo), validVideoID(navigationVideo), entityVideo != navigationVideo {
+                    identifiedAll = false
+                    continue
+                }
                 let videoId = validVideoID(navigationVideo) ? navigationVideo : entityVideo
                 let overlay = r["overlayMetadata"] as? [String: Any]
                 let title = ((overlay?["primaryText"] as? [String: Any])?["content"] as? String)

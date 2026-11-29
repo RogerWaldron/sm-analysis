@@ -20,10 +20,16 @@ DELETE FROM rank_candidate AS s WHERE single_post AND linked IS NULL AND EXISTS 
     SELECT 1 FROM rank_candidate w WHERE (s.platform,s.scope,s.checked,s.session_mode,s.session_key)=
         (w.platform,w.scope,w.checked,w.session_mode,w.session_key) AND NOT w.single_post AND w.id<s.id
 );
-CREATE TEMP TABLE rank_choice AS SELECT term,platform,scope,checked,session_mode,session_key,
+CREATE TEMP TABLE rank_choice AS
+WITH candidates AS (
+    SELECT c.*,b.digest AS bound_digest FROM rank_candidate c LEFT JOIN window_recovery b
+        USING(platform,scope,checked,session_mode,session_key)
+)
+SELECT term,platform,scope,checked,session_mode,session_key,
     CASE WHEN MAX(linked) IS NOT NULL THEN MAX(CASE WHEN id=linked THEN id END)
+         WHEN COUNT(DISTINCT bound_digest)=1 THEN MIN(CASE WHEN digest=bound_digest THEN id END)
          WHEN COUNT(DISTINCT digest)=1 THEN MIN(id) END AS winner
-FROM rank_candidate GROUP BY term,platform,scope,checked,session_mode,session_key
+FROM candidates GROUP BY term,platform,scope,checked,session_mode,session_key
 HAVING MAX(single_post);
 
 -- Preserve evidence left by older migrations for a check that no longer exists.
