@@ -51,6 +51,9 @@ final class CatalogStore {
     @ObservationIgnored private var activeTask: Task<Void, Never>?
     @ObservationIgnored private var healthTask: Task<Void, Never>?
 
+    @ObservationIgnored private var reloadRevision = 0
+    @ObservationIgnored private var publishedRevision = 0
+
     init(
         cliRunner: @escaping CLICommandRunner = DefaultAsyncDependencies.cliRunner,
         httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader,
@@ -109,27 +112,18 @@ final class CatalogStore {
     }
 
     func reload() async throws {
-        var decoded = try await CatalogClient.fetchLibrary(runner: cliRunner)
-
-        // One-time migration of legacy UserDefaults saved/archived state into SQLite.
-        let dbSaved = Set((decoded.savedNiches ?? []).map(AnalyticsCore.normalizedTerm))
-        let dbArchived = Set((decoded.archivedTopics ?? []).map(AnalyticsCore.normalizedTerm))
-        if !loadState.isLoaded && dbSaved.isEmpty && dbArchived.isEmpty {
-            let legacySaved = SavedNicheStore.load(defaults: defaults)
-            let legacyArchived = ArchivedTopicStore.load(defaults: defaults)
-            if !legacySaved.isEmpty || !legacyArchived.isEmpty {
-                for term in legacySaved.sorted() {
-                    try await CatalogClient.setTopicState(term: term, state: .saved, runner: cliRunner)
-                }
-                for term in legacyArchived.sorted() {
-                    try await CatalogClient.setTopicState(term: term, state: .archived, runner: cliRunner)
-                }
-                SavedNicheStore.save([], defaults: defaults)
-                ArchivedTopicStore.save([], defaults: defaults)
-                decoded = try await CatalogClient.fetchLibrary(runner: cliRunner)
-            }
+        reloadRevision += 1
+        let revision = reloadRevision
+        let saved = SavedNicheStore.load(defaults: defaults)
+        let archived = ArchivedTopicStore.load(defaults: defaults)
+        if !saved.isEmpty || !archived.isEmpty {
+            try await CatalogClient.importTopicStates(saved: saved, archived: archived, runner: cliRunner)
+            SavedNicheStore.save([], defaults: defaults)
+            ArchivedTopicStore.save([], defaults: defaults)
         }
-
+        let decoded = try await CatalogClient.fetchLibrary(runner: cliRunner)
+        guard revision > publishedRevision else { return }
+        publishedRevision = revision
         library = decoded
         if !loadState.isLoaded {
             loadState = .ready
@@ -287,6 +281,7 @@ final class CatalogStore {
                 if !outcome.posts.isEmpty {
                     _ = try await importNichePosts(outcome.posts, topic: term, source: "Auto refresh TikTok", session: ttResolved.context)
                 }
+                if !outcome.collectionSucceeded { failures.append("TikTok (\(term)): incomplete collection") }
             } catch {
                 failures.append("TikTok (\(term)): \(error.localizedDescription)")
             }
@@ -306,8 +301,10 @@ final class CatalogStore {
                 failures.append("YouTube (\(term)): \(error.localizedDescription)")
             }
         }
-        BatchRefreshStore.recordRefreshNow(now: now(), defaults: defaults)
-        if !failures.isEmpty {
+        guard !Task.isCancelled else { return }
+        if failures.isEmpty {
+            BatchRefreshStore.recordRefreshNow(now: now(), defaults: defaults)
+        } else {
             error = "Auto-refresh completed with errors:\n" + failures.prefix(3).joined(separator: "\n")
         }
     }
@@ -346,7 +343,7 @@ final class CatalogStore {
         // so re-scraping never blanks out previously synced likes, views, or publish dates.
         let mergedPosts = mergeWithExistingStats(posts, session: session)
 
-        let saved = try await mutateAndReload {
+        let report = try await mutateAndReload {
             try await CatalogClient.recordChecks(
                 posts: mergedPosts,
                 topic: topic,
@@ -354,13 +351,14 @@ final class CatalogStore {
                 session: session,
                 now: now(),
                 runner: cliRunner
-            ).saved
+            )
         }
+        if !report.errors.isEmpty { throw WindowSyncRejections(saved: report.saved, errors: report.errors) }
 
         // Automatically backfill missing follower/subscriber counts for newly scraped creators
         // so Views ÷ Followers (V÷FOL) populates immediately without requiring a separate manual click.
         await backfillMissingFollowers(for: mergedPosts)
-        return saved
+        return report.saved
     }
 
     /// Atomically syncs a Top-100 ranking window (`tiktok`, `youtube_shorts`, `youtube_long`),
@@ -456,98 +454,53 @@ final class CatalogStore {
         // Frozen rule: dropped favorite videos outside Top 50 must not have stats updated.
         let eligible = videos.filter { !$0.isDroppedFavorite() }
         guard !eligible.isEmpty else { return (0, 0) }
-        var updatedPosts: [NichePost] = []
+        var checks: [AccountCheckPayload] = []
+        var resolvedOwners: [String: CreatorHandle] = [:]
+        let ttResolved = ResearchSessionStore.resolveSession(forPlatform: .tiktok, term: topic, defaults: defaults)
+        func appendMeasurement(_ video: Video, handle: CreatorHandle, session: SessionContext, title: String?,
+                               published: Date?, tags: [String]?, views: Int?, likes: Int?, comments: Int?, shares: Int?) {
+            let at = Int64(now().timeIntervalSince1970)
+            let publishedAt = published.map { Int64($0.timeIntervalSince1970) }.flatMap { $0 > 0 && $0 <= at ? $0 : nil }
+            let measured = VideoCheckPayload(postId: video.postId, publishedAt: publishedAt, title: title,
+                topic: nil, creativeFormat: nil, thumbnailUrl: nil, hashtags: tags,
+                likes: likes, comments: comments, shares: shares, views: views)
+            checks.append(AccountCheckPayload(platform: video.platform.rawValue, creator: handle.rawValue, checkedAt: at,
+                singlePost: true, status: "complete", source: "Video stat sync", sessionMode: session.modeKey,
+                sessionLabel: session.label, videos: [measured]))
+        }
 
         let ytVideos = eligible.filter { $0.platform == .youtube }
-        if !ytVideos.isEmpty {
-            let detailsMap = await YouTubeLocalScraper.enrichVideoDetails(
-                for: ytVideos.map(\.postId),
-                httpLoader: httpLoader
-            )
-            for (idx, video) in ytVideos.enumerated() {
-                guard let details = detailsMap[video.postId], details.hasAnyValue else { continue }
-                let resolvedHandle = (video.handle.isPlaceholder && details.handle != nil) ? (details.handle ?? video.handle) : video.handle
-                let resolvedTitle: String = {
-                    let existing = (video.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    if (existing.isEmpty || existing == "Post \(video.postId)"), let t = details.title, !t.isEmpty {
-                        return t
-                    }
-                    return video.title ?? details.title ?? video.name
-                }()
-                let url = AnalyticsCore.postURL(for: video)?.absoluteString
-                    ?? (video.isYouTubeShort ? "https://www.youtube.com/shorts/\(video.postId)" : "https://www.youtube.com/watch?v=\(video.postId)")
-                updatedPosts.append(NichePost(
-                    rank: idx + 1,
-                    platform: .youtube,
-                    postId: video.postId,
-                    handle: resolvedHandle,
-                    session: video.session,
-                    caption: resolvedTitle,
-                    postUrl: url,
-                    thumbnailUrl: video.thumbnailUrl,
-                    publishedAt: details.publishedAt ?? video.publishedAt.map { Date(timeIntervalSince1970: $0) },
-                    hashtags: video.hashtags,
-                    views: details.views ?? video.views,
-                    likes: details.likes ?? video.likes,
-                    comments: video.comments,
-                    shares: video.shares
-                ))
-            }
+        let details = await YouTubeLocalScraper.enrichVideoDetails(for: ytVideos.map(\.postId), httpLoader: httpLoader)
+        for video in ytVideos {
+            guard let d = details[video.postId] else { continue }
+            let handle = video.handle.isPlaceholder ? d.handle ?? video.handle : video.handle
+            if handle != video.handle { resolvedOwners[video.postId] = handle }
+            guard d.views != nil || d.likes != nil || d.publishedAt != nil || d.title != nil else { continue }
+            appendMeasurement(video, handle: handle, session: .anonymous, title: d.title, published: d.publishedAt,
+                              tags: nil, views: d.views, likes: d.likes, comments: nil, shares: nil)
         }
-
-        let ttResolved = ResearchSessionStore.resolveSession(forPlatform: .tiktok, term: topic, defaults: defaults)
         let ttVideos = eligible.filter { $0.platform == .tiktok }
-        if !ttVideos.isEmpty {
-            let statsMap = await FirecrawlLocalScraper.enrichTikTokVideoStats(
-                for: ttVideos,
-                authHeader: ttResolved.authHeader,
-                httpLoader: httpLoader
-            )
-            for (idx, video) in ttVideos.enumerated() {
-                guard let stats = statsMap[video.postKey], stats.hasAnyValue else { continue }
-                let url = AnalyticsCore.postURL(for: video)?.absoluteString ?? "https://www.tiktok.com/@\(video.handle)/video/\(video.postId)"
-                let resolvedTitle: String = {
-                    if let cap = stats.caption, !cap.isEmpty { return cap }
-                    return video.title ?? video.name
-                }()
-                let mergedTags = Array(Set(video.hashtags + stats.hashtags)).sorted()
-                updatedPosts.append(NichePost(
-                    rank: idx + 1,
-                    platform: .tiktok,
-                    postId: video.postId,
-                    handle: video.handle,
-                    session: video.session,
-                    caption: resolvedTitle,
-                    postUrl: url,
-                    thumbnailUrl: video.thumbnailUrl,
-                    publishedAt: stats.publishedAt ?? video.publishedAt.map { Date(timeIntervalSince1970: $0) },
-                    hashtags: mergedTags,
-                    views: stats.views ?? video.views,
-                    likes: stats.likes ?? video.likes,
-                    comments: stats.comments ?? video.comments,
-                    shares: stats.shares ?? video.shares
-                ))
-            }
+        let stats = await FirecrawlLocalScraper.enrichTikTokVideoStats(for: ttVideos, authHeader: ttResolved.authHeader, httpLoader: httpLoader)
+        for video in ttVideos {
+            guard let d = stats[video.postKey], d.hasAnyValue else { continue }
+            let requestURL = AnalyticsCore.postURL(for: video)
+            let context = ResearchCookies.header(ttResolved.authHeader, for: requestURL) == nil ? .anonymous : ttResolved.context
+            appendMeasurement(video, handle: video.handle, session: context, title: d.caption, published: d.publishedAt,
+                              tags: d.hashtags.isEmpty ? nil : d.hashtags, views: d.views, likes: d.likes, comments: d.comments, shares: d.shares)
         }
-
-        var videosUpdated = 0
-        if !updatedPosts.isEmpty {
-            let syncSession: SessionContext = ttVideos.isEmpty ? .anonymous : ttResolved.context
-            videosUpdated = try await CatalogClient.recordChecks(
-                posts: updatedPosts,
-                topic: topic,
-                source: "Video stat sync",
-                session: syncSession,
-                now: now(),
-                runner: cliRunner
-            ).saved
-        }
+        let measuredIDs = Set(checks.filter { $0.platform == "youtube" }.compactMap { $0.videos.first?.postId })
+        let ownersOnly = resolvedOwners.filter { !measuredIDs.contains($0.key) }
+        let ownerCount = try await saveYouTubeOwners(ownersOnly)
+        let report = try await CatalogClient.recordChecks(checks, runner: cliRunner)
+        let videosUpdated = ownerCount + report.saved
+        if report.saved > 0 { try await reload() }
+        if !report.errors.isEmpty { throw WindowSyncRejections(saved: videosUpdated, errors: report.errors) }
 
         var followersUpdated = 0
         let platforms = Set(eligible.map(\.platform))
         for platform in platforms {
             let handles = (eligible.filter { $0.platform == platform }.map(\.handle)
-                + updatedPosts.filter { $0.platform == platform }.map(\.handle))
+                + (platform == .youtube ? Array(resolvedOwners.values) : []))
                 .filter { !$0.isPlaceholder }
                 .uniqued()
                 .filter { library.followerCount(platform: platform, handle: $0) == nil }
@@ -568,42 +521,30 @@ final class CatalogStore {
             }
         }
 
-        if videosUpdated > 0 || followersUpdated > 0 {
+        if followersUpdated > 0 {
             try await reload()
         }
         return (videosUpdated, followersUpdated)
     }
 
     func resolveYouTubeCreators(_ videos: [Video], topic: String) async throws -> Int {
-        let resolved = await YouTubeLocalScraper.resolveCreatorHandles(for: videos.map(\.postId), httpLoader: httpLoader)
-        guard !resolved.isEmpty else { return 0 }
-        let posts: [NichePost] = videos.enumerated().compactMap { idx, video in
-            guard let realHandle = resolved[video.postId] else { return nil }
-            let url = AnalyticsCore.postURL(for: video)?.absoluteString ?? "https://www.youtube.com/watch?v=\(video.postId)"
-            return NichePost(
-                rank: idx + 1,
-                platform: .youtube,
-                postId: video.postId,
-                handle: realHandle,
-                session: video.session,
-                caption: video.title ?? video.name,
-                postUrl: url,
-                thumbnailUrl: video.thumbnailUrl,
-                publishedAt: video.publishedAt.map { Date(timeIntervalSince1970: $0) },
-                hashtags: video.hashtags,
-                views: video.views,
-                likes: video.likes,
-                comments: video.comments,
-                shares: video.shares
-            )
+        let ids = videos.filter { $0.platform == .youtube && $0.handle.isPlaceholder }.map(\.postId)
+        let resolved = await YouTubeLocalScraper.resolveCreatorHandles(for: ids, httpLoader: httpLoader)
+        return try await saveYouTubeOwners(resolved)
+    }
+
+    private func saveYouTubeOwners(_ owners: [String: CreatorHandle]) async throws -> Int {
+        var saved = 0
+        var errors: [String] = []
+        for (id, handle) in owners.sorted(by: { $0.key < $1.key }) {
+            do {
+                _ = try await cliRunner(["resolve-youtube-owner", id, handle.rawValue])
+                saved += 1
+            } catch { errors.append(error.localizedDescription) }
         }
-        guard !posts.isEmpty else { return 0 }
-        return try await importNichePosts(
-            posts,
-            topic: topic,
-            source: "YouTube oEmbed creator lookup",
-            session: .anonymous
-        )
+        if saved > 0 { try await reload() }
+        if !errors.isEmpty { throw WindowSyncRejections(saved: saved, errors: errors) }
+        return saved
     }
 
     func fetchAndSaveFollowers(platform: Platform, handles: [CreatorHandle]) async throws -> Int {

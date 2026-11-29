@@ -145,7 +145,10 @@ enum AnalyticsCore {
         case "b": 1_000_000_000
         default: 1
         }
-        let total = Int((base * mult).rounded())
+        if mult == 1, !match.1.contains(".") {
+            return Int(match.1).flatMap { $0 > 0 ? $0 : nil }
+        }
+        guard let total = Int(exactly: (base * mult).rounded()) else { return nil }
         return total > 0 ? total : nil
     }
 
@@ -158,11 +161,14 @@ enum AnalyticsCore {
         let adPercent = videos.isEmpty ? 0.0 : Double(adCount) / Double(videos.count)
 
         let withViews = videos.filter { ($0.views ?? 0) > 0 }
-        let totalViews = withViews.compactMap(\.views).reduce(0, +)
-        let byCreator = Dictionary(grouping: withViews, by: \.handle)
-        let topCreator = byCreator
-            .map { handle, group in (handle: handle.rawValue, views: group.compactMap(\.views).reduce(0, +)) }
-            .max { $0.views < $1.views }
+        let byCreator = Dictionary(grouping: withViews, by: \.creatorId)
+        let shares: [(id: String, handle: String, views: Double)] = byCreator.map { id, group in
+            let handle = group.map(\.handle.rawValue).min() ?? ""
+            let views = group.compactMap(\.views).reduce(0.0) { $0 + Double($1) }
+            return (id, handle, views)
+        }
+        let totalViews = shares.reduce(0.0) { $0 + $1.views }
+        let topCreator = shares.max { a, b in a.views == b.views ? a.id > b.id : a.views < b.views }
         let topShare: Double? = (totalViews > 0)
             ? topCreator.map { Double($0.views) / Double(totalViews) }
             : nil
@@ -183,7 +189,7 @@ enum AnalyticsCore {
             adPercent: adPercent,
             topCreatorHandle: topCreator?.handle,
             topCreatorShare: topShare,
-            uniqueCreators: Set(videos.map(\.handle)).count,
+            uniqueCreators: Set(videos.map(\.creatorId)).count,
             medianViews: med,
             maxViews: videos.compactMap(\.views).max(),
             opportunityScore: score
@@ -296,8 +302,8 @@ enum AnalyticsCore {
         return lower + (upper - lower) * (index - floor(index))
     }
 
-    static func median(_ values: [Double]) -> Double? {
-        let sorted = values.filter { $0 > 0 }.sorted()
+    static func median(_ values: [Double], includingZero: Bool = false) -> Double? {
+        let sorted = values.filter { $0 > 0 || (includingZero && $0 == 0) }.sorted()
         return quantile(count: sorted.count, fraction: 0.5) { sorted[$0] }
     }
 
@@ -312,7 +318,7 @@ enum AnalyticsCore {
         let inTitle = video.title?.lowercased().contains(q) == true
         let inTags = video.hashtags.contains { $0.contains(q) }
         let inHandle = includeHandle && video.handle.canonical.contains(q)
-        return inTopic || inTitle || inTags || inHandle
+        return video.windowMemberships.contains { normalizedTerm($0.term) == q } || inTopic || inTitle || inTags || inHandle
     }
 
     static func videos(in library: Library, matchingTerm term: String, includeHandle: Bool = false) -> [Video] {

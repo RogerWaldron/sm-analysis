@@ -11,14 +11,14 @@ struct CreatorCRMHeader: View {
 
     @State private var selectedStatus: CreatorOutreachStatus = .prospect
 
-    private func platformStats(for platform: Platform) -> (count: Int, medianViews: Int?, medianLikeRate: Double?) {
+    private func platformStats(for platform: Platform) -> (count: Int, medianViews: Double?, medianLikeRate: Double?) {
         let slice = videos.filter { $0.platform == platform }
         let views = slice.compactMap(\.views).sorted()
         let rates = slice.compactMap(\.likeRate).sorted()
         return (
             slice.count,
-            views.isEmpty ? nil : views[views.count / 2],
-            rates.isEmpty ? nil : rates[rates.count / 2]
+            AnalyticsCore.median(views),
+            AnalyticsCore.median(rates, includingZero: true)
         )
     }
 

@@ -90,7 +90,7 @@ struct AdExplorerView: View {
     @Binding var platformFilter: Platform
     @Binding var selectedTopic: String?
     let onDownloadAd: (String, String?, String?, CreatorHandle?) async throws -> String
-    let onAttachMovie: (String, URL) -> Void
+    let onAttachMovie: (PostKey, URL) -> Void
     let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> Void
     let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
     let onSetTracking: (CreatorHandle, Platform, Bool, Bool) async throws -> Void
@@ -216,21 +216,21 @@ struct AdExplorerView: View {
         return nil
     }
 
-    private var activeDownloadAuthPath: String? {
-        if let profile = activeSessionProfile, profile.isFileReadable() {
+    private func downloadAuthPath(for platform: Platform) -> String? {
+        if let profile = activeSessionProfile, profile.platform == platform, profile.isFileReadable() {
             return profile.authFilePath
         }
-        if let path = ResearchSessionStore.resolveSession(forPlatform: platformFilter, term: selectedTopic).readableCookieFilePath {
+        if let path = ResearchSessionStore.resolveSession(forPlatform: platform, term: selectedTopic).readableCookieFilePath {
             return path
         }
-        if !cookieFilePath.isEmpty && FileManager.default.isReadableFile(atPath: cookieFilePath) {
+        if platform == .tiktok && !cookieFilePath.isEmpty && FileManager.default.isReadableFile(atPath: cookieFilePath) {
             return cookieFilePath
         }
         return nil
     }
 
     private var hasCookieFile: Bool {
-        activeDownloadAuthPath != nil
+        downloadAuthPath(for: platformFilter) != nil
     }
 
     var body: some View {
@@ -566,7 +566,7 @@ struct AdExplorerView: View {
     }
 
     private func requireTikTokAuthOrPromptSignIn() -> String? {
-        if let path = activeDownloadAuthPath { return path }
+        if let path = downloadAuthPath(for: .tiktok) { return path }
         coordinator.status = .failed("TikTok downloads require a signed-in TikTok account (ads save automatically into your media folder's Ads subfolder). Sign in to TikTok or choose a Cookie File.")
         showSessionSheet = true
         return nil
@@ -600,7 +600,7 @@ struct AdExplorerView: View {
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
             Task { @MainActor in
-                onAttachMovie(ad.postId, url)
+                onAttachMovie(ad.postKey, url)
             }
         }
     }
@@ -673,7 +673,7 @@ struct AdExplorerView: View {
         guard !url.isEmpty, !busy else { return }
         let cookiePath: String?
         if MediaDownloadAuthHelper.isYouTubeURL(url) {
-            cookiePath = activeSessionProfile?.isFileReadable() == true ? activeSessionProfile?.authFilePath : nil
+            cookiePath = downloadAuthPath(for: .youtube)
         } else {
             guard let ensured = requireTikTokAuthOrPromptSignIn() else { return }
             cookiePath = ensured

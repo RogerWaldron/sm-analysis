@@ -754,7 +754,7 @@ enum NicheAnalyzer {
         case .sponsored: ads
         }
         let rates = active.compactMap(\.likeRate).sorted()
-        let medianRate = rates.isEmpty ? nil : rates[rates.count / 2]
+        let medianRate = AnalyticsCore.median(rates, includingZero: true)
 
         let organicTags = response.organicRelatedHashtags
         let topTags = organicTags.prefix(5).map { "#\($0.tag) (\($0.count))" }
@@ -1896,7 +1896,7 @@ struct NicheExplorerView: View {
         let organicCount = response.organicPosts.count
         let adCount = response.sponsoredPosts.count
         let organicRates = response.organicPosts.compactMap(\.likeRate).sorted()
-        let medianRate = organicRates.isEmpty ? nil : organicRates[organicRates.count / 2]
+        let medianRate = AnalyticsCore.median(organicRates, includingZero: true)
 
         return VStack(alignment: .leading, spacing: 14) {
             SwissSectionHeader(
@@ -2751,6 +2751,33 @@ enum FirecrawlLocalScraper {
         let markdown: String
         let html: String
         let links: [String]
+
+        var showsNoResults: Bool {
+            let labels = ["no results", "no results found", "no results found.", "no users found", "no suggestions found"]
+            return markdown.split(whereSeparator: \.isNewline).contains { line in
+                labels.contains(line.trimmingCharacters(in: .whitespaces).lowercased())
+            } || html.firstMatch(of: /(?i)>\s*No (?:results|users|suggestions) found[.!]?\s*</) != nil
+              || html.firstMatch(of: /"messageRenderer"\s*:\s*\{\s*"text"\s*:\s*\{\s*"runs"\s*:\s*\[\s*\{\s*"text"\s*:\s*"No results found"/) != nil
+        }
+
+        func hasEmptyList(keys: [String]) -> Bool {
+            for text in [markdown, html] {
+                guard let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}"), start < end,
+                      let root = try? JSONSerialization.jsonObject(with: Data(text[start...end].utf8)) as? [String: Any],
+                      (root["status_code"] as? Int ?? 0) == 0 else { continue }
+                let body = root["data"] as? [String: Any] ?? root
+                if keys.contains(where: { (body[$0] as? [Any])?.isEmpty == true }) { return true }
+            }
+            return false
+        }
+
+        func verified<T>(_ results: [T], emptyKeys: [String] = []) throws -> [T] {
+            guard !results.isEmpty || showsNoResults || hasEmptyList(keys: emptyKeys) else {
+                throw FirecrawlError.invalidResponse("Could not identify the requested results in the scraped page.")
+            }
+            return results
+        }
+
     }
 
     static func scrapePage(
@@ -2777,7 +2804,7 @@ enum FirecrawlLocalScraper {
                 "url": targetURL,
                 "formats": ["markdown", "rawHtml", "html", "links"],
             ]
-            if let authHeader = authHeader?.trimmingCharacters(in: .whitespacesAndNewlines), !authHeader.isEmpty {
+            if let authHeader = ResearchCookies.header(authHeader, for: URL(string: targetURL)) {
                 payload["headers"] = ["Cookie": authHeader]
             }
             if withActions && scrollPasses > 0 {
@@ -2820,12 +2847,20 @@ enum FirecrawlLocalScraper {
             throw FirecrawlError.apiError(message)
         }
 
-        let body = (root?["data"] as? [String: Any]) ?? root ?? [:]
+        guard let root, root["success"] as? Bool != false, root["error"] == nil || root["error"] is NSNull else {
+            throw FirecrawlError.invalidResponse("Firecrawl did not return a successful scrape.")
+        }
+        let body = root["data"] as? [String: Any] ?? root
+        if let metadata = body["metadata"] as? [String: Any], let status = metadata["statusCode"] as? Int,
+           !(200...299).contains(status) { throw FirecrawlError.apiError("Scraped page returned HTTP \(status).") }
         let markdown = (body["markdown"] as? String) ?? ""
         let rawHtml = (body["rawHtml"] as? String) ?? ""
         let cleanedHtml = (body["html"] as? String) ?? ""
         let html = rawHtml.isEmpty ? cleanedHtml : rawHtml
         let links = (body["links"] as? [String]) ?? []
+        guard !markdown.isEmpty || !html.isEmpty || !links.isEmpty else {
+            throw FirecrawlError.invalidResponse("Firecrawl returned a page without content.")
+        }
         return PageResult(markdown: markdown, html: html, links: links)
     }
 
@@ -2858,6 +2893,7 @@ enum FirecrawlLocalScraper {
         ])
         if let sugPage = try? await scrapePage(url: sugURL, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader) {
             suggestions.append(contentsOf: extractSuggestions(from: sugPage, original: trimmed))
+            if suggestions.isEmpty && sugPage.hasEmptyList(keys: ["sug_list", "sugList", "sug_words", "sugWords"]) { return [] }
         }
         if suggestions.isEmpty {
             let ts = String(Int(Date().timeIntervalSince1970 * 1000))
@@ -2867,7 +2903,7 @@ enum FirecrawlLocalScraper {
                 URLQueryItem(name: "t", value: ts),
             ])
             let page = try await scrapePage(url: searchURL, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
-            suggestions.append(contentsOf: extractSuggestions(from: page, original: trimmed))
+            suggestions += try page.verified(extractSuggestions(from: page, original: trimmed))
         }
         return dedupeStrings(
             suggestions.filter { SwissLanguageFilter.isEnglishSuggestion($0) },
@@ -2915,7 +2951,7 @@ enum FirecrawlLocalScraper {
             URLQueryItem(name: "t", value: ts),
         ])
         let page = try await scrapePage(url: url, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
-        return parseUsers(from: page, limit: 10)
+        return try page.verified(parseUsers(from: page, limit: 10), emptyKeys: ["user_list", "userList"])
     }
 
     private static func parseUsers(from page: PageResult, limit: Int) -> [ScrapedNicheUser] {
@@ -3202,6 +3238,7 @@ enum FirecrawlLocalScraper {
             }
         }()
 
+        var confirmedEmptyPrimaryPages = 0
         var primarySearchYield = 0
         for candidate in primaryURLs {
             if collected.count >= targetCount { break }
@@ -3214,6 +3251,9 @@ enum FirecrawlLocalScraper {
                     httpLoader: httpLoader
                 )
                 let parsed = parseTopicVideos(from: page)
+                if parsed.isEmpty && (page.showsNoResults || page.hasEmptyList(keys: ["itemList", "item_list"])) {
+                    confirmedEmptyPrimaryPages += 1
+                }
                 primarySearchYield += parsed.count
                 if isAuthenticated && parsed.isEmpty && ResearchSessionStore.looksLikeExpiredTikTokSession(html: page.html, markdown: page.markdown) {
                     sawLoginWallWhileAuthenticated = true
@@ -3288,7 +3328,8 @@ enum FirecrawlLocalScraper {
             throw lastError
         }
         guard !collected.isEmpty else {
-            return TikTokScrapeOutcome(posts: [], sessionHealth: sessionHealth, observedAt: observedAt, collectionSucceeded: false)
+            let confirmedEmpty = confirmedEmptyPrimaryPages == primaryURLs.count && !missedDiscoverPage && !sawLoginWallWhileAuthenticated
+            return TikTokScrapeOutcome(posts: [], sessionHealth: sessionHealth, observedAt: observedAt, collectionSucceeded: confirmedEmpty)
         }
 
         let ranked = collected.prefix(targetCount).enumerated().map { idx, post in
@@ -3696,7 +3737,7 @@ enum FirecrawlLocalScraper {
             forHTTPHeaderField: "User-Agent"
         )
         request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
-        if let authHeader = authHeader?.trimmingCharacters(in: .whitespacesAndNewlines), !authHeader.isEmpty {
+        if let authHeader = ResearchCookies.header(authHeader, for: url) {
             request.setValue(authHeader, forHTTPHeaderField: "Cookie")
         }
         guard let (data, response) = try? await httpLoader(request),

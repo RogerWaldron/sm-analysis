@@ -17,6 +17,28 @@ enum SessionDataScope: Hashable, Sendable {
         }
     }
 
+    private static func accountKey(_ label: String) -> String {
+        label.trimmingCharacters(in: .whitespacesAndNewlines)
+            .folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX"))
+            .precomposedStringWithCanonicalMapping
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        switch (lhs, rhs) {
+        case (.anonymous, .anonymous), (.allAccounts, .allAccounts): true
+        case let (.account(a), .account(b)): accountKey(a) == accountKey(b)
+        default: false
+        }
+    }
+
+    func hash(into hasher: inout Hasher) {
+        switch self {
+        case .anonymous: hasher.combine(0)
+        case .allAccounts: hasher.combine(1)
+        case .account(let name): hasher.combine(2); hasher.combine(Self.accountKey(name))
+        }
+    }
+
     func matches(_ session: SessionContext) -> Bool {
         switch self {
         case .anonymous:
@@ -27,7 +49,7 @@ enum SessionDataScope: Hashable, Sendable {
             guard session.isAuthenticated else { return false }
             let trimmed = session.label?.trimmingCharacters(in: .whitespacesAndNewlines)
             let label = trimmed.flatMap { $0.isEmpty ? nil : $0 } ?? "Logged in"
-            return label.caseInsensitiveCompare(name) == .orderedSame
+            return Self.accountKey(label) == Self.accountKey(name)
         }
     }
 
@@ -59,7 +81,7 @@ enum SessionDataScope: Hashable, Sendable {
             for s in v.allObservedSessions where s.isAuthenticated {
                 let trimmed = s.label?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let display = trimmed.flatMap { $0.isEmpty ? nil : $0 } ?? "Logged in"
-                let key = display.lowercased()
+                let key = accountKey(display)
                 guard seenForVideo.insert(key).inserted else { continue }
                 let prev = accountCounts[key]?.count ?? 0
                 accountCounts[key] = (accountCounts[key]?.display ?? display, prev + 1)
@@ -68,7 +90,7 @@ enum SessionDataScope: Hashable, Sendable {
         for rawName in assignedAccountNames {
             let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
-            let key = trimmed.lowercased()
+            let key = accountKey(trimmed)
             if accountCounts[key] == nil {
                 accountCounts[key] = (trimmed, 0)
             }
@@ -100,7 +122,7 @@ enum SessionDataScope: Hashable, Sendable {
         let cleanAssigned = assignedAccountNames
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-            .uniqued { $0.lowercased() }
+            .uniqued { accountKey($0) }
         if allowAllAccounts && cleanAssigned.count >= 2 {
             return .allAccounts
         }
@@ -307,7 +329,13 @@ struct ResearchSessionProfile: Codable, Identifiable, Hashable, Sendable {
     }
 
     func isFileReadable(fileManager: FileManager = .default) -> Bool {
-        !authFilePath.isEmpty && fileManager.isReadableFile(atPath: authFilePath)
+        guard !authFilePath.isEmpty, fileManager.isReadableFile(atPath: authFilePath) else { return false }
+        let url = URL(fileURLWithPath: authFilePath)
+        if url.deletingLastPathComponent().standardizedFileURL.path == ResearchSessionStore.sessionsDirectoryURL(fileManager: fileManager).standardizedFileURL.path {
+            // Older built-in captures discarded domain and path information. Recapture them at sign-in.
+            return (try? String(contentsOf: url, encoding: .utf8).hasPrefix("# Netscape HTTP Cookie File")) == true
+        }
+        return true
     }
 
     func loadHeaderValue(fileManager: FileManager = .default) -> String? {
@@ -315,8 +343,7 @@ struct ResearchSessionProfile: Codable, Identifiable, Hashable, Sendable {
               let raw = try? String(contentsOfFile: authFilePath, encoding: .utf8) else {
             return nil
         }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+        return ResearchCookies.credentials(from: raw, platform: platform)
     }
 }
 
@@ -456,7 +483,7 @@ enum ResearchSessionStore {
         directory: URL? = nil,
         fileManager: FileManager = .default
     ) throws -> String {
-        let trimmed = cookieHeader.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = cookieHeader.hasPrefix("#") ? cookieHeader : cookieHeader.trimmingCharacters(in: .whitespacesAndNewlines)
         let fileURL = sessionFileURL(forProfileID: profileID, directory: directory, fileManager: fileManager)
         let dir = fileURL.deletingLastPathComponent()
         try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -644,7 +671,7 @@ enum ResearchSessionStore {
         let byID = Dictionary(profiles.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
 
         func makeResolved(_ profile: ResearchSessionProfile, source: SessionResolutionSource) -> ResolvedResearchSession {
-            if let header = loadCookie(profile)?.trimmingCharacters(in: .whitespacesAndNewlines), !header.isEmpty {
+            if let header = loadCookie(profile), !header.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return .authenticated(profile: profile, cookieHeader: header, source: source)
             }
             return .needsSignIn(profile: profile, source: source)
@@ -880,7 +907,7 @@ private struct PlatformLoginWebView: NSViewRepresentable {
             webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
                 Task { @MainActor in
                     guard let self else { return }
-                    let matching = cookies.filter { Self.domainMatches($0.domain, platform: self.platform) }
+                    let matching = cookies.filter { ResearchCookies.belongs($0.domain, to: self.platform) }
                     guard !matching.isEmpty else { return }
 
                     let names = Set(matching.map(\.name))
@@ -892,15 +919,7 @@ private struct PlatformLoginWebView: NSViewRepresentable {
                     }
                     guard hasAuthCookie || forceCapture else { return }
 
-                    var seen = Set<String>()
-                    var pairs: [String] = []
-                    for cookie in matching {
-                        if seen.insert(cookie.name).inserted {
-                            pairs.append("\(cookie.name)=\(cookie.value)")
-                        }
-                    }
-                    let header = pairs.joined(separator: "; ")
-                    guard !header.isEmpty else { return }
+                    guard let header = ResearchCookies.jar(matching, platform: self.platform) else { return }
                     if hasAuthCookie {
                         self.didCapture = true
                         self.stopPolling()
@@ -910,15 +929,7 @@ private struct PlatformLoginWebView: NSViewRepresentable {
             }
         }
 
-        private static func domainMatches(_ domain: String, platform: Platform) -> Bool {
-            let lower = domain.lowercased()
-            switch platform {
-            case .tiktok:
-                return lower.contains("tiktok.com")
-            case .youtube:
-                return lower.contains("youtube.com") || lower.contains("google.com")
-            }
-        }
+
     }
 }
 
@@ -984,7 +995,7 @@ struct InAppPlatformLoginSheet: View {
                         let now = Date()
                         captured = true
                         errorMessage = nil
-                        statusMessage = "Signed in & session saved securely (\(cookieHeader.split(separator: ";").count) cookies). Click Done to close."
+                        statusMessage = "Signed in & session saved securely (\(cookieHeader.split(separator: "\n").count - 1) cookies). Click Done to close."
                         onSaved(path, now)
                     } catch {
                         errorMessage = "Could not save session cookies: \(error.localizedDescription)"

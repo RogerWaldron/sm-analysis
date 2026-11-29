@@ -906,13 +906,7 @@ struct VideoCreatorView: View {
                 Spacer()
                 if sourceVideoPath != nil {
                     Button("Clear") {
-                        sourceVideoPath = nil
-                        transcribedWords = []
-                        scheduleDraftSave()
-                        if var board = storyboard {
-                            board.sourceVideoPath = nil
-                            commitStoryboard(board, preservePlayhead: true)
-                        }
+                        replaceSourceFootage(nil)
                     }
                     .buttonStyle(SwissLinkButtonStyle())
                 }
@@ -928,13 +922,7 @@ struct VideoCreatorView: View {
                     Menu("From Catalog") {
                         ForEach(downloadedCatalogVideos.prefix(20)) { video in
                             Button("@\(video.handle) · \(String(video.name.prefix(34)))") {
-                                sourceVideoPath = video.moviePath
-                                transcribedWords = []
-                                scheduleDraftSave()
-                                if var board = storyboard {
-                                    board.sourceVideoPath = video.moviePath
-                                    commitStoryboard(board, preservePlayhead: true)
-                                }
+                                replaceSourceFootage(video.moviePath)
                             }
                         }
                     }
@@ -1151,7 +1139,7 @@ struct VideoCreatorView: View {
         guard let seed = incomingSeed else { return }
         incomingSeed = nil
         if let t = seed.topic { selectedTopic = t }
-        if let v = seed.sourceVideoPath { sourceVideoPath = v }
+        if let v = seed.sourceVideoPath { replaceSourceFootage(v) }
         script = seed.copy
         persistDraftNow()
         generateTeaser(replaceExisting: true)
@@ -1239,14 +1227,20 @@ struct VideoCreatorView: View {
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
             Task { @MainActor in
-                sourceVideoPath = url.path
-                transcribedWords = []
-                scheduleDraftSave()
-                if var board = storyboard {
-                    board.sourceVideoPath = url.path
-                    commitStoryboard(board, saveDraft: true, preservePlayhead: true)
-                }
+                replaceSourceFootage(url.path)
             }
+        }
+    }
+
+    private func replaceSourceFootage(_ path: String?) {
+        guard sourceVideoPath != path else { return }
+        sourceVideoPath = path
+        transcribedWords = []
+        if let board = storyboard {
+            commitStoryboard(HyperframesStoryboardGenerator.replacingSource(in: board, with: path),
+                             saveDraft: true, preservePlayhead: true)
+        } else {
+            scheduleDraftSave()
         }
     }
 

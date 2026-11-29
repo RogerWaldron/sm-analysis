@@ -392,29 +392,8 @@ struct NicheScorecardView: View {
     @MainActor
     private func exportCSV() {
         let active = formatFilter
-        var lines = [
-            "Term,Kept Niche,Format,Opportunity Score,Videos,Unique Creators,TikTok Median,YT Shorts Median,YT Long Median,Breakouts,Ads %,Top Creator Share %"
-        ]
-        for row in rows {
-            let s = row.metrics(for: active)
-            let cols: [String] = [
-                ResearchExporter.csvEscape(row.term),
-                row.isKeptNiche ? "yes" : "no",
-                active.rawValue,
-                "\(s.opportunityScore)",
-                "\(s.videoCount)",
-                "\(s.uniqueCreators)",
-                row.tiktokSlice.medianViews.map { "\(Int($0.rounded()))" } ?? "",
-                row.ytShortsSlice.medianViews.map { "\(Int($0.rounded()))" } ?? "",
-                row.ytLongSlice.medianViews.map { "\(Int($0.rounded()))" } ?? "",
-                "\(s.outlierCount)",
-                "\((s.adPercent * 100).formatted(.number.precision(.fractionLength(1))))",
-                s.topCreatorShare.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))" } ?? "",
-            ]
-            lines.append(cols.joined(separator: ","))
-        }
         _ = ResearchExporter.saveText(
-            lines.joined(separator: "\n"),
+            ResearchExporter.scorecardCSV(rows: rows, format: active),
             defaultFilename: "niche-scorecard-\(active.rawValue.lowercased().replacingOccurrences(of: " ", with: "-")).csv",
             fileType: .commaSeparatedText
         )

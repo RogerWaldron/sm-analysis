@@ -6,6 +6,12 @@ struct WindowPartition: Sendable {
     let hiddenTop100Count: Int
     let droppedFavorites: [Video]
 
+    func combined(with other: Self) -> Self {
+        WindowPartition(visibleTop50: (visibleTop50 + other.visibleTop50).uniqued(by: \.postKey),
+                        hiddenTop100Count: hiddenTop100Count + other.hiddenTop100Count,
+                        droppedFavorites: (droppedFavorites + other.droppedFavorites).uniqued(by: \.postKey))
+    }
+
     static let empty = WindowPartition(visibleTop50: [], hiddenTop100Count: 0, droppedFavorites: [])
 }
 
@@ -177,7 +183,9 @@ struct Library: Decodable, Sendable {
                         droppedFavs.append(video)
                     }
                 }
-            } else if video.rankingWindow == window && !video.wasRemoved(forTerm: normalized, window: window, scope: scope) {
+            } else if !video.windowMemberships.contains(where: { membership in
+                AnalyticsCore.normalizedTerm(membership.term) == normalized && (scope?.matches(membership.session) ?? true)
+            }) && video.rankingWindow == window && !video.wasRemoved(forTerm: normalized, window: window, scope: scope) {
                 // Legacy observations before first Top-100 window sync still appear up to 50.
                 visible.append(video)
             }
@@ -721,11 +729,15 @@ struct Video: Decodable, Identifiable, Sendable {
         .sorted { $0.scrapedAt < $1.scrapedAt }
     }
 
+    func rankHistory(for membership: WindowMembership) -> [RankSnapshot] {
+        rankHistory(forTerm: membership.term, window: membership.window, scope: SessionDataScope(session: membership.session))
+    }
+
     func daysSeen(forTerm term: String, window: RankingWindow, scope: SessionDataScope? = nil) -> Int {
         if let m = membership(forTerm: term, window: window, scope: scope) {
             return max(1, m.daysSeen)
         }
-        return max(1, (daysActive ?? 0) + 1)
+        return max(1, Set(rankHistory(forTerm: term, window: window, scope: scope).map { Int($0.scrapedAt / 86_400) }).count)
     }
 
     func isDroppedFavorite(forTerm term: String? = nil, window: RankingWindow? = nil) -> Bool {
@@ -778,7 +790,8 @@ struct GalleryFilter {
 
     func searchTerms(in library: Library) -> [String] {
         scope(library)
-            .compactMap { $0.topic?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { [$0.topic].compactMap { $0 } + $0.windowMemberships.map(\.term) }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
             .uniqued { $0.lowercased() }
             .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
@@ -797,8 +810,8 @@ struct GalleryFilter {
             case .ytLong: video.platform == .youtube && !video.isYouTubeShort
             }
             let termMatches = searchTerm.map { term in
-                video.topic?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    .caseInsensitiveCompare(term) == .orderedSame
+                video.windowMemberships.contains { $0.term.caseInsensitiveCompare(term) == .orderedSame }
+                    || video.topic?.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(term) == .orderedSame
             } ?? true
             let queryMatches: Bool
             if query.isEmpty {

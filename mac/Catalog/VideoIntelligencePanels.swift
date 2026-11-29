@@ -92,9 +92,9 @@ struct VideoRankHistoryCard: View {
 
     private var points: [RankSnapshot] {
         if let m = activeMembership {
-            return video.rankHistory(forTerm: m.term, window: m.window)
+            return video.rankHistory(for: m)
         }
-        return video.rankHistory.sorted { $0.scrapedAt < $1.scrapedAt }
+        return []
     }
 
     var body: some View {

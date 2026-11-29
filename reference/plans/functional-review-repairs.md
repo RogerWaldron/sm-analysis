@@ -20,3 +20,37 @@
 | FP-22 | Unify equivalent account labels in ranking state during upgrade and when applying a sync. | Upgrade colliding labels and refresh with case and canonical Unicode variants. |
 | FP-23 | Persist per-window removal decisions and apply them during Swift partitioning. | Prune a post shared across accounts, reload, and verify scoped visibility and later re-entry. |
 | FP-24 | Give window observations an identity that includes the topic and window, while accepting retries of legacy checks. | Submit overlapping topic scrapes in both orders, replay them, and reject changed data for one identity. |
+
+## Whole-codebase repairs
+
+| Finding | Repair and regression check |
+| --- | --- |
+| FP-25 | Compute the topic-owned rows first. Delete a post and its assets only after checking the remaining references. Exercise a shared post and a post exclusive to the deleted topic in the same operation. |
+| FP-26 | Track ownership per lesson and remove empty directories after deleting owned files. Verify two distinct terms with the same slug and an unrelated file in the directory. |
+| FP-27 | Detect a distinct existing destination before moving the source. Preserve both versions on conflict. Compare the bytes at both paths and the stored attachment after a conflict and retry. |
+| FP-28 | Reconcile canonical memberships against retained complete-window evidence, including favorite and re-entry rules. Upgrade this fixture and compare its current membership set with a fresh v14 replay of the same events. |
+| FP-29 | Include rank in the conflict check for the existing snapshot. Accept an identical replay and reject a different rank for the same observation, preserving the first accepted snapshot. Exercise exact and conflicting retries. |
+| FP-30 | Include matching scoped memberships when selecting topic candidates and exposing navigation terms. Run the two-topic example in both orders and verify that both dashboards show the post. |
+| FP-31 | Count distinct UTC observation days in the window. Keep any legacy span estimate explicitly labeled. Check duplicate same-day scrapes, gaps and a midnight boundary. |
+| FP-32 | Give both classifiers the same evidence and precedence. Use explicit memberships when available. Test pruning a full 100-post long-form window against a legacy Short, then test the reverse with a long-form video. |
+| FP-33 | Use a checked conversion and return nil for out-of-range or nonfinite counts. Run the decoder over ordinary compact counts, Int’s upper boundary and the saved out-of-range value. |
+| FP-34 | Persist identity resolution as a metadata update. Record measured stats with the request’s actual session and time, and avoid copying measurements between sessions. Verify unchanged observation counts after a handle-only lookup and isolated observations after stat enrichment. |
+| FP-35 | Match hashtag tokens exactly and keep phrase markers separate. Use the same positive and negative examples in both languages, including #ad, #adhd and #adventure. |
+| FP-36 | Carry the selected PostKey into the command. Exercise both entry points with one numeric ID present on both platforms and verify only the selected card changes. |
+| FP-37 | Write the success timestamp after required work completes successfully. Check cancellation before the first term, total failure and success against the scheduler. |
+| FP-38 | Reuse the dashboard’s quantile calculation with an explicit policy for known zeros. Compare the UI and export for even, odd, empty and zero-valued samples. |
+| FP-39 | Use the same normalized account key for grouping, matching, and assigned-name deduplication. Check the picker and its default with both spellings and a genuinely different account. |
+| FP-40 | Aggregate by the catalog creator ID across platforms, preserving intentional account links. Test both unlinked same-name accounts and linked accounts with different handles. |
+| FP-41 | Import the set in one transaction, or track completed items and resume idempotently. Interrupt after one write, relaunch, and verify both topic states as well as any pre-existing SQLite edits. |
+| FP-42 | Update the clip and its dependent caption and timing state together. Transcribe A, attach B, and export immediately. Verify the compiled project contains no transcription from A. |
+| FP-43 | Preserve the two visible windows in the aggregate, or define an explicit combined ranking before truncation. Exercise a full Shorts window and a rank-1 long-form post in the combined view. |
+| FP-44 | Preserve cookie scope and select credentials for the exact destination URL. The public suggestion request can omit authentication. Verify header selection with synthetic domain- and path-scoped cookies and inspect outgoing requests with a stub transport. |
+| FP-45 | Supply a compatible, domain-scoped jar for the download operation. Test a profile created by the built-in capture flow, an externally supplied Netscape jar, and anonymous download. |
+| FP-46 | Validate the scrape envelope and distinguish extraction failure from a confirmed empty result before replacing a list. Seed creators and suggestions, deliver malformed and valid-empty responses, and check which rows survive. |
+| FP-47 | Serialize reads or guard publication with a revision. Test both completion orders, including a newer failed read, and assert the last valid state shown. |
+| FP-48 | Propagate the existing batch report through each caller. Accept an explicit legacy integer only when it parses. Verify partial acceptance, total rejection, malformed output and a valid legacy response at the UI boundary. |
+| FP-49 | Pass the selected creator account into the form and allow a platform choice when there is no account context. Inspect submitted checks for new observations from YouTube, TikTok and the unfiltered gallery. |
+| FP-50 | Serialize numbers using a fixed machine-readable locale or escape every formatted field. Parse English and French exports and compare their column counts and numeric values. |
+| FP-51 | Keep a display name separate from a confirmed account handle. Preserve the unresolved identity until a handle or authoritative channel mapping is available. Check both oEmbed URL formats followed by a confirmed owner. |
+| FP-52 | Store or index a canonical account-to-display-label mapping and look it up by key. Repeat the timing and inspect the query plan at both history sizes, retaining the Unicode alias regressions. |
+| FP-53 | Filter points by the selected membership’s full identity, or label separate account series. Check the unfiltered gallery inspector and each account dashboard against the same two-account fixture. |

@@ -708,8 +708,7 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
                         _ => None,
                     };
                     let distinct_days: BTreeSet<i64> = slice.iter().map(|s| s.scraped_at / 86400).collect();
-                    let span_days = ((last_seen_at - first_seen_at).max(0) / 86400) + 1;
-                    let days_seen = (distinct_days.len() as i64).max(span_days).max(1);
+                    let days_seen = (distinct_days.len() as i64).max(1);
                     WindowMembership {
                         term,
                         window,

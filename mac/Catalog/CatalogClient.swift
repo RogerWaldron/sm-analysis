@@ -7,7 +7,7 @@ struct VideoCheckPayload: Encodable, Sendable {
     let topic: String?
     let creativeFormat: String?
     let thumbnailUrl: String?
-    let hashtags: [String]
+    let hashtags: [String]?
     let likes: Int?
     let comments: Int?
     let shares: Int?
@@ -178,13 +178,28 @@ enum CatalogClient {
             )
         }
 
+        return try await recordChecks(checks, runner: runner)
+    }
+
+    static func recordChecks(_ checks: [AccountCheckPayload], runner: CLICommandRunner) async throws -> BatchRecordReport {
+        guard !checks.isEmpty else { return BatchRecordReport(saved: 0, errors: []) }
         return try await withTempJSONFile(checks) { file in
             let data = try await runner(["record-checks", file.path])
-            if let report = try? JSONDecoder().decode(BatchRecordReport.self, from: data) {
+            if let report = try? JSONDecoder().decode(BatchRecordReport.self, from: data),
+               (0...checks.count).contains(report.saved) {
                 return report
             }
-            let fallback = Int(String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)) ?? checks.count
-            return BatchRecordReport(saved: fallback, errors: [])
+            guard let count = Int(String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)),
+                  (0...checks.count).contains(count) else {
+                throw CocoaError(.coderReadCorrupt, userInfo: [NSLocalizedDescriptionKey: "Unrecognized record-checks result."])
+            }
+            return BatchRecordReport(saved: count, errors: [])
+        }
+    }
+
+    static func importTopicStates(saved: Set<String>, archived: Set<String>, runner: CLICommandRunner) async throws {
+        try await withTempJSONFile(["saved": saved.sorted(), "archived": archived.sorted()]) { file in
+            _ = try await runner(["import-topic-states", file.path])
         }
     }
 

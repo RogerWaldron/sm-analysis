@@ -134,6 +134,10 @@ private actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Observation provenance, quiet refresh completion and cancellation", testMeasurementProvenanceAndRefresh),
+            ("Research projections, exports and replacement footage", testReviewProjections),
+            ("Cookie scoping and verified empty searches", testResearchCredentialsAndEmptyResults),
+            ("Library publication order and partial batch failures", testPublicationOrderAndBatchFailures),
             ("DomainTypes value objects & case-insensitive lookup", testDomainTypes),
             ("AnalyticsCore & CohortOutlierDetector generics", testAnalyticsAndOutliers),
             ("AnalyticsCore scorecard opportunity scoring & creator aggregation", testScorecardAndCreatorAggregation),
@@ -173,6 +177,208 @@ struct CatalogTests {
             }
         }
         print("All \(passed)/\(suites.count) Swift catalog tests passed.")
+    }
+
+    @MainActor
+    private static func testMeasurementProvenanceAndRefresh() async throws {
+        let suite = "SMAnalysis.provenance." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cookiePath = try ResearchSessionStore.saveCookieHeader("sessionid=test", forProfileID: "work", directory: dir)
+        ResearchSessionStore.saveProfiles([ResearchSessionProfile(id: "work", name: "Work", platform: .tiktok, authFilePath: cookiePath, assignedKeywords: ["coffee"])], defaults: defaults)
+        let issued = RecordingBox<[String]>()
+        let payloads = RecordingBox<Data>()
+        let now = Date(timeIntervalSince1970: 1_700_500_000)
+        let store = CatalogStore(cliRunner: { args in
+            await issued.append(args)
+            if args.first == "record-checks" {
+                await payloads.append(try Data(contentsOf: URL(fileURLWithPath: args[1])))
+                return Data(#"{"saved":2,"errors":[]}"#.utf8)
+            }
+            if args.first == "library" { return Data("{}".utf8) }
+            return Data("0".utf8)
+        }, httpLoader: { req in
+            let url = req.url!
+            let body: String
+            if url.path == "/oembed" {
+                body = #"{"author_url":"https://www.youtube.com/@confirmed"}"#
+            } else if url.path == "/watch" {
+                try expectEqual(req.value(forHTTPHeaderField: "Cookie"), nil)
+                body = #"{"viewCount":"120"}"#
+            } else if url.path.contains("/video/") {
+                try expectEqual(req.value(forHTTPHeaderField: "Cookie"), "sessionid=test")
+                body = #"{"stats":{"playCount":125,"diggCount":10}}"#
+            } else {
+                return (Data(),makeHTTPResponse(url: url,status: 404))
+            }
+            return (Data(body.utf8),makeHTTPResponse(url: url))
+        }, defaults: defaults, now: { now })
+        let yt = try JSONDecoder().decode(Video.self, from: Data(#"{"platform":"youtube","postId":"abcdefghijk","creatorId":"y","handle":"youtube_creator","sessionMode":"authenticated","sessionLabel":"Old","likes":17,"views":300,"checkedAt":1000}"#.utf8))
+        let tt = try decodeVideo(platform:"tiktok",postId:"123456789012",handle:"creator",views:250,likes:11)
+        try expectEqual(try await store.resolveYouTubeCreators([yt],topic:"coffee"),1)
+        try expectEqual(await issued.snapshot(),[["resolve-youtube-owner","abcdefghijk","confirmed"],["library"]])
+        _ = try await store.enrichVideoStats(videos:[yt,tt],topic:"coffee")
+        let payload = await payloads.snapshot()
+        try expectEqual(payload.count,1)
+        let checks = try JSONSerialization.jsonObject(with:payload[0]) as! [[String:Any]]
+        try expectEqual(checks.count,2)
+        let youtube = checks.first { $0["platform"] as? String == "youtube" }
+        let tiktok = checks.first { $0["platform"] as? String == "tiktok" }
+        try expectEqual(youtube?["sessionMode"] as? String,"anonymous")
+        try expectEqual(tiktok?["sessionLabel"] as? String,"Work")
+        let measured = (youtube?["videos"] as? [[String:Any]])?.first
+        try expectEqual(measured?["views"] as? Int,120)
+        try expect(measured?["likes"] == nil && measured?["topic"] == nil, "Work fields must stay out of anonymous measurements")
+
+        let refreshed = CatalogStore(cliRunner: { _ in Data("{}".utf8) }, httpLoader: { req in
+            (Data(#"{"data":{"markdown":"No results found"}}"#.utf8),makeHTTPResponse(url:req.url!))
+        }, defaults: defaults, now: { now })
+        let saved = try JSONDecoder().decode(Library.self, from: Data(#"{"savedNiches":["coffee"],"videos":[{"platform":"youtube","postId":"abcdefghijk","creatorId":"y","handle":"author","checkedAt":1000,"topic":"coffee"}]}"#.utf8))
+        refreshed.library = saved
+        let cancelled = Task { await refreshed.runQuietBackgroundRefresh(baseURL:"http://localhost:3002") }
+        cancelled.cancel()
+        await cancelled.value
+        try expectEqual(BatchRefreshStore.lastRefreshDate(defaults:defaults),nil)
+        await refreshed.runQuietBackgroundRefresh(baseURL:"http://localhost:3002")
+        try expectEqual(BatchRefreshStore.lastRefreshDate(defaults:defaults),now,"A confirmed empty refresh succeeds")
+    }
+
+    private static func testReviewProjections() async throws {
+        try expectEqual(AnalyticsCore.parseCompactCount("99999999999999999999"), nil)
+        try expectEqual(AnalyticsCore.parseCompactCount(String(Int.max)), Int.max)
+        try expectEqual(AnalyticsCore.parseCompactCount("42.5K"), 42_500)
+        for text in ["Living with #adhd", "#adventure", "#sponsorEDucation"] {
+            try expect(!ContentClassifier.isConfirmedAd(title: text, hashtags: []), text)
+        }
+        try expect(ContentClassifier.isConfirmedAd(title: "Coffee #AD!", hashtags: []), "Disclosure")
+        try expectEqual(AnalyticsCore.median([0.0, 0.5], includingZero: true), 0.25)
+        let names = ["Straße", "STRASSE"]
+        let scopes = SessionDataScope.availableScopes(in: [], assignedAccountNames: names, includeAllAccountsOption: true)
+        try expectEqual(scopes.map(\.scope), [.account("Straße")])
+        try expectEqual(SessionDataScope.preferredScope(assignedAccountNames: names, videos: [], allowAllAccounts: true), .account("STRASSE"))
+        let shared = try JSONDecoder().decode(Video.self, from: Data(#"""
+        {"platform":"youtube","postId":"101","creatorId":"one","handle":"name","topic":"food","views":100,"checkedAt":3000,
+         "windowMemberships":[{"term":"coffee","window":"youtube_long","status":"top50","currentRank":8,"firstSeenAt":1000,"lastSeenAt":1000,"daysSeen":1}],
+         "rankHistory":[{"term":"coffee","window":"youtube_long","rank":8,"scrapedAt":1000},
+                        {"term":"coffee","window":"youtube_long","sessionMode":"authenticated","sessionLabel":"Work","rank":90,"scrapedAt":1001}]}
+        """#.utf8))
+        var filter = GalleryFilter()
+        filter.searchTerm = "coffee"
+        try expectEqual(filter.searchTerms(in: Library(videos: [shared])), ["coffee","food"])
+        try expectEqual(filter.apply(to: Library(videos: [shared])).map(\.postKey), [shared.postKey])
+        try expect(AnalyticsCore.video(shared, matchesTerm: "coffee"), "A membership matches even after a second topic is seen")
+        try expectEqual(shared.rankHistory(for: shared.windowMemberships[0]).map(\.rank), [8])
+        let peer = try JSONDecoder().decode(Video.self, from: Data(#"{"platform":"tiktok","postId":"101","creatorId":"two","handle":"name","topic":"coffee","views":300,"checkedAt":3000}"#.utf8))
+        let linked = try JSONDecoder().decode(Video.self, from: Data(#"{"platform":"tiktok","postId":"102","creatorId":"one","handle":"other","views":300,"checkedAt":3000}"#.utf8))
+        let slice = AnalyticsCore.computeFormatSlice(videos: [shared,peer], outlierCount: 0)
+        try expectEqual(slice.uniqueCreators, 2)
+        try expectEqual(slice.topCreatorShare, 0.75)
+        try expectEqual(AnalyticsCore.computeFormatSlice(videos: [shared,linked], outlierCount: 0).uniqueCreators, 1)
+        let csv = ResearchExporter.scorecardCSV(rows: [AnalyticsCore.buildScorecardRow(for: "coffee", library: Library(videos: [peer,shared]), savedNiches: [])], format: .all)
+        try expectEqual(csv.components(separatedBy: "\n").last?.components(separatedBy: ",").suffix(2).map { $0 }, ["0.0","75.0"])
+        let md = ResearchExporter.nicheReportMarkdown(term: "coffee", platform: .youtube, sliceLabel: "All", scopedVideos: [shared,peer], topVideos: [], outliers: [:], hashtags: [], comments: [])
+        try expect(md.contains("300 / 200"), "Even cohort export")
+        let shorts = try (0..<50).map { try decodeVideo(platform: "youtube", postId: "short\($0)", handle: "youtube_shorts") }
+        let all = WindowPartition(visibleTop50: shorts, hiddenTop100Count: 2, droppedFavorites: [])
+            .combined(with: WindowPartition(visibleTop50: [shared], hiddenTop100Count: 1, droppedFavorites: []))
+        try expectEqual(all.visibleTop50.count, 51)
+        try expectEqual(all.hiddenTop100Count, 3)
+
+        let original = HyperframesStoryboardGenerator.deterministicStoryboard(script: "New script", prompt: "", sourceVideoPath: "/a",
+            transcribedWords: [.init(word: "oldspokenword", start: 0.5, duration: 1)])
+        let changed = HyperframesStoryboardGenerator.replacingSource(in: original, with: "/b")
+        try expectEqual(changed.sourceVideoPath, "/b")
+        try expectEqual(changed.beats.map(\.headline), original.beats.map(\.headline))
+        try expect(!HyperframesHTMLCompiler.compile(changed).exportHTML.contains("oldspokenword"), "Export must discard previous transcription")
+    }
+
+    private static func testResearchCredentialsAndEmptyResults() async throws {
+        func cookie(_ name: String, _ value: String, _ domain: String, _ path: String) throws -> HTTPCookie {
+            guard let cookie = HTTPCookie(properties: [.name: name, .value: value, .domain: domain, .path: path, .secure: "TRUE"]) else {
+                throw TestFailure(description: "Invalid fixture")
+            }
+            return cookie
+        }
+        let jar = try ResearchCookies.jar([cookie("SID","root",".youtube.com","/"), cookie("SID","page","www.youtube.com","/watch"),
+            cookie("google","only",".google.com","/"), cookie("other","unrelated","notyoutube.com","/")], platform: .youtube)
+        try expectEqual(ResearchCookies.header(jar, for: URL(string: "https://www.youtube.com/watch?v=1")), "SID=page; SID=root")
+        try expectEqual(ResearchCookies.header(jar, for: URL(string: "https://m.youtube.com/watching")), "SID=root")
+        try expectEqual(ResearchCookies.header(jar, for: URL(string: "https://unrelated.example/watch")), nil)
+        try expectEqual(ResearchCookies.header(jar, for: URL(string: "http://www.youtube.com/watch")), nil)
+        let suggestions = try await YouTubeLocalScraper.scrapeSuggestedSearches(keyword: "coffee", localBaseURL: "http://localhost:3002", authHeader: jar) { req in
+            let payload = try JSONSerialization.jsonObject(with: req.httpBody!) as? [String: Any]
+            try expectEqual(payload?["headers"] as? [String:String], nil, "Public suggestions carry no profile cookies")
+            return (Data(#"{"data":{"markdown":"[\"coffee\",[]]"}}"#.utf8), makeHTTPResponse(url: req.url!))
+        }
+        try expectEqual(suggestions, [])
+        for raw in ["server down", #"{"success":false}"#, #"{"data":{"markdown":"Try again later"}}"#, #"{"data":{"markdown":"No results found","metadata":{"statusCode":403}}}"#] {
+            do {
+                _ = try await YouTubeLocalScraper.scrapeTopCreators(topic: "coffee", localBaseURL: "http://localhost:3002") { req in
+                    (Data(raw.utf8),makeHTTPResponse(url: req.url!))
+                }
+                throw TestFailure(description: "Unrecognized response accepted")
+            } catch is FirecrawlError { }
+        }
+        let empty = try await FirecrawlLocalScraper.scrapeTopUsers(topic: "coffee",localBaseURL: "http://localhost:3002") { req in
+            (Data(#"{"data":{"markdown":"{\"user_list\":[]}"}}"#.utf8),makeHTTPResponse(url: req.url!))
+        }
+        try expectEqual(empty.count, 0)
+        let unresolved = await YouTubeLocalScraper.resolveCreatorHandles(for: ["video"]) { req in
+            (Data(#"{"author_url":"https://www.youtube.com/channel/UCexample","author_name":"Daily Coffee"}"#.utf8),makeHTTPResponse(url: req.url!))
+        }
+        try expect(unresolved.isEmpty, "Display names are insufficient to assign a handle")
+    }
+
+    @MainActor
+    private static func testPublicationOrderAndBatchFailures() async throws {
+        let suite = "SMAnalysis.publication." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        for laterFails in [false, true] {
+            let gate = AsyncGate()
+            let calls = RecordingBox<Int>()
+            let store = CatalogStore(cliRunner: { _ in
+                await calls.append(1)
+                if await calls.snapshot().count == 1 {
+                    try await gate.signalStartedAndWait()
+                    return Data(#"{"savedNiches":["older"]}"#.utf8)
+                }
+                if laterFails { throw URLError(.cannotDecodeContentData) }
+                return Data(#"{"savedNiches":["newer"]}"#.utf8)
+            }, defaults: defaults)
+            let older = Task { try await store.reload() }
+            await gate.waitUntilStarted()
+            do { try await store.reload() } catch where laterFails { }
+            await gate.releaseAll()
+            try await older.value
+            try expectEqual(store.savedNiches, laterFails ? ["older"] : ["newer"])
+        }
+        let post = NichePost(rank: 1, platform: .youtube, postId: "abc", handle: CreatorHandle("author"),
+            session: .anonymous, caption: "title", postUrl: "https://www.youtube.com/watch?v=abc", thumbnailUrl: nil,
+            publishedAt: nil, hashtags: [], views: 1, likes: nil, comments: nil, shares: nil)
+        for saved in [0,1] {
+            let store = CatalogStore(cliRunner: { args in
+                if args == ["library"] { return Data(#"{"savedNiches":["refreshed"]}"#.utf8) }
+                return Data("{\"saved\":\(saved),\"errors\":[\"owner conflict\"]}".utf8)
+            }, defaults: defaults)
+            do {
+                _ = try await store.importNichePosts([post,post],topic:"test",source:"manual",session:.anonymous)
+                throw TestFailure(description:"Batch rejections must reach the caller")
+            } catch let rejection as WindowSyncRejections {
+                try expectEqual(rejection.saved,saved)
+                try expectEqual(rejection.errors,["owner conflict"])
+                try expectEqual(store.savedNiches,["refreshed"])
+            }
+        }
+        for response in ["1\n", "unexpected"] {
+            do {
+                let report = try await CatalogClient.recordChecks(posts: [post], topic: "test", source:"manual", session:.anonymous) { _ in Data(response.utf8) }
+                try expectEqual(response,"1\n")
+                try expectEqual(report.saved,1)
+            } catch is CocoaError { try expectEqual(response,"unexpected") }
+        }
     }
 
     private static func testDomainTypes() async throws {
@@ -725,7 +931,7 @@ struct CatalogTests {
                 await commands.append(args)
                 if args == ["library"] {
                     let prior = await commands.snapshot()
-                    let migrated = prior.contains { $0.first == "set-topic-state" }
+                    let migrated = prior.contains { $0.first == "import-topic-states" }
                     let savedList = migrated ? ["asl"] : []
                     let archivedList = migrated ? ["oldtopic"] : []
                     let json: [String: Any] = [
@@ -774,15 +980,14 @@ struct CatalogTests {
         try expect(ArchivedTopicStore.load(defaults: defaults).isEmpty, "Legacy archived topics must be cleared after migration")
 
         let ranArgs = await commands.snapshot()
-        try expect(ranArgs.contains(["set-topic-state", "asl", "--state", "saved"]), "Must migrate saved niche via CLI")
-        try expect(ranArgs.contains(["set-topic-state", "oldtopic", "--state", "archived"]), "Must migrate archived topic via CLI")
+        try expectEqual(ranArgs.filter { $0.first == "import-topic-states" }.count, 1, "Import both legacy sets atomically")
 
         // Health check triggers quiet background refresh because daily schedule is due
         let healthTask = store.checkFirecrawlHealth(baseURL: "http://localhost:3002")
         await healthTask.value
         try expectEqual(store.localFirecrawlOnline, true)
         try expectEqual(store.loadState, .ready, "Background refresh must return loadState to .ready")
-        try expectEqual(BatchRefreshStore.lastRefreshDate(defaults: defaults), fixedNow, "Background refresh must record timestamp")
+        try expectEqual(BatchRefreshStore.lastRefreshDate(defaults: defaults), nil, "An empty unrecognized scrape must stay due")
     }
 
     @MainActor
@@ -1253,7 +1458,8 @@ struct CatalogTests {
             productContext: "SignFlow ASL app"
         )
         try expect(dm.message.contains("3 ASL signs every beginner misses"), "DM must reference standout video title")
-        try expect(dm.message.contains("12.0×"), "DM must mention 12.0× Views ÷ Followers ratio")
+        let expectedRatio = 12.0.formatted(.number.precision(.fractionLength(1))) + "×"
+        try expect(dm.message.contains(expectedRatio), "DM must mention the localized Views ÷ Followers ratio")
         try expect(dm.message.contains("problem / agitation"), "DM must reference creator's hook style")
         try expect(dm.message.contains("SignFlow ASL app"), "DM must include product context")
     }
@@ -1629,13 +1835,13 @@ struct CatalogTests {
             authFilePath: adhdPath,
             assignedKeywords: ["adhd"]
         )
-        try expectEqual(aslProfile.loadHeaderValue(), "sessionid=asl_secret_cookie; sid_tt=abc")
+        try expectEqual(ResearchCookies.header(aslProfile.loadHeaderValue(), for: URL(string: "https://www.tiktok.com/")), "sessionid=asl_secret_cookie; sid_tt=abc")
         ResearchSessionStore.saveProfiles([aslProfile, kidsProfile, adhdProfile], defaults: defaults)
 
         // 3. Whole-word keyword routing (ASL -> ASL Account, ADHD -> ADHD Account, asleep -> Anonymous)
         let rAsl = ResearchSessionStore.resolveSession(forPlatform: .tiktok, term: "asl", defaults: defaults)
         try expectEqual(rAsl.profile?.id, "asl-acc")
-        try expectEqual(rAsl.authHeader, "sessionid=asl_secret_cookie; sid_tt=abc")
+        try expectEqual(ResearchCookies.header(rAsl.authHeader, for: URL(string: "https://www.tiktok.com/")), "sessionid=asl_secret_cookie; sid_tt=abc")
         try expectEqual(rAsl.context, .authenticated(label: "ASL Account"))
         try expect(rAsl.isAssignedMatch, "ASL exact keyword should be marked as assigned match")
 
@@ -1754,16 +1960,17 @@ struct CatalogTests {
         let adhdTT = ResearchSessionStore.resolveSession(forPlatform: .tiktok, term: "adhd", defaults: defaults)
         let adhdYT = ResearchSessionStore.resolveSession(forPlatform: .youtube, term: "adhd", defaults: defaults)
         try expectEqual(adhdTT.profile?.id, "adhd-tt")
-        try expectEqual(adhdTT.authHeader, "sessionid=adhd_secret_cookie; sid_tt=def")
+        try expectEqual(ResearchCookies.header(adhdTT.authHeader, for: URL(string: "https://www.tiktok.com/")), "sessionid=adhd_secret_cookie; sid_tt=def")
+        try expectEqual(ResearchCookies.header(adhdTT.authHeader, for: URL(string: "https://www.youtube.com/")), nil)
         try expectEqual(adhdYT.profile?.id, "adhd-yt")
-        try expectEqual(adhdYT.authHeader, "SAPISID=adhd_yt_cookie")
+        try expectEqual(ResearchCookies.header(adhdYT.authHeader, for: URL(string: "https://www.youtube.com/")), "SAPISID=adhd_yt_cookie")
 
         let aslTT = ResearchSessionStore.resolveSession(forPlatform: .tiktok, term: "asl", defaults: defaults)
         let aslYT = ResearchSessionStore.resolveSession(forPlatform: .youtube, term: "asl", defaults: defaults)
         try expectEqual(aslTT.profile?.id, "asl-tt")
-        try expectEqual(aslTT.authHeader, "sessionid=asl_secret_cookie; sid_tt=abc")
+        try expectEqual(ResearchCookies.header(aslTT.authHeader, for: URL(string: "https://www.tiktok.com/")), "sessionid=asl_secret_cookie; sid_tt=abc")
         try expectEqual(aslYT.profile?.id, "asl-yt")
-        try expectEqual(aslYT.authHeader, "SAPISID=asl_yt_cookie")
+        try expectEqual(ResearchCookies.header(aslYT.authHeader, for: URL(string: "https://www.youtube.com/")), "SAPISID=asl_yt_cookie")
 
         // Verify YouTubeLocalScraper.scrapeWindowVideos forwards the resolved Cookie header on direct YouTube requests
         let recordedCookies = RecordingBox<String>()

@@ -162,15 +162,11 @@ struct SearchTermDashboardView: View {
     private var windowSplit: WindowPartition {
         let formatScoped = formatScopedVideos
         if let win = activeRankingWindow {
-            return library.windowPartition(forTerm: term, window: win, videos: formatScoped, scope: dataScope)
+            return library.windowPartition(forTerm: term, window: win, videos: platformVideos, scope: dataScope)
         }
         let shorts = library.windowPartition(forTerm: term, window: .youtubeShorts, videos: formatScoped, scope: dataScope)
         let long = library.windowPartition(forTerm: term, window: .youtubeLong, videos: formatScoped, scope: dataScope)
-        return WindowPartition(
-            visibleTop50: Array((shorts.visibleTop50 + long.visibleTop50).uniqued(by: \.postKey).prefix(RankingWindow.visibleLimit)),
-            hiddenTop100Count: shorts.hiddenTop100Count + long.hiddenTop100Count,
-            droppedFavorites: (shorts.droppedFavorites + long.droppedFavorites).uniqued(by: \.postKey)
-        )
+        return shorts.combined(with: long)
     }
 
     private var scopedVideos: [Video] {
@@ -569,7 +565,7 @@ struct SearchTermDashboardView: View {
                 onDelete()
             }
         } message: {
-            Text("This permanently deletes all scraped suggestions, creators, videos, comments, and saved local media files for \"\(term)\". This cannot be undone.")
+            Text("This permanently deletes the suggestions and creator search results for \"\(term)\". Videos and their saved media are removed when used only by this topic.")
         }
     }
 
@@ -844,7 +840,7 @@ struct SearchTermDashboardView: View {
         let views = scopedVideos.compactMap(\.views)
         let medianViews = AnalyticsCore.median(views)
         let topViews = views.max()
-        let medianRate = AnalyticsCore.median(organicVideos.compactMap(\.likeRate))
+        let medianRate = AnalyticsCore.median(organicVideos.compactMap(\.likeRate), includingZero: true)
         let creatorTotal = Set(scopedVideos.map(\.handle)).count
 
         return SwissKPIStrip(items: [
@@ -1986,7 +1982,7 @@ struct ArchivedDashboardsView: View {
                 }
             }
         } message: {
-            Text("This permanently deletes all scraped suggestions, creators, videos, comments, and saved local media files for \"\(termPendingDelete ?? "")\". This cannot be undone.")
+            Text("This permanently deletes the suggestions and creator search results for \"\(termPendingDelete ?? "")\". Videos and their saved media are removed when used only by this topic.")
         }
     }
 }

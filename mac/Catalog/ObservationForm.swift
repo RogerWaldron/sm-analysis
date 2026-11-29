@@ -18,10 +18,11 @@ struct ObservationForm: View {
     @State private var saving = false
     @State private var error: String?
     let save: (Data) async throws -> Void
+    private let accounts: [CreatorAccount]
     private let existing: Bool
-    private let platform: Platform
+    @State private var platform: Platform
 
-    init(creatorHandle: String, video: Video?, save: @escaping (Data) async throws -> Void) {
+    init(creatorHandle: String, video: Video?, initialPlatform: Platform = .tiktok, accounts: [CreatorAccount] = [], save: @escaping (Data) async throws -> Void) {
         _creatorHandle = State(initialValue: video?.handle.rawValue ?? creatorHandle)
         _post = State(initialValue: video?.postId ?? "")
         _title = State(initialValue: video?.title ?? "")
@@ -29,8 +30,9 @@ struct ObservationForm: View {
         _tags = State(initialValue: video?.hashtags.map { "#" + $0 }.joined(separator: " ") ?? "")
         _hasDate = State(initialValue: video?.publishedAt != nil)
         _published = State(initialValue: video?.publishedAt.map(Date.init(timeIntervalSince1970:)) ?? Date())
+        self.accounts = accounts
         existing = video != nil
-        platform = video?.platform ?? .tiktok
+        _platform = State(initialValue: video?.platform ?? initialPlatform)
         self.save = save
     }
 
@@ -38,6 +40,15 @@ struct ObservationForm: View {
         VStack(alignment: .leading, spacing: 12) {
             Text(existing ? "Record new counts" : "Record video").font(.title2.bold())
             Form {
+                Picker("Platform", selection: $platform) {
+                    ForEach(Platform.allCases) { Text($0.displayName).tag($0) }
+                }.disabled(existing)
+                .onChange(of: platform) { previous, next in
+                    let oldHandle = accounts.first { $0.platform == previous }?.handle
+                    if creatorHandle.isEmpty || oldHandle == CreatorHandle(creatorHandle) {
+                        creatorHandle = accounts.first { $0.platform == next }?.handle.rawValue ?? ""
+                    }
+                }
                 TextField("Creator handle", text: $creatorHandle).disabled(existing)
                 TextField("Post ID", text: $post).disabled(existing)
                 TextField("Video title", text: $title)

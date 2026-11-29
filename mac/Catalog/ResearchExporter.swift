@@ -39,7 +39,7 @@ enum ResearchExporter {
         comments: [(handle: CreatorHandle, text: String, likes: Int?)]
     ) -> String {
         let views = scopedVideos.compactMap(\.views).sorted()
-        let medViews = views.isEmpty ? "—" : SwissNumber.compact(views[views.count / 2])
+        let medViews = AnalyticsCore.median(views).map(SwissNumber.compact) ?? "—"
         let topViews = views.last.map { SwissNumber.compact($0) } ?? "—"
         let adCount = scopedVideos.filter(\.isLikelyAd).count
         let orgCount = scopedVideos.count - adCount
@@ -84,6 +84,34 @@ enum ResearchExporter {
             lines.append("")
         }
 
+        return lines.joined(separator: "\n")
+    }
+
+    static func scorecardCSV(rows: [NicheScorecardRow], format active: ScorecardFormatFilter) -> String {
+        func decimal(_ value: Double, digits: Int) -> String {
+            value.formatted(.number.locale(Locale(identifier: "en_US_POSIX")).grouping(.never).precision(.fractionLength(digits)))
+        }
+        var lines = [
+            "Term,Kept Niche,Format,Opportunity Score,Videos,Unique Creators,TikTok Median,YT Shorts Median,YT Long Median,Breakouts,Ads %,Top Creator Share %"
+        ]
+        for row in rows {
+            let s = row.metrics(for: active)
+            let cols: [String] = [
+                ResearchExporter.csvEscape(row.term),
+                row.isKeptNiche ? "yes" : "no",
+                active.rawValue,
+                "\(s.opportunityScore)",
+                "\(s.videoCount)",
+                "\(s.uniqueCreators)",
+                row.tiktokSlice.medianViews.map { decimal($0.rounded(), digits: 0) } ?? "",
+                row.ytShortsSlice.medianViews.map { decimal($0.rounded(), digits: 0) } ?? "",
+                row.ytLongSlice.medianViews.map { decimal($0.rounded(), digits: 0) } ?? "",
+                "\(s.outlierCount)",
+                decimal(s.adPercent * 100, digits: 1),
+                s.topCreatorShare.map { decimal($0 * 100, digits: 1) } ?? "",
+            ]
+            lines.append(cols.joined(separator: ","))
+        }
         return lines.joined(separator: "\n")
     }
 

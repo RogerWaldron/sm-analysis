@@ -13,6 +13,11 @@ struct YouTubeVideoDetails: Equatable, Sendable {
 }
 
 enum YouTubeLocalScraper {
+    private static func validatedHandle(_ raw: String) -> String? {
+        let candidate = raw.trimmingCharacters(in: .whitespacesAndNewlines).trimmingPrefix("@")
+        return candidate.wholeMatch(of: /[A-Za-z0-9._-]+/) == nil ? nil : candidate.lowercased()
+    }
+
     static func scrapeSuggestedSearches(
         keyword: String,
         localBaseURL: String,
@@ -36,16 +41,17 @@ enum YouTubeLocalScraper {
         ]
         var suggestions: [String] = []
         if let url = components.url?.absoluteString,
-           let page = try? await FirecrawlLocalScraper.scrapePage(url: url, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader) {
-            let combined = page.markdown + "\n" + page.html
-            if let start = combined.firstIndex(of: "["),
-               let end = combined.lastIndex(of: "]"),
-               start < end,
-               let data = String(combined[start...end]).data(using: .utf8),
-               let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
-               arr.count >= 2,
-               let list = arr[1] as? [String] {
-                suggestions.append(contentsOf: list)
+           let page = try? await FirecrawlLocalScraper.scrapePage(url: url, localBaseURL: localBaseURL, authHeader: nil, httpLoader: httpLoader) {
+            for combined in [page.markdown, page.html] {
+                if let start = combined.firstIndex(of: "["),
+                   let end = combined.lastIndex(of: "]"), start < end,
+                   let arr = try? JSONSerialization.jsonObject(with: Data(combined[start...end].utf8)) as? [Any],
+                   arr.count >= 2, (arr[0] as? String)?.caseInsensitiveCompare(trimmed) == .orderedSame,
+                   let list = arr[1] as? [String] {
+                    if list.isEmpty { return [] }
+                    suggestions = list
+                    break
+                }
             }
         }
         if suggestions.isEmpty {
@@ -59,6 +65,7 @@ enum YouTubeLocalScraper {
                 for match in page.html.matches(of: /"refinementCardRenderer".*?"simpleText"\s*:\s*"([^"\\]{2,80})"/) {
                     suggestions.append(String(match.1))
                 }
+                suggestions = try page.verified(suggestions)
             }
         }
         return dedupe(suggestions.filter { SwissLanguageFilter.isEnglishSuggestion($0) }, excluding: trimmed, limit: 15)
@@ -85,7 +92,7 @@ enum YouTubeLocalScraper {
         ]
         guard let url = components.url?.absoluteString else { return [] }
         let page = try await FirecrawlLocalScraper.scrapePage(url: url, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
-        return parseChannels(from: page, limit: 10)
+        return try page.verified(parseChannels(from: page, limit: 10))
     }
 
     static func scrapeTopicVideos(
@@ -106,7 +113,7 @@ enum YouTubeLocalScraper {
         components.queryItems = [URLQueryItem(name: "search_query", value: trimmed)]
         guard let url = components.url?.absoluteString else { return [] }
         let page = try await FirecrawlLocalScraper.scrapePage(url: url, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
-        let parsed = parseVideos(from: page, now: now)
+        let parsed = try page.verified(parseVideos(from: page, now: now))
         return await finalizeParsedPosts(parsed, skipEnrichmentIDs: [], httpLoader: httpLoader)
     }
 
@@ -232,7 +239,7 @@ enum YouTubeLocalScraper {
             forHTTPHeaderField: "User-Agent"
         )
         req.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
-        if let authHeader = authHeader?.trimmingCharacters(in: .whitespacesAndNewlines), !authHeader.isEmpty {
+        if let authHeader = ResearchCookies.header(authHeader, for: url) {
             req.setValue(authHeader, forHTTPHeaderField: "Cookie")
         }
         guard let (data, resp) = try? await httpLoader(req),
@@ -280,7 +287,7 @@ enum YouTubeLocalScraper {
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
             forHTTPHeaderField: "User-Agent"
         )
-        if let authHeader = authHeader?.trimmingCharacters(in: .whitespacesAndNewlines), !authHeader.isEmpty {
+        if let authHeader = ResearchCookies.header(authHeader, for: url) {
             req.setValue(authHeader, forHTTPHeaderField: "Cookie")
         }
         let body: [String: Any] = [
@@ -468,10 +475,6 @@ enum YouTubeLocalScraper {
                 let candidate = CreatorHandle(String(m.1))
                 if !candidate.isPlaceholder { return candidate }
             }
-            if let m = html.firstMatch(of: /"canonicalBaseUrl"\s*:\s*"\/@([A-Za-z0-9._-]{2,50})"/) {
-                let candidate = CreatorHandle(String(m.1))
-                if !candidate.isPlaceholder { return candidate }
-            }
             return nil
         }()
 
@@ -536,23 +539,12 @@ enum YouTubeLocalScraper {
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             return nil
         }
-        if let authorURL = json["author_url"] as? String,
-           let match = authorURL.firstMatch(of: /youtube\.com\/@([A-Za-z0-9._-]{2,50})/) {
-            let handle = CreatorHandle(String(match.1))
-            if !handle.isPlaceholder { return handle }
-        }
-        if let authorName = json["author_name"] as? String {
-            let slug = authorName
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased()
-                .replacingOccurrences(of: " ", with: "")
-                .filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "." || $0 == "-") }
-            let handle = CreatorHandle(String(slug))
-            if !handle.isPlaceholder {
-                return handle
-            }
-        }
-        return nil
+        guard let raw = json["author_url"] as? String, ContentClassifier.isYouTubeURL(raw),
+              let url = URL(string: raw), url.pathComponents.count == 2,
+              let segment = url.pathComponents.last, segment.first == "@",
+              let match = segment.wholeMatch(of: /@([A-Za-z0-9._-]{2,50})/) else { return nil }
+        let handle = CreatorHandle(String(match.1))
+        return handle.isPlaceholder ? nil : handle
     }
 
     /// Fetches follower/subscriber counts for a batch of creator handles on YouTube or TikTok.
@@ -611,7 +603,7 @@ enum YouTubeLocalScraper {
             var request = URLRequest(url: url)
             request.timeoutInterval = 7
             request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
-            if let authHeader = authHeader?.trimmingCharacters(in: .whitespacesAndNewlines), !authHeader.isEmpty {
+            if let authHeader = ResearchCookies.header(authHeader, for: url) {
                 request.setValue(authHeader, forHTTPHeaderField: "Cookie")
             }
             if let (data, response) = try? await httpLoader(request),
@@ -664,7 +656,8 @@ enum YouTubeLocalScraper {
                 let sub = ((r["videoCountText"] as? [String: Any])?["simpleText"] as? String)
                     ?? ((r["subscriberCountText"] as? [String: Any])?["simpleText"] as? String)
                 let canonical = (((r["navigationEndpoint"] as? [String: Any])?["browseEndpoint"] as? [String: Any])?["canonicalBaseUrl"] as? String) ?? ""
-                let handle = canonical.hasPrefix("/@") ? String(canonical.dropFirst(2)) : (title?.replacingOccurrences(of: " ", with: "") ?? "")
+                guard canonical.hasPrefix("/@") else { continue }
+                let handle = String(canonical.dropFirst(2))
                 let bio = runsText(r["descriptionSnippet"])
                 add(handle: handle, displayName: title, subscribers: sub, bio: bio)
             }
@@ -694,20 +687,13 @@ enum YouTubeLocalScraper {
                   videoId.count >= 6 && videoId.count <= 20,
                   videoId.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || [45, 95].contains($0) }),
                   seen.insert(videoId).inserted else { return }
-            let handle = rawHandle
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .trimmingCharacters(in: CharacterSet(charactersIn: "@/"))
-                .lowercased()
-                .replacingOccurrences(of: " ", with: "")
-            let safeHandle = handle.isEmpty ? "youtube_creator" : String(handle.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "." || $0 == "-") })
-            guard !safeHandle.isEmpty else { return }
-
+            let safeHandle = validatedHandle(rawHandle) ?? (isShort ? "youtube_shorts" : "youtube_creator")
             let tags = Array(Set(
                 title.matches(of: /#([\p{L}\p{M}\p{N}_]+)/)
                     .map { String($0.1).lowercased() }
                     .filter { !$0.isEmpty }
             )).sorted()
-            let detectedShort = isShort || tags.contains("shorts") || title.lowercased().contains("#shorts")
+            let detectedShort = isShort || tags.contains("shorts") || tags.contains("short")
             let postUrl = detectedShort
                 ? "https://www.youtube.com/shorts/\(videoId)"
                 : "https://www.youtube.com/watch?v=\(videoId)"
@@ -825,22 +811,13 @@ enum YouTubeLocalScraper {
                   videoId.count >= 6 && videoId.count <= 20,
                   videoId.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || [45, 95].contains($0) }),
                   seen.insert(videoId).inserted else { return }
-            let clean = rawHandle
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .trimmingCharacters(in: CharacterSet(charactersIn: "@/"))
-                .lowercased()
-                .replacingOccurrences(of: " ", with: "")
-            let safeHandle = clean.isEmpty
-                ? (isShort ? "youtube_shorts" : "youtube_creator")
-                : String(clean.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "." || $0 == "-") })
-            guard !safeHandle.isEmpty else { return }
-
+            let safeHandle = validatedHandle(rawHandle) ?? (isShort ? "youtube_shorts" : "youtube_creator")
             let tags = Array(Set(
                 title.matches(of: /#([\p{L}\p{M}\p{N}_]+)/)
                     .map { String($0.1).lowercased() }
                     .filter { !$0.isEmpty }
             )).sorted()
-            let detectedShort = isShort || tags.contains("shorts") || tags.contains("short") || title.lowercased().contains("#shorts")
+            let detectedShort = isShort || tags.contains("shorts") || tags.contains("short")
             let postUrl = detectedShort
                 ? "https://www.youtube.com/shorts/\(videoId)"
                 : "https://www.youtube.com/watch?v=\(videoId)"
@@ -868,9 +845,8 @@ enum YouTubeLocalScraper {
         for r in renderers {
             guard let videoId = r["videoId"] as? String else { continue }
             let title = runsText(r["title"]) ?? ((r["title"] as? [String: Any])?["simpleText"] as? String) ?? ""
-            let owner = runsText(r["ownerText"]) ?? runsText(r["longBylineText"]) ?? ""
             let canonical = (((((r["ownerText"] as? [String: Any])?["runs"] as? [[String: Any]])?.first?["navigationEndpoint"] as? [String: Any])?["browseEndpoint"] as? [String: Any])?["canonicalBaseUrl"] as? String) ?? ""
-            let handle = canonical.hasPrefix("/@") ? String(canonical.dropFirst(2)) : owner
+            let handle = canonical.hasPrefix("/@") ? String(canonical.dropFirst(2)) : ""
             let viewsText = ((r["viewCountText"] as? [String: Any])?["simpleText"] as? String)
                 ?? runsText(r["viewCountText"])
                 ?? ((r["shortViewCountText"] as? [String: Any])?["simpleText"] as? String)

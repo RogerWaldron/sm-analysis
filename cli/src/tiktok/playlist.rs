@@ -502,6 +502,19 @@ fn saved_topic(db: &Connection, platform: &str, post_id: &str) -> Result<Option<
     Ok(topic.filter(|t| !t.trim().is_empty()))
 }
 
+const AD_TAGS: &[&str] = &[
+    "ad",
+    "ads",
+    "sponsored",
+    "partner",
+    "paidpartnership",
+    "tiktokshop",
+    "tiktokmademebuyit",
+    "gifted",
+    "promo",
+    "affiliate",
+];
+
 fn detect_is_ad(
     db: &Connection,
     platform: &str,
@@ -531,16 +544,10 @@ fn detect_is_ad(
         .optional()?;
     if let Some(title) = title {
         let lower = title.to_lowercase();
-        let markers = [
-            "#ad",
-            "#sponsored",
-            "#partner",
-            "paid partnership",
-            "sponsored by",
-            "tiktok shop",
-            "gifted",
-        ];
-        if markers.iter().any(|m| lower.contains(m)) {
+        let markers = ["paid partnership", "sponsored by", "tiktok shop"];
+        static GIFTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+            regex::Regex::new(r"\bgifted\b").expect("valid disclosure pattern"));
+        if super::title_has_tag(&lower, AD_TAGS) || GIFTED.is_match(&lower) || markers.iter().any(|m| lower.contains(m)) {
             return Ok(true);
         }
     }
@@ -552,19 +559,7 @@ fn detect_is_ad(
     let tags = stmt
         .query_map(params![platform, post_id], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let ad_tags = [
-        "ad",
-        "ads",
-        "sponsored",
-        "partner",
-        "paidpartnership",
-        "tiktokshop",
-        "tiktokmademebuyit",
-        "gifted",
-        "promo",
-        "affiliate",
-    ];
-    Ok(tags.iter().any(|t| ad_tags.contains(&t.as_str())))
+    Ok(tags.iter().any(|t| AD_TAGS.contains(&t.as_str())))
 }
 
 pub(super) fn download_url(
@@ -576,8 +571,7 @@ pub(super) fn download_url(
     ad_override: Option<bool>,
 ) -> Result<PathBuf> {
     let link = parse_post_url(raw_url)?;
-    let cookie = cookie.trim();
-    ensure!(!cookie.is_empty(), "TikTok cookie cannot be empty");
+    ensure!(!cookie.trim().is_empty(), "TikTok cookie cannot be empty");
     let root = direct_root(db, database)?;
     let resolved_topic = topic
         .map(str::trim)
@@ -680,7 +674,7 @@ pub(super) fn download_url(
                 single_post: true,
                 status: Status::Complete,
                 reason: None,
-                source: "rtkd direct download".into(),
+                source: "TikTok direct download".into(),
                 session_mode: SessionMode::Authenticated,
                 session_label: None,
                 videos: vec![Observation {
@@ -800,18 +794,7 @@ fn find_yt_dlp() -> Result<PathBuf> {
 }
 
 fn sanitize_youtube_handle(raw: &str) -> Option<String> {
-    let clean = raw
-        .trim()
-        .trim_start_matches('@')
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.' || *c == '-')
-        .collect::<String>();
-    if clean.is_empty() {
-        None
-    } else {
-        Some(clean)
-    }
+    super::handle(raw).ok().filter(|h| h != "na")
 }
 
 pub(super) fn download_youtube_url(
@@ -842,6 +825,8 @@ pub(super) fn download_youtube_url(
         .optional()?;
 
     let ytdlp = find_yt_dlp()?;
+    let jar = cookie_file.map(super::cookies::youtube_jar).transpose()?;
+    let cookie_file = jar.as_ref().map(|jar| jar.path());
     let channel_handle = existing_owner
         .clone()
         .or_else(|| handle_override.and_then(sanitize_youtube_handle))
@@ -1201,7 +1186,14 @@ pub(super) fn organize_media(db: &mut Connection, database: &Path) -> Result<usi
             fs::rename(current_lesson, &target_lesson)?;
         } else {
             fs::create_dir_all(&target_lesson)?;
-            fs::rename(&current_movie, &target_movie)?;
+            ensure!(!target_lesson.is_symlink(), "lesson directory is a symbolic link");
+            ensure!(!target_movie.try_exists()?, "destination movie already exists: {}", target_movie.display());
+            // Install the complete file without replacing an existing edit, even in a race.
+            let mut staged = NamedTempFile::new_in(&target_lesson)?;
+            std::io::copy(&mut fs::File::open(&current_movie)?, staged.as_file_mut())?;
+            staged.persist_noclobber(&target_movie)
+                .with_context(|| format!("cannot move movie to {} without replacing an existing file", target_movie.display()))?;
+            fs::remove_file(&current_movie)?;
         }
 
         // Remove legacy empty `<search_term>/{Content,Ads}` folders after migration.
@@ -1542,9 +1534,9 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_youtube_handle_normalizes_handles_and_channel_names() {
-        assert_eq!(sanitize_youtube_handle("@ASL_Teacher!").as_deref(), Some("asl_teacher"));
-        assert_eq!(sanitize_youtube_handle("Sign Language 101").as_deref(), Some("signlanguage101"));
+    fn youtube_handles_preserve_identity_and_reject_display_names() {
+        assert_eq!(sanitize_youtube_handle("@ASL_Teacher").as_deref(), Some("asl_teacher"));
+        assert_eq!(sanitize_youtube_handle("Sign Language 101").as_deref(), None);
         assert_eq!(sanitize_youtube_handle("   "), None);
     }
 }

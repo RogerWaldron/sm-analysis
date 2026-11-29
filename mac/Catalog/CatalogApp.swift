@@ -383,9 +383,19 @@ struct CatalogView: View {
             }
 
         case .observation(let video):
+            let preferredPlatform: Platform? = switch filter.formatFilter {
+            case .all: filter.platform
+            case .tiktok: .tiktok
+            case .ytShorts, .ytLong: .youtube
+            }
+            let account = if let preferredPlatform {
+                creator?.accounts.first { $0.platform == preferredPlatform }
+            } else {
+                creator?.primaryAccount
+            }
             ObservationForm(
-                creatorHandle: video?.handle.rawValue ?? creator?.primaryAccount?.handle.rawValue ?? "",
-                video: video
+                creatorHandle: account?.handle.rawValue ?? "",
+                video: video, initialPlatform: account?.platform ?? preferredPlatform ?? .tiktok, accounts: creator?.accounts ?? []
             ) { data in
                 try await record(data)
             }
@@ -596,8 +606,8 @@ struct CatalogView: View {
                 onDownloadAd: { url, topic, cookiePath, handle in
                     try await downloadAd(url: url, topic: topic, cookieFile: cookiePath, handle: handle)
                 },
-                onAttachMovie: { postID, movieURL in
-                    run(["attach-movie", postID, movieURL.path])
+                onAttachMovie: { key, movieURL in
+                    run(["attach-movie", key.postId, movieURL.path, "--platform", key.platform.rawValue])
                 },
                 onTagVideo: { video, brand, format, hook, cta, deconstruction in
                     try await tagVideo(video, brand: brand, format: format, hook: hook, cta: cta, deconstruction: deconstruction)

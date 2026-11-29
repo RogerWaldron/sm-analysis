@@ -332,8 +332,8 @@ struct ViewMomentum: Equatable, Sendable {
 /// Canonical, pure content classification rules shared across `Video`, `NichePost`, and media download flows.
 enum ContentClassifier {
     static let adTitleMarkers: [String] = [
-        "#ad", "#sponsored", "#partner", "paid partnership",
-        "sponsored by", "tiktok shop", "gifted",
+        "paid partnership",
+        "sponsored by", "tiktok shop",
     ]
 
     static let adHashtags: Set<String> = [
@@ -345,6 +345,10 @@ enum ContentClassifier {
         "fyp", "foryou", "foryoupage", "viral", "trending", "tiktok", "xyzbca",
     ]
 
+    private static func titleTags(_ lower: String) -> Set<String> {
+        Set(lower.matches(of: /#([\p{L}\p{M}\p{N}_]+)/).map { String($0.1) })
+    }
+
     static func isConfirmedAd(
         title: String?,
         hashtags: [String],
@@ -355,7 +359,8 @@ enum ContentClassifier {
         }
         if let title {
             let lower = title.lowercased()
-            if adTitleMarkers.contains(where: { lower.contains($0) }) {
+            if !titleTags(lower).isDisjoint(with: adHashtags) || lower.firstMatch(of: /\bgifted\b/) != nil
+                || adTitleMarkers.contains(where: { lower.contains($0) }) {
                 return true
             }
         }
@@ -391,11 +396,14 @@ enum ContentClassifier {
         postUrl: String? = nil
     ) -> Bool {
         guard platform == .youtube else { return false }
+        if let fmt = creativeFormat?.lowercased() {
+            if fmt.contains("short") { return true }
+            if fmt.contains("long") { return false }
+        }
         if let postUrl, postUrl.lowercased().contains("/shorts/") { return true }
-        if let fmt = creativeFormat?.lowercased(), fmt.contains("short") { return true }
         if handle.canonical == "youtube_shorts" { return true }
         if hashtags.contains("shorts") || hashtags.contains("short") { return true }
-        if let title = title?.lowercased(), title.contains("#shorts") { return true }
+        if let title = title?.lowercased(), !titleTags(title).isDisjoint(with: ["short", "shorts"]) { return true }
         return false
     }
 

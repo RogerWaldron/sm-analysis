@@ -32,6 +32,78 @@ pub(super) fn configure(db: &mut Connection, database: &Path, path: &Path) -> Re
     Ok(())
 }
 
+pub(super) fn remove_unreferenced_files(
+    db: &mut Connection,
+    root: &Path,
+    media_paths: Vec<(PathBuf, String)>,
+) -> Result<()> {
+    if media_paths.is_empty() {
+        return Ok(());
+    }
+    // Recheck current ownership after commit and exclude competing catalog writers during cleanup.
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if configured(&tx)?
+        .and_then(|p| fs::canonicalize(p).ok())
+        .as_deref()
+        != Some(root)
+    {
+        return Ok(());
+    }
+    let mut retained = HashSet::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT movie FROM observation WHERE movie IS NOT NULL
+            UNION SELECT thumbnail FROM observation WHERE thumbnail IS NOT NULL
+            UNION SELECT attached_movie FROM video WHERE attached_movie IS NOT NULL",
+        )?;
+        for raw in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            if let Ok(path) = fs::canonicalize(raw?) {
+                retained.insert(path);
+            }
+        }
+    }
+    for (path, recording) in media_paths {
+        let Ok(file) = fs::canonicalize(&path) else {
+            continue;
+        };
+        if !file.starts_with(root)
+            || retained.contains(&file)
+            || path.is_symlink()
+            || !file.is_file()
+        {
+            continue;
+        }
+        if let Some(parent) = file.parent() {
+            let sidecar = parent.join("lesson.json");
+            let lesson = if file.file_name().is_some_and(|name| name == "source.mp4")
+                && !sidecar.is_symlink()
+            {
+                crate::read::<serde_json::Value>(&sidecar).ok()
+            } else {
+                None
+            };
+            let owner = lesson.as_ref().and_then(|l| l["recordingId"].as_str());
+            if owner.is_some_and(|id| id != recording) {
+                continue;
+            }
+            if fs::remove_file(&file).is_err() {
+                continue;
+            }
+            if owner == Some(&recording) && !retained.contains(&sidecar) {
+                let _ = fs::remove_file(sidecar);
+            }
+            for dir in parent.ancestors().take_while(|dir| *dir != root) {
+                if fs::remove_dir(dir).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    tx.commit()?;
+    Ok(())
+}
+
 /// Match complete numeric tokens against known post IDs. Multiple files for the
 /// same post, or a filename naming multiple posts, need a manual selection.
 pub(super) fn sources(

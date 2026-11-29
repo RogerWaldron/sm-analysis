@@ -569,6 +569,24 @@ enum HyperframesStoryboardGenerator {
         return result
     }
 
+    static func replacingSource(in original: HyperframesStoryboard, with path: String?) -> HyperframesStoryboard {
+        var board = original
+        board.sourceVideoPath = path
+        if original.sourceVideoPath != nil { board.timedWords = [] }
+        let segments = board.beats.map { beat in
+            ScriptSegment(kind: beat.kind, rawText: beat.headline + " " + beat.subtitle, headline: beat.headline,
+                          keyword: beat.keyword, subtitle: beat.subtitle, pointNumber: beat.pointNumber)
+        }
+        let timing = alignSegmentsToTimeline(segments: segments, timedWords: board.timedWords,
+                                             totalDuration: board.durationSeconds, directives: board.directives)
+        for (i, beat) in timing.enumerated() {
+            board.beats[i].start = beat.start
+            board.beats[i].duration = beat.duration
+        }
+        board.punchIns = board.directives.punchInsEnabled ? buildPunchInCues(for: board.beats, totalDuration: board.durationSeconds) : []
+        return board
+    }
+
     /// Pure, deterministic storyboard compiler from script + prompt + optional real word timings.
     static func deterministicStoryboard(
         script: String,

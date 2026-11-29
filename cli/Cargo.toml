@@ -9,8 +9,8 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 icu_casemap = "2.4"
 icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
+regex = "1"
 reqwest = { version = "0.12", features = ["stream"] }
-rtkd = "=0.1.0"
 rusqlite = { version = "0.43.0", features = ["functions"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }

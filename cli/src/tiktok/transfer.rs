@@ -1,6 +1,5 @@
 use anyhow::{Context, Result, ensure};
 use reqwest::{Client, StatusCode, Url, redirect::Policy};
-use rtkd::TikTokDownloader;
 use std::{fs, path::Path, time::Duration};
 use tokio::io::AsyncWriteExt;
 
@@ -31,6 +30,15 @@ fn allowed_redirect(url: &Url) -> bool {
 }
 
 pub(super) fn download(offered_url: &str, playlist_url: &str, movie: &Path) -> Result<()> {
+    download_with_agent(
+        offered_url,
+        playlist_url,
+        movie,
+        concat!("SMAnalysis/", env!("CARGO_PKG_VERSION")),
+    )
+}
+
+fn download_with_agent(offered_url: &str, referer: &str, movie: &Path, agent: &str) -> Result<()> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -48,11 +56,8 @@ pub(super) fn download(offered_url: &str, playlist_url: &str, movie: &Path) -> R
             let mut resp = client
                 .get(offered_url)
                 .header("Accept", "*/*")
-                .header("Referer", playlist_url)
-                .header(
-                    "User-Agent",
-                    concat!("SMAnalysis/", env!("CARGO_PKG_VERSION")),
-                )
+                .header("Referer", referer)
+                .header("User-Agent", agent)
                 .send()
                 .await
                 .map_err(reqwest::Error::without_url)
@@ -78,22 +83,43 @@ pub(super) fn download(offered_url: &str, playlist_url: &str, movie: &Path) -> R
 }
 
 pub(super) fn download_post_url(post_url: &str, cookie: &str, movie: &Path) -> Result<()> {
-    let mut headers = std::collections::HashMap::new();
-    headers.insert(
-        "User-Agent".to_string(),
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36".to_string(),
+    const BROWSER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36";
+    let page = Url::parse(post_url)?;
+    let header = super::cookies::tiktok_header(cookie, &page)?;
+    ensure!(
+        !header.is_empty(),
+        "no session cookies for the selected TikTok post"
     );
-    headers.insert("Accept".to_string(), "*/*".to_string());
-    headers.insert("Referer".to_string(), "https://www.tiktok.com/".to_string());
-    tokio::runtime::Builder::new_current_thread()
+    let html = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
-            TikTokDownloader::builder()
-                .with_headers(headers)
-                .with_cookie(cookie)
-                .build()?
-                .download_video(post_url, movie)
-                .await
-        })
+            let client = Client::builder()
+                .timeout(Duration::from_secs(60))
+                .redirect(Policy::none())
+                .build()?;
+            let response = client
+                .get(page)
+                .header("Cookie", header)
+                .header("User-Agent", BROWSER_AGENT)
+                .header("Referer", "https://www.tiktok.com/")
+                .send()
+                .await?;
+            ensure!(
+                response.status() == StatusCode::OK,
+                "TikTok post returned HTTP {}",
+                response.status()
+            );
+            Ok::<_, anyhow::Error>(response.text().await?)
+        })?;
+    let play_addr = regex::Regex::new(r#""playAddr"\s*:\s*("(?:\\.|[^"\\])*")"#)?;
+    let capture = play_addr
+        .captures(&html)
+        .context("TikTok post contains no playback URL")?;
+    let url: String = serde_json::from_str(&capture[1])?;
+    ensure!(
+        allowed_redirect(&Url::parse(&url)?),
+        "invalid TikTok playback destination"
+    );
+    download_with_agent(&url, post_url, movie, BROWSER_AGENT)
 }
