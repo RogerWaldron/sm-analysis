@@ -259,6 +259,8 @@ enum CatalogCommand {
     MediaFolder { folder: PathBuf },
     /// Migrate existing saved media into <search_term>/<creator>/<platform>/{Content,Ads} and refresh hashtags.json files.
     OrganizeMedia,
+    /// Regenerate a topic's hashtag exports without modifying its rankings.
+    ExportHashtags { term: String, #[arg(long, value_enum)] platform: Platform },
     /// Follow a creator account on a platform before its first check.
     Track {
         handle: String,
@@ -862,6 +864,8 @@ struct SyncWindowReport {
     dropped_favorites: usize,
     top50_count: usize,
     top100_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    export_error: Option<String>,
     errors: Vec<String>,
 }
 
@@ -944,9 +948,14 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
 
         let prior_rank: Option<i64> = tx.query_row(
             "SELECT rank FROM rank_snapshot WHERE (term,window,session_mode,session_label,platform,post,scraped_at)
-             =(?1,?2,?3,?4,?5,?6,?7)",
+             =(?1,?2,?3,?4,?5,?6,?7) AND NOT EXISTS (SELECT 1 FROM favorite_drop
+                WHERE (term,window,session_mode,session_label,platform,post,dropped_at)=(?1,?2,?3,?4,?5,?6,?7))",
             params![term,window_str,session_mode_str,session_label_key,platform_str,post_id,input.scraped_at],
             |r| r.get(0)).optional()?;
+        if input.scraped_at == last_pruned_at && prior_rank.is_none() {
+            errors.push(format!("{post_id} was absent from the completed window at {}", input.scraped_at));
+            continue;
+        }
         if prior_rank.is_some_and(|rank| rank != entry.rank) {
             errors.push(format!("conflicting rank for {post_id} at {}", input.scraped_at));
             continue;
@@ -973,7 +982,8 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
             .optional()?;
 
         // An older result cannot resurrect a post already removed by a complete window.
-        if input.scraped_at < removed_through.unwrap_or(last_pruned_at) {
+        let cutoff = removed_through.unwrap_or(last_pruned_at);
+        if input.scraped_at < cutoff || (input.scraped_at == cutoff && prior_rank.is_none()) {
             continue;
         }
         let mut video = entry.video;
@@ -1057,7 +1067,18 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
     let valid_window = !seen_posts.is_empty() && seen_posts.len() == entry_count
         && seen_ranks.len() == entry_count && errors.is_empty();
     let complete = input.complete.unwrap_or(seen_ranks.len() == TOP_TRACKED_RANK as usize);
-    let should_prune = input.prune && complete && valid_window;
+    // A sealed snapshot may be replayed, but a shorter retry cannot remove its other entries.
+    if input.prune && complete && valid_window && input.scraped_at == last_pruned_at {
+        let sealed_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM rank_snapshot r WHERE (term,window,session_mode,session_label,scraped_at)=(?1,?2,?3,?4,?5)
+             AND NOT EXISTS (SELECT 1 FROM favorite_drop d WHERE (d.term,d.window,d.session_mode,d.session_label,d.platform,d.post,d.dropped_at)
+                 = (r.term,r.window,r.session_mode,r.session_label,r.platform,r.post,r.scraped_at))",
+            params![term, window_str, session_mode_str, session_label_key, input.scraped_at], |row| row.get(0))?;
+        if sealed_count != seen_posts.len() as i64 {
+            errors.push("entry set differs from the completed window".to_owned());
+        }
+    }
+    let should_prune = input.prune && complete && valid_window && input.scraped_at != last_pruned_at;
     if should_prune {
         // Collect all videos previously tracked in this EXACT (term, window, session_mode, session_label) slice
         // so Anonymous and Account scrapes never overwrite or prune each other.
@@ -1087,7 +1108,7 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
                  FROM video v
                  JOIN observed_video o ON o.platform=v.platform AND o.post=v.post
                  WHERE v.platform=?1
-                   AND LOWER(TRIM(COALESCE(o.topic, ''))) = ?2
+                   AND catalog_term(o.topic) = ?2
                    AND o.session_mode = ?3
                    AND catalog_session_key(o.session_mode,o.session_label)=catalog_session_key(?3,?4) AND o.checked<=?5
                    AND NOT EXISTS (SELECT 1 FROM window_membership m WHERE m.platform=v.platform AND m.post=v.post
@@ -1172,11 +1193,13 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
         )?;
     }
     tx.commit()?;
-    if let Some(root) = media::configured(db)?
-        && root.is_dir()
-    {
-        playlist::write_all_hashtag_metrics_for_topic(db, &root, &term, platform_str)?;
-    }
+    let export = media::configured(db).and_then(|root| {
+        if let Some(root) = root {
+            ensure!(root.is_dir(), "media folder is unavailable: {}", root.display());
+            playlist::write_all_hashtag_metrics_for_topic(db, &root, &term, platform_str)?;
+        }
+        Ok(())
+    });
 
     Ok(SyncWindowReport {
         saved,
@@ -1185,6 +1208,7 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
         dropped_favorites,
         top50_count,
         top100_count,
+        export_error: export.err().map(|err| err.to_string()),
         errors,
     })
 }
@@ -1960,6 +1984,11 @@ pub fn run(args: CatalogArgs) -> Result<()> {
                 )?
             };
             println!("{}", saved.display());
+        }
+        CatalogCommand::ExportHashtags { term, platform } => {
+            let root = media::configured(&db)?.context("no configured media folder")?;
+            ensure!(root.is_dir(), "media folder is unavailable: {}", root.display());
+            playlist::write_all_hashtag_metrics_for_topic(&db, &root, &term, platform.as_str())?;
         }
         CatalogCommand::OrganizeMedia => {
             let moved = playlist::organize_media(&mut db, &path)?;

@@ -374,18 +374,23 @@ final class CatalogStore {
         allowPruning: Bool = true
     ) async throws -> SyncWindowReport {
         let merged = mergeWithExistingStats(scrape.posts, session: session, observedAt: scrape.observedAt)
-        let report = try await mutateAndReload {
-            try await CatalogClient.syncWindow(
-                term: topic,
-                window: window,
-                posts: merged,
-                source: source,
-                session: session,
-                prune: allowPruning,
-                complete: scrape.isComplete,
-                now: scrape.observedAt,
-                runner: cliRunner
-            )
+        var report = try await CatalogClient.syncWindow(
+            term: topic,
+            window: window,
+            posts: merged,
+            source: source,
+            session: session,
+            prune: allowPruning,
+            complete: scrape.isComplete,
+            now: scrape.observedAt,
+            runner: cliRunner
+        )
+        do {
+            try await reload()
+        } catch {
+            if error is CancellationError || Task.isCancelled { throw error }
+            report.reloadError = error.localizedDescription
+            return report
         }
 
         if report.saved > 0 {
@@ -406,7 +411,7 @@ final class CatalogStore {
         return posts.map { post in
             guard let existing = existingByKey[post.postKey] else { return post }
             let previous: Video? = existing.projected(in: scope).flatMap { scoped in
-                if let observedAt, scoped.checkedAt > observedAt.timeIntervalSince1970 { return nil }
+                if let observedAt, scoped.lastObservedAt > observedAt.timeIntervalSince1970 { return nil }
                 return scoped
             }
             let resolvedHandle = post.handle.isPlaceholder && !existing.handle.isPlaceholder ? existing.handle : post.handle

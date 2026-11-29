@@ -469,6 +469,7 @@ struct Video: Decodable, Identifiable, Sendable {
     let brand, creativeFormat, hookType, ctaText: String?
     let deconstruction: CreativeDeconstruction?
     private(set) var checkedAt: Double
+    private(set) var lastObservedAt: Double
     private(set) var firstObservedAt: Double?
     private(set) var daysActive: Int?
     private(set) var observationCount: Int?
@@ -500,6 +501,7 @@ struct Video: Decodable, Identifiable, Sendable {
         let sessionMode: String
         let sessionLabel: String?
         let firstObservedAt: Double
+        let lastObservedAt: Double?
         let observationCount: Int
         let previousViews: Int?
         let previousViewsAt: Double?
@@ -524,7 +526,7 @@ struct Video: Decodable, Identifiable, Sendable {
         case sessionMode, sessionLabel
         case title, topic, thumbnailPath, thumbnailUrl, moviePath, downloaded
         case brand, creativeFormat, hookType, ctaText, deconstructionJson
-        case checkedAt, firstObservedAt, daysActive, observationCount, viewsPerDay
+        case checkedAt, lastObservedAt, firstObservedAt, daysActive, observationCount, viewsPerDay
         case previousViews, previousViewsAt, viewsDelta, viewsDeltaPercent
         case adOverride, favorite, publishedAt, hashtags
         case likes, comments, shares, views
@@ -561,6 +563,7 @@ struct Video: Decodable, Identifiable, Sendable {
         }
 
         checkedAt = try c.decode(Double.self, forKey: .checkedAt)
+        lastObservedAt = try c.decodeIfPresent(Double.self, forKey: .lastObservedAt) ?? checkedAt
         firstObservedAt = try c.decodeIfPresent(Double.self, forKey: .firstObservedAt)
         daysActive = try c.decodeIfPresent(Int.self, forKey: .daysActive)
         observationCount = try c.decodeIfPresent(Int.self, forKey: .observationCount)
@@ -677,8 +680,9 @@ struct Video: Decodable, Identifiable, Sendable {
             result.hashtags = series.hashtags
             result.publishedAt = series.publishedAt
             result.checkedAt = latest.checkedAt
+            result.lastObservedAt = series.lastObservedAt ?? latest.checkedAt
             result.firstObservedAt = series.firstObservedAt
-            result.daysActive = Int((latest.checkedAt - series.firstObservedAt) / 86_400)
+            result.daysActive = Int((result.lastObservedAt - series.firstObservedAt) / 86_400)
             result.observationCount = series.observationCount
             result.viewsPerDay = series.viewsPerDay
             result.metrics = EngagementMetrics(views: latest.views, likes: latest.likes, comments: latest.comments, shares: latest.shares)
@@ -712,10 +716,17 @@ struct Video: Decodable, Identifiable, Sendable {
 
     func membership(forTerm term: String, window: RankingWindow, scope: SessionDataScope? = nil) -> WindowMembership? {
         let normalized = AnalyticsCore.normalizedTerm(term)
-        return windowMemberships.first { m in
+        return windowMemberships.filter { m in
             AnalyticsCore.normalizedTerm(m.term) == normalized
                 && m.window == window
                 && (scope.map { $0.matches(m.session) } ?? true)
+        }.min { lhs, rhs in
+            if (lhs.status == .dropped) != (rhs.status == .dropped) { return rhs.status == .dropped }
+            let l = lhs.currentRank ?? Int.max
+            let r = rhs.currentRank ?? Int.max
+            if l != r { return l < r }
+            if lhs.lastSeenAt != rhs.lastSeenAt { return lhs.lastSeenAt > rhs.lastSeenAt }
+            return lhs.id < rhs.id
         }
     }
 

@@ -400,6 +400,16 @@ enum ResolvedResearchSession: Equatable, Sendable {
     case authenticated(profile: ResearchSessionProfile, cookieHeader: String, source: SessionResolutionSource)
     case needsSignIn(profile: ResearchSessionProfile, source: SessionResolutionSource)
 
+    static func resolve(_ profile: ResearchSessionProfile, credentials: String?, source: SessionResolutionSource,
+                        now: Date) -> Self {
+        let search = profile.platform == .youtube ? "https://www.youtube.com/results" : "https://www.tiktok.com/search/video"
+        guard !profile.sessionExpired, let credentials, !credentials.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              ResearchCookies.header(credentials, for: URL(string: search), now: now) != nil else {
+            return .needsSignIn(profile: profile, source: source)
+        }
+        return .authenticated(profile: profile, cookieHeader: credentials, source: source)
+    }
+
     var profile: ResearchSessionProfile? {
         switch self {
         case .anonymous: nil
@@ -665,16 +675,14 @@ enum ResearchSessionStore {
         creatorAssignments: [String: String],
         defaultProfileID: String? = nil,
         fallbackToActive: Bool = true,
+        now: Date = Date(),
         loadCookie: (ResearchSessionProfile) -> String?
     ) -> ResolvedResearchSession {
         let profiles = allProfiles.filter { $0.platform == platform }
         let byID = Dictionary(profiles.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
 
         func makeResolved(_ profile: ResearchSessionProfile, source: SessionResolutionSource) -> ResolvedResearchSession {
-            if let header = loadCookie(profile), !header.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return .authenticated(profile: profile, cookieHeader: header, source: source)
-            }
-            return .needsSignIn(profile: profile, source: source)
+            .resolve(profile, credentials: loadCookie(profile), source: source, now: now)
         }
 
         // 1. Direct creator assignment

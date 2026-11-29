@@ -114,7 +114,7 @@ enum YouTubeLocalScraper {
         guard let url = components.url?.absoluteString else { return [] }
         let page = try await FirecrawlLocalScraper.scrapePage(url: url, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
         let parsed = try page.verified(parseVideos(from: page, now: now))
-        return await finalizeParsedPosts(parsed, skipEnrichmentIDs: [], httpLoader: httpLoader)
+        return await finalizeParsedPosts(parsed, authHeader: authHeader, skipEnrichmentIDs: [], httpLoader: httpLoader)
     }
 
     /// Scrapes up to `targetCount` (default 100) YouTube search results dedicated to a single window
@@ -159,7 +159,9 @@ enum YouTubeLocalScraper {
                 httpLoader: httpLoader
             )
             html = fcPage.html
-            firstPagePosts = parseVideos(from: fcPage, now: now)
+            if extractYTInitialData(from: html) == nil {
+                firstPagePosts = try fcPage.verified(parseVideos(from: fcPage, now: now))
+            }
         }
 
         var paginationFailed = false
@@ -175,7 +177,15 @@ enum YouTubeLocalScraper {
         }
 
         if let initial = extractYTInitialData(from: html) {
-            absorb(parseVideos(fromJSONRoot: initial, now: now))
+            let firstPage = parseVideos(fromJSONRoot: initial, now: now)
+            if firstPage.isEmpty {
+                let page = FirecrawlLocalScraper.PageResult(markdown: "", html: html, links: [])
+                let contents = (initial as? [String: Any])?["contents"] as? [Any]
+                guard page.showsNoResults || contents?.isEmpty == true else {
+                    throw FirecrawlError.invalidResponse("Could not identify YouTube search results.")
+                }
+            }
+            absorb(firstPage)
 
             if collected.count < targetCount,
                let apiKey = extractInnertubeAPIKey(from: html),
@@ -222,7 +232,7 @@ enum YouTubeLocalScraper {
         }
 
         let capped = Array(collected.prefix(targetCount))
-        let posts = await finalizeParsedPosts(capped, skipEnrichmentIDs: skipEnrichmentIDs, httpLoader: httpLoader)
+        let posts = await finalizeParsedPosts(capped, authHeader: authHeader, skipEnrichmentIDs: skipEnrichmentIDs, httpLoader: httpLoader)
         try Task.checkCancellation()
         return RankingWindowScrape(posts: posts, window: window, observedAt: now, collectionSucceeded: !paginationFailed)
     }
@@ -239,8 +249,9 @@ enum YouTubeLocalScraper {
             forHTTPHeaderField: "User-Agent"
         )
         req.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
-        if let authHeader = ResearchCookies.header(authHeader, for: url) {
-            req.setValue(authHeader, forHTTPHeaderField: "Cookie")
+        if let authHeader {
+            guard let header = ResearchCookies.header(authHeader, for: url) else { return nil }
+            req.setValue(header, forHTTPHeaderField: "Cookie")
         }
         guard let (data, resp) = try? await httpLoader(req),
               let http = resp as? HTTPURLResponse,
@@ -287,8 +298,9 @@ enum YouTubeLocalScraper {
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
             forHTTPHeaderField: "User-Agent"
         )
-        if let authHeader = ResearchCookies.header(authHeader, for: url) {
-            req.setValue(authHeader, forHTTPHeaderField: "Cookie")
+        if let authHeader {
+            guard let header = ResearchCookies.header(authHeader, for: url) else { return nil }
+            req.setValue(header, forHTTPHeaderField: "Cookie")
         }
         let body: [String: Any] = [
             "context": [
@@ -314,6 +326,7 @@ enum YouTubeLocalScraper {
 
     private static func finalizeParsedPosts(
         _ parsed: [NichePost],
+        authHeader: String?,
         skipEnrichmentIDs: Set<String>,
         httpLoader: @escaping HTTPDataLoader
     ) async -> [NichePost] {
@@ -327,7 +340,7 @@ enum YouTubeLocalScraper {
             }
             .map(\.postId)
 
-        let enrichedMap = await enrichVideoDetails(for: idsToEnrich, httpLoader: httpLoader)
+        let enrichedMap = await enrichVideoDetails(for: idsToEnrich, authHeader: authHeader, httpLoader: httpLoader)
         let afterWatchEnrichment: [NichePost] = parsed.map { post in
             guard let details = enrichedMap[post.postId] else { return post }
             let resolvedHandle: CreatorHandle = {
@@ -391,16 +404,18 @@ enum YouTubeLocalScraper {
     /// Fetches exact views, likes, publish timestamp, and canonical `@handle` from YouTube watch pages in parallel.
     static func enrichVideoDetails(
         for videoIds: [String],
+        authHeader: String? = nil,
         httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async -> [String: YouTubeVideoDetails] {
         let uniqueIds = videoIds.uniqued()
         return await concurrentCompactMapValues(uniqueIds, maxConcurrency: 8) { videoId in
-            await fetchVideoDetails(videoId: videoId, httpLoader: httpLoader)
+            await fetchVideoDetails(videoId: videoId, authHeader: authHeader, httpLoader: httpLoader)
         }
     }
 
     private static func fetchVideoDetails(
         videoId: String,
+        authHeader: String?,
         httpLoader: HTTPDataLoader
     ) async -> YouTubeVideoDetails? {
         var components = URLComponents()
@@ -416,6 +431,10 @@ enum YouTubeLocalScraper {
             forHTTPHeaderField: "User-Agent"
         )
         request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+        if let authHeader {
+            guard let header = ResearchCookies.header(authHeader, for: url) else { return nil }
+            request.setValue(header, forHTTPHeaderField: "Cookie")
+        }
         guard let (data, response) = try? await httpLoader(request),
               let http = response as? HTTPURLResponse,
               (200...299).contains(http.statusCode) else {

@@ -1096,8 +1096,11 @@ pub(super) fn organize_media(db: &mut Connection, database: &Path) -> Result<usi
     let root = direct_root(db, database)?;
     ensure!(root.is_dir(), "media folder is unavailable: {}", root.display());
     import_disk_lessons(db, &root)?;
+    let data_version: i64 = db.query_row("PRAGMA data_version", [], |r| r.get(0))?;
     let mut stmt = db.prepare(
-        "SELECT v.platform, v.post, a.creator_id, v.handle, v.attached_movie
+        "SELECT v.platform, v.post, a.creator_id, v.handle, COALESCE(v.attached_movie,
+             (SELECT movie FROM observed_video o WHERE o.platform=v.platform AND o.post=v.post AND movie IS NOT NULL
+              ORDER BY checked DESC,check_id DESC LIMIT 1))
          FROM video v
          JOIN creator_account a ON a.platform = v.platform AND a.handle = v.handle",
     )?;
@@ -1115,36 +1118,25 @@ pub(super) fn organize_media(db: &mut Connection, database: &Path) -> Result<usi
     drop(stmt);
 
     // Also discover local movies in `<media-folder>` that aren't yet explicitly attached.
-    let unattached_ids: std::collections::HashSet<&str> = rows
-        .iter()
-        .filter(|(_, _, _, _, attached)| {
-            attached
-                .as_deref()
-                .is_none_or(|p| !Path::new(p).is_file())
-        })
-        .map(|(_, post_id, _, _, _)| post_id.as_str())
-        .collect();
-    let mut discovered = if unattached_ids.is_empty() {
-        std::collections::HashMap::new()
-    } else {
-        super::media::sources(&root, &unattached_ids)?
-    };
+    let missing = rows.iter().filter(|row| row.4.as_deref().is_none_or(|p| !Path::new(p).is_file()))
+        .map(|row| (row.0.clone(), row.1.clone())).collect();
+    let mut discovered = super::media::sources(db, &root, &missing)?;
+    let references = super::media::movie_references(db)?;
 
     let mut moved = 0usize;
     let mut touched_pairs: std::collections::BTreeSet<(String, String)> =
         std::collections::BTreeSet::new();
 
     for (platform, post_id, creator_id, _handle, attached) in rows {
+        let key = (platform.clone(), post_id.clone());
         let current_movie = match attached.map(PathBuf::from).filter(|p| p.is_file()) {
             Some(path) => path,
-            None => match discovered.remove(&post_id).flatten() {
+            None => match discovered.remove(&key).flatten() {
                 Some(path) if path.is_file() => path,
                 _ => continue,
             },
         };
-        if !current_movie.starts_with(&root) {
-            continue;
-        }
+        let current_movie = fs::canonicalize(current_movie)?;
         let rel = match current_movie.strip_prefix(&root) {
             Ok(rel) => rel,
             Err(_) => continue,
@@ -1161,9 +1153,14 @@ pub(super) fn organize_media(db: &mut Connection, database: &Path) -> Result<usi
             continue;
         }
 
-        let term = saved_topic(db, &platform, &post_id)?
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version: i64 = tx.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        if version != data_version {
+            anyhow::bail!("catalog changed during media organization; retry");
+        }
+        let term = saved_topic(&tx, &platform, &post_id)?
             .unwrap_or_else(|| "Uncategorized".to_owned());
-        let is_ad = detect_is_ad(db, &platform, &post_id, None)?;
+        let is_ad = detect_is_ad(&tx, &platform, &post_id, None)?;
         let creator_slug = sanitize_creator_slug(&creator_id);
         let (_platform_dir, content_dir, ads_dir) =
             ensure_creator_platform_folders(&root, &term, &creator_slug, &platform)?;
@@ -1172,7 +1169,12 @@ pub(super) fn organize_media(db: &mut Connection, database: &Path) -> Result<usi
         let target_movie = target_lesson.join("source.mp4");
         touched_pairs.insert((term.clone(), platform.clone()));
 
+        tx.execute(
+            "UPDATE video SET attached_movie=?1 WHERE platform=?2 AND post=?3",
+            params![target_movie.to_string_lossy(), &platform, &post_id],
+        )?;
         if current_movie == target_movie {
+            tx.commit()?;
             continue;
         }
 
@@ -1180,7 +1182,10 @@ pub(super) fn organize_media(db: &mut Connection, database: &Path) -> Result<usi
             continue;
         };
         let old_bucket = current_lesson.parent().map(Path::to_path_buf);
-        if current_lesson.file_name().and_then(|n| n.to_str()) == Some(post_id.as_str())
+        let shared = references.get(&current_movie).is_some_and(|owners| owners.iter().any(|owner| owner != &key));
+        let can_move_lesson = current_movie.file_name().is_some_and(|name| name == "source.mp4")
+            && !references.iter().any(|(file, owners)| file.starts_with(current_lesson) && owners.iter().any(|owner| owner != &key));
+        if can_move_lesson && current_lesson.file_name().and_then(|n| n.to_str()) == Some(post_id.as_str())
             && !target_lesson.exists()
         {
             fs::rename(current_lesson, &target_lesson)?;
@@ -1193,7 +1198,16 @@ pub(super) fn organize_media(db: &mut Connection, database: &Path) -> Result<usi
             std::io::copy(&mut fs::File::open(&current_movie)?, staged.as_file_mut())?;
             staged.persist_noclobber(&target_movie)
                 .with_context(|| format!("cannot move movie to {} without replacing an existing file", target_movie.display()))?;
-            fs::remove_file(&current_movie)?;
+        }
+
+        tx.commit()?;
+        if !shared && current_movie.is_file() {
+            let cleanup = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let current_version: i64 = cleanup.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+            if current_version == data_version {
+                fs::remove_file(&current_movie)?;
+            }
+            cleanup.commit()?;
         }
 
         // Remove legacy empty `<search_term>/{Content,Ads}` folders after migration.
@@ -1207,12 +1221,6 @@ pub(super) fn organize_media(db: &mut Connection, database: &Path) -> Result<usi
             let _ = fs::remove_dir(&bucket);
         }
 
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "UPDATE video SET attached_movie=?1 WHERE platform=?2 AND post=?3",
-            params![target_movie.to_string_lossy(), &platform, &post_id],
-        )?;
-        tx.commit()?;
         moved += 1;
     }
 
@@ -1358,6 +1366,15 @@ fn aggregate_hashtags(
     Ok((organic_total, sponsored_total, hashtag_json))
 }
 
+// Use the same cohort for niche totals, creator totals and the list of creator files to refresh.
+const TOPIC_COHORT: &str = "(
+    EXISTS (SELECT 1 FROM window_membership m WHERE m.platform=v.platform AND m.post=v.post
+        AND m.term=catalog_term(?2) AND m.status!='dropped')
+    OR (catalog_term(COALESCE((SELECT topic FROM observed_video WHERE platform=v.platform AND post=v.post
+        AND topic IS NOT NULL ORDER BY checked DESC,check_id DESC LIMIT 1),'Uncategorized'))=catalog_term(?2)
+        AND NOT EXISTS (SELECT 1 FROM window_membership m WHERE m.platform=v.platform AND m.post=v.post AND m.term=catalog_term(?2))
+        AND NOT EXISTS (SELECT 1 FROM window_removal r WHERE r.platform=v.platform AND r.post=v.post AND r.term=catalog_term(?2))))";
+
 /// Write niche-wide hashtag metrics into `<root>/<search_term>/<platform>/hashtags.json`.
 pub(super) fn write_niche_hashtag_metrics(
     db: &Connection,
@@ -1368,16 +1385,15 @@ pub(super) fn write_niche_hashtag_metrics(
     let trimmed = search_term.trim();
     let platform_dir = ensure_niche_platform_folder(root, trimmed, platform)?;
 
-    let mut post_stmt = db.prepare(
+    let mut post_stmt = db.prepare(&format!(
         "SELECT v.platform, v.post, o.likes, o.comments, o.shares, o.views
          FROM video v
          JOIN observed_video o ON o.platform = v.platform AND o.post = v.post
-           AND o.check_id = (SELECT check_id FROM observed_video WHERE platform = v.platform AND post = v.post ORDER BY checked DESC, check_id DESC LIMIT 1)
+           AND o.check_id = (SELECT check_id FROM observed_video WHERE platform = v.platform AND post = v.post
+                ORDER BY (views IS NOT NULL OR likes IS NOT NULL OR comments IS NOT NULL OR shares IS NOT NULL) DESC,
+                         checked DESC, check_id DESC LIMIT 1)
          WHERE v.platform = ?1
-           AND LOWER(TRIM(COALESCE(
-             (SELECT topic FROM observed_video WHERE platform = v.platform AND post = v.post AND topic IS NOT NULL ORDER BY checked DESC, check_id DESC LIMIT 1),
-             'Uncategorized'
-         ))) = LOWER(TRIM(?2))",
+           AND {TOPIC_COHORT}"),
     )?;
     let posts = post_stmt
         .query_map(params![platform, trimmed], |r| {
@@ -1426,21 +1442,20 @@ pub(super) fn write_creator_hashtag_metrics(
     let (platform_dir, _content_dir, _ads_dir) =
         ensure_creator_platform_folders(root, trimmed, &creator_slug, platform)?;
 
-    let mut post_stmt = db.prepare(
+    let mut post_stmt = db.prepare(&format!(
         "SELECT v.platform, v.post, o.likes, o.comments, o.shares, o.views
          FROM video v
          JOIN creator_account a ON a.platform = v.platform AND a.handle = v.handle
          JOIN observed_video o ON o.platform = v.platform AND o.post = v.post
-           AND o.check_id = (SELECT check_id FROM observed_video WHERE platform = v.platform AND post = v.post ORDER BY checked DESC, check_id DESC LIMIT 1)
+           AND o.check_id = (SELECT check_id FROM observed_video WHERE platform = v.platform AND post = v.post
+                ORDER BY (views IS NOT NULL OR likes IS NOT NULL OR comments IS NOT NULL OR shares IS NOT NULL) DESC,
+                         checked DESC, check_id DESC LIMIT 1)
          WHERE v.platform = ?1
-           AND a.creator_id = ?2
-           AND LOWER(TRIM(COALESCE(
-             (SELECT topic FROM observed_video WHERE platform = v.platform AND post = v.post AND topic IS NOT NULL ORDER BY checked DESC, check_id DESC LIMIT 1),
-             'Uncategorized'
-         ))) = LOWER(TRIM(?3))",
+           AND a.creator_id = ?3
+           AND {TOPIC_COHORT}"),
     )?;
     let posts = post_stmt
-        .query_map(params![platform, creator_id, trimmed], |r| {
+        .query_map(params![platform, trimmed, creator_id], |r| {
             Ok(PostMetricRow {
                 platform: r.get(0)?,
                 post_id: r.get(1)?,
@@ -1488,20 +1503,35 @@ pub(super) fn write_all_hashtag_metrics_for_topic(
         return Ok(());
     }
     write_niche_hashtag_metrics(db, root, trimmed, platform)?;
-    let mut creator_stmt = db.prepare(
+    let mut creator_stmt = db.prepare(&format!(
         "SELECT DISTINCT a.creator_id
          FROM video v
          JOIN creator_account a ON a.platform = v.platform AND a.handle = v.handle
          WHERE v.platform = ?1
-           AND LOWER(TRIM(COALESCE(
-             (SELECT topic FROM observed_video WHERE platform = v.platform AND post = v.post AND topic IS NOT NULL ORDER BY checked DESC, check_id DESC LIMIT 1),
-             'Uncategorized'
-         ))) = LOWER(TRIM(?2))",
+           AND {TOPIC_COHORT}"),
     )?;
-    let creators = creator_stmt
+    let mut creators = creator_stmt
         .query_map(params![platform, trimmed], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(creator_stmt);
+    // Include previously exported creators so removing the last member refreshes their file to zero.
+    let term_dir = root.join(sanitize_search_term(trimmed));
+    for entry in fs::read_dir(&term_dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() { continue; }
+        let file = entry.path().join(platform).join("hashtags.json");
+        if !file.is_file() || file.is_symlink() { continue; }
+        if let Ok(meta) = crate::read::<Value>(&file)
+            && meta["scope"] == "creator" && meta["platform"] == platform
+            && meta["searchTerm"].as_str().is_some_and(|t| t.to_lowercase() == trimmed.to_lowercase())
+            && let Some(id) = meta["creatorId"].as_str()
+            && entry.file_name().to_str() == Some(&sanitize_creator_slug(id))
+        {
+            creators.push(id.to_owned());
+        }
+    }
+    creators.sort();
+    creators.dedup();
     for creator_id in creators {
         write_creator_hashtag_metrics(db, root, trimmed, &creator_id, platform)?;
     }

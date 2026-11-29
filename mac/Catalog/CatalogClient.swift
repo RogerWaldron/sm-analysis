@@ -104,6 +104,15 @@ struct SyncWindowReport: Decodable, Equatable, Sendable {
     let top50Count: Int
     let top100Count: Int
     let errors: [String]
+    var exportError: String? = nil
+    var reloadError: String? = nil
+
+    var issues: [String] {
+        var messages = errors
+        if let exportError { messages.append("Hashtag export failed after saving rankings (\(prunedCount) pruned). " + exportError) }
+        if let reloadError { messages.append("Library reload failed after saving rankings (\(prunedCount) pruned). " + reloadError) }
+        return messages
+    }
 }
 
 enum MediaDownloadBucket: Sendable {

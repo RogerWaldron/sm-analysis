@@ -54,3 +54,13 @@
 | FP-51 | Keep a display name separate from a confirmed account handle. Preserve the unresolved identity until a handle or authoritative channel mapping is available. Check both oEmbed URL formats followed by a confirmed owner. |
 | FP-52 | Store or index a canonical account-to-display-label mapping and look it up by key. Repeat the timing and inspect the query plan at both history sizes, retaining the Unicode alias regressions. |
 | FP-53 | Filter points by the selected membership’s full identity, or label separate account series. Check the unfiltered gallery inspector and each account dashboard against the same two-account fixture. |
+
+## FP-54 through FP-67
+
+| Findings | Repair and verification |
+| --- | --- |
+| FP-54, FP-58 | Enforce the completed-window cutoff and normalized legacy topic identity. Exercise both arrival orders, identical replays, and an accented topic. |
+| FP-55, FP-56, FP-57, FP-67 | Resolve movies by platform and post, skip discovery when possible, and preserve other owners during organization. Exercise shared attachments, ambiguous IDs, custom filenames, and an unreadable unrelated directory. |
+| FP-59, FP-60, FP-61, FP-63 | Track which search supplied a ranking, validate request-scoped credentials, keep watch measurements in their request context and verify empty responses. Replay synthetic HTTP responses through the scrape and refresh paths. |
+| FP-62, FP-65 | Select the best active membership for combined views and keep title-only updates from displacing measured metrics. Verify named and combined projections, history and timestamps. |
+| FP-64, FP-66 | Return committed counts on export failure and derive topic and creator exports from memberships as well as legacy observations. Test an unavailable destination, replay the export, and inspect both topics' files. |

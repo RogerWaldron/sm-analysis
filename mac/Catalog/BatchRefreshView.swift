@@ -236,6 +236,7 @@ struct BatchRefreshDependencies {
                     let outcome = try await FirecrawlLocalScraper.scrapeTopicVideosResult(
                         topic: term,
                         targetCount: RankingWindow.trackedLimit,
+                        includeRelated: false,
                         localBaseURL: baseURL,
                         authHeader: resolved.authHeader,
                         skipEnrichmentIDs: skipIDs
@@ -243,7 +244,7 @@ struct BatchRefreshDependencies {
                     if let profileID = resolved.profile?.id {
                         await MainActor.run { outcome.sessionHealth.apply(to: profileID) }
                     }
-                    return outcome.windowScrape
+                    return try outcome.windowScrape
                 case .youtubeShorts, .youtubeLong:
                     return try await YouTubeLocalScraper.scrapeWindowVideos(
                         topic: term,
@@ -356,7 +357,7 @@ final class BatchRefreshRunner {
                                     savedInStep += report.saved
                                     top50Total += report.top50Count
                                     prunedTotal += report.prunedCount
-                                    errors += report.errors.map { "\(win.shortLabel): \($0)" }
+                                    errors += report.issues.map { "\(win.shortLabel): \($0)" }
                                 } catch {
                                     if Self.isCancellationError(error) { throw error }
                                     errors.append("\(win.shortLabel): \(error.localizedDescription)")

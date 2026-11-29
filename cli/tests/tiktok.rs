@@ -1732,3 +1732,234 @@ fn interrupted_legacy_topic_import_rolls_back_before_retry() {
     assert_eq!(library["archivedTopics"], json!(["first"]));
     assert_eq!(library["savedNiches"], json!(["second"]));
 }
+
+#[test]
+fn completed_window_seals_its_membership_and_unicode_legacy_pruning() {
+    for partial_first in [true, false] {
+        let db = Catalog::new();
+        let mut legacy = check(
+            900,
+            json!([{"postId":"legacy","topic":"ÉCOLE","creativeFormat":"YouTube Long-Form"}]),
+        );
+        legacy["platform"] = json!("youtube");
+        db.save(&legacy);
+        let options = json!({"term":"école","complete":false});
+        db.sync(950, vec![ranked(101, 1)], options.clone());
+        if partial_first {
+            db.sync(1000, vec![ranked(101, 1)], options.clone());
+        }
+        let full: Vec<_> = (1..=100).map(|i| ranked(i, i)).collect();
+        let complete = json!({"term":"école","complete":true});
+        let report = db.sync(1000, full.clone(), complete.clone());
+        assert_eq!(report["prunedCount"], 2);
+        let late = db.sync(1000, vec![ranked(101, 1)], options.clone());
+        assert_eq!(late["saved"], 0);
+        assert!(!late["errors"].as_array().unwrap().is_empty());
+        let retry = db.sync(1000, full, complete.clone());
+        assert_eq!(retry["errors"], json!([]));
+        assert_eq!(retry["prunedCount"], 0);
+        let short = db.sync(1000, vec![ranked(1, 1)], complete);
+        assert!(!short["errors"].as_array().unwrap().is_empty());
+        let lib = db.json(&["library"]);
+        let videos = lib["videos"].as_array().unwrap();
+        assert_eq!(videos.len(), 100);
+        assert!(videos.iter().all(|v| v["observationCount"] == 1));
+        assert_eq!(
+            videos
+                .iter()
+                .filter(|v| v["windowMemberships"][0]["currentRank"] == 1)
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn same_second_favorite_absence_wins_in_either_order() {
+    for partial_first in [true, false] {
+        let db = Catalog::new();
+        db.sync(900, vec![ranked(1, 1)], json!({}));
+        db.ok(&[
+            "set-favorite",
+            "v1",
+            "--platform",
+            "youtube",
+            "--favorite",
+            "true",
+        ]);
+        if partial_first {
+            db.sync(1000, vec![ranked(1, 1)], json!({}));
+        }
+        db.sync(1000, vec![ranked(2, 1)], json!({"complete":true}));
+        let rejected = db.sync(1000, vec![ranked(1, 1)], json!({}));
+        assert_eq!(rejected["saved"], 0);
+        let replay = db.sync(1000, vec![ranked(2, 1)], json!({"complete":true}));
+        assert_eq!(replay["errors"], json!([]));
+        let lib = db.json(&["library"]);
+        let favorite = lib["videos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["postId"] == "v1")
+            .unwrap();
+        assert_eq!(favorite["windowMemberships"][0]["status"], "dropped");
+        assert_eq!(favorite["rankHistory"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn movie_organization_preserves_owners_and_selected_filenames() {
+    let db = Catalog::new();
+    let root = db.0.path().join("media");
+    fs::create_dir(&root).unwrap();
+    db.ok(&["media-folder", root.to_str().unwrap()]);
+    db.save(&check(
+        1000,
+        json!([{"postId":"42"},{"postId":"43"},{"postId":"44"},{"postId":"45"}]),
+    ));
+    let mut youtube = check(1000, json!([{"postId":"42"}]));
+    youtube["platform"] = json!("youtube");
+    db.save(&youtube);
+    let shared = root.join("shared.mov");
+    fs::write(&shared, b"shared").unwrap();
+    for post in ["43", "44"] {
+        db.ok(&["attach-movie", post, shared.to_str().unwrap()]);
+    }
+    let attach = |subpath: &str, post: &str, platform: &str, bytes: &[u8]| {
+        let path = root.join(subpath);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        db.ok(&[
+            "attach-movie",
+            post,
+            path.to_str().unwrap(),
+            "--platform",
+            platform,
+        ]);
+    };
+    attach("youtube/42/source.mp4", "42", "youtube", b"youtube");
+    attach("legacy/45/edited.mov", "45", "tiktok", b"custom");
+    fs::write(root.join("42.mov"), b"ambiguous").unwrap();
+    for organize in [false, true, true] {
+        if organize {
+            db.ok(&["organize-media"]);
+        }
+        for card in db.json(&["library"])["videos"].as_array().unwrap() {
+            if card["postId"] == "42" && card["platform"] == "tiktok" {
+                assert_eq!(card["downloaded"], false);
+                continue;
+            }
+            let expected: &[u8] = match card["postId"].as_str().unwrap() {
+                "42" => b"youtube",
+                "45" => b"custom",
+                _ => b"shared",
+            };
+            assert_eq!(card["downloaded"], true);
+            assert_eq!(
+                fs::read(card["moviePath"].as_str().unwrap()).unwrap(),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn fully_resolved_catalog_never_scans_unrelated_directories() {
+    use std::os::unix::fs::PermissionsExt;
+    let db = Catalog::new();
+    let root = db.0.path().join("media");
+    let unrelated = root.join("unrelated");
+    fs::create_dir_all(&unrelated).unwrap();
+    db.ok(&["media-folder", root.to_str().unwrap()]);
+    fs::set_permissions(&unrelated, fs::Permissions::from_mode(0)).unwrap();
+    assert_eq!(db.json(&["library"])["videos"], json!([]));
+    let movie = root.join("attached.mov");
+    fs::write(&movie, b"attached").unwrap();
+    db.save(&check(1000, json!([{"postId":"42","moviePath":movie}])));
+    assert_eq!(db.json(&["library"])["videos"][0]["downloaded"], true);
+    fs::set_permissions(&unrelated, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn exports_report_committed_changes_and_include_each_current_topic() {
+    let db = Catalog::new();
+    let root = db.0.path().join("media");
+    fs::create_dir(&root).unwrap();
+    db.ok(&["media-folder", root.to_str().unwrap()]);
+    db.sync(
+        900,
+        vec![ranked(2, 2)],
+        json!({"term":"coffee","complete":false}),
+    );
+    let target = root.join("coffee/youtube/hashtags.json");
+    fs::remove_file(&target).unwrap();
+    fs::create_dir(&target).unwrap();
+    let report = db.sync(
+        1000,
+        vec![ranked(1, 1)],
+        json!({"term":"coffee","complete":true}),
+    );
+    assert_eq!(report["saved"], 1);
+    assert_eq!(report["prunedCount"], 1);
+    assert!(report["exportError"].is_string());
+    assert_eq!(db.json(&["library"])["videos"].as_array().unwrap().len(), 1);
+    fs::remove_dir(&target).unwrap();
+    db.sync(
+        2000,
+        vec![ranked(1, 1)],
+        json!({"term":"food","complete":true}),
+    );
+    let count = |topic: &str, creator: &str| {
+        let file = root.join(topic).join(creator).join("youtube/hashtags.json");
+        serde_json::from_slice::<Value>(&fs::read(file).unwrap()).unwrap()["totalPosts"].clone()
+    };
+    db.ok(&["export-hashtags", "coffee", "--platform", "youtube"]);
+    for topic in ["coffee", "food"] {
+        for creator in ["", "author"] {
+            assert_eq!(count(topic, creator), 1);
+        }
+    }
+    let mut replacement = ranked(3, 1);
+    replacement["creator"] = json!("second");
+    db.sync(
+        3000,
+        vec![replacement],
+        json!({"term":"coffee","complete":true}),
+    );
+    assert_eq!(count("coffee", "author"), 0);
+    assert_eq!(count("coffee", "second"), 1);
+    assert_eq!(count("food", "author"), 1);
+}
+
+#[test]
+fn title_only_enrichment_retains_measured_snapshots_and_scope() {
+    let db = Catalog::new();
+    db.save(&check(
+        1000,
+        json!([{"postId":"42","views":100,"likes":9,"comments":4}]),
+    ));
+    db.save(&check(2000, json!([{"postId":"42","title":"New title"}])));
+    let lib = db.json(&["library"]);
+    let video = &lib["videos"][0];
+    assert_eq!(video["title"], "New title");
+    assert_eq!(video["views"], 100);
+    assert_eq!(video["likes"], 9);
+    assert_eq!(video["comments"], 4);
+    assert_eq!(video["checkedAt"], 1000);
+    assert_eq!(video["lastObservedAt"], 2000);
+    assert_eq!(video["snapshots"].as_array().unwrap().len(), 1);
+    let mut named = check(3000, json!([{"postId":"42","title":"Work only"}]));
+    named["sessionMode"] = json!("authenticated");
+    named["sessionLabel"] = json!("Work");
+    db.save(&named);
+    let lib = db.json(&["library"]);
+    let series = lib["videos"][0]["scopedMetrics"].as_array().unwrap();
+    let anon = series
+        .iter()
+        .find(|s| s["sessionMode"] == "anonymous")
+        .unwrap();
+    assert_eq!(anon["snapshots"][0]["views"], 100);
+    assert_eq!(anon["lastObservedAt"], 2000);
+    let work = series.iter().find(|s| s["sessionLabel"] == "Work").unwrap();
+    assert!(work["snapshots"][0]["views"].is_null());
+}

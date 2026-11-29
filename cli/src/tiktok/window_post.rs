@@ -55,7 +55,7 @@ impl WindowPost<'_> {
              OR EXISTS(SELECT 1 FROM playlist_entry WHERE platform=?5 AND post=?6)
              OR EXISTS(SELECT 1 FROM observation o JOIN account_check c ON c.id=o.check_id
                  WHERE o.platform=?5 AND o.post=?6 AND
-                 (LOWER(TRIM(COALESCE(o.topic,''))),c.session_mode,catalog_session_key(c.session_mode,c.session_label))!=(?1,?3,catalog_session_key(?3,?4)))",
+                 (catalog_term(o.topic),c.session_mode,catalog_session_key(c.session_mode,c.session_label))!=(?1,?3,catalog_session_key(?3,?4)))",
             self.key(), |row| row.get(0))?;
         if shared {
             return Ok(false);
@@ -119,18 +119,18 @@ impl WindowPost<'_> {
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut dropped = false;
+        let mut dropped_at = None;
         let mut frozen_at_input = false;
         let mut current_rank = None;
         let mut first_seen = None;
         let mut last_seen = None;
         for (time, rank, favorite_check, was_frozen) in events {
             let Some(rank) = rank else {
-                dropped = true;
+                dropped_at = Some(time);
                 current_rank = None;
                 continue;
             };
-            let frozen = dropped && favorite_check && rank > TOP_VISIBLE_RANK;
+            let frozen = dropped_at == Some(time) || (dropped_at.is_some() && favorite_check && rank > TOP_VISIBLE_RANK);
             if frozen != was_frozen {
                 tx.execute("UPDATE rank_snapshot SET frozen=?8 WHERE
                      (term,window,session_mode,session_label,platform,post,scraped_at)=(?1,?2,?3,?4,?5,?6,?7)",
@@ -140,7 +140,7 @@ impl WindowPost<'_> {
                 frozen_at_input = frozen;
             }
             if !frozen {
-                dropped = false;
+                dropped_at = None;
                 current_rank = Some(rank);
                 first_seen.get_or_insert(time);
                 last_seen = Some(time);
@@ -150,7 +150,7 @@ impl WindowPost<'_> {
         // Pre-window observations may have no rank snapshots at all.
         let (legacy_first, legacy_last): (Option<i64>, Option<i64>) = tx.query_row(
             "SELECT MIN(checked),MAX(checked) FROM observed_video WHERE platform=?1 AND post=?2
-             AND session_mode=?3 AND catalog_session_key(session_mode,session_label)=catalog_session_key(?3,?4) AND LOWER(TRIM(topic))=?5
+             AND session_mode=?3 AND catalog_session_key(session_mode,session_label)=catalog_session_key(?3,?4) AND catalog_term(topic)=?5
              AND NOT EXISTS (SELECT 1 FROM rank_snapshot r WHERE r.platform=?1 AND r.post=?2
                              AND r.scraped_at=observed_video.checked AND r.term=?5 AND r.window=?6
                              AND r.session_mode=?3 AND r.session_label=?4)",

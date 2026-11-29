@@ -994,10 +994,7 @@ struct NicheExplorerView: View {
            let id = activeSessionID,
            let manual = sessionProfiles.first(where: { $0.id == id && $0.platform == platform }) {
             let source: SessionResolutionSource = .manualOverride(manual.name)
-            if let header = manual.loadHeaderValue() {
-                return .authenticated(profile: manual, cookieHeader: header, source: source)
-            }
-            return .needsSignIn(profile: manual, source: source)
+            return .resolve(manual, credentials: manual.loadHeaderValue(), source: source, now: Date())
         }
         return ResearchSessionStore.resolveSession(
             forPlatform: platform,
@@ -2508,6 +2505,7 @@ struct NicheExplorerView: View {
             let outcome = try await FirecrawlLocalScraper.scrapeTopicVideosResult(
                 topic: topic,
                 targetCount: RankingWindow.trackedLimit,
+                includeRelated: false,
                 localBaseURL: baseURL,
                 authHeader: resolved.authHeader,
                 skipEnrichmentIDs: frozenIDs
@@ -2515,7 +2513,7 @@ struct NicheExplorerView: View {
             if let profileID = resolved.profile?.id {
                 outcome.sessionHealth.apply(to: profileID)
             }
-            scrape = outcome.windowScrape
+            scrape = try outcome.windowScrape
         case .youtubeShorts, .youtubeLong:
             scrape = try await YouTubeLocalScraper.scrapeWindowVideos(
                 topic: topic,
@@ -2528,7 +2526,7 @@ struct NicheExplorerView: View {
         }
         if let onSyncWindow {
             let report = try await onSyncWindow(scrape, topic, window, "Firecrawl Local \(window.displayName) search", resolved.context)
-            if !report.errors.isEmpty { throw WindowSyncRejections(saved: report.saved, errors: report.errors) }
+            if !report.issues.isEmpty { throw WindowSyncRejections(saved: report.saved, errors: report.issues) }
             let prunedPart = report.prunedCount > 0 ? ", pruned \(report.prunedCount)" : ""
             return "\(window.shortLabel): \(report.top50Count) top50 / \(report.saved) tracked\(prunedPart)"
         }
@@ -2804,8 +2802,11 @@ enum FirecrawlLocalScraper {
                 "url": targetURL,
                 "formats": ["markdown", "rawHtml", "html", "links"],
             ]
-            if let authHeader = ResearchCookies.header(authHeader, for: URL(string: targetURL)) {
-                payload["headers"] = ["Cookie": authHeader]
+            if let authHeader {
+                guard let header = ResearchCookies.header(authHeader, for: URL(string: targetURL)) else {
+                    throw FirecrawlError.apiError("The selected session has no usable cookies for this request.")
+                }
+                payload["headers"] = ["Cookie": header]
             }
             if withActions && scrollPasses > 0 {
                 var actions: [[String: Any]] = [["type": "wait", "milliseconds": 1200]]
@@ -3130,8 +3131,16 @@ enum FirecrawlLocalScraper {
         let sessionHealth: TikTokSessionHealth
         let observedAt: Date
         let collectionSucceeded: Bool
+        let primaryRankCount: Int
+
         var windowScrape: RankingWindowScrape {
-            RankingWindowScrape(posts: posts, window: .tiktok, observedAt: observedAt, collectionSucceeded: collectionSucceeded)
+            get throws {
+                guard primaryRankCount > 0 || collectionSucceeded else {
+                    throw FirecrawlError.invalidResponse("Could not verify the TikTok ranking.")
+                }
+                return RankingWindowScrape(posts: Array(posts.prefix(primaryRankCount)), window: .tiktok,
+                                          observedAt: observedAt, collectionSucceeded: collectionSucceeded)
+            }
         }
     }
 
@@ -3156,6 +3165,7 @@ enum FirecrawlLocalScraper {
     static func scrapeTopicVideosResult(
         topic: String,
         targetCount: Int = RankingWindow.trackedLimit,
+        includeRelated: Bool = true,
         localBaseURL: String,
         authHeader: String? = nil,
         skipEnrichmentIDs: Set<String> = [],
@@ -3224,7 +3234,7 @@ enum FirecrawlLocalScraper {
                 let compactTag = trimmed.lowercased()
                     .components(separatedBy: CharacterSet.alphanumerics.inverted)
                     .joined()
-                if targetCount > 20 && !compactTag.isEmpty {
+                if includeRelated && targetCount > 20 && !compactTag.isEmpty {
                     urls.append((
                         tiktokURL(path: "/search", queryItems: [
                             URLQueryItem(name: "lang", value: "en-GB"),
@@ -3239,6 +3249,7 @@ enum FirecrawlLocalScraper {
         }()
 
         var confirmedEmptyPrimaryPages = 0
+        var primaryRankCount = 0
         var primarySearchYield = 0
         for candidate in primaryURLs {
             if collected.count >= targetCount { break }
@@ -3258,7 +3269,11 @@ enum FirecrawlLocalScraper {
                 if isAuthenticated && parsed.isEmpty && ResearchSessionStore.looksLikeExpiredTikTokSession(html: page.html, markdown: page.markdown) {
                     sawLoginWallWhileAuthenticated = true
                 }
-                _ = merge(parsed)
+                let isOriginalQuery = URLComponents(string: candidate.url)?.queryItems?.first { $0.name == "q" }?.value == trimmed
+                let startsRanking = collected.isEmpty && isOriginalQuery
+                let added = merge(parsed)
+                if startsRanking { primaryRankCount = added }
+                if !includeRelated && added > 0 { break }
             } catch let fcError as FirecrawlError {
                 if case .localServerUnavailable = fcError { throw fcError }
                 lastError = fcError
@@ -3277,7 +3292,7 @@ enum FirecrawlLocalScraper {
         // Step 2: Expand via TikTok `/discover/<slug>` pages in parallel batches of 3.
         // TikTok caps anonymous `/search` to ~12 videos (or returns "Something went wrong"),
         // whereas `/discover/<slug>` pages reliably return 15–16 ranked videos per page.
-        if collected.count < targetCount && targetCount > 20 {
+        if includeRelated && collected.count < targetCount && targetCount > 20 {
             let suggestions = await fetchWholeWordTopicSuggestions(topic: trimmed, httpLoader: httpLoader)
             let slugs = discoverSlugs(for: trimmed, suggestions: suggestions)
             let batchSize = 3
@@ -3329,7 +3344,7 @@ enum FirecrawlLocalScraper {
         }
         guard !collected.isEmpty else {
             let confirmedEmpty = confirmedEmptyPrimaryPages == primaryURLs.count && !missedDiscoverPage && !sawLoginWallWhileAuthenticated
-            return TikTokScrapeOutcome(posts: [], sessionHealth: sessionHealth, observedAt: observedAt, collectionSucceeded: confirmedEmpty)
+            return TikTokScrapeOutcome(posts: [], sessionHealth: sessionHealth, observedAt: observedAt, collectionSucceeded: confirmedEmpty, primaryRankCount: 0)
         }
 
         let ranked = collected.prefix(targetCount).enumerated().map { idx, post in
@@ -3337,7 +3352,7 @@ enum FirecrawlLocalScraper {
         }
         let enriched = await enrichTikTokPosts(ranked, authHeader: authHeader, skipEnrichmentIDs: skipEnrichmentIDs, httpLoader: httpLoader)
         try Task.checkCancellation()
-        return TikTokScrapeOutcome(posts: enriched, sessionHealth: sessionHealth, observedAt: observedAt, collectionSucceeded: lastError == nil && !missedDiscoverPage && !sawLoginWallWhileAuthenticated)
+        return TikTokScrapeOutcome(posts: enriched, sessionHealth: sessionHealth, observedAt: observedAt, collectionSucceeded: lastError == nil && !missedDiscoverPage && !sawLoginWallWhileAuthenticated, primaryRankCount: primaryRankCount)
     }
 
     private static func parseTopicVideos(from page: PageResult) -> [NichePost] {
@@ -3737,8 +3752,9 @@ enum FirecrawlLocalScraper {
             forHTTPHeaderField: "User-Agent"
         )
         request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
-        if let authHeader = ResearchCookies.header(authHeader, for: url) {
-            request.setValue(authHeader, forHTTPHeaderField: "Cookie")
+        if let authHeader {
+            guard let header = ResearchCookies.header(authHeader, for: url) else { return nil }
+            request.setValue(header, forHTTPHeaderField: "Cookie")
         }
         guard let (data, response) = try? await httpLoader(request),
               let http = response as? HTTPURLResponse,

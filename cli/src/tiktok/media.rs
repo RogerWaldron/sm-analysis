@@ -104,13 +104,40 @@ pub(super) fn remove_unreferenced_files(
     Ok(())
 }
 
-/// Match complete numeric tokens against known post IDs. Multiple files for the
-/// same post, or a filename naming multiple posts, need a manual selection.
+pub(super) type PostKey = (String, String);
+
+pub(super) fn movie_references(db: &Connection) -> Result<HashMap<PathBuf, HashSet<PostKey>>> {
+    let mut stmt = db.prepare(
+        "SELECT platform,post,attached_movie FROM video WHERE attached_movie IS NOT NULL
+        UNION SELECT platform,post,movie FROM observation WHERE movie IS NOT NULL",
+    )?;
+    let mut owners = HashMap::<_, HashSet<_>>::new();
+    for row in stmt.query_map([], |r| Ok(((r.get(0)?, r.get(1)?), r.get::<_, String>(2)?)))? {
+        let (key, path) = row?;
+        if let Ok(path) = fs::canonicalize(path) {
+            owners.entry(path).or_default().insert(key);
+        }
+    }
+    Ok(owners)
+}
+
+/// An unlabelled legacy movie is usable only when the entire catalog has one owner for its ID.
 pub(super) fn sources(
+    db: &Connection,
     root: &Path,
-    ids: &HashSet<&str>,
-) -> Result<HashMap<String, Option<PathBuf>>> {
+    missing: &HashSet<PostKey>,
+) -> Result<HashMap<PostKey, Option<PathBuf>>> {
     let mut matches = HashMap::new();
+    if missing.is_empty() {
+        return Ok(matches);
+    }
+    let references = movie_references(db)?;
+    let mut platforms = HashMap::<String, Vec<String>>::new();
+    let mut stmt = db.prepare("SELECT platform,post FROM video")?;
+    for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (platform, post) = row?;
+        platforms.entry(post).or_default().push(platform);
+    }
     let mut pending = vec![root.to_owned()];
     while let Some(dir) = pending.pop() {
         let entries = match fs::read_dir(&dir) {
@@ -139,22 +166,78 @@ pub(super) fn sources(
             {
                 continue;
             }
+            if let Some(owners) = references.get(&path) {
+                for key in owners.intersection(missing) {
+                    matches
+                        .entry(key.clone())
+                        .and_modify(|value| *value = None)
+                        .or_insert_with(|| Some(path.clone()));
+                }
+                continue;
+            }
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
             let mut tokens = stem
                 .split(|c: char| !c.is_ascii_digit())
-                .filter(|s| ids.contains(*s));
+                .filter(|s| platforms.contains_key(*s));
             let matched = if stem.eq_ignore_ascii_case("source") {
                 dir.file_name()
                     .and_then(|s| s.to_str())
-                    .filter(|s| ids.contains(*s))
+                    .filter(|s| platforms.contains_key(*s))
             } else {
                 tokens
                     .next()
                     .filter(|first| tokens.all(|other| other == *first))
             };
-            if let Some(id) = matched {
+            let Some(id) = matched else { continue };
+            let mut platform = None;
+            if stem.eq_ignore_ascii_case("source") {
+                let lesson = dir.join("lesson.json");
+                if lesson.is_file() {
+                    let Ok(meta) = crate::read::<serde_json::Value>(&lesson) else {
+                        continue;
+                    };
+                    if meta["postId"].as_str().is_some_and(|post| post != id) {
+                        continue;
+                    }
+                    platform = meta["platform"].as_str().map(str::to_owned);
+                    if let Some((owner, post)) = meta["recordingId"]
+                        .as_str()
+                        .and_then(|key| key.split_once(':'))
+                    {
+                        if post != id || platform.as_deref().is_some_and(|p| p != owner) {
+                            continue;
+                        }
+                        platform = Some(owner.to_owned());
+                    }
+                }
+                if platform.is_none() {
+                    let parent = dir
+                        .parent()
+                        .and_then(Path::file_name)
+                        .and_then(|s| s.to_str());
+                    let hint = match parent {
+                        Some("Content" | "Ads") => dir
+                            .parent()
+                            .and_then(Path::parent)
+                            .and_then(Path::file_name)
+                            .and_then(|s| s.to_str()),
+                        name => name,
+                    };
+                    platform = hint
+                        .filter(|p| matches!(*p, "tiktok" | "youtube"))
+                        .map(str::to_owned);
+                }
+            }
+            let key = match platform {
+                Some(platform) => (platform, id.to_owned()),
+                None => match platforms[id].as_slice() {
+                    [only] => (only.clone(), id.to_owned()),
+                    _ => continue,
+                },
+            };
+            if missing.contains(&key) {
                 matches
-                    .entry(id.to_owned())
+                    .entry(key)
                     .and_modify(|value| *value = None)
                     .or_insert(Some(path));
             }

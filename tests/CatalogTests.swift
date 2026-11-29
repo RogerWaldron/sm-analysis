@@ -134,6 +134,9 @@ private actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Primary search rankings and discovery evidence", testPrimaryRankEvidence),
+            ("Research session and watch measurement provenance", testWindowCredentials),
+            ("Combined account ranks and failed refresh scheduling", testCombinedRanksAndFailedRefresh),
             ("Observation provenance, quiet refresh completion and cancellation", testMeasurementProvenanceAndRefresh),
             ("Research projections, exports and replacement footage", testReviewProjections),
             ("Cookie scoping and verified empty searches", testResearchCredentialsAndEmptyResults),
@@ -177,6 +180,112 @@ struct CatalogTests {
             }
         }
         print("All \(passed)/\(suites.count) Swift catalog tests passed.")
+    }
+
+    private static func testPrimaryRankEvidence() async throws {
+        for originalCount in [0, 2, 100] {
+            let outcome = try await FirecrawlLocalScraper.scrapeTopicVideosResult(topic: "coffee", localBaseURL: "http://fixture.invalid") { req in
+                let url = req.url!
+                guard let data = req.httpBody,
+                      let payload = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let target = (payload["url"] as? String).flatMap({ URLComponents(string: $0) }) else {
+                    return (Data(), makeHTTPResponse(url: url, status: 404))
+                }
+                let original = target.queryItems?.first { $0.name == "q" }?.value == "coffee"
+                let count = original ? originalCount : 100
+                let start = original ? 100_000 : 200_000
+                let links = (0..<count).map { "https://www.tiktok.com/@coffee/video/\(start + $0)" }
+                let body: [String: Any] = ["links": links, "markdown": count == 0 ? "No results found" : ""]
+                return (try JSONSerialization.data(withJSONObject: ["success": true, "data": body]), makeHTTPResponse(url: url))
+            }
+            try expectEqual(outcome.posts.count, 100)
+            try expectEqual(outcome.windowScrape.posts.count, originalCount)
+            try expectEqual(outcome.windowScrape.isComplete, originalCount == 100)
+        }
+    }
+
+    private static func testWindowCredentials() async throws {
+        let profile = ResearchSessionProfile(id: "work", name: "Work", platform: .youtube, authFilePath: "")
+        let page = #"<script>var ytInitialData = {"contents":[{"videoRenderer":{"videoId":"longvid0001","title":{"simpleText":"Coffee"},"viewCountText":{"simpleText":"100 views"}}}]};</script>"#
+        for (domain, path, expires, named, watchAllowed) in [
+            (".youtube.com", "/", 1, false, true), (".google.com", "/", 0, false, true),
+            (".youtube.com", "/results", 0, true, false), (".youtube.com", "/", 0, true, true)
+        ] {
+            let jar = "# Netscape HTTP Cookie File\n\(domain)\tTRUE\t\(path)\tTRUE\t\(expires)\tSID\tfixture\n"
+            let resolved = ResearchSessionStore.resolveSession(forPlatform: .youtube, profiles: [profile],
+                topicAssignments: [:], creatorAssignments: [:], defaultProfileID: profile.id, loadCookie: { _ in jar })
+            try expectEqual(resolved.context, named ? .authenticated(label: "Work") : .anonymous)
+            let requests = RecordingBox<String>()
+            let scrape = try await YouTubeLocalScraper.scrapeWindowVideos(topic: "coffee", window: .youtubeLong,
+                localBaseURL: "http://fixture.invalid", authHeader: resolved.authHeader) { req in
+                let url = req.url!
+                if url.path == "/results" || url.path == "/watch" {
+                    await requests.append(url.path + (req.value(forHTTPHeaderField: "Cookie") == "SID=fixture" ? "-work" : "-public"))
+                }
+                let body = url.path == "/results" ? page : url.path == "/watch" ? #"{"viewCount":"250"}"# : ""
+                return (Data(body.utf8), makeHTTPResponse(url: url, status: body.isEmpty ? 404 : 200))
+            }
+            let observed = await requests.snapshot()
+            let suffix = named ? "-work" : "-public"
+            try expectEqual(observed, watchAllowed ? ["/results" + suffix, "/watch" + suffix] : ["/results" + suffix])
+            try expectEqual(scrape.posts.first?.views, watchAllowed ? 250 : 100)
+        }
+    }
+
+    @MainActor
+    private static func testCombinedRanksAndFailedRefresh() async throws {
+        for (hidden, visible) in [("A","Z"),("Z","A")] {
+            let json = """
+            {"platform":"youtube","postId":"both","creatorId":"c","handle":"author","checkedAt":1000,
+             "favorite":true,"windowMemberships":[
+             {"term":"topic","window":"youtube_long","status":"top100","currentRank":75,"firstSeenAt":1000,"lastSeenAt":1000,"daysSeen":1,"sessionMode":"authenticated","sessionLabel":"\(hidden)"},
+             {"term":"topic","window":"youtube_long","status":"top50","currentRank":1,"firstSeenAt":1000,"lastSeenAt":1000,"daysSeen":1,"sessionMode":"authenticated","sessionLabel":"\(visible)"}]}
+            """
+            let video = try JSONDecoder().decode(Video.self, from: Data(json.utf8))
+            let lib = Library(videos: [video])
+            let combined = lib.windowPartition(forTerm: "topic", window: .youtubeLong, videos: [video], scope: .allAccounts)
+            try expectEqual(combined.visibleTop50.map(\.postId), ["both"])
+            try expectEqual(video.membership(forTerm: "topic", window: .youtubeLong, scope: .allAccounts)?.currentRank, 1)
+            try expectEqual(video.membership(forTerm: "topic", window: .youtubeLong, scope: .account(hidden))?.currentRank, 75)
+        }
+        let suite = "review.export." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = CatalogStore(cliRunner: { args in
+            guard args.first == "sync-window" else { throw URLError(.cannotOpenFile) }
+            return Data(#"{"saved":2,"prunedCount":1,"top50Count":2,"top100Count":2,"skippedFrozenFavorites":0,"droppedFavorites":0,"errors":[],"exportError":"unavailable"}"#.utf8)
+        }, defaults: defaults)
+        let empty = RankingWindowScrape(posts: [], window: .youtubeLong, observedAt: Date(), collectionSucceeded: true)
+        let committed = try await store.syncWindowPosts(empty, topic: "coffee", window: .youtubeLong, source: "fixture", session: .anonymous)
+        try expectEqual(committed.saved, 2)
+        try expectEqual(committed.prunedCount, 1)
+        try expectEqual(committed.exportError, "unavailable")
+        try expectEqual(committed.issues.count, 2)
+        let plan = BatchRefreshPlan(terms: ["coffee"], includeTikTok: false, includeYouTube: true,
+                                    includeTrackedCreators: false, trackedCreators: [], localBaseURL: "http://fixture.invalid")
+        for confirmedEmpty in [false, true] {
+            var scheduled = false
+            var writes = 0
+            let runner = BatchRefreshRunner()
+            let dependencies = BatchRefreshDependencies(
+                scrapeTikTok: { _,_,_ in [] }, scrapeYouTube: { _,_,_ in [] }, importPosts: { _,_,_,_ in 0 },
+                syncWindow: { _,_,_,_,_ in
+                    writes += 1
+                    return SyncWindowReport(saved: 0, skippedFrozenFavorites: 0, prunedCount: 0, droppedFavorites: 0,
+                                            top50Count: 0, top100Count: 0, errors: [])
+                },
+                scrapeWindow: { term, win, base, _, _ in
+                    try await YouTubeLocalScraper.scrapeWindowVideos(topic: term, window: win, localBaseURL: base) { req in
+                        let url = req.url!
+                        let message = confirmedEmpty ? "No results found" : "Service temporarily unavailable"
+                        let body = try JSONSerialization.data(withJSONObject: ["success": true, "data": ["markdown": message]])
+                        return (url.path == "/v2/scrape" ? body : Data(), makeHTTPResponse(url: url))
+                    }
+                }, fetchFollowers: { _,_ in 0 }, latestLibrary: { Library(videos: []) }, recordRefreshNow: { scheduled = true })
+            await runner.start(plan: plan, librarySnapshot: Library(videos: []), dependencies: dependencies)?.value
+            try expectEqual(writes, confirmedEmpty ? 2 : 0)
+            try expectEqual(scheduled, confirmedEmpty)
+        }
     }
 
     @MainActor

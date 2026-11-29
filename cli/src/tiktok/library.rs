@@ -50,6 +50,12 @@ pub(super) struct VideoSnapshot {
     shares: Option<i64>,
 }
 
+impl VideoSnapshot {
+    fn measured(&self) -> bool {
+        self.views.is_some() || self.likes.is_some() || self.comments.is_some() || self.shares.is_some()
+    }
+}
+
 struct SessionObservation {
     snapshot: VideoSnapshot,
     mode: String,
@@ -67,6 +73,7 @@ struct ScopedMetrics {
     session_mode: String,
     session_label: Option<String>,
     first_observed_at: i64,
+    last_observed_at: i64,
     observation_count: usize,
     previous_views: Option<i64>,
     previous_views_at: Option<i64>,
@@ -97,12 +104,14 @@ fn metrics_by_scope(history: &[SessionObservation], now: i64) -> Vec<ScopedMetri
         .into_iter()
         .filter_map(|((mode, _), rows)| {
             let first = rows.first()?.snapshot.checked_at;
-            let latest = rows.last()?;
+            let last = rows.last()?.snapshot.checked_at;
+            let latest_index = rows.iter().rposition(|row| row.snapshot.measured()).unwrap_or(rows.len() - 1);
+            let latest = rows[latest_index];
             let first_views = rows
                 .iter()
                 .map(|row| &row.snapshot)
                 .find(|s| s.views.is_some());
-            let previous = rows[..rows.len() - 1]
+            let previous = rows[..latest_index]
                 .iter()
                 .rev()
                 .map(|row| &row.snapshot)
@@ -113,6 +122,7 @@ fn metrics_by_scope(history: &[SessionObservation], now: i64) -> Vec<ScopedMetri
                 session_mode: latest.mode.clone(),
                 session_label: latest.label.clone(),
                 first_observed_at: first,
+                last_observed_at: last,
                 observation_count: rows.len(),
                 previous_views: previous.and_then(|s| s.views),
                 previous_views_at: previous.map(|s| s.checked_at),
@@ -141,13 +151,21 @@ fn metrics_by_scope(history: &[SessionObservation], now: i64) -> Vec<ScopedMetri
                     .find_map(|row| row.tags.as_ref())
                     .cloned()
                     .unwrap_or_default(),
-                snapshots: rows[rows.len().saturating_sub(60)..]
-                    .iter()
-                    .map(|row| row.snapshot.clone())
-                    .collect(),
+                snapshots: chart_snapshots(rows.iter().copied()),
             })
         })
         .collect()
+}
+
+// Metadata updates change titles and publish dates without adding a point to the engagement chart.
+fn chart_snapshots<'a>(rows: impl DoubleEndedIterator<Item = &'a SessionObservation> + Clone) -> Vec<VideoSnapshot> {
+    let mut measured: Vec<_> = rows.clone().rev().filter(|row| row.snapshot.measured())
+        .take(60).map(|row| row.snapshot.clone()).collect();
+    if measured.is_empty() {
+        measured.extend(rows.rev().next().map(|row| row.snapshot.clone()));
+    }
+    measured.reverse();
+    measured
 }
 
 #[derive(Serialize)]
@@ -203,6 +221,7 @@ pub(super) struct Video {
     handle: String,
     checked_at: i64,
     first_observed_at: i64,
+    last_observed_at: i64,
     days_active: i64,
     observation_count: i64,
     views_per_day: Option<f64>,
@@ -433,7 +452,9 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
          FROM video v
          JOIN creator_account a ON a.platform=v.platform AND a.handle=v.handle
          JOIN observed_video o ON o.platform=v.platform AND o.post=v.post
-           AND o.check_id=(SELECT check_id FROM observed_video WHERE platform=v.platform AND post=v.post ORDER BY checked DESC,check_id DESC LIMIT 1)
+           AND o.check_id=(SELECT check_id FROM observed_video WHERE platform=v.platform AND post=v.post
+               ORDER BY (views IS NOT NULL OR likes IS NOT NULL OR comments IS NOT NULL OR shares IS NOT NULL) DESC,
+                        checked DESC,check_id DESC LIMIT 1)
          ORDER BY o.checked DESC,v.platform,v.post",
         latest("published"),
         latest("title"),
@@ -490,6 +511,7 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
                 handle: r.get(3)?,
                 checked_at,
                 first_observed_at,
+                last_observed_at: checked_at,
                 days_active,
                 observation_count,
                 views_per_day,
@@ -676,9 +698,12 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
             v.saved_comments = list;
         }
         if let Some(history) = snapshots_by_video.remove(&key) {
+            if let Some(last) = history.last() {
+                v.last_observed_at = last.snapshot.checked_at;
+                v.days_active = (v.last_observed_at - v.first_observed_at) / 86_400;
+            }
             v.scoped_metrics = metrics_by_scope(&history, now_ts);
-            let start = history.len().saturating_sub(60);
-            v.snapshots = history.into_iter().skip(start).map(|row| row.snapshot).collect();
+            v.snapshots = chart_snapshots(history.iter());
         }
         let mut session_set = sessions_by_video.remove(&key).unwrap_or_default();
         let mut rank_list = ranks_by_video.remove(&key).unwrap_or_default();
@@ -756,10 +781,11 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
     }
     let media_folder = super::media::configured(db)?;
     if let Some(folder) = &media_folder {
-        let ids = videos.iter().map(|v| v.post_id.as_str()).collect();
-        let mut sources = super::media::sources(folder, &ids)?;
+        let missing = videos.iter().filter(|v| !v.downloaded)
+            .map(|v| (v.platform.as_str().to_owned(), v.post_id.clone())).collect();
+        let mut sources = super::media::sources(db, folder, &missing)?;
         for v in videos.iter_mut().filter(|v| !v.downloaded) {
-            if let Some(Some(path)) = sources.remove(&v.post_id) {
+            if let Some(Some(path)) = sources.remove(&(v.platform.as_str().to_owned(), v.post_id.clone())) {
                 v.movie_path = Some(path.to_string_lossy().into_owned());
                 v.downloaded = true;
             }
