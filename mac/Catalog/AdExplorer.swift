@@ -98,7 +98,7 @@ struct AdExplorerView: View {
 
     @State private var sessionProfiles: [ResearchSessionProfile] = ResearchSessionStore.loadProfiles()
     @State private var activeSessionID: String? = ResearchSessionStore.activeProfileID(for: .tiktok)
-    @State private var lensFilter: SessionLensFilter = .all
+    @State private var dataScope: SessionDataScope = .anonymous
     @State private var showSessionSheet = false
     @State private var selectedBrand: String?
     @State private var selectedFormat: String?
@@ -129,8 +129,12 @@ struct AdExplorerView: View {
         library.videos.filter(\.isLikelyAd)
     }
 
+    private var platformAdsUnscoped: [Video] {
+        allAds.filter { $0.platform == platformFilter }
+    }
+
     private var platformAds: [Video] {
-        allAds.filter { $0.platform == platformFilter && lensFilter.matches($0.session) }
+        platformAdsUnscoped.filter { dataScope.matches($0.session) }
     }
 
     private var topics: [String] {
@@ -229,9 +233,18 @@ struct AdExplorerView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            DataSourceBanner(
+                scope: $dataScope,
+                videos: platformAdsUnscoped,
+                assignedAccountName: ResearchSessionStore.resolveSession(forPlatform: platformFilter, term: selectedTopic).profile?.name
+            )
+            SwissHairline()
             headerBar
             SwissHairline()
             gridArea
+        }
+        .onAppear {
+            dataScope = SessionDataScope.preferredScope(forPlatform: platformFilter, term: selectedTopic, videos: platformAdsUnscoped)
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         .background(SwissColor.canvas)
@@ -354,13 +367,6 @@ struct AdExplorerView: View {
                         activeProfileID: $activeSessionID,
                         onManage: { showSessionSheet = true }
                     )
-
-                    Picker("Lens", selection: $lensFilter) {
-                        ForEach(SessionLensFilter.allCases) { Text($0.rawValue).tag($0) }
-                    }
-                    .labelsHidden()
-                    .controlSize(.small)
-                    .frame(maxWidth: 118)
                 }
                 .padding(.bottom, 4)
             }

@@ -109,13 +109,18 @@ struct SearchTermDashboardView: View {
     @State private var inspectingVideo: Video?
     @State private var statusMessage: String?
     @State private var errorMessage: String?
+    @State private var dataScope: SessionDataScope = .anonymous
 
     private var normalizedTerm: String {
         AnalyticsCore.normalizedTerm(term)
     }
 
-    private var allTermVideos: [Video] {
+    private var rawTermVideos: [Video] {
         AnalyticsCore.videos(in: library, matchingTerm: term)
+    }
+
+    private var allTermVideos: [Video] {
+        rawTermVideos.filter { dataScope.matches($0.session) }
     }
 
     private var platformVideos: [Video] {
@@ -386,7 +391,18 @@ struct SearchTermDashboardView: View {
     }
 
     var body: some View {
+        let assignedAccountName = ResearchSessionStore.resolveSession(
+            forPlatform: platformFilter,
+            term: term,
+            fallbackToActive: false
+        ).profile?.name
         VStack(alignment: .leading, spacing: 0) {
+            DataSourceBanner(
+                scope: $dataScope,
+                videos: rawTermVideos,
+                assignedAccountName: assignedAccountName
+            )
+            SwissHairline()
             headerBar
             SwissHairline()
             ScrollView {
@@ -453,6 +469,15 @@ struct SearchTermDashboardView: View {
             }
             .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
             .background(SwissColor.canvas)
+            .onAppear {
+                dataScope = SessionDataScope.preferredScope(forPlatform: platformFilter, term: term, videos: rawTermVideos)
+            }
+            .onChange(of: term) { _, newTerm in
+                dataScope = SessionDataScope.preferredScope(forPlatform: platformFilter, term: newTerm, videos: rawTermVideos)
+            }
+            .onChange(of: platformFilter) { _, newPlatform in
+                dataScope = SessionDataScope.preferredScope(forPlatform: newPlatform, term: term, videos: rawTermVideos)
+            }
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         .background(SwissColor.canvas)

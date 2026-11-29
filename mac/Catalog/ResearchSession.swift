@@ -18,6 +18,144 @@ enum SessionLensFilter: String, CaseIterable, Identifiable {
     }
 }
 
+/// Strict per-source data scope so Anonymous and Account observations never silently mix and pollute metrics.
+enum SessionDataScope: Hashable, Sendable {
+    case anonymous
+    case account(String)
+
+    func matches(_ session: SessionContext) -> Bool {
+        switch self {
+        case .anonymous:
+            return !session.isAuthenticated
+        case .account(let name):
+            guard session.isAuthenticated else { return false }
+            let label = session.label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Logged in"
+            return label.caseInsensitiveCompare(name) == .orderedSame
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .anonymous: "Anonymous"
+        case .account(let name): name
+        }
+    }
+
+    var isAccount: Bool {
+        if case .account = self { true } else { false }
+    }
+
+    /// Discovers distinct data sources present in a slice of videos (Anonymous + named accounts).
+    static func availableScopes(
+        in videos: [Video],
+        assignedAccountName: String? = nil
+    ) -> [(scope: SessionDataScope, count: Int)] {
+        let anonCount = videos.filter { !$0.session.isAuthenticated }.count
+        var accountCounts: [String: (display: String, count: Int)] = [:]
+        for v in videos where v.session.isAuthenticated {
+            let label = v.session.label?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let display = (label?.isEmpty == false) ? label! : "Logged in"
+            let key = display.lowercased()
+            let prev = accountCounts[key]?.count ?? 0
+            accountCounts[key] = (accountCounts[key]?.display ?? display, prev + 1)
+        }
+        if let assigned = assignedAccountName?.trimmingCharacters(in: .whitespacesAndNewlines), !assigned.isEmpty {
+            let key = assigned.lowercased()
+            if accountCounts[key] == nil {
+                accountCounts[key] = (assigned, 0)
+            }
+        }
+        var result: [(SessionDataScope, Int)] = []
+        let sortedAccounts = accountCounts.values.sorted { lhs, rhs in
+            if lhs.count != rhs.count { return lhs.count > rhs.count }
+            return lhs.display.localizedCaseInsensitiveCompare(rhs.display) == .orderedAscending
+        }
+        for entry in sortedAccounts {
+            result.append((.account(entry.display), entry.count))
+        }
+        if anonCount > 0 || result.isEmpty {
+            result.append((.anonymous, anonCount))
+        }
+        return result
+    }
+
+    /// Picks the cleanest isolated default scope: assigned account if configured, else Anonymous (never mixed).
+    static func preferredScope(
+        forPlatform platform: Platform? = nil,
+        term: String? = nil,
+        videos: [Video] = [],
+        defaults: UserDefaults = .standard
+    ) -> SessionDataScope {
+        if let platform {
+            let resolved = ResearchSessionStore.resolveSession(
+                forPlatform: platform,
+                term: term,
+                fallbackToActive: true,
+                defaults: defaults
+            )
+            if case .authenticated(let profile, _, _) = resolved {
+                return .account(profile.name)
+            }
+        }
+        let anonCount = videos.filter { !$0.session.isAuthenticated }.count
+        if anonCount > 0 { return .anonymous }
+        if let firstAuth = videos.first(where: { $0.session.isAuthenticated }) {
+            let label = firstAuth.session.label?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .account((label?.isEmpty == false) ? label! : "Logged in")
+        }
+        return .anonymous
+    }
+}
+
+/// Top-of-screen banner clearly showing which isolated data source (Anonymous vs specific Account) is being viewed.
+struct DataSourceBanner: View {
+    @Binding var scope: SessionDataScope
+    let videos: [Video]
+    var assignedAccountName: String? = nil
+
+    private var options: [(scope: SessionDataScope, count: Int)] {
+        SessionDataScope.availableScopes(in: videos, assignedAccountName: assignedAccountName)
+    }
+
+    private var activeCount: Int {
+        videos.filter { scope.matches($0.session) }.count
+    }
+
+    var body: some View {
+        let isAccount = scope.isAccount
+        HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Rectangle()
+                    .fill(isAccount ? SwissColor.positive : SwissColor.inkTertiary)
+                    .frame(width: 7, height: 7)
+                Text("DATA SOURCE:")
+                    .font(SwissFont.kicker)
+                    .foregroundStyle(SwissColor.inkTertiary)
+                Text(isAccount ? "\(scope.displayName) (Account)" : "Anonymous (Logged-Out)")
+                    .font(SwissFont.microStrong)
+                    .foregroundStyle(isAccount ? SwissColor.positive : SwissColor.ink)
+                Text("· \(activeCount) video\(activeCount == 1 ? "" : "s")")
+                    .font(SwissFont.microTabular)
+                    .foregroundStyle(SwissColor.inkSecondary)
+            }
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 6) {
+                ForEach(options, id: \.scope) { item in
+                    Button("\(item.scope.displayName) (\(item.count))") {
+                        scope = item.scope
+                    }
+                    .buttonStyle(SwissOutlineButtonStyle(active: scope == item.scope, compact: true))
+                }
+            }
+        }
+        .padding(.horizontal, 28)
+        .padding(.vertical, 8)
+        .background(isAccount ? SwissColor.positive.opacity(0.06) : SwissColor.surfaceMuted.opacity(0.45))
+    }
+}
+
 struct ResearchSessionProfile: Codable, Identifiable, Hashable, Sendable {
     var id: String
     var name: String

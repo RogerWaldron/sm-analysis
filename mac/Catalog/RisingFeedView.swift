@@ -139,9 +139,14 @@ struct RisingFeedView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var filter: RisingFeedFilter = .all
+    @State private var dataScope: SessionDataScope = .anonymous
+
+    private var scopedLibrary: Library {
+        library.filteringVideos { dataScope.matches($0.session) }
+    }
 
     private var allItems: [RisingFeedItem] {
-        RisingFeedBuilder.build(library: library, lastSeenAt: lastSeenAt)
+        RisingFeedBuilder.build(library: scopedLibrary, lastSeenAt: lastSeenAt)
     }
 
     private var filteredItems: [RisingFeedItem] {
@@ -159,6 +164,8 @@ struct RisingFeedView: View {
         let unread = items.filter(\.isUnread).count
 
         VStack(alignment: .leading, spacing: 0) {
+            DataSourceBanner(scope: $dataScope, videos: library.videos)
+            SwissHairline()
             VStack(alignment: .leading, spacing: 14) {
                 HStack(alignment: .bottom, spacing: 12) {
                     VStack(alignment: .leading, spacing: 4) {

@@ -195,6 +195,21 @@ struct Library: Decodable, Sendable {
             droppedFavorites: droppedFavs
         )
     }
+
+    func filteringVideos(_ predicate: (Video) -> Bool) -> Library {
+        Library(
+            mediaFolder: mediaFolder,
+            playlists: playlists,
+            creators: creators,
+            videos: videos.filter(predicate),
+            outliers: outliers,
+            nicheSuggestions: nicheSuggestions,
+            nicheCreators: nicheCreators,
+            savedNiches: savedNiches,
+            archivedTopics: archivedTopics,
+            opportunityKeywords: opportunityKeywords
+        )
+    }
 }
 
 struct SavedNicheSuggestion: Decodable, Identifiable, Sendable {

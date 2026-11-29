@@ -1733,5 +1733,17 @@ struct CatalogTests {
         )
         let sentYTCookies = await recordedCookies.snapshot()
         try expect(sentYTCookies.contains("SAPISID=adhd_yt_cookie"), "YouTube scraper must send the ADHD YouTube Cookie header")
+
+        // 11. SessionDataScope strictly separates Anonymous vs specific named Accounts (no mixed pollution)
+        try expect(SessionDataScope.anonymous.matches(.anonymous), "Anonymous scope matches anonymous session")
+        try expect(!SessionDataScope.anonymous.matches(.authenticated(label: "ADHD TikTok")), "Anonymous scope must reject authenticated data")
+        try expect(SessionDataScope.account("ADHD TikTok").matches(.authenticated(label: "ADHD TikTok")), "Account scope matches exact account")
+        try expect(!SessionDataScope.account("ADHD TikTok").matches(.authenticated(label: "ASL TikTok")), "Account scope must reject other accounts")
+        try expect(!SessionDataScope.account("ADHD TikTok").matches(.anonymous), "Account scope must reject anonymous data")
+
+        let preferredADHD = SessionDataScope.preferredScope(forPlatform: .tiktok, term: "adhd", defaults: defaults)
+        try expectEqual(preferredADHD, .account("ADHD TikTok"), "Preferred scope for adhd must default to assigned ADHD TikTok account")
+        let preferredUnassigned = SessionDataScope.preferredScope(forPlatform: .tiktok, term: "cooking", defaults: defaults)
+        try expectEqual(preferredUnassigned, .anonymous, "Preferred scope for unassigned term must default to Anonymous")
     }
 }

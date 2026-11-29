@@ -39,6 +39,11 @@ struct NicheScorecardView: View {
     @State private var scope: ScorecardScope = .allTopics
     @State private var formatFilter: ScorecardFormatFilter = .all
     @State private var sort: ScorecardSort = .opportunity
+    @State private var dataScope: SessionDataScope = .anonymous
+
+    private var scopedLibrary: Library {
+        library.filteringVideos { dataScope.matches($0.session) }
+    }
 
     private var candidateTerms: [String] {
         switch scope {
@@ -50,7 +55,7 @@ struct NicheScorecardView: View {
     }
 
     private func buildRow(for term: String) -> NicheScorecardRow {
-        AnalyticsCore.buildScorecardRow(for: term, library: library, savedNiches: savedNiches)
+        AnalyticsCore.buildScorecardRow(for: term, library: scopedLibrary, savedNiches: savedNiches)
     }
 
     private var rows: [NicheScorecardRow] {
@@ -88,6 +93,8 @@ struct NicheScorecardView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            DataSourceBanner(scope: $dataScope, videos: library.videos)
+            SwissHairline()
             headerBar
             SwissHairline()
             if rows.isEmpty {

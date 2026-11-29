@@ -947,7 +947,7 @@ struct NicheExplorerView: View {
     @State private var apiSort: NicheSort = .views
     @State private var sessionProfiles: [ResearchSessionProfile] = ResearchSessionStore.loadProfiles()
     @State private var activeSessionID: String? = ResearchSessionStore.activeProfileID(for: .tiktok)
-    @State private var lensFilter: SessionLensFilter = .all
+    @State private var dataScope: SessionDataScope = .anonymous
     @State private var showSessionSheet = false
     @State private var contentFilter: NicheContentFilter = .all
     @State private var topCreatorsMode: TopCreatorsMode = .fromWinningVideos
@@ -1014,7 +1014,7 @@ struct NicheExplorerView: View {
         let q = normalizedQuery
         guard !q.isEmpty else { return [] }
         let rows = library.nicheSuggestions.filter {
-            $0.platform == platformFilter && lensFilter.matches($0.session) && $0.query == q
+            $0.platform == platformFilter && dataScope.matches($0.session) && $0.query == q
         }
         let unique = rows.map(\.suggestion).uniqued()
         return unique.filter { SwissLanguageFilter.isEnglishSuggestion($0) }
@@ -1024,15 +1024,20 @@ struct NicheExplorerView: View {
         let q = normalizedQuery
         guard !q.isEmpty else { return [] }
         return library.nicheCreators.filter {
-            $0.platform == platformFilter && lensFilter.matches($0.session) && $0.query == q
+            $0.platform == platformFilter && dataScope.matches($0.session) && $0.query == q
         }
+    }
+
+    private var rawQueryVideos: [Video] {
+        let q = normalizedQuery
+        guard !q.isEmpty else { return [] }
+        return AnalyticsCore.videos(in: library, matchingTerm: q, includeHandle: true)
     }
 
     private var ownDBWindowSplit: (visibleTop50: [Video], hiddenTop100Count: Int, droppedFavorites: [Video]) {
         let q = normalizedQuery
         guard !q.isEmpty else { return ([], 0, []) }
-        let matching = AnalyticsCore.videos(in: library, matchingTerm: q, includeHandle: true)
-            .filter { lensFilter.matches($0.session) }
+        let matching = rawQueryVideos.filter { dataScope.matches($0.session) }
         return library.windowPartition(forTerm: q, window: selectedWindow, videos: matching)
     }
 
@@ -1083,7 +1088,7 @@ struct NicheExplorerView: View {
         let filtered = base.posts.filter { post in
             guard post.platform == platformFilter else { return false }
             if sourceMode == .ownDB {
-                return lensFilter.matches(post.session)
+                return dataScope.matches(post.session)
             }
             return true
         }.enumerated().map { idx, post in
@@ -1187,9 +1192,26 @@ struct NicheExplorerView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if sourceMode == .ownDB {
+                DataSourceBanner(
+                    scope: $dataScope,
+                    videos: rawQueryVideos,
+                    assignedAccountName: resolvedSession(for: platformFilter).profile?.name
+                )
+                SwissHairline()
+            }
             searchHeader
             SwissHairline()
             contentArea
+        }
+        .onAppear {
+            dataScope = SessionDataScope.preferredScope(forPlatform: platformFilter, term: query, videos: rawQueryVideos)
+        }
+        .onChange(of: query) { _, newQuery in
+            dataScope = SessionDataScope.preferredScope(forPlatform: platformFilter, term: newQuery, videos: rawQueryVideos)
+        }
+        .onChange(of: platformFilter) { _, newPlatform in
+            dataScope = SessionDataScope.preferredScope(forPlatform: newPlatform, term: query, videos: rawQueryVideos)
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         .background(SwissColor.canvas)
@@ -1470,15 +1492,6 @@ struct NicheExplorerView: View {
                             autoResolved: resolvedSession(for: platformFilter),
                             onManage: { showSessionSheet = true }
                         )
-
-                        if sourceMode == .ownDB {
-                            Picker("Lens", selection: $lensFilter) {
-                                ForEach(SessionLensFilter.allCases) { Text($0.rawValue).tag($0) }
-                            }
-                            .labelsHidden()
-                            .controlSize(.small)
-                            .frame(maxWidth: 115)
-                        }
                     }
                     .padding(.bottom, 4)
                 }
@@ -2135,7 +2148,7 @@ struct NicheExplorerView: View {
                             if inCatalog {
                                 SwissTag("SAVED")
                             }
-                            if sourceMode == .ownDB && lensFilter == .all && post.session.isAuthenticated {
+                            if sourceMode == .ownDB && post.session.isAuthenticated {
                                 SwissTag(post.session.label ?? "AUTH")
                             }
                             if let date = post.publishedAt {
