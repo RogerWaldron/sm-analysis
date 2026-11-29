@@ -353,7 +353,7 @@ final class CatalogStore {
                 runner: cliRunner
             )
         }
-        if !report.errors.isEmpty { throw WindowSyncRejections(saved: report.saved, errors: report.errors) }
+        if !report.issues.isEmpty { throw WindowSyncRejections(saved: report.saved, errors: report.issues) }
 
         // Automatically backfill missing follower/subscriber counts for newly scraped creators
         // so Views ÷ Followers (V÷FOL) populates immediately without requiring a separate manual click.
@@ -499,7 +499,7 @@ final class CatalogStore {
         let report = try await CatalogClient.recordChecks(checks, runner: cliRunner)
         let videosUpdated = ownerCount + report.saved
         if report.saved > 0 { try await reload() }
-        if !report.errors.isEmpty { throw WindowSyncRejections(saved: videosUpdated, errors: report.errors) }
+        if !report.issues.isEmpty { throw WindowSyncRejections(saved: videosUpdated, errors: report.issues) }
 
         var followersUpdated = 0
         let platforms = Set(eligible.map(\.platform))

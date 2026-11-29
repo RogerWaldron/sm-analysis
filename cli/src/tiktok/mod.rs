@@ -2,6 +2,7 @@ mod cookies;
 mod library;
 mod media;
 mod playlist;
+mod topic_migration;
 mod transfer;
 mod window_post;
 
@@ -475,6 +476,18 @@ fn handle(raw: &str) -> Result<String> {
     Ok(name)
 }
 
+fn available_creator_id(db: &Connection, handle: &str) -> Result<String> {
+    let base = playlist::sanitize_creator_slug(handle);
+    let mut candidate = base.clone();
+    let mut suffix = 1_u64;
+    let mut used = db.prepare("SELECT 1 FROM creator WHERE id=?1")?;
+    while used.exists([&candidate])? {
+        suffix += 1;
+        candidate = format!("{base}-{suffix}");
+    }
+    Ok(candidate)
+}
+
 fn ensure_creator_account(
     tx: &Connection,
     platform: Platform,
@@ -502,7 +515,7 @@ fn ensure_creator_account(
     }
     let cid = match creator_id.map(str::trim).filter(|s| !s.is_empty()) {
         Some(custom) => playlist::sanitize_creator_slug(custom),
-        None => playlist::sanitize_creator_slug(&h),
+        None => available_creator_id(tx, &h)?,
     };
     let label = display_name
         .map(str::trim)
@@ -555,7 +568,7 @@ struct NicheCreatorInput {
 fn save_niche(db: &mut Connection, file: &Path) -> Result<()> {
     let file = fs::canonicalize(file).context("opening niche scrape file")?;
     let input: NicheSaveInput = crate::read(&file)?;
-    let query = input.query.trim().to_lowercase();
+    let query = topic_key(&input.query);
     ensure!(!query.is_empty(), "niche query cannot be blank");
     let platform = input.platform.as_str();
     let session_mode = input.session_mode.as_str();
@@ -706,7 +719,7 @@ fn save_comments(db: &mut Connection, file: &Path) -> Result<usize> {
 }
 
 fn delete_topic(db: &mut Connection, raw_term: &str) -> Result<usize> {
-    let term = raw_term.trim().to_lowercase();
+    let term = topic_key(raw_term);
     ensure!(!term.is_empty(), "topic term cannot be blank");
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -826,6 +839,11 @@ fn delete_topic(db: &mut Connection, raw_term: &str) -> Result<usize> {
     if let Some(root) = root {
         media::remove_unreferenced_files(db, &root, media_paths)?;
     }
+    let mut changed = BTreeMap::<String, Vec<String>>::new();
+    for (platform, post) in posts {
+        changed.entry(platform).or_default().push(post);
+    }
+    refresh_changed_exports(db, changed, Some(&term))?;
     Ok(removed_posts)
 }
 
@@ -876,6 +894,11 @@ struct SyncWindowReport {
 const TOP_VISIBLE_RANK: i64 = 50;
 const TOP_TRACKED_RANK: i64 = 100;
 
+fn topic_key(raw: &str) -> String {
+    let lower = raw.trim().to_lowercase();
+    icu_normalizer::ComposingNormalizerBorrowed::new_nfc().normalize(&lower).into_owned()
+}
+
 fn session_identity(mode: &str, label: Option<&str>) -> String {
     if mode == "anonymous" {
         return String::new();
@@ -925,11 +948,30 @@ fn refresh_post_exports(
     Ok(())
 }
 
+fn refresh_changed_exports(
+    db: &mut Connection,
+    changed: BTreeMap<String, Vec<String>>,
+    deleted_topic: Option<&str>,
+) -> Result<()> {
+    if changed.is_empty() { return Ok(()); }
+    let Some(root) = media::configured(db)? else { return Ok(()) };
+    ensure!(root.is_dir(), "media folder is unavailable: {}", root.display());
+    let mut errors = Vec::new();
+    for (platform, ids) in changed {
+        let topics = deleted_topic.map(str::to_owned).into_iter().collect();
+        if let Err(error) = refresh_post_exports(db, &root, &platform, &ids, topics) {
+            errors.push(error.to_string());
+        }
+    }
+    ensure!(errors.is_empty(), "{}", errors.join("; "));
+    Ok(())
+}
+
 fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
     let file = fs::canonicalize(file).context("opening window sync file")?;
     let input: SyncWindowInput = crate::read(&file)?;
     let base = file.parent().context("window sync must be a file")?;
-    let term = input.term.trim().to_lowercase();
+    let term = topic_key(&input.term);
     ensure!(!term.is_empty(), "window term cannot be blank");
     ensure!(
         input.scraped_at > 0 && input.scraped_at <= 253402300799,
@@ -1100,18 +1142,15 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
             .unwrap_or(false);
         let removed_through: Option<i64> = tx
             .query_row(
-                "SELECT removed_through FROM window_membership
-                 WHERE term=?1 AND window=?2 AND session_mode=?3 AND session_label=?4 AND platform=?5 AND post=?6",
+                "SELECT MAX(cutoff) FROM (
+                    SELECT removed_through AS cutoff FROM window_membership
+                    WHERE (term,window,session_mode,session_label,platform,post)=(?1,?2,?3,?4,?5,?6)
+                    UNION ALL SELECT removed_at FROM window_removal
+                    WHERE (term,window,session_mode,session_label,platform,post)=(?1,?2,?3,?4,?5,?6))",
                 params![&term, window_str, session_mode_str, &session_label_key, platform_str, &post_id],
                 |r| r.get(0),
-            )
-            .optional()?;
+            )?;
 
-        // An older result cannot resurrect a post already removed by a complete window.
-        let cutoff = removed_through.unwrap_or(last_pruned_at);
-        if input.scraped_at < cutoff || (input.scraped_at == cutoff && prior_rank.is_none()) {
-            continue;
-        }
         let mut video = entry.video;
         if video.topic.as_deref().map(str::trim).is_none_or(str::is_empty) {
             video.topic = Some(term.clone());
@@ -1139,6 +1178,13 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
         let entry_tx = tx.savepoint()?;
         match store_window_check(&entry_tx, check, base, &term, window_str) {
             Ok(check_id) => {
+                // Even an obsolete assignment must pass the checks used for a live write
+                // before its presence can authorize pruning another post.
+                let cutoff = removed_through.unwrap_or(if existing_favorite { 0 } else { last_pruned_at });
+                if input.scraped_at < cutoff || (input.scraped_at == cutoff && prior_rank.is_none()) {
+                    entry_tx.finish()?;
+                    continue;
+                }
                 entry_tx.commit()?;
                 tx.execute(
                     "INSERT INTO rank_snapshot(term, window, session_mode, session_label, platform, post, scraped_at, rank, check_id)
@@ -1150,6 +1196,9 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
                 if existing_favorite {
                     let favorite = WindowPost { term: &term, window: window_str, mode: session_mode_str,
                         label: &session_label_key, platform: platform_str, post: &post_id };
+                    if input.scraped_at < last_pruned_at {
+                        favorite.record_later_absences(&tx, input.scraped_at)?;
+                    }
                     if favorite.reconcile(&tx, input.scraped_at)? {
                         skipped_frozen_favorites += 1;
                         continue;
@@ -1369,6 +1418,8 @@ fn is_youtube_short_row(
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct BatchRecordReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    export_error: Option<String>,
     saved: usize,
     errors: Vec<String>,
 }
@@ -1398,19 +1449,13 @@ fn record_batch(db: &mut Connection, file: &Path) -> Result<BatchRecordReport> {
         }
     }
     tx.commit()?;
-    if let Some(root) = media::configured(db)?
-        && root.is_dir()
-    {
-        for (platform, posts) in changed_posts {
-            refresh_post_exports(db, &root, &platform, &posts, BTreeSet::new())?;
-        }
-    }
     if saved == 0
         && let Some(first) = errors.first()
     {
         bail!("{first}");
     }
-    Ok(BatchRecordReport { saved, errors })
+    let export_error = refresh_changed_exports(db, changed_posts, None).err().map(|e| e.to_string());
+    Ok(BatchRecordReport { saved, errors, export_error })
 }
 
 #[derive(Deserialize)]
@@ -1597,6 +1642,14 @@ fn store_check_with_window(tx: &Connection, check: Check, base: &Path, window: O
     if let Some((id, old, original_label)) = existing {
         if old == digest { return Ok(id); }
         check.session_label = original_label;
+        // A v16 window digest may contain the original Unicode spelling of its topic.
+        if window.is_some() && let Some(video) = check.videos.first_mut() {
+            let original: Option<String> = tx.query_row("SELECT topic FROM observation WHERE check_id=?1 AND platform=?2 AND post=?3",
+                params![id,platform_str,video.post_id], |r| r.get(0)).optional()?.flatten();
+            if let (Some(raw), Some(topic)) = (original, &video.topic) && topic_key(&raw) == topic_key(topic) {
+                video.topic = Some(raw);
+            }
+        }
         let original_spelling = format!("{:x}", Sha256::digest(serde_json::to_vec(&check)?));
         ensure!(
             old == original_spelling,
@@ -1812,7 +1865,13 @@ fn connect(path: &Path) -> Result<Connection> {
         Ok(session_identity(&ctx.get::<String>(0)?, ctx.get::<Option<String>>(1)?.as_deref()))
     })?;
     db.create_scalar_function("catalog_term", 1, rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
-        Ok(ctx.get::<Option<String>>(0)?.unwrap_or_default().trim().to_lowercase())
+        Ok(topic_key(&ctx.get::<Option<String>>(0)?.unwrap_or_default()))
+    })?;
+    db.create_scalar_function("catalog_window", 5, rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+        let platform: String = ctx.get(0)?;
+        Ok(if platform == "tiktok" { "tiktok" } else if is_youtube_short_row(
+            ctx.get::<Option<String>>(1)?.as_deref(), &ctx.get::<String>(2)?, ctx.get(3)?,
+            ctx.get::<Option<String>>(4)?.as_deref()) { "youtube_shorts" } else { "youtube_long" })
     })?;
     // SQLite table rebuilds require FK enforcement disabled outside the migration transaction.
     db.pragma_update(None, "foreign_keys", false)?;
@@ -1827,7 +1886,7 @@ fn connect(path: &Path) -> Result<Connection> {
         )?;
         ensure!(empty, "selected database already contains other tables");
         tx.execute_batch(include_str!("schema.sql"))?;
-    } else if app == CREATOR_DB_APP_ID && (1..=16).contains(&version) {
+    } else if app == CREATOR_DB_APP_ID && (1..=17).contains(&version) {
         if version < 2 {
             tx.execute_batch(
                 "ALTER TABLE account_check ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated'));
@@ -2063,6 +2122,12 @@ fn connect(path: &Path) -> Result<Connection> {
         tx.execute_batch(include_str!("migrate_v14.sql"))?;
         ensure!(!tx.prepare("PRAGMA foreign_key_check")?.exists([])?, "catalog migration left broken references");
     }
+    // Pruning during both upgrades and normal sync suppresses stale lesson imports.
+    if version < 16 {
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS disk_import_exclusion (
+            platform TEXT NOT NULL, post TEXT NOT NULL, PRIMARY KEY(platform,post)
+        ) WITHOUT ROWID;")?;
+    }
     if version < 15 {
         migrate_v15(&tx)?;
     }
@@ -2071,6 +2136,13 @@ fn connect(path: &Path) -> Result<Connection> {
     }
     tx.commit()?;
     db.pragma_update(None, "foreign_keys", true)?;
+    if version < 17 {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 17 {
+            topic_migration::migrate(&tx)?;
+        }
+        tx.commit()?;
+    }
     Ok(db)
 }
 
@@ -2220,6 +2292,8 @@ pub fn run(args: CatalogArgs) -> Result<()> {
                 params![state.to_db_value(), platform.as_str(), &post_id],
             )?;
             ensure!(updated == 1, "unknown post ID {post_id} on {}", platform.as_str());
+            let changed = BTreeMap::from([(platform.as_str().to_owned(), vec![post_id])]);
+            refresh_changed_exports(&mut db, changed, None)?;
         }
         CatalogCommand::SetFavorite {
             post_id,
@@ -2238,7 +2312,7 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             println!("{}", serde_json::to_string(&report)?);
         }
         CatalogCommand::SetTopicState { term, state } => {
-            let clean = term.trim().to_lowercase();
+            let clean = topic_key(&term);
             ensure!(!clean.is_empty(), "topic term cannot be blank");
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             match state {
@@ -2267,7 +2341,7 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             category,
             phrase,
         } => {
-            let clean_term = term.trim().to_lowercase();
+            let clean_term = topic_key(&term);
             let clean_phrase = phrase.trim().to_lowercase();
             ensure!(!clean_term.is_empty(), "topic term cannot be blank");
             ensure!(clean_phrase.len() >= 2, "opportunity phrase must be at least 2 characters");
@@ -2282,7 +2356,7 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             category,
             phrase,
         } => {
-            let clean_term = term.trim().to_lowercase();
+            let clean_term = topic_key(&term);
             let clean_phrase = phrase.trim().to_lowercase();
             ensure!(!clean_term.is_empty(), "topic term cannot be blank");
             db.execute(
@@ -2307,7 +2381,7 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             for (state,terms) in [("archived",legacy.archived),("saved",legacy.saved)] {
                 for raw in terms {
-                    let term = raw.trim().to_lowercase();
+                    let term = topic_key(&raw);
                     if !term.is_empty() {
                         tx.execute("INSERT INTO topic_state(term,status,updated_at) VALUES (?1,?2,unixepoch())
                             ON CONFLICT(term) DO NOTHING", params![term,state])?;

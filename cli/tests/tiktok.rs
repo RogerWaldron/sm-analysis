@@ -1167,7 +1167,7 @@ fn upgrading_v11_preserves_scope_and_recovers_chronological_rank() {
     assert_eq!(db.json(&["library"])["nicheCreators"].as_array().unwrap().len(), 2);
     let conn = rusqlite::Connection::open(path).unwrap();
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 16);
+    assert_eq!(version, 17);
 }
 
 #[test]
@@ -2177,4 +2177,325 @@ fn v15_upgrade_preserves_observations_and_protects_incomplete_historical_evidenc
     assert!(!rejected["errors"].as_array().unwrap().is_empty());
     let lib = db.json(&["library"]);
     assert_eq!(lib["videos"].as_array().unwrap(), cards);
+}
+
+#[test]
+fn delayed_completion_validates_skipped_entries_before_pruning() {
+    let db = Catalog::new();
+    db.sync(400, vec![ranked(3, 1)], json!({"term":"other"}));
+    let full = json!({"complete":true});
+    db.sync(500, vec![ranked(1, 1)], full.clone());
+    db.sync(2000, vec![ranked(1, 1)], full.clone());
+    let before = db.json(&["library"])["videos"].clone();
+    let mut invalid = ranked(3, 1);
+    invalid["creator"] = json!("wrong");
+    let report = db.sync(1000, vec![invalid], full.clone());
+    assert!(
+        report["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("already belongs")
+    );
+    assert_eq!(db.json(&["library"])["videos"], before);
+    let corrected = db.sync(1000, vec![ranked(1, 1)], full);
+    assert_eq!(corrected["errors"], json!([]));
+    assert_eq!(corrected["saved"], 1);
+}
+
+#[test]
+fn favorite_rank_events_converge_across_delivery_orders() {
+    for order in [
+        [1, 2, 3],
+        [1, 3, 2],
+        [2, 1, 3],
+        [2, 3, 1],
+        [3, 1, 2],
+        [3, 2, 1],
+    ] {
+        let db = Catalog::new();
+        db.sync(100, vec![ranked(1, 1)], json!({"term":"other"}));
+        db.ok(&[
+            "set-favorite",
+            "v1",
+            "--platform",
+            "youtube",
+            "--favorite",
+            "true",
+        ]);
+        for step in order {
+            let entry = match step {
+                1 => ranked(1, 5),
+                2 => ranked(2, 1),
+                _ => ranked(1, 75),
+            };
+            db.sync(step * 1000, vec![entry], json!({"complete":step==2}));
+        }
+        let favorite = || {
+            db.json(&["library"])["videos"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["postId"] == "v1")
+                .unwrap()
+                .clone()
+        };
+        let membership = |v: Value| {
+            v["windowMemberships"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["term"] == "topic")
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(membership(favorite())["status"], "dropped", "{order:?}");
+        assert_eq!(favorite()["observationCount"], 2);
+        db.sync(4000, vec![ranked(1, 48)], json!({}));
+        assert_eq!(membership(favorite())["currentRank"], 48);
+        assert_eq!(favorite()["observationCount"], 3);
+    }
+}
+
+#[test]
+fn pruned_lesson_cannot_reimport_but_later_ranking_can_restore_it() {
+    let db = Catalog::new();
+    let root = db.0.path().join("media");
+    fs::create_dir(&root).unwrap();
+    db.ok(&["media-folder", root.to_str().unwrap()]);
+    db.sync(1000, vec![ranked(1, 1)], json!({}));
+    let dir = root.join("topic/author/youtube/Content/v1");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("source.mp4"), b"lesson").unwrap();
+    fs::write(
+        dir.join("lesson.json"),
+        br#"{"postId":"v1","creator":"author","platform":"youtube","topic":"topic"}"#,
+    )
+    .unwrap();
+    db.ok(&[
+        "attach-movie",
+        "v1",
+        dir.join("source.mp4").to_str().unwrap(),
+        "--platform",
+        "youtube",
+    ]);
+    assert_eq!(
+        db.sync(2000, vec![ranked(2, 1)], json!({"complete":true}))["prunedCount"],
+        1
+    );
+    db.ok(&["organize-media"]);
+    assert_eq!(db.json(&["library"])["videos"].as_array().unwrap().len(), 1);
+    assert_eq!(db.sync(3000, vec![ranked(1, 2)], json!({}))["saved"], 1);
+    assert_eq!(db.json(&["library"])["videos"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn batch_export_failure_preserves_entry_errors_and_save_count() {
+    let db = Catalog::new();
+    let root = db.0.path().join("media");
+    fs::create_dir(&root).unwrap();
+    db.ok(&["media-folder", root.to_str().unwrap()]);
+    fs::write(root.join("coffee"), b"occupied").unwrap();
+    let report: Value = serde_json::from_slice(&db.submit_json(
+        "record-checks",
+        &json!([
+            check(1000, json!([{"postId":"42","topic":"coffee"}])),
+            check(2000, json!([{"postId":"bad","topic":"coffee"}]))
+        ]),
+    ))
+    .unwrap();
+    assert_eq!(report["saved"], 1);
+    assert_eq!(report["errors"].as_array().unwrap().len(), 1);
+    assert!(report["exportError"].is_string());
+    assert_eq!(db.json(&["library"])["videos"][0]["observationCount"], 1);
+    fs::remove_file(root.join("coffee")).unwrap();
+    db.ok(&["export-hashtags", "coffee", "--platform", "tiktok"]);
+    assert!(root.join("coffee/tiktok/hashtags.json").is_file());
+}
+
+#[test]
+fn deletion_and_ad_overrides_refresh_each_affected_export() {
+    let db = Catalog::new();
+    let root = db.0.path().join("media");
+    fs::create_dir(&root).unwrap();
+    db.ok(&["media-folder", root.to_str().unwrap()]);
+    let mut entry = ranked(1, 1);
+    entry["video"]["hashtags"] = json!(["coffee"]);
+    db.sync(1000, vec![entry.clone()], json!({"term":"coffee"}));
+    entry["video"]["views"] = json!(800);
+    db.sync(2000, vec![entry], json!({"term":"food"}));
+    let export = |term: &str, creator: &str| -> Value {
+        serde_json::from_slice(
+            &fs::read(root.join(term).join(creator).join("youtube/hashtags.json")).unwrap(),
+        )
+        .unwrap()
+    };
+    for (state, count) in [("ad", 1), ("auto", 0)] {
+        db.ok(&[
+            "set-ad-override",
+            "v1",
+            "--platform",
+            "youtube",
+            "--state",
+            state,
+        ]);
+        for term in ["coffee", "food"] {
+            for creator in ["", "author"] {
+                assert_eq!(export(term, creator)["sponsoredPosts"], count);
+            }
+        }
+    }
+    db.ok(&["delete-topic", "food"]);
+    for creator in ["", "author"] {
+        assert_eq!(export("coffee", creator)["hashtags"][0]["totalViews"], 100);
+        assert_eq!(export("food", creator)["totalPosts"], 0);
+    }
+}
+
+#[test]
+fn legacy_export_counts_each_surviving_account_once() {
+    let db = Catalog::new();
+    let root = db.0.path().join("media");
+    fs::create_dir(&root).unwrap();
+    db.ok(&["media-folder", root.to_str().unwrap()]);
+    for account in ["A", "Z"] {
+        db.save(
+            &json!({"platform":"youtube","creator":"author","source":"fixture","status":"complete",
+            "checkedAt":1000,"sessionMode":"authenticated","sessionLabel":account,
+            "videos":[{"postId":"legacy","topic":"coffee","views":100,"hashtags":["coffee"]}]}),
+        );
+    }
+    for (account, expected) in [("A", 2), ("Z", 1)] {
+        db.sync(2000,vec![ranked(1,1)],json!({"term":"coffee","complete":true,"sessionMode":"authenticated","sessionLabel":account}));
+        db.ok(&["export-hashtags", "coffee", "--platform", "youtube"]);
+        let export: Value =
+            serde_json::from_slice(&fs::read(root.join("coffee/youtube/hashtags.json")).unwrap())
+                .unwrap();
+        assert_eq!(export["totalPosts"], expected);
+        assert_eq!(export["hashtags"].as_array().unwrap().len(), expected - 1);
+    }
+}
+
+#[test]
+fn colliding_handle_slugs_keep_creator_identity_independent() {
+    let db = Catalog::new();
+    for (i, handle) in ["coffee.lover", "coffee_lover"].into_iter().enumerate() {
+        db.save(
+            &json!({"platform":"youtube","creator":handle,"source":"test","checkedAt":1000,
+            "status":"complete","videos":[{"postId":i.to_string(),"topic":"coffee"}]}),
+        );
+    }
+    let lib = db.json(&["library"]);
+    let creators = lib["creators"].as_array().unwrap();
+    assert_eq!(creators.len(), 2);
+    let first = creators[0]["id"].as_str().unwrap();
+    let second = creators[1]["id"].as_str().unwrap();
+    assert_ne!(first, second);
+    db.ok(&[
+        "track",
+        "second_channel",
+        "--platform",
+        "tiktok",
+        "--creator",
+        first,
+    ]);
+    let lib = db.json(&["library"]);
+    let accounts = |id: &str| {
+        lib["creators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == id)
+            .unwrap()["accounts"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(accounts(first), 2);
+    assert_eq!(accounts(second), 1);
+}
+
+#[test]
+fn canonical_topic_replaces_all_equivalent_rankings_on_write_and_upgrade() {
+    use sha2::{Digest, Sha256};
+    let composed = "café";
+    let decomposed = "cafe\u{301}";
+    for upgrade in [false, true] {
+        let db = Catalog::new();
+        let root = db.0.path().join("media");
+        fs::create_dir(&root).unwrap();
+        db.ok(&["media-folder", root.to_str().unwrap()]);
+        db.sync(
+            1000,
+            vec![ranked(1, 1)],
+            json!({"term":composed,"complete":true}),
+        );
+        let mut entry = ranked(2, 1);
+        entry["video"]["topic"] = json!(decomposed);
+        let second = if upgrade { "old-spelling" } else { decomposed };
+        db.sync(
+            2000,
+            vec![entry.clone()],
+            json!({"term":second,"complete":true}),
+        );
+        let canonical_dir = root.join(format!("caf~{:x}", Sha256::digest(composed.as_bytes())));
+        let retired_dir = root.join(format!("cafe~{:x}", Sha256::digest(decomposed.as_bytes())));
+        if upgrade {
+            let generated = root.join(format!("old_spelling~{:x}", Sha256::digest(second.as_bytes())));
+            fs::rename(generated, &retired_dir).unwrap();
+            for file in ["youtube/hashtags.json", "author/youtube/hashtags.json"] {
+                let path = retired_dir.join(file);
+                let mut meta: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                meta["searchTerm"] = json!(decomposed);
+                fs::write(path, meta.to_string()).unwrap();
+            }
+            fs::write(retired_dir.join("notes.txt"), b"keep").unwrap();
+            // Restore v16's decomposed SQLite keys, including its embedded idempotency scope.
+            let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+            for table in [
+                "window_membership",
+                "rank_snapshot",
+                "completed_ranking",
+                "window_sync_time",
+            ] {
+                conn.execute(
+                    &format!("UPDATE {table} SET term=?1 WHERE term=?2"),
+                    [decomposed, second],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "UPDATE account_check SET scope=REPLACE(scope,?2,?1) WHERE checked=2000",
+                [decomposed, second],
+            )
+            .unwrap();
+            conn.execute_batch("DROP TABLE topic_export_alias; PRAGMA user_version=16;")
+                .unwrap();
+        }
+        let library = db.json(&["library"]);
+        let cards = library["videos"].as_array().unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0]["postId"], "v2");
+        assert_eq!(cards[0]["windowMemberships"][0]["term"], composed);
+        let replay = db.sync(
+            2000,
+            vec![ranked(2, 1)],
+            json!({"term":composed,"complete":true}),
+        );
+        assert_eq!(replay["errors"], json!([]));
+        assert_eq!(db.json(&["library"])["videos"][0]["observationCount"], 1);
+        for file in ["youtube/hashtags.json", "author/youtube/hashtags.json"] {
+            let meta: Value = serde_json::from_slice(&fs::read(canonical_dir.join(file)).unwrap()).unwrap();
+            assert_eq!(meta["totalPosts"], 1);
+            assert!(!retired_dir.join(file).exists());
+        }
+        if upgrade { assert!(retired_dir.join("notes.txt").is_file()); }
+        let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+        assert!(
+            !conn
+                .prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+    }
 }

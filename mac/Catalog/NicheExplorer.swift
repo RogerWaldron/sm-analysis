@@ -1034,11 +1034,7 @@ struct NicheExplorerView: View {
     }
 
     private var ownDBWindowSplit: WindowPartition {
-        let q = normalizedQuery
-        guard !q.isEmpty else { return .empty }
-        let matching = library.videos.compactMap { $0.projected(in: dataScope) }
-            .filter { $0.matchesTerm(q, in: dataScope, includeHandle: true) }
-        return library.windowPartition(forTerm: q, window: selectedWindow, videos: matching, scope: dataScope)
+        library.windowPartition(forTerm: normalizedQuery, window: selectedWindow, scope: dataScope)
     }
 
     private var ownDBResponse: NicheSearchResponse? {
@@ -1462,10 +1458,9 @@ struct NicheExplorerView: View {
                 HStack(alignment: .bottom, spacing: 16) {
                     if sourceMode == .ownDB {
                         let q = normalizedQuery
-                        let termVideos = q.isEmpty ? [] : AnalyticsCore.videos(in: library, matchingTerm: q, includeHandle: true)
                         SwissUnderlineTabs(
                             items: RankingWindow.allCases.map { win in
-                                let cnt = q.isEmpty ? nil : library.windowPartition(forTerm: q, window: win, videos: termVideos).visibleTop50.count
+                                let cnt = q.isEmpty ? nil : library.windowPartition(forTerm: q, window: win, scope: dataScope).visibleTop50.count
                                 return SwissUnderlineTabItem(win, label: "\(win.shortLabel) Top 50", count: cnt)
                             },
                             selection: $selectedWindow

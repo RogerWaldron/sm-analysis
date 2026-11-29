@@ -164,6 +164,7 @@ enum YouTubeLocalScraper {
             }
         }
 
+        var verifiedPrimaryResults = false
         var paginationFailed = false
         var collected: [NichePost] = []
         var seenIDs = Set<String>()
@@ -177,7 +178,9 @@ enum YouTubeLocalScraper {
         }
 
         if let initial = extractYTInitialData(from: html) {
-            let firstPage = parseVideos(fromJSONRoot: initial, now: now)
+            let primary = searchResults(in: initial)
+            verifiedPrimaryResults = primary.ordered
+            let firstPage = parseVideos(fromItems: primary.items, now: now)
             if firstPage.isEmpty {
                 let page = FirecrawlLocalScraper.PageResult(markdown: "", html: html, links: [])
                 let contents = (initial as? [String: Any])?["contents"] as? [Any]
@@ -189,7 +192,7 @@ enum YouTubeLocalScraper {
 
             if collected.count < targetCount,
                let apiKey = extractInnertubeAPIKey(from: html),
-               var nextToken = extractContinuationToken(from: initial) {
+               var nextToken = primary.nextToken {
                 let clientVersion = extractInnertubeClientVersion(from: html) ?? "2.20261125.00.00"
                 for _ in 0..<6 {
                     if collected.count >= targetCount || Task.isCancelled { break }
@@ -204,8 +207,10 @@ enum YouTubeLocalScraper {
                         break
                     }
                     let beforeCount = collected.count
-                    absorb(parseVideos(fromJSONRoot: contJSON, now: now))
-                    guard let newToken = extractContinuationToken(from: contJSON),
+                    let page = searchResults(in: contJSON, targets: primary.targets)
+                    verifiedPrimaryResults = verifiedPrimaryResults && page.ordered
+                    absorb(parseVideos(fromItems: page.items, now: now))
+                    guard let newToken = page.nextToken,
                           newToken != nextToken,
                           collected.count > beforeCount else {
                         break
@@ -221,7 +226,7 @@ enum YouTubeLocalScraper {
         let capped = Array(collected.prefix(targetCount))
         let posts = await finalizeParsedPosts(capped, authHeader: authHeader, skipEnrichmentIDs: skipEnrichmentIDs, httpLoader: httpLoader)
         try Task.checkCancellation()
-        return RankingWindowScrape(posts: posts, window: window, observedAt: now, collectionSucceeded: !paginationFailed)
+        return RankingWindowScrape(posts: posts, window: window, observedAt: now, collectionSucceeded: verifiedPrimaryResults && !paginationFailed)
     }
 
     private static func fetchDirectHTML(
@@ -254,19 +259,6 @@ enum YouTubeLocalScraper {
 
     private static func extractInnertubeClientVersion(from html: String) -> String? {
         html.firstMatch(of: /"INNERTUBE_CLIENT_VERSION"\s*:\s*"([^"]+)"/).map { String($0.1) }
-    }
-
-    private static func extractContinuationToken(from root: Any) -> String? {
-        var renderers: [[String: Any]] = []
-        collectDictionaries(named: "continuationItemRenderer", in: root, into: &renderers)
-        for r in renderers {
-            if let endpoint = r["continuationEndpoint"] as? [String: Any],
-               let cmd = endpoint["continuationCommand"] as? [String: Any],
-               let tok = cmd["token"] as? String, !tok.isEmpty {
-                return tok
-            }
-        }
-        return nil
     }
 
     private static func fetchInnertubeContinuation(
@@ -723,7 +715,7 @@ enum YouTubeLocalScraper {
         }
 
         if let initial = extractYTInitialData(from: page.html) {
-            for post in parseVideos(fromJSONRoot: initial, now: now) {
+            for post in parseVideos(fromItems: searchResults(in: initial).items, now: now) {
                 appendPost(
                     videoId: post.postId,
                     handle: post.handle.rawValue,
@@ -800,7 +792,70 @@ enum YouTubeLocalScraper {
         return posts
     }
 
-    private static func parseVideos(fromJSONRoot root: Any, now: Date) -> [NichePost] {
+    private struct SearchResults {
+        var items: [[String: Any]] = []
+        var nextToken: String?
+        var ordered = true
+        var targets: Set<String>
+    }
+
+    /// Follow primary result containers in display order. Shelves can supply ranked
+    /// videos, but their own continuations paginate only that shelf.
+    private static func searchResults(in root: Any, targets: Set<String> = ["search-feed"]) -> SearchResults {
+        var page = SearchResults(targets: targets)
+        let videoTypes = ["videoRenderer", "reelItemRenderer", "shortsLockupViewModel"]
+        func containsVideo(_ value: Any) -> Bool {
+            if let rows = value as? [Any] { return rows.contains(where: containsVideo) }
+            guard let object = value as? [String: Any] else { return false }
+            return videoTypes.contains { object[$0] != nil } || object.values.contains(where: containsVideo)
+        }
+        func visit(_ value: Any, inShelf: Bool = false) {
+            if let rows = value as? [Any] {
+                for row in rows { visit(row, inShelf: inShelf) }
+                return
+            }
+            guard let object = value as? [String: Any] else { return }
+            if videoTypes.contains(where: { object[$0] != nil }) {
+                page.items.append(object)
+                return
+            }
+            if let continuation = object["continuationItemRenderer"] as? [String: Any] {
+                if !inShelf, let endpoint = continuation["continuationEndpoint"] as? [String: Any],
+                   let command = endpoint["continuationCommand"] as? [String: Any],
+                   let token = command["token"] as? String, !token.isEmpty {
+                    page.nextToken = token
+                }
+                return
+            }
+            if let columns = object["twoColumnSearchResultsRenderer"] as? [String: Any] {
+                if let primary = columns["primaryContents"] { visit(primary) }
+                return
+            }
+            for key in ["appendContinuationItemsAction", "reloadContinuationItemsCommand"] {
+                if let action = object[key] as? [String: Any] {
+                    if let target = action["targetId"] as? String, !targets.contains(target) { return }
+                    if let rows = action["continuationItems"] { visit(rows) }
+                    return
+                }
+            }
+            for key in ["reelShelfRenderer", "shelfRenderer", "richShelfRenderer", "gridShelfViewModel", "shortsShelfViewModel"] {
+                if let shelf = object[key] { visit(shelf, inShelf: true); return }
+            }
+            if !inShelf, let target = object["targetId"] as? String { page.targets.insert(target) }
+            for key in ["contents", "onResponseReceivedCommands", "onResponseReceivedActions",
+                        "singleColumnSearchResultsRenderer", "sectionListRenderer", "itemSectionRenderer",
+                        "richGridRenderer", "richItemRenderer", "horizontalListRenderer", "verticalListRenderer",
+                        "richSectionRenderer", "gridRenderer", "content", "items", "gridShelfItems"] {
+                if let child = object[key] { visit(child, inShelf: inShelf); return }
+            }
+            // An unfamiliar container with video results leaves their rank uncertain.
+            if containsVideo(object) { page.ordered = false }
+        }
+        visit(root)
+        return page
+    }
+
+    private static func parseVideos(fromItems items: [[String: Any]], now: Date) -> [NichePost] {
         var posts: [NichePost] = []
         var seen = Set<String>()
 
@@ -846,60 +901,51 @@ enum YouTubeLocalScraper {
             ))
         }
 
-        var renderers: [[String: Any]] = []
-        collectDictionaries(named: "videoRenderer", in: root, into: &renderers)
-        for r in renderers {
-            guard let videoId = r["videoId"] as? String else { continue }
-            let title = runsText(r["title"]) ?? ((r["title"] as? [String: Any])?["simpleText"] as? String) ?? ""
-            let canonical = (((((r["ownerText"] as? [String: Any])?["runs"] as? [[String: Any]])?.first?["navigationEndpoint"] as? [String: Any])?["browseEndpoint"] as? [String: Any])?["canonicalBaseUrl"] as? String) ?? ""
-            let handle = canonical.hasPrefix("/@") ? String(canonical.dropFirst(2)) : ""
-            let viewsText = ((r["viewCountText"] as? [String: Any])?["simpleText"] as? String)
-                ?? runsText(r["viewCountText"])
-                ?? ((r["shortViewCountText"] as? [String: Any])?["simpleText"] as? String)
-                ?? runsText(r["shortViewCountText"])
-                ?? ""
-            let publishedText = ((r["publishedTimeText"] as? [String: Any])?["simpleText"] as? String)
-                ?? runsText(r["publishedTimeText"])
-                ?? ""
-            let thumb = (((r["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]])?.last?["url"] as? String)
-            let isReel = (r["navigationEndpoint"] as? [String: Any])?["reelWatchEndpoint"] != nil
-            push(
-                videoId: videoId,
-                handle: handle,
-                title: title,
-                isShort: isReel,
-                views: parseCompactCount(viewsText),
-                publishedAt: parseRelativeDate(publishedText, now: now),
-                thumbnailUrl: thumb
-            )
+        for item in items {
+            if let r = item["videoRenderer"] as? [String: Any] {
+                guard let videoId = r["videoId"] as? String else { continue }
+                let title = runsText(r["title"]) ?? ((r["title"] as? [String: Any])?["simpleText"] as? String) ?? ""
+                let canonical = (((((r["ownerText"] as? [String: Any])?["runs"] as? [[String: Any]])?.first?["navigationEndpoint"] as? [String: Any])?["browseEndpoint"] as? [String: Any])?["canonicalBaseUrl"] as? String) ?? ""
+                let handle = canonical.hasPrefix("/@") ? String(canonical.dropFirst(2)) : ""
+                let viewsText = ((r["viewCountText"] as? [String: Any])?["simpleText"] as? String)
+                    ?? runsText(r["viewCountText"])
+                    ?? ((r["shortViewCountText"] as? [String: Any])?["simpleText"] as? String)
+                    ?? runsText(r["shortViewCountText"])
+                    ?? ""
+                let publishedText = ((r["publishedTimeText"] as? [String: Any])?["simpleText"] as? String)
+                    ?? runsText(r["publishedTimeText"])
+                    ?? ""
+                let thumb = (((r["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]])?.last?["url"] as? String)
+                let isReel = (r["navigationEndpoint"] as? [String: Any])?["reelWatchEndpoint"] != nil
+                push(
+                    videoId: videoId,
+                    handle: handle,
+                    title: title,
+                    isShort: isReel,
+                    views: parseCompactCount(viewsText),
+                    publishedAt: parseRelativeDate(publishedText, now: now),
+                    thumbnailUrl: thumb
+                )
+            } else if let r = item["reelItemRenderer"] as? [String: Any] {
+                guard let videoId = r["videoId"] as? String else { continue }
+                let title = ((r["headline"] as? [String: Any])?["simpleText"] as? String) ?? runsText(r["headline"]) ?? ""
+                let viewsText = ((r["viewCountText"] as? [String: Any])?["simpleText"] as? String) ?? runsText(r["viewCountText"]) ?? ""
+                let thumb = (((r["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]])?.last?["url"] as? String)
+                push(videoId: videoId, handle: "youtube_shorts", title: title, isShort: true, views: parseCompactCount(viewsText), publishedAt: nil, thumbnailUrl: thumb)
+            } else if let r = item["shortsLockupViewModel"] as? [String: Any] {
+                let entityId = (r["entityId"] as? String) ?? ""
+                let videoId = entityId.replacingOccurrences(of: "shorts-shelf-item-", with: "")
+                guard videoId.count >= 8 else { continue }
+                let overlay = r["overlayMetadata"] as? [String: Any]
+                let title = ((overlay?["primaryText"] as? [String: Any])?["content"] as? String)
+                    ?? (r["accessibilityText"] as? String) ?? ""
+                let viewsText = ((overlay?["secondaryText"] as? [String: Any])?["content"] as? String)
+                    ?? (r["accessibilityText"] as? String) ?? ""
+                let views = viewsText.lowercased().firstMatch(of: /([0-9][0-9.,]*\s*[kmb]?)\s+views/)
+                    .flatMap { parseCompactCount(String($0.1)) }
+                push(videoId: videoId, handle: "youtube_shorts", title: title, isShort: true, views: views, publishedAt: nil, thumbnailUrl: nil)
+            }
         }
-
-        var shortRenderers: [[String: Any]] = []
-        collectDictionaries(named: "reelItemRenderer", in: root, into: &shortRenderers)
-        for r in shortRenderers {
-            guard let videoId = r["videoId"] as? String else { continue }
-            let title = ((r["headline"] as? [String: Any])?["simpleText"] as? String) ?? runsText(r["headline"]) ?? ""
-            let viewsText = ((r["viewCountText"] as? [String: Any])?["simpleText"] as? String) ?? runsText(r["viewCountText"]) ?? ""
-            let thumb = (((r["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]])?.last?["url"] as? String)
-            push(videoId: videoId, handle: "youtube_shorts", title: title, isShort: true, views: parseCompactCount(viewsText), publishedAt: nil, thumbnailUrl: thumb)
-        }
-
-        var lockupShorts: [[String: Any]] = []
-        collectDictionaries(named: "shortsLockupViewModel", in: root, into: &lockupShorts)
-        for r in lockupShorts {
-            let entityId = (r["entityId"] as? String) ?? ""
-            let videoId = entityId.replacingOccurrences(of: "shorts-shelf-item-", with: "")
-            guard videoId.count >= 8 else { continue }
-            let overlay = r["overlayMetadata"] as? [String: Any]
-            let title = ((overlay?["primaryText"] as? [String: Any])?["content"] as? String)
-                ?? (r["accessibilityText"] as? String) ?? ""
-            let viewsText = ((overlay?["secondaryText"] as? [String: Any])?["content"] as? String)
-                ?? (r["accessibilityText"] as? String) ?? ""
-            let views = viewsText.lowercased().firstMatch(of: /([0-9][0-9.,]*\s*[kmb]?)\s+views/)
-                .flatMap { parseCompactCount(String($0.1)) }
-            push(videoId: videoId, handle: "youtube_shorts", title: title, isShort: true, views: views, publishedAt: nil, thumbnailUrl: nil)
-        }
-
         return posts
     }
 

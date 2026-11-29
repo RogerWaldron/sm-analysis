@@ -128,7 +128,7 @@ struct CreatorAggregationInput: Sendable {
 /// Every time-dependent calculation accepts `now: Date` explicitly rather than reading global clock state.
 enum AnalyticsCore {
     static func normalizedTerm(_ raw: String) -> String {
-        raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().precomposedStringWithCanonicalMapping
     }
 
     /// Parses compact metric strings such as `"42.5K"`, `"1.2M"`, `"12,400"`, or `"2B"`.

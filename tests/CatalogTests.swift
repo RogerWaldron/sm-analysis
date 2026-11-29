@@ -205,6 +205,29 @@ struct CatalogTests {
             try expectEqual(scrape.isComplete, count == 100)
         }
 
+        let firstID = "first000001"
+        let first = ["shortsLockupViewModel": ["entityId": "shorts-shelf-item-" + firstID]]
+        let reels = ids.map { ["reelItemRenderer": ["videoId": $0]] }
+        func section(_ rows: [[String: [String: String]]]) -> [String: Any] {
+            ["sectionListRenderer": ["contents": [["itemSectionRenderer": ["contents": rows]]]]]
+        }
+        for primaryOnly in [true, false] {
+            let columns: [String: Any] = ["primaryContents": section(primaryOnly ? [first] + reels : [first]),
+                                           "secondaryContents": section(reels)]
+            let data = try JSONSerialization.data(withJSONObject: ["contents": ["twoColumnSearchResultsRenderer": columns]])
+            let html = "<script>var ytInitialData = " + String(decoding: data, as: UTF8.self) + ";</script>"
+            let scrape = try await YouTubeLocalScraper.scrapeWindowVideos(topic: "coffee", window: .youtubeShorts,
+                localBaseURL: "http://fixture.invalid", skipEnrichmentIDs: Set(ids + [firstID])) { request in
+                (Data(html.utf8), makeHTTPResponse(url: request.url!))
+            }
+            try expectEqual(scrape.posts.map(\.postId), primaryOnly ? [firstID] + Array(ids.prefix(99)) : [firstID])
+            try expectEqual(scrape.isComplete, primaryOnly)
+        }
+        let report = try JSONDecoder().decode(BatchRecordReport.self,
+            from: Data(#"{"saved":1,"errors":["invalid owner"],"exportError":"unavailable"}"#.utf8))
+        try expectEqual(report.saved, 1)
+        try expectEqual(report.issues.count, 2)
+
         for removed in [["A"], ["A", "Z"]] {
             let sessions = ["A", "Z"].map { ["sessionMode": "authenticated", "sessionLabel": $0] }
             let series: [[String: Any]] = sessions.map { session in
@@ -218,7 +241,11 @@ struct CatalogTests {
                 "observedSessions":sessions, "scopedMetrics":series, "windowRemovals":removals]
             let video = try JSONDecoder().decode(Video.self, from: JSONSerialization.data(withJSONObject:data))
             let lib = Library(videos: [video])
-            let split = lib.windowPartition(forTerm: "coffee", window: .youtubeLong, videos: [video], scope: .allAccounts)
+            let split = lib.windowPartition(forTerm: "coffee", window: .youtubeLong, scope: .allAccounts)
+            for label in ["A", "Z"] {
+                let selected = lib.windowPartition(forTerm: "coffee", window: .youtubeLong, scope: .account(label))
+                try expectEqual(selected.visibleTop50.count, removed.contains(label) ? 0 : 1)
+            }
             try expectEqual(split.visibleTop50.count, removed.count == 1 ? 1 : 0)
         }
 
@@ -1886,7 +1913,12 @@ struct CatalogTests {
         let page1HTML = #"<html><script>"INNERTUBE_API_KEY":"TESTKEY","INNERTUBE_CLIENT_VERSION":"2.0";var ytInitialData = "# + String(decoding: page1Data, as: UTF8.self) + #";</script></html>"#
         let page2JSON: [String: Any] = [
             "onResponseReceivedCommands": [
-                ["videoRenderer": ["videoId": "longvid0002", "title": ["simpleText": "ADHD Habits"], "viewCountText": ["simpleText": "20K views"], "ownerText": ["runs": [["text": "@c2"]]]]],
+                ["appendContinuationItemsAction": ["targetId": "sidebar", "continuationItems": [
+                    ["videoRenderer": ["videoId": "sidebar0001", "title": ["simpleText": "Related"]]]
+                ]]],
+                ["appendContinuationItemsAction": ["targetId": "search-feed", "continuationItems": [
+                    ["videoRenderer": ["videoId": "longvid0002", "title": ["simpleText": "ADHD Habits"], "viewCountText": ["simpleText": "20K views"], "ownerText": ["runs": [["text": "@c2"]]]]]
+                ]]],
             ]
         ]
         let page2Data = try JSONSerialization.data(withJSONObject: page2JSON)

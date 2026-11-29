@@ -400,12 +400,15 @@ fn direct_root(db: &Connection, database: &Path) -> Result<PathBuf> {
 // Preserve the familiar directory for simple terms. Reserve '~' for hashed names so
 // punctuation, Unicode and arbitrarily long terms cannot collide with a simple term.
 fn topic_folder(raw: &str) -> String {
+    folder_for_topic_key(&super::topic_key(raw))
+}
+
+fn folder_for_topic_key(term: &str) -> String {
     use sha2::{Digest, Sha256};
-    let term = raw.trim().to_lowercase();
     if !term.is_empty() && term.len() <= 180 && term.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return term;
+        return term.to_owned();
     }
-    let slug = legacy_topic_folder(&term);
+    let slug = legacy_topic_folder(term);
     format!(
         "{}~{:x}",
         &slug[..slug.len().min(80)],
@@ -453,15 +456,16 @@ pub(super) fn sanitize_creator_slug(raw: &str) -> String {
     }
 }
 
-fn resolve_creator_slug(db: &Connection, platform: &str, handle: &str) -> Result<String> {
-    let creator_id: Option<String> = db
-        .query_row(
-            "SELECT creator_id FROM creator_account WHERE platform=?1 AND handle=?2",
-            params![platform, handle],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(sanitize_creator_slug(creator_id.as_deref().unwrap_or(handle)))
+fn resolve_creator_slug(db: &Connection, platform: Platform, raw_handle: &str) -> Result<String> {
+    let handle = super::handle(raw_handle)?;
+    let existing: Option<String> = db.query_row(
+        "SELECT creator_id FROM creator_account WHERE platform=?1 AND handle=?2",
+        params![platform.as_str(), handle], |row| row.get(0),
+    ).optional()?;
+    match existing {
+        Some(id) => Ok(sanitize_creator_slug(&id)),
+        None => super::available_creator_id(db, &handle),
+    }
 }
 
 /// Ensure `<root>/<search_term>/<platform>` exists for niche-level metadata.
@@ -604,7 +608,7 @@ pub(super) fn download_url(
         .or(saved_topic(db, "tiktok", &link.post_id)?)
         .unwrap_or_else(|| "Uncategorized".to_owned());
     let is_ad = detect_is_ad(db, "tiktok", &link.post_id, ad_override)?;
-    let creator_slug = resolve_creator_slug(db, "tiktok", &link.channel)?;
+    let creator_slug = resolve_creator_slug(db, Platform::Tiktok, &link.channel)?;
     let (_platform_dir, content_dir, ads_dir) =
         ensure_creator_platform_folders(&root, &resolved_topic, &creator_slug, "tiktok")?;
     let bucket_dir = if is_ad { &ads_dir } else { &content_dir };
@@ -645,6 +649,8 @@ pub(super) fn download_url(
         direct_root(&tx, database)? == root,
         "media folder changed during download; retry"
     );
+    ensure!(resolve_creator_slug(&tx, Platform::Tiktok, &link.channel)? == creator_slug,
+        "creator folder changed during download; retry");
     if lesson.exists() {
         let metadata_path = lesson.join("lesson.json");
         if metadata_path.is_file() {
@@ -878,7 +884,7 @@ pub(super) fn download_youtube_url(
         });
 
     let is_ad = detect_is_ad(db, "youtube", &link.post_id, ad_override)?;
-    let creator_slug = resolve_creator_slug(db, "youtube", &channel_handle)?;
+    let creator_slug = resolve_creator_slug(db, Platform::Youtube, &channel_handle)?;
     let (_platform_dir, content_dir, ads_dir) =
         ensure_creator_platform_folders(&root, &resolved_topic, &creator_slug, "youtube")?;
     let bucket_dir = if is_ad { &ads_dir } else { &content_dir };
@@ -944,6 +950,8 @@ pub(super) fn download_youtube_url(
         direct_root(&tx, database)? == root,
         "media folder changed during download; retry"
     );
+    ensure!(resolve_creator_slug(&tx, Platform::Youtube, &channel_handle)? == creator_slug,
+        "creator folder changed during download; retry");
     if !movie.is_file() {
         let staging = pending.context("movie disappeared during download; retry")?;
         if lesson.exists() {
@@ -1393,10 +1401,26 @@ fn aggregate_hashtags(
 const TOPIC_COHORT: &str = "(
     EXISTS (SELECT 1 FROM window_membership m WHERE m.platform=v.platform AND m.post=v.post
         AND m.term=catalog_term(?2) AND m.status!='dropped')
-    OR (catalog_term(COALESCE((SELECT topic FROM observed_video WHERE platform=v.platform AND post=v.post
-        AND topic IS NOT NULL ORDER BY checked DESC,check_id DESC LIMIT 1),'Uncategorized'))=catalog_term(?2)
-        AND NOT EXISTS (SELECT 1 FROM window_membership m WHERE m.platform=v.platform AND m.post=v.post AND m.term=catalog_term(?2))
-        AND NOT EXISTS (SELECT 1 FROM window_removal r WHERE r.platform=v.platform AND r.post=v.post AND r.term=catalog_term(?2))))";
+    OR EXISTS (
+        SELECT 1 FROM (
+            SELECT o.topic,c.session_mode,c.session_key,
+                ROW_NUMBER() OVER (session ORDER BY (o.topic IS NOT NULL) DESC,o.checked DESC,o.check_id DESC) AS topic_order,
+                FIRST_VALUE(o.title) OVER (session ORDER BY (o.title IS NOT NULL) DESC,o.checked DESC,o.check_id DESC) AS title,
+                FIRST_VALUE(CASE WHEN o.tags_known THEN o.check_id END)
+                    OVER (session ORDER BY o.tags_known DESC,o.checked DESC,o.check_id DESC) AS tag_check
+            FROM observed_video o JOIN account_check c ON c.id=o.check_id
+            WHERE o.platform=v.platform AND o.post=v.post
+            WINDOW session AS (PARTITION BY c.session_mode,c.session_key)
+        ) s WHERE s.topic_order=1 AND catalog_term(COALESCE(s.topic,'Uncategorized'))=catalog_term(?2)
+          AND NOT EXISTS (SELECT 1 FROM window_membership m WHERE m.platform=v.platform AND m.post=v.post
+              AND m.term=catalog_term(?2) AND m.session_mode=s.session_mode
+              AND catalog_session_key(m.session_mode,m.session_label)=s.session_key)
+          AND NOT EXISTS (SELECT 1 FROM window_removal r WHERE r.platform=v.platform AND r.post=v.post
+              AND r.term=catalog_term(?2) AND r.session_mode=s.session_mode
+              AND catalog_session_key(r.session_mode,r.session_label)=s.session_key
+              AND r.window=catalog_window(v.platform,v.creative_format,v.handle,
+                  EXISTS(SELECT 1 FROM hashtag h WHERE h.platform=v.platform AND h.post=v.post
+                      AND h.tag IN ('short','shorts') AND h.check_id=s.tag_check),s.title))))";
 
 /// Write niche-wide hashtag metrics into `<root>/<search_term>/<platform>/hashtags.json`.
 pub(super) fn write_niche_hashtag_metrics(
@@ -1513,10 +1537,10 @@ pub(super) fn write_creator_hashtag_metrics(
     Ok(path)
 }
 
-fn same_directory(first: &Path, second: &Path) -> Result<bool> {
+fn directory_identity(path: &Path) -> Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
-    let (a, b) = (fs::metadata(first)?, fs::metadata(second)?);
-    Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+    let metadata = fs::metadata(path)?;
+    Ok((metadata.dev(), metadata.ino()))
 }
 
 fn export_metadata(file: &Path, term: &str, platform: &str, scope: &str) -> Option<Value> {
@@ -1526,7 +1550,7 @@ fn export_metadata(file: &Path, term: &str, platform: &str, scope: &str) -> Opti
     let meta = crate::read::<Value>(file).ok()?;
     (meta["scope"] == scope
         && meta["platform"] == platform
-        && meta["searchTerm"].as_str()?.trim().to_lowercase() == term.to_lowercase())
+        && super::topic_key(meta["searchTerm"].as_str()?) == super::topic_key(term))
     .then_some(meta)
 }
 
@@ -1557,10 +1581,21 @@ pub(super) fn write_all_hashtag_metrics_for_topic(
     drop(creator_stmt);
     // Include previously exported creators so removing the last member refreshes their file to zero.
     let term_dir = root.join(topic_folder(trimmed));
-    let legacy_dir = root.join(legacy_topic_folder(trimmed));
-    let mut directories = vec![(&term_dir, false)];
-    if legacy_dir.is_dir() && !legacy_dir.is_symlink() && !same_directory(&term_dir, &legacy_dir)? {
-        directories.push((&legacy_dir, true));
+    let mut retired = std::collections::BTreeSet::from([root.join(legacy_topic_folder(trimmed)),
+        root.join(folder_for_topic_key(&trimmed.to_lowercase()))]);
+    let mut aliases = tx.prepare("SELECT alias FROM topic_export_alias WHERE term=?1")?;
+    for alias in aliases.query_map([super::topic_key(trimmed)], |row| row.get::<_, String>(0))? {
+        let alias = alias?;
+        retired.insert(root.join(folder_for_topic_key(&alias.trim().to_lowercase())));
+        retired.insert(root.join(legacy_topic_folder(&alias)));
+    }
+    drop(aliases);
+    let mut seen = std::collections::BTreeSet::from([directory_identity(&term_dir)?]);
+    let mut directories = vec![(term_dir, false)];
+    for dir in retired {
+        if dir.is_dir() && !dir.is_symlink() && seen.insert(directory_identity(&dir)?) {
+            directories.push((dir, true));
+        }
     }
     let mut obsolete = Vec::new();
     for (dir, legacy) in directories {

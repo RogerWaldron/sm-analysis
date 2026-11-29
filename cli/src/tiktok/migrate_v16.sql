@@ -20,9 +20,4 @@ SELECT t.term,t.window,t.session_mode,t.session_label,t.last_pruned_at,
             (d.term,d.window,d.session_mode,d.session_label,d.platform,d.post,d.dropped_at)=
             (r.term,r.window,r.session_mode,r.session_label,r.platform,r.post,r.scraped_at)))
 FROM window_sync_time t WHERE last_pruned_at>0;
--- A retained shared lesson is not authority to undo an explicit catalog deletion.
-CREATE TABLE IF NOT EXISTS disk_import_exclusion (
-    platform TEXT NOT NULL, post TEXT NOT NULL,
-    PRIMARY KEY(platform,post)
-) WITHOUT ROWID;
 PRAGMA user_version=16;

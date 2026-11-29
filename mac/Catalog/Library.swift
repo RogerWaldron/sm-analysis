@@ -160,6 +160,14 @@ struct Library: Decodable, Sendable {
         })
     }
 
+    func windowPartition(forTerm term: String, window: RankingWindow, scope: SessionDataScope) -> WindowPartition {
+        let query = AnalyticsCore.normalizedTerm(term)
+        guard !query.isEmpty else { return .empty }
+        let matching = videos.compactMap { $0.projected(in: scope) }
+            .filter { $0.matchesTerm(query, in: scope, includeHandle: true) }
+        return windowPartition(forTerm: query, window: window, videos: matching, scope: scope)
+    }
+
     func windowPartition(
         forTerm term: String,
         window: RankingWindow,

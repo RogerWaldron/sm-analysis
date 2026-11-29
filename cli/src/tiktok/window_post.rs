@@ -78,6 +78,7 @@ impl WindowPost<'_> {
             "DELETE FROM video_comment WHERE platform=?1 AND post=?2",
             [self.platform, self.post],
         )?;
+        tx.execute("INSERT OR IGNORE INTO disk_import_exclusion VALUES (?1,?2)", [self.platform,self.post])?;
         Ok(tx.execute(
             "DELETE FROM video WHERE platform=?1 AND post=?2",
             [self.platform, self.post],
@@ -97,6 +98,15 @@ impl WindowPost<'_> {
                 at
             ],
         )?;
+        Ok(())
+    }
+
+    pub(super) fn record_later_absences(&self, tx: &Connection, since: i64) -> Result<()> {
+        tx.execute("INSERT OR IGNORE INTO favorite_drop
+            SELECT term,window,session_mode,session_label,?5,?6,scraped_at FROM completed_ranking
+            WHERE (term,window,session_mode,session_label)=(?1,?2,?3,?4) AND scraped_at>?7
+              AND NOT EXISTS (SELECT 1 FROM json_each(assignments) WHERE key=?6)",
+            params![self.term,self.window,self.mode,self.label,self.platform,self.post,since])?;
         Ok(())
     }
 

@@ -67,6 +67,11 @@ struct FollowersBatchPayload: Encodable, Sendable {
 struct BatchRecordReport: Decodable, Sendable {
     let saved: Int
     let errors: [String]
+    var exportError: String? = nil
+
+    var issues: [String] {
+        errors + (exportError.map { ["Hashtag export failed after saving observations. " + $0] } ?? [])
+    }
 }
 
 struct SyncWindowEntryPayload: Encodable, Sendable {

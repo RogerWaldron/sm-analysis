@@ -75,3 +75,15 @@
 | FP-74, FP-75 | Refresh the affected topics for shared observations and give colliding topics independent export locations. Compare niche and creator files across updates, export orders and existing folders. |
 | FP-76 | Preserve the count returned by each committed operation across cancellation. Exercise cancellation before saving, between windows and during reload. |
 | FP-77, FP-78 | Combine eligible per-account legacy observations and date feed signals from the evidence that introduced them. Check independent removals, a newly disclosed ad and a read momentum signal after a metadata change. |
+
+## FP-79 through FP-89
+
+| Findings | Repair and verification |
+| --- | --- |
+| FP-79, FP-80 | Validate delayed completion entries and reconcile favorite sightings with intervening completed windows. Compare arrival permutations and a corrected replay. |
+| FP-81 | Suppress stale lesson imports when pruning the last observation. Exercise organization and a genuine later sighting. |
+| FP-82, FP-83, FP-89 | Report committed batch counts separately from export failures and refresh summaries after deletion and ad changes. Compare files with explicit regeneration. |
+| FP-84, FP-87 | Derive export eligibility and visible ranking counts from the selected session rules. Check a post surviving in only one account. |
+| FP-85 | Disambiguate default creator IDs while preserving established and explicitly linked accounts. Check independent exports and edits. |
+| FP-86 | Normalize topic identity across storage and export paths and reconcile existing alias rankings. Test both fresh writes and a version 16 upgrade. |
+| FP-88 | Decode the ordered primary results and continuations before admitting a complete window. Exercise mixed renderers and an unrelated secondary shelf. |
