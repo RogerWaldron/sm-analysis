@@ -368,7 +368,7 @@ struct SearchTermDashboardView: View {
 
     private var savedComments: [(handle: CreatorHandle, text: String, likes: Int?)] {
         topBreakoutVideos.flatMap { video in
-            (video.savedComments ?? []).map { (handle: video.handle, text: $0.text, likes: $0.likes) }
+            video.usableComments.map { (handle: video.handle, text: $0.text, likes: $0.likes) }
         }
         .sorted { ($0.likes ?? -1) > ($1.likes ?? -1) }
     }
@@ -530,7 +530,7 @@ struct SearchTermDashboardView: View {
                     SwissKPIStrip(items: [
                         SwissKPIItem(label: "Views", value: video.views.map { SwissNumber.compact($0) } ?? "—", detail: video.viewsDelta.flatMap { $0 > 0 ? "+\(SwissNumber.compact($0)) delta" : nil } ?? "Total"),
                         SwissKPIItem(label: "Likes", value: video.likes.map { SwissNumber.compact($0) } ?? "—", detail: video.likeRate.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))% rate" } ?? "—"),
-                        SwissKPIItem(label: "Comments", value: video.comments.map { SwissNumber.compact($0) } ?? "—", detail: "\(video.savedComments?.count ?? 0) mined"),
+                        SwissKPIItem(label: "Comments", value: video.comments.map { SwissNumber.compact($0) } ?? "—", detail: "\(video.usableComments.count) mined"),
                         SwissKPIItem(label: "Shares", value: video.shares.map { SwissNumber.compact($0) } ?? "—", detail: video.isLikelyAd ? "Ad / Sponsored" : "Organic"),
                         SwissKPIItem(
                             label: "Weighted Eng.",
@@ -1867,7 +1867,7 @@ struct SearchTermDashboardView: View {
                 creativeFormat: formatTag,
                 cta: video.ctaText ?? video.parsedDeconstruction?.cta,
                 outlierNote: map[video.postKey]?.best?.badgeText,
-                sampleComments: (video.savedComments ?? []).map(\.text)
+                sampleComments: video.usableComments.map(\.text)
             )
         }
         generatedBrief = CreativeBriefGenerator.instantBrief(

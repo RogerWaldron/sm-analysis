@@ -411,7 +411,8 @@ struct VideoCreativeToolsSection: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(SwissColor.canvas)
                 .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
-            } else if let comments = video.savedComments, !comments.isEmpty {
+            } else if !video.usableComments.isEmpty {
+                let comments = video.usableComments
                 VStack(alignment: .leading, spacing: 4) {
                     SwissKicker("Saved Comments (\(comments.count))")
                     ForEach(comments.prefix(4)) { comment in
@@ -475,7 +476,7 @@ struct VideoCreativeToolsSection: View {
             creatorID: video.creatorId
         ).authHeader
         runAction(activity: "Mining comments & VoC…") {
-            var texts = (video.savedComments ?? []).map(\.text)
+            var texts = video.usableComments.map(\.text)
             var savedCount: Int?
             if texts.isEmpty {
                 let scraped = try await CommentMiner.scrapeComments(

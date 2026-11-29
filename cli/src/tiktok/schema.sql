@@ -194,4 +194,4 @@ CREATE TABLE window_membership (
 CREATE INDEX window_membership_lookup ON window_membership(term, window, session_mode, session_label, status, current_rank);
 
 PRAGMA application_id = 1397576780;
-PRAGMA user_version = 10;
+PRAGMA user_version = 11;

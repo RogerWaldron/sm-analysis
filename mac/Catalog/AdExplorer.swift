@@ -716,7 +716,7 @@ struct AdExplorerView: View {
                 creativeFormat: ad.creativeFormat ?? ad.parsedDeconstruction?.creativeFormat,
                 cta: ad.ctaText ?? ad.parsedDeconstruction?.cta,
                 outlierNote: outliers[ad.id]?.best?.badgeText,
-                sampleComments: (ad.savedComments ?? []).map(\.text)
+                sampleComments: ad.usableComments.map(\.text)
             )
         }
         let topic = selectedTopic ?? selectedBrand ?? sourceAds.first?.topic ?? "Mobile App Ad"
@@ -903,7 +903,7 @@ private struct AdInspector: View {
 
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        SwissKicker("Comments & VoC (\(video.savedComments?.count ?? 0))")
+                        SwissKicker("Comments & VoC (\(video.usableComments.count))")
                         Spacer()
                         Button("Mine VoC") { mineCommentsAndVoC() }
                             .buttonStyle(SwissOutlineButtonStyle(compact: true))
@@ -922,8 +922,8 @@ private struct AdInspector: View {
                             Text("Verbatim phrases").font(SwissFont.microStrong)
                             ForEach(voc.verbatimPhrases, id: \.self) { Text("“\($0)”").font(SwissFont.micro).foregroundStyle(SwissColor.inkSecondary) }
                         }
-                    } else if let comments = video.savedComments, !comments.isEmpty {
-                        ForEach(comments.prefix(4)) { comment in
+                    } else if !video.usableComments.isEmpty {
+                        ForEach(video.usableComments.prefix(4)) { comment in
                             Text("— \(comment.text)").font(SwissFont.micro).foregroundStyle(SwissColor.inkSecondary)
                         }
                     }
@@ -1098,7 +1098,7 @@ private struct AdInspector: View {
         Task {
             defer { localBusy = false }
             do {
-                var texts = (video.savedComments ?? []).map(\.text)
+                var texts = video.usableComments.map(\.text)
                 if texts.isEmpty {
                     let scraped = try await CommentMiner.scrapeComments(
                         for: video,

@@ -95,6 +95,7 @@ enum CommentOpportunityAnalyzer {
         case accept(String)
         case ignoredTooShort
         case ignoredEmojiOnly
+        case ignoredInternalKey
     }
 
     static let minimumCharacterCount = 5
@@ -153,6 +154,38 @@ enum CommentOpportunityAnalyzer {
         return false
     }
 
+    private static let internalKeyPrefixes: [String] = [
+        "pc_web_",
+        "web_explorepage_",
+        "webapp_",
+        "tiktok_web_",
+        "tt_web_",
+        "explorepage_",
+    ]
+
+    /// Detects internal web UI / i18n / telemetry keys (e.g. `pc_web_explorePage_topics_comedy`,
+    /// `Web_explorePage_dynamicCategories_celebTV`, `explore.page.topics.comedy`) so scraper noise
+    /// never pollutes Voice-of-Customer comments or opportunity signals.
+    static func isInternalIdentifier(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let lower = trimmed.lowercased()
+        if internalKeyPrefixes.contains(where: { lower.hasPrefix($0) }) {
+            return true
+        }
+        if trimmed.contains(where: \.isWhitespace) || trimmed.hasPrefix("@") || trimmed.hasPrefix("#") {
+            return false
+        }
+        let isASCIIIdent = trimmed.utf8.allSatisfy { b in
+            (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 46 || b == 45
+        }
+        guard isASCIIIdent else { return false }
+        if trimmed.contains("_") {
+            return true
+        }
+        return trimmed.split(separator: ".").count >= 3
+    }
+
     static func evaluateFilter(_ raw: String) -> FilterDecision {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.count < minimumCharacterCount {
@@ -160,6 +193,9 @@ enum CommentOpportunityAnalyzer {
         }
         if isEmojiOnly(trimmed) {
             return .ignoredEmojiOnly
+        }
+        if isInternalIdentifier(trimmed) {
+            return .ignoredInternalKey
         }
         return .accept(trimmed)
     }
@@ -291,6 +327,8 @@ enum CommentOpportunityAnalyzer {
                     continue
                 case .ignoredEmojiOnly:
                     ignoredEmoji += 1
+                    continue
+                case .ignoredInternalKey:
                     continue
                 case .accept(let value):
                     clean = value
@@ -463,22 +501,56 @@ enum CommentMiner {
         }
     }
 
+    private static let uiChromePhrases: Set<String> = [
+        "log in", "sign up", "following", "for you", "explore", "upload",
+        "privacy policy", "terms of service", "community guidelines",
+        "tiktok - make your day", "get app", "get coins", "business suite",
+        "creator academy", "safety center", "transparency", "accessibility",
+        "copyright", "help center", "contact us", "advertise", "developers",
+    ]
+
+    private static func decodeBasicHTMLEntities(_ text: String) -> String {
+        text.replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&#x27;", with: "'")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&nbsp;", with: " ")
+    }
+
     static func parseComments(from page: FirecrawlLocalScraper.PageResult, platform: Platform) -> [ScrapedCommentItem] {
         let rawTexts: [String] = switch platform {
         case .tiktok:
-            page.html.matches(of: /"text"\s*:\s*"([^"\\]{5,240})"/).map { String($0.1) }
+            {
+                var candidates: [String] = []
+                // 1. Prefer rendered TikTok DOM comment nodes when present.
+                for match in page.html.matches(of: /data-e2e="comment-level-[12]"[^>]*>(.*?)<\/(?:p|span|div)>/) {
+                    let stripped = String(match.1)
+                        .replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
+                    candidates.append(decodeBasicHTMLEntities(stripped))
+                }
+                // 2. Fallback / merge with JSON comment `"text"` payloads (filtered below to exclude
+                //    internal web/i18n keys like `pc_web_explorePage_*` before taking `.prefix(30)`).
+                for match in page.html.matches(of: /"text"\s*:\s*"([^"\\]{5,240})"/) {
+                    candidates.append(String(match.1))
+                }
+                return candidates
+            }()
         case .youtube:
             page.html.matches(of: /"contentText"\s*:\s*\{"runs"\s*:\s*\[\{"text"\s*:\s*"([^"\\]{5,240})"/).map { String($0.1) }
         }
         return rawTexts
             .map {
                 $0.replacingOccurrences(of: "\\n", with: " ")
+                    .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            .filter {
-                $0.count <= 320
-                    && !$0.hasPrefix("http")
-                    && CommentOpportunityAnalyzer.isProcessable($0)
+            .filter { candidate in
+                candidate.count <= 320
+                    && !candidate.hasPrefix("http")
+                    && !uiChromePhrases.contains(candidate.lowercased())
+                    && CommentOpportunityAnalyzer.isProcessable(candidate)
             }
             .uniqued { $0.lowercased() }
             .prefix(30)

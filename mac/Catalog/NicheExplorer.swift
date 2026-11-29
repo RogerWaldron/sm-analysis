@@ -1257,7 +1257,7 @@ struct NicheExplorerView: View {
                     SwissKPIStrip(items: [
                         SwissKPIItem(label: "Views", value: video.views.map { SwissNumber.compact($0) } ?? "—", detail: video.viewsDelta.flatMap { $0 > 0 ? "+\(SwissNumber.compact($0)) delta" : nil } ?? "Total"),
                         SwissKPIItem(label: "Likes", value: video.likes.map { SwissNumber.compact($0) } ?? "—", detail: video.likeRate.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))% rate" } ?? "—"),
-                        SwissKPIItem(label: "Comments", value: video.comments.map { SwissNumber.compact($0) } ?? "—", detail: "\(video.savedComments?.count ?? 0) mined"),
+                        SwissKPIItem(label: "Comments", value: video.comments.map { SwissNumber.compact($0) } ?? "—", detail: "\(video.usableComments.count) mined"),
                         SwissKPIItem(label: "Shares", value: video.shares.map { SwissNumber.compact($0) } ?? "—", detail: video.isLikelyAd ? "Ad / Sponsored" : "Organic"),
                         SwissKPIItem(
                             label: "Weighted Eng.",
@@ -2400,7 +2400,7 @@ struct NicheExplorerView: View {
                 creativeFormat: formatTag,
                 cta: matchingVideo?.ctaText,
                 outlierNote: outliers[post.postKey]?.best?.badgeText,
-                sampleComments: matchingVideo?.savedComments?.map(\.text) ?? []
+                sampleComments: matchingVideo?.usableComments.map(\.text) ?? []
             )
         }
         let topicName = activeResponse?.query ?? query

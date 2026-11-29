@@ -626,6 +626,38 @@ struct CommentInput {
     likes: Option<i64>,
 }
 
+fn is_internal_comment_key(raw: &str) -> bool {
+    let text = raw.trim();
+    if text.is_empty() {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    const PREFIXES: &[&str] = &[
+        "pc_web_",
+        "web_explorepage_",
+        "webapp_",
+        "tiktok_web_",
+        "tt_web_",
+        "explorepage_",
+    ];
+    if PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        return true;
+    }
+    if text.chars().any(char::is_whitespace) || text.starts_with('@') || text.starts_with('#') {
+        return false;
+    }
+    let is_ascii_ident = text
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
+    if !is_ascii_ident {
+        return false;
+    }
+    if text.contains('_') {
+        return true;
+    }
+    text.split('.').filter(|s| !s.is_empty()).count() >= 3
+}
+
 fn save_comments(db: &mut Connection, file: &Path) -> Result<usize> {
     let file = fs::canonicalize(file).context("opening comments file")?;
     let input: SaveCommentsInput = crate::read(&file)?;
@@ -641,7 +673,7 @@ fn save_comments(db: &mut Connection, file: &Path) -> Result<usize> {
     let mut saved = 0usize;
     for item in input.comments {
         let text = item.text.trim();
-        if text.is_empty() {
+        if text.is_empty() || is_internal_comment_key(text) {
             continue;
         }
         let cid = item
@@ -1478,7 +1510,7 @@ fn connect(path: &Path) -> Result<Connection> {
         )?;
         ensure!(empty, "selected database already contains other tables");
         tx.execute_batch(include_str!("schema.sql"))?;
-    } else if app == CREATOR_DB_APP_ID && (1..=10).contains(&version) {
+    } else if app == CREATOR_DB_APP_ID && (1..=11).contains(&version) {
         if version < 2 {
             tx.execute_batch(
                 "ALTER TABLE account_check ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated'));
@@ -1681,6 +1713,22 @@ fn connect(path: &Path) -> Result<Connection> {
                  CREATE INDEX IF NOT EXISTS window_membership_lookup ON window_membership(term, window, session_mode, session_label, status, current_rank);
                  PRAGMA user_version = 10;",
             )?;
+        }
+        if version < 11 {
+            let rows: Vec<(String, String, String, String)> = {
+                let mut stmt = tx.prepare("SELECT platform, post, comment_id, text FROM video_comment")?;
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for (platform, post, comment_id, text) in rows {
+                if is_internal_comment_key(&text) {
+                    tx.execute(
+                        "DELETE FROM video_comment WHERE platform=?1 AND post=?2 AND comment_id=?3",
+                        params![platform, post, comment_id],
+                    )?;
+                }
+            }
+            tx.execute_batch("PRAGMA user_version = 11;")?;
         }
     } else {
         bail!(
@@ -2031,4 +2079,22 @@ pub fn run(args: CatalogArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_internal_comment_key;
+
+    #[test]
+    fn internal_comment_keys_are_rejected() {
+        assert!(is_internal_comment_key("pc_web_explorePage_topics_comedy"));
+        assert!(is_internal_comment_key("pc_web_explorePage_all"));
+        assert!(is_internal_comment_key("Web_explorePage_dynamicCategories_celebTV"));
+        assert!(is_internal_comment_key("webapp_nav_home"));
+        assert!(is_internal_comment_key("explore.page.topics.comedy"));
+        assert!(!is_internal_comment_key("@sign_coach"));
+        assert!(!is_internal_comment_key("#asl_learning"));
+        assert!(!is_internal_comment_key("Does this app work offline?"));
+        assert!(!is_internal_comment_key("I use Lingvano every morning!"));
+    }
 }

@@ -64,7 +64,7 @@ struct HookBankView: View {
         var results: [(video: Video, comment: SavedComment)] = []
         for video in library.videos {
             if let selectedTopic, video.topic?.caseInsensitiveCompare(selectedTopic) != .orderedSame { continue }
-            for comment in video.savedComments ?? [] {
+            for comment in video.usableComments {
                 if !q.isEmpty && !comment.text.lowercased().contains(q) && !video.handle.canonical.contains(q) {
                     continue
                 }

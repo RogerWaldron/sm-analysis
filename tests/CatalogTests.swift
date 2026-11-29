@@ -651,9 +651,10 @@ struct CatalogTests {
         try expectEqual(YouTubeLocalScraper.parseRelativeDate("yesterday", now: anchor), anchor.addingTimeInterval(-86_400))
         try expectEqual(YouTubeLocalScraper.parseRelativeDate("just now", now: anchor), nil)
 
-        // CommentMiner with stub HTTP transport
+        // CommentMiner with stub HTTP transport (including TikTok internal i18n keys & DOM comments)
         let ttVideo = try decodeVideo(platform: "tiktok", postId: "999", handle: "SignStar")
-        let ttHTML = #"{"comments":[{"text":"Does this app work offline?"},{"text":"Does this app work offline?"},{"text":"nice"},{"text":"🔥🔥🔥🔥🔥"},{"text":"https://spam.example.com"},{"text":"Love the finger spelling drills!"}]}"#
+        let junkPrefix = (0..<35).map { #"{"text":"pc_web_explorePage_topics_cat_\#($0)"}"# }.joined(separator: ",")
+        let ttHTML = #"<p data-e2e="comment-level-1"><span>Can you add Android support?</span></p>{"nav":["# + junkPrefix + #",{"text":"Web_explorePage_dynamicCategories_celebTV"},{"text":"Log in"}],"comments":[{"text":"Does this app work offline?"},{"text":"Does this app work offline?"},{"text":"nice"},{"text":"🔥🔥🔥🔥🔥"},{"text":"https://spam.example.com"},{"text":"Love the finger spelling drills!"}]}"#
         let fcPayload = try JSONSerialization.data(withJSONObject: [
             "data": ["markdown": "", "rawHtml": ttHTML, "html": ttHTML, "links": []]
         ])
@@ -662,9 +663,10 @@ struct CatalogTests {
             localBaseURL: "http://localhost:3002",
             httpLoader: { req in (fcPayload, makeHTTPResponse(url: req.url!, status: 200)) }
         )
-        try expectEqual(scraped.count, 2, "Should dedupe and filter short/URL comments")
-        try expectEqual(scraped[0].text, "Does this app work offline?")
-        try expectEqual(scraped[1].text, "Love the finger spelling drills!")
+        try expectEqual(scraped.count, 3, "Should reject internal keys/UI chrome/short/URLs and keep DOM + real JSON comments")
+        try expectEqual(scraped[0].text, "Can you add Android support?")
+        try expectEqual(scraped[1].text, "Does this app work offline?")
+        try expectEqual(scraped[2].text, "Love the finger spelling drills!")
     }
 
     private static func testPersistenceStores() async throws {
@@ -972,6 +974,10 @@ struct CatalogTests {
         try expectEqual(CommentOpportunityAnalyzer.evaluateFilter(" 😂 ❤️ 👍 🙌 ✨ "), .ignoredEmojiOnly)
         try expectEqual(CommentOpportunityAnalyzer.evaluateFilter("12345"), .accept("12345"))
         try expectEqual(CommentOpportunityAnalyzer.evaluateFilter("  @brand "), .accept("@brand"))
+        try expectEqual(CommentOpportunityAnalyzer.evaluateFilter("@sign_coach"), .accept("@sign_coach"))
+        try expectEqual(CommentOpportunityAnalyzer.evaluateFilter("pc_web_explorePage_topics_comedy"), .ignoredInternalKey)
+        try expectEqual(CommentOpportunityAnalyzer.evaluateFilter("Web_explorePage_dynamicCategories_celebTV"), .ignoredInternalKey)
+        try expectEqual(CommentOpportunityAnalyzer.evaluateFilter("explore.page.topics.comedy"), .ignoredInternalKey)
 
         // 2. Three opportunity sources: frustration, request, mention ("i use", "@", "website", "app")
         let videoJSON: [String: Any] = [

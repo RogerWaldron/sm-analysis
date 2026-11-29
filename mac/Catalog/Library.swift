@@ -570,6 +570,9 @@ struct Video: Decodable, Identifiable, Sendable {
 
     var downloaded: Bool { localMedia.isDownloaded }
     var moviePath: String? { localMedia.path }
+    var usableComments: [SavedComment] {
+        (savedComments ?? []).filter { CommentOpportunityAnalyzer.isProcessable($0.text) }
+    }
     var parsedDeconstruction: CreativeDeconstruction? { deconstruction }
     var previousViews: Int? { momentum?.previousViews }
     var viewsDelta: Int? { momentum?.viewsDelta }
