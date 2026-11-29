@@ -1167,7 +1167,7 @@ fn upgrading_v11_preserves_scope_and_recovers_chronological_rank() {
     assert_eq!(db.json(&["library"])["nicheCreators"].as_array().unwrap().len(), 2);
     let conn = rusqlite::Connection::open(path).unwrap();
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 19);
+    assert_eq!(version, 20);
 }
 
 #[test]
@@ -2868,6 +2868,10 @@ fn migration_retires_unopposed_losing_measurement_and_republishes_shared_post() 
     let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
     let archived: i64 = conn.query_row("SELECT views FROM superseded_window_check JOIN observation USING(check_id) WHERE post='v2'", [], |r| r.get(0)).unwrap();
     assert_eq!(archived, 999);
+    assert_eq!(db.json(&["delete-topic", "shared"])["removed"], 1);
+    let mut replacement = ranked(2, 1);
+    replacement["creator"] = json!("newowner");
+    assert_eq!(db.sync(3000, vec![replacement], json!({"term":"new"}))["saved"], 1);
 }
 
 #[test]
@@ -2988,4 +2992,171 @@ fn hashtag_exports_preserve_totals_beyond_u64_and_allow_other_writes() {
         serde_json::from_slice(&fs::read(root.join("coffee/tiktok/hashtags.json")).unwrap())
             .unwrap();
     assert_eq!(coffee["sponsoredPosts"], 1);
+}
+
+#[test]
+fn sealed_replays_validate_the_observation_across_owner_resolution() {
+    for first in ["youtube_creator", "author"] {
+        let db = Catalog::new();
+        let mut accepted = ranked(1, 1);
+        accepted["creator"] = json!(first);
+        let options = json!({"term":"coffee","complete":true});
+        assert_eq!(
+            db.sync(1000, vec![accepted.clone()], options.clone())["saved"],
+            1
+        );
+        db.ok(&["resolve-youtube-owner", "v1", "author"]);
+        let mut changed = accepted.clone();
+        changed["creator"] = json!(if first == "author" {
+            "youtube_creator"
+        } else {
+            "author"
+        });
+        changed["video"]["views"] = json!(999);
+        assert_eq!(db.sync(1000, vec![changed], options.clone())["saved"], 0);
+        assert_eq!(db.sync(1000, vec![accepted], options)["errors"], json!([]));
+        let history = db.json(&["history", "v1", "--platform", "youtube"]);
+        assert_eq!(history.as_array().unwrap().len(), 1);
+        assert_eq!(history[0]["views"], 100);
+    }
+}
+
+#[test]
+fn switching_folders_retains_owned_paths_and_rechecks_discovery() {
+    let db = Catalog::new();
+    let a = db.0.path().join("A");
+    let b = db.0.path().join("B");
+    let away = db.0.path().join("offline");
+    fs::create_dir(&a).unwrap();
+    fs::create_dir(&b).unwrap();
+    db.ok(&["media-folder", a.to_str().unwrap()]);
+    let discovered = a.join("retired.mov");
+    let lesson = a.join("tea/author/tiktok/Content/1/source.mp4");
+    let retained = a.join("123.mp4");
+    fs::create_dir_all(lesson.parent().unwrap()).unwrap();
+    for path in [&discovered, &lesson, &retained] {
+        fs::write(path, b"movie").unwrap();
+    }
+    db.save(&check(
+        1000,
+        json!([{"postId":"1","topic":"tea"},
+        {"postId":"2","topic":"tea","moviePath":retained},
+        {"postId":"3","topic":"tea","moviePath":discovered}]),
+    ));
+    db.ok(&["media-folder", b.to_str().unwrap()]);
+    assert!(b.join("tea/tiktok/hashtags.json").is_file());
+    fs::rename(&a, &away).unwrap();
+    assert_eq!(db.json(&["delete-topic", "tea"])["removed"], 3);
+    db.save(&check(2000, json!([{"postId":"123","topic":"coffee"}])));
+    fs::rename(away, &a).unwrap();
+    db.ok(&["media-folder", a.to_str().unwrap()]);
+    assert!(a.join("coffee/tiktok/hashtags.json").is_file());
+    assert!(!lesson.exists() && !discovered.exists());
+    assert_eq!(fs::read(retained).unwrap(), b"movie");
+    assert_eq!(db.json(&["library"])["videos"][0]["downloaded"], true);
+}
+
+#[test]
+fn merged_alias_partial_history_survives_v18_and_v19_upgrades() {
+    for version in [18, 19] {
+        let db = Catalog::new();
+        db.sync(500, vec![ranked(2, 1)], json!({"term":"shared"}));
+        let mut partial = ranked(2, 1);
+        partial["video"]["views"] = json!(999);
+        partial["video"]["topic"] = json!("cafe\u{301}");
+        db.sync(1000, vec![partial], json!({"term":"café"}));
+        db.sync(
+            1000,
+            vec![ranked(1, 1)],
+            json!({"term":"café","complete":true}),
+        );
+        let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO topic_export_alias VALUES ('café',?1)",
+            ["cafe\u{301}"],
+        )
+        .unwrap();
+        if version == 19 {
+            conn.execute_batch("INSERT INTO superseded_window_check
+                SELECT id,scope FROM account_check WHERE checked=1000 AND scope LIKE 'post:v2:%';
+                UPDATE account_check SET scope='post:retired-window:'||id WHERE id IN (SELECT check_id FROM superseded_window_check);").unwrap();
+        }
+        conn.pragma_update(None, "user_version", version).unwrap();
+        let history = db.json(&["history", "v2", "--platform", "youtube"]);
+        assert_eq!(history.as_array().unwrap().len(), 2);
+        assert_eq!(history[1]["views"], 999);
+        assert_eq!(history[1]["needsMigrationReview"], true);
+    }
+}
+
+#[test]
+fn upgrade_reconciles_replays_and_preserves_separate_owner_evidence() {
+    for corroborated in [false, true] {
+        let db = Catalog::new();
+        let mut accepted = ranked(1, 1);
+        accepted["creator"] = json!("youtube_creator");
+        db.sync(
+            1000,
+            vec![accepted],
+            json!({"term":"coffee","complete":true}),
+        );
+        let mut duplicate = ranked(1, 1);
+        duplicate["video"]["views"] = json!(999);
+        duplicate["video"]["topic"] = json!("coffee");
+        db.sync(1000, vec![duplicate], json!({"term":"other"}));
+        if corroborated {
+            db.sync(2000, vec![ranked(1, 1)], json!({"term":"confirmed"}));
+        }
+        // Before schema 20, changing the handle could write a second check for the same rank.
+        let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+        conn.execute_batch("DELETE FROM rank_snapshot WHERE term='other';
+            DELETE FROM window_membership WHERE term='other';
+            UPDATE account_check SET scope=replace(scope,':youtube_long:other',':youtube_long:coffee')
+                WHERE scope LIKE '%:youtube_long:other';
+            PRAGMA user_version=19;").unwrap();
+        let videos = db.json(&["library"])["videos"].as_array().unwrap().clone();
+        assert_eq!(videos.len(), 1);
+        assert_eq!(
+            videos[0]["handle"],
+            if corroborated {
+                "author"
+            } else {
+                "youtube_creator"
+            }
+        );
+        let history = db.json(&["history", "v1", "--platform", "youtube"]);
+        assert_eq!(
+            history.as_array().unwrap().len(),
+            if corroborated { 2 } else { 1 }
+        );
+        assert_eq!(history[0]["views"], 100);
+        if !corroborated {
+            db.ok(&["resolve-youtube-owner", "v1", "confirmed"]);
+        }
+    }
+}
+
+#[test]
+fn deletion_preserves_external_attachments_and_ambiguous_discoveries() {
+    let db = Catalog::new();
+    let external = db.0.path().join("external.mov");
+    fs::write(&external, b"external").unwrap();
+    db.save(&check(
+        1000,
+        json!([{"postId":"1","topic":"old","moviePath":external}]),
+    ));
+    let result = db.json(&["delete-topic", "old"]);
+    assert_eq!(result["removed"], 1);
+    assert!(result["publicationError"].is_null());
+    assert!(external.is_file());
+    let root = db.0.path().join("media");
+    fs::create_dir(&root).unwrap();
+    db.ok(&["media-folder", root.to_str().unwrap()]);
+    for ext in ["mp4", "mov"] {
+        fs::write(root.join(format!("42.{ext}")), b"candidate").unwrap();
+    }
+    db.save(&check(2000, json!([{"postId":"42","topic":"old"}])));
+    assert_eq!(db.json(&["library"])["videos"][0]["downloaded"], false);
+    assert_eq!(db.json(&["delete-topic", "old"])["removed"], 1);
+    assert!(root.join("42.mp4").is_file() && root.join("42.mov").is_file());
 }

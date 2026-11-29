@@ -1204,7 +1204,7 @@ struct SearchTermDashboardView: View {
                             .foregroundStyle(SwissColor.inkSecondary)
                             .frame(width: 52, alignment: .trailing)
 
-                        Text(SwissNumber.compact(creator.totalViews))
+                        Text(SwissNumber.compact(Double(creator.totalViews)))
                             .font(SwissFont.tabularStrong)
                             .foregroundStyle(SwissColor.ink)
                             .frame(width: 68, alignment: .trailing)

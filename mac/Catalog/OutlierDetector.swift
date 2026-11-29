@@ -18,14 +18,14 @@ struct OutlierSignal: Identifiable, Sendable {
         if isRate {
             return "\((value * 100).formatted(.number.precision(.fractionLength(1))))%"
         }
-        return Int(value.rounded()).formatted(.number.notation(.compactName))
+        return value.rounded().formatted(.number.notation(.compactName))
     }
 
     var formattedPeerMedian: String {
         if isRate {
             return "\((peerMedian * 100).formatted(.number.precision(.fractionLength(1))))%"
         }
-        return Int(peerMedian.rounded()).formatted(.number.notation(.compactName))
+        return peerMedian.rounded().formatted(.number.notation(.compactName))
     }
 
     var detailText: String {
@@ -42,23 +42,32 @@ struct PostOutlierSummary: Sendable {
 
 struct OutlierMetricItem<ID: Hashable & Sendable>: Sendable {
     let id: ID
-    let metrics: EngagementMetrics
+    let views: Int128?
+    let likes: Int128?
+    let comments: Int128?
+    let shares: Int128?
 
     init(id: ID, metrics: EngagementMetrics) {
-        self.id = id
-        self.metrics = metrics
+        self.init(id: id, views: metrics.views, likes: metrics.likes, comments: metrics.comments, shares: metrics.shares)
     }
 
     init(id: ID, views: Int?, likes: Int?, comments: Int?, shares: Int?) {
-        self.id = id
-        self.metrics = EngagementMetrics(views: views, likes: likes, comments: comments, shares: shares)
+        self.init(id: id, totalViews: views.map(Int128.init(_:)), likes: likes.map(Int128.init(_:)),
+                  comments: comments.map(Int128.init(_:)), shares: shares.map(Int128.init(_:)))
     }
 
-    var views: Int? { metrics.views }
-    var likes: Int? { metrics.likes }
-    var comments: Int? { metrics.comments }
-    var shares: Int? { metrics.shares }
-    var likeRate: Double? { metrics.likeRate }
+    init(id: ID, totalViews: Int128?, likes: Int128?, comments: Int128?, shares: Int128?) {
+        self.id = id
+        self.views = totalViews
+        self.likes = likes
+        self.comments = comments
+        self.shares = shares
+    }
+
+    var likeRate: Double? {
+        guard let views, views > 0, let likes else { return nil }
+        return Double(likes) / Double(views)
+    }
 }
 
 enum CohortOutlierDetector {

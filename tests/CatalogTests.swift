@@ -241,12 +241,16 @@ struct CatalogTests {
         let modern: [String: Any] = ["lockupViewModel": [
             "contentType": "LOCKUP_CONTENT_TYPE_VIDEO", "contentId": firstID,
             "rendererContext": ["commandContext": ["onTap": command]]]]
+        let contextual: [String: Any] = ["videoWithContextRenderer": ["videoId": firstID,
+            "navigationEndpoint": ["reelWatchEndpoint": ["videoId": firstID]]]]
+        let newRenderer: [String: Any] = ["newCard": ["onTap": command]]
         let unknown: [String: Any] = ["unrecognizedContainer": ["item": modern]]
         let undecoded: [String: Any] = ["lockupViewModel": ["contentType": "LOCKUP_CONTENT_TYPE_VIDEO"]]
         let head = Array(reels.prefix(3))
         let expected = [firstID] + Array(ids.prefix(99))
         let fixtures: [([[String: Any]], [String])] = [
             ([generic, first] + reels, expected), ([first, generic] + reels, expected),
+            ([contextual] + reels, expected), (head + [newRenderer] + reels, Array(ids.prefix(3))),
             ([modern] + reels, expected), (head + [unknown] + reels, Array(ids.prefix(3))),
             (head + [undecoded] + reels, Array(ids.prefix(3)))]
         for (rows, wanted) in fixtures {
@@ -259,6 +263,15 @@ struct CatalogTests {
             try expectEqual(scrape.posts.map(\.postId), wanted)
             try expectEqual(scrape.isComplete, wanted.count == 100)
         }
+        do {
+            _ = try await YouTubeLocalScraper.scrapeWindowVideos(topic: "coffee", window: .youtubeShorts,
+                localBaseURL: "http://fixture.invalid") { request in
+                let fallback = #"{"data":{"markdown":"Related videos","links":["https://www.youtube.com/shorts/other000001"]}}"#
+                return (request.url!.host == "fixture.invalid" ? Data(fallback.utf8) : Data(),
+                        makeHTTPResponse(url: request.url!))
+            }
+            throw TestFailure(description: "Discovery links alone must not produce ranked posts")
+        } catch FirecrawlError.invalidResponse { }
         let next: [String: Any] = ["continuationItemRenderer": ["continuationEndpoint": ["continuationCommand": ["token": "NEXT"]]]]
         let initial = try JSONSerialization.data(withJSONObject: ["contents": [generic, next] as [[String: Any]]])
         let pagedHTML = #"<script>"INNERTUBE_API_KEY":"TESTKEY";var ytInitialData = "# + String(decoding: initial, as: UTF8.self) + ";</script>"
@@ -1133,6 +1146,15 @@ struct CatalogTests {
         try expectEqual(creators[0].sponsoredCount, 1)
         try expectEqual(creators[0].totalViews, 35_000)
         try expectEqual(creators[0].bestViews, 25_000)
+
+        let wide = EngagementMetrics(views: Int.max, likes: Int.max, comments: 1, shares: Int.max)
+        try expectEqual(wide.engagementRate, 2)
+        try expectEqual(wide.weightedEngagementRate, 6)
+        let large = inputs.map { CreatorAggregationInput(platform: $0.platform, handle: $0.handle,
+            postKey: $0.postKey, metrics: wide, isLikelyAd: false) }
+        let leaders = AnalyticsCore.deriveTopicCreators(from: large, postOutliers: [:], fallbackPlatform: .tiktok)
+        try expectEqual(leaders.first?.handle, CreatorHandle("Alice"))
+        try expectEqual(leaders.first?.totalViews, 2 * Int128(Int.max))
     }
 
     private static func testParsersAndCommentMiner() async throws {

@@ -739,6 +739,7 @@ fn delete_topic(db: &mut Connection, raw_term: &str) -> Result<usize> {
         UNION SELECT ?1,platform FROM observation WHERE catalog_term(topic)=?1", [&term])?;
     for (platform, ids) in &changed { queue_post_exports(&tx, platform, ids)?; }
     let selected_root = playlist::selected_root(&tx)?;
+    media::remember_discoveries(&tx, &selected_root, &posts.iter().cloned().collect())?;
     let mut removed_posts = 0;
 
     tx.execute(
@@ -776,7 +777,7 @@ fn delete_topic(db: &mut Connection, raw_term: &str) -> Result<usize> {
     for (platform, post) in &posts {
         let key = params![platform, post];
         let other_observations: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM observation WHERE platform=?1 AND post=?2 AND catalog_term(topic)!=?3)",
+            "SELECT EXISTS(SELECT 1 FROM observation WHERE platform=?1 AND post=?2 AND catalog_term(topic)!=?3 AND check_id NOT IN (SELECT check_id FROM superseded_window_check))",
             params![platform, post, term], |r| r.get(0))?;
         let shared: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM playlist_entry WHERE platform=?1 AND post=?2)
@@ -792,26 +793,33 @@ fn delete_topic(db: &mut Connection, raw_term: &str) -> Result<usize> {
             continue;
         }
         if !shared && !other_observations {
-            let mut paths = tx.prepare(
-                "SELECT movie FROM observation WHERE platform=?1 AND post=?2 AND movie IS NOT NULL
-                 UNION SELECT thumbnail FROM observation WHERE platform=?1 AND post=?2 AND thumbnail IS NOT NULL
-                 UNION SELECT attached_movie FROM video WHERE platform=?1 AND post=?2 AND attached_movie IS NOT NULL")?;
-            for path in paths.query_map(key, |r| r.get::<_, String>(0))? {
-                tx.execute("INSERT OR IGNORE INTO pending_media_cleanup VALUES (?1,?2,?3)",
-                    params![selected_root.to_str(),path?,format!("{platform}:{post}")])?;
-            }
-        } else {
-            // Preserve a movie supplied only by a retiring observation on a surviving post.
-            tx.execute("UPDATE video SET attached_movie=(SELECT movie FROM observed_video WHERE
+            tx.execute("INSERT OR IGNORE INTO pending_media_cleanup
+                SELECT root,path,?1||':'||?2 FROM managed_media_file
+                WHERE platform=?1 AND post=?2 AND (path IN (
+                    SELECT movie FROM observation WHERE platform=?1 AND post=?2
+                    UNION SELECT thumbnail FROM observation WHERE platform=?1 AND post=?2
+                    UNION SELECT attached_movie FROM video WHERE platform=?1 AND post=?2) OR discovered)",
+                key)?;
+            tx.execute("DELETE FROM hashtag WHERE platform=?1 AND post=?2", key)?;
+            tx.execute("DELETE FROM observation WHERE platform=?1 AND post=?2", key)?;
+            tx.execute(
+                "DELETE FROM video_comment WHERE platform=?1 AND post=?2",
+                key,
+            )?;
+            tx.execute("INSERT OR IGNORE INTO disk_import_exclusion VALUES (?1,?2)", key)?;
+            removed_posts += tx.execute("DELETE FROM video WHERE platform=?1 AND post=?2", key)?;
+            continue;
+        }
+        // Preserve a movie supplied only by a retiring observation on a surviving post.
+        tx.execute("UPDATE video SET attached_movie=(SELECT movie FROM observed_video WHERE
                 platform=?1 AND post=?2 AND movie IS NOT NULL ORDER BY checked DESC,check_id DESC LIMIT 1)
                 WHERE platform=?1 AND post=?2 AND attached_movie IS NULL AND NOT EXISTS
                 (SELECT 1 FROM observation WHERE platform=?1 AND post=?2 AND catalog_term(topic)!=?3 AND movie IS NOT NULL)",
                 params![platform,post,term])?;
-            // Legacy retries can link a surviving favorite's rank to the original check.
-            tx.execute("UPDATE observation SET topic=NULL WHERE platform=?1 AND post=?2 AND catalog_term(topic)=?3
+        // Legacy retries can link a surviving favorite's rank to the original check.
+        tx.execute("UPDATE observation SET topic=NULL WHERE platform=?1 AND post=?2 AND catalog_term(topic)=?3
                 AND check_id IN (SELECT check_id FROM rank_snapshot WHERE platform=?1 AND post=?2 AND check_id IS NOT NULL)",
                 params![platform,post,term])?;
-        }
         tx.execute("DELETE FROM hashtag WHERE platform=?1 AND post=?2 AND check_id IN
             (SELECT check_id FROM observation WHERE platform=?1 AND post=?2 AND catalog_term(topic)=?3)",
             params![platform, post, term])?;
@@ -819,14 +827,6 @@ fn delete_topic(db: &mut Connection, raw_term: &str) -> Result<usize> {
             "DELETE FROM observation WHERE platform=?1 AND post=?2 AND catalog_term(topic)=?3",
             params![platform, post, term],
         )?;
-        if !shared && !other_observations {
-            tx.execute(
-                "DELETE FROM video_comment WHERE platform=?1 AND post=?2",
-                key,
-            )?;
-            tx.execute("INSERT OR IGNORE INTO disk_import_exclusion VALUES (?1,?2)", key)?;
-            removed_posts += tx.execute("DELETE FROM video WHERE platform=?1 AND post=?2", key)?;
-        }
     }
 
     tx.execute(
@@ -1686,8 +1686,8 @@ fn store_check_with_window(tx: &Connection, check: Check, base: &Path, window: O
     }
     let existing: Option<(i64, String, Option<String>)> = tx
         .query_row(
-            "SELECT id,digest,session_label FROM account_check WHERE platform=?1 AND handle=?2 AND checked=?3 AND scope=?4 AND session_mode=?5 AND session_key=?6",
-            params![platform_str, &check.creator, check.checked_at, &scope, check.session_mode.as_str(), &session_key],
+            "SELECT id,digest,session_label FROM account_check WHERE platform=?1 AND (handle=?2 OR ?7) AND checked=?3 AND scope=?4 AND session_mode=?5 AND session_key=?6 ORDER BY id LIMIT 1",
+            params![platform_str, &check.creator, check.checked_at, &scope, check.session_mode.as_str(), &session_key, window.is_some()],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
@@ -1709,13 +1709,20 @@ fn store_check_with_window(tx: &Connection, check: Check, base: &Path, window: O
         );
         return Ok(id);
     }
-    if window.is_some() {
+    if let Some((term, _)) = window {
         let legacy_scope = format!("post:{}", check.videos[0].post_id);
         let legacy: Option<i64> = tx.query_row(
             "SELECT id FROM account_check WHERE platform=?1 AND handle=?2 AND checked=?3 AND scope=?4 AND session_mode=?5 AND session_key=?6 AND digest=?7",
             params![platform_str,&check.creator,check.checked_at,legacy_scope,check.session_mode.as_str(),session_key,digest],
             |r| r.get(0)).optional()?;
-        if let Some(id) = legacy { return Ok(id); }
+        if let Some(id) = legacy {
+            // The underlying check retains its single-post scope. Bind its fingerprint
+            // to this window as well, so changing the handle cannot create a second check.
+            tx.execute("INSERT OR IGNORE INTO window_recovery
+                SELECT ?1,platform,?2,checked,session_mode,session_key,handle,session_label,digest
+                FROM account_check WHERE id=?3", params![term,scope,id])?;
+            return Ok(id);
+        }
     }
     ensure_creator_account(tx, platform, &check.creator, None, None, !check.single_post)?;
     let session_label = check
@@ -1760,7 +1767,15 @@ fn store_check_with_window(tx: &Connection, check: Check, base: &Path, window: O
                 check.creator.as_str(),
                 "youtube_creator" | "youtube_shorts" | "unknown"
             );
-            if is_placeholder && !new_is_placeholder {
+            // A schema 19 deletion could leave only an archived observation holding the old owner.
+            let retired_only = tx.prepare("SELECT 1 FROM observation WHERE platform=?1 AND post=?2
+                AND check_id IN (SELECT check_id FROM superseded_window_check)
+                AND NOT EXISTS (SELECT 1 FROM observation WHERE platform=?1 AND post=?2 AND check_id NOT IN (SELECT check_id FROM superseded_window_check))
+                AND NOT EXISTS (SELECT 1 FROM playlist_entry WHERE platform=?1 AND post=?2)
+                AND NOT EXISTS (SELECT 1 FROM rank_snapshot WHERE platform=?1 AND post=?2)
+                AND NOT EXISTS (SELECT 1 FROM window_membership WHERE platform=?1 AND post=?2)")?
+                .exists(params![platform_str, &v.post_id])?;
+            if retired_only || (is_placeholder && !new_is_placeholder) {
                 tx.execute(
                     "UPDATE video SET handle=?1 WHERE platform=?2 AND post=?3",
                     params![&check.creator, platform_str, &v.post_id],
@@ -1800,6 +1815,12 @@ fn store_check_with_window(tx: &Connection, check: Check, base: &Path, window: O
                 v.views
             ],
         )?;
+        if v.movie_path.is_some() || v.thumbnail_path.is_some() {
+            let root = playlist::selected_root(tx)?;
+            for path in [v.movie_path.as_deref(), v.thumbnail_path.as_deref()].into_iter().flatten() {
+                media::remember_path(tx, &root, platform_str, &v.post_id, path)?;
+            }
+        }
         for tag in v.hashtags.unwrap_or_default() {
             tx.execute(
                 "INSERT INTO hashtag VALUES (?,?,?,?)",
@@ -1919,6 +1940,12 @@ fn connect(path: &Path) -> Result<Connection> {
     db.create_scalar_function("catalog_term", 1, rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
         Ok(topic_key(&ctx.get::<Option<String>>(0)?.unwrap_or_default()))
     })?;
+    db.create_scalar_function(
+        "legacy_term",
+        1,
+        rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| Ok(ctx.get::<Option<String>>(0)?.unwrap_or_default().trim().to_lowercase()),
+    )?;
     db.create_scalar_function("catalog_window", 5, rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
         let platform: String = ctx.get(0)?;
         Ok(if platform == "tiktok" { "tiktok" } else if is_youtube_short_row(
@@ -1938,7 +1965,7 @@ fn connect(path: &Path) -> Result<Connection> {
         )?;
         ensure!(empty, "selected database already contains other tables");
         tx.execute_batch(include_str!("schema.sql"))?;
-    } else if app == CREATOR_DB_APP_ID && (1..=19).contains(&version) {
+    } else if app == CREATOR_DB_APP_ID && (1..=20).contains(&version) {
         if version < 2 {
             tx.execute_batch(
                 "ALTER TABLE account_check ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated'));
@@ -2188,11 +2215,24 @@ fn connect(path: &Path) -> Result<Connection> {
     }
     tx.commit()?;
     db.pragma_update(None, "foreign_keys", true)?;
-    if version < 19 {
+    if version < 20 {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 19 {
+        let prior: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if prior < 20 {
             tx.execute_batch(include_str!("migrate_v19.sql"))?;
-            topic_migration::migrate(&tx)?;
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS managed_media_file (
+                platform TEXT NOT NULL, post TEXT NOT NULL, path TEXT NOT NULL, root TEXT NOT NULL, discovered INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(platform,post,path), FOREIGN KEY(platform,post) REFERENCES video ON DELETE CASCADE
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS window_check_review (
+                check_id INTEGER PRIMARY KEY REFERENCES account_check(id) ON DELETE CASCADE
+            );")?;
+            if prior < 19 { topic_migration::migrate(&tx)?; }
+            if (17..=19).contains(&prior) {
+                tx.execute_batch(include_str!("repair_merged_checks.sql"))?;
+            }
+            tx.execute_batch(include_str!("migrate_v20.sql"))?;
+            media::remember_current_files(&tx)?;
         }
         tx.commit()?;
     }
@@ -2459,13 +2499,9 @@ pub fn run(args: CatalogArgs) -> Result<()> {
         } => {
             let movie = fs::canonicalize(file).context("opening local movie")?;
             ensure!(movie.is_file(), "select a movie file");
-            ensure!(
-                db.execute(
-                    "UPDATE video SET attached_movie=?1 WHERE platform=?2 AND post=?3",
-                    params![movie.to_string_lossy(), platform.as_str(), post_id]
-                )? == 1,
-                "unknown post ID"
-            );
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            media::attach(&tx, platform.as_str(), &post_id, &movie)?;
+            tx.commit()?;
         }
         CatalogCommand::Library => {
             let tx = db.transaction()?;
@@ -2474,7 +2510,8 @@ pub fn run(args: CatalogArgs) -> Result<()> {
         }
         CatalogCommand::History { post_id, platform } => {
             let mut statement = db.prepare(
-                "SELECT c.checked,c.source,o.likes,o.comments,o.shares,o.views
+                "SELECT c.checked,c.source,o.likes,o.comments,o.shares,o.views,
+                    EXISTS(SELECT 1 FROM window_check_review WHERE check_id=c.id)
                  FROM observed_video o
                  JOIN account_check c ON c.id=o.check_id
                  WHERE o.platform=?1 AND o.post=?2
@@ -2482,11 +2519,13 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             )?;
             let rows = statement
                 .query_map(params![platform.as_str(), post_id], |r| {
-                    Ok(serde_json::json!({
+                    let mut point = serde_json::json!({
                         "checkedAt": r.get::<_,i64>(0)?, "source": r.get::<_,String>(1)?,
                         "likes": r.get::<_,Option<i64>>(2)?, "comments": r.get::<_,Option<i64>>(3)?,
                         "shares": r.get::<_,Option<i64>>(4)?, "views": r.get::<_,Option<i64>>(5)?
-                    }))
+                    });
+                    if r.get::<_,bool>(6)? { point["needsMigrationReview"] = true.into(); }
+                    Ok(point)
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             println!("{}", serde_json::to_string(&rows)?);

@@ -150,7 +150,6 @@ enum YouTubeLocalScraper {
         // Try direct Safari-UA fetch first (fast and preserves full Innertube API key + continuation tokens);
         // fall back to Firecrawl Local when direct HTTP fails or omits ytInitialData.
         var html = await fetchDirectHTML(url: searchURL, authHeader: authHeader, httpLoader: httpLoader) ?? ""
-        var firstPagePosts: [NichePost] = []
         if extractYTInitialData(from: html) == nil {
             let fcPage = try await FirecrawlLocalScraper.scrapePage(
                 url: searchURL.absoluteString,
@@ -159,8 +158,8 @@ enum YouTubeLocalScraper {
                 httpLoader: httpLoader
             )
             html = fcPage.html
-            if extractYTInitialData(from: html) == nil {
-                firstPagePosts = try fcPage.verified(parseVideos(from: fcPage, now: now))
+            if extractYTInitialData(from: html) == nil && !fcPage.showsNoResults {
+                throw FirecrawlError.invalidResponse("Could not verify the order of YouTube search results.")
             }
         }
 
@@ -218,8 +217,6 @@ enum YouTubeLocalScraper {
                     nextToken = newToken
                 }
             }
-        } else {
-            absorb(firstPagePosts)
         }
 
         // Rankings reflect only the dedicated search and its continuation pages.
@@ -802,11 +799,12 @@ enum YouTubeLocalScraper {
     /// videos, but their own continuations paginate only that shelf.
     private static func searchResults(in root: Any, targets: Set<String> = ["search-feed"]) -> SearchResults {
         var page = SearchResults(targets: targets)
-        let videoTypes = ["videoRenderer", "reelItemRenderer", "shortsLockupViewModel", "lockupViewModel"]
+        let videoTypes = ["videoRenderer", "videoWithContextRenderer", "reelItemRenderer", "shortsLockupViewModel", "lockupViewModel"]
         func containsVideo(_ value: Any) -> Bool {
             if let rows = value as? [Any] { return rows.contains(where: containsVideo) }
             guard let object = value as? [String: Any] else { return false }
-            return videoTypes.contains { object[$0] != nil } || object.values.contains(where: containsVideo)
+            return object["reelWatchEndpoint"] != nil || object["watchEndpoint"] != nil
+                || videoTypes.contains { object[$0] != nil } || object.values.contains(where: containsVideo)
         }
         func visit(_ value: Any, inShelf: Bool = false) {
             if let rows = value as? [Any] {
@@ -911,7 +909,7 @@ enum YouTubeLocalScraper {
         for item in items {
             // Later videos can still be discoveries, but their exact ranks are unknown.
             if stopAtMissingID && !identifiedAll { break }
-            if let r = item["videoRenderer"] as? [String: Any] {
+            if let r = (item["videoRenderer"] ?? item["videoWithContextRenderer"]) as? [String: Any] {
                 let videoId = r["videoId"] as? String ?? ""
                 let title = runsText(r["title"]) ?? ((r["title"] as? [String: Any])?["simpleText"] as? String) ?? ""
                 let canonical = (((((r["ownerText"] as? [String: Any])?["runs"] as? [[String: Any]])?.first?["navigationEndpoint"] as? [String: Any])?["browseEndpoint"] as? [String: Any])?["canonicalBaseUrl"] as? String) ?? ""

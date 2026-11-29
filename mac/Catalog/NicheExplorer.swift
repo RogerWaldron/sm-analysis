@@ -1775,7 +1775,7 @@ struct NicheExplorerView: View {
                                 .foregroundStyle(SwissColor.inkSecondary)
                                 .frame(width: 48, alignment: .trailing)
 
-                            Text(SwissNumber.compact(creator.totalViews))
+                            Text(SwissNumber.compact(Double(creator.totalViews)))
                                 .font(SwissFont.tabularStrong)
                                 .foregroundStyle(SwissColor.ink)
                                 .frame(width: 66, alignment: .trailing)

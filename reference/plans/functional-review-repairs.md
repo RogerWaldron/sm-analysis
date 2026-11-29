@@ -105,3 +105,12 @@
 | FP-101, FP-102, FP-109 | Persist root-specific file cleanup, reconcile owned exports when reselecting a root, and share adjacent-root resolution with discovery. Test offline deletion, a new owner and switching between two folders. |
 | FP-103, FP-104, FP-110 | Queue owner changes in their transaction, separate committed mutations from publication failures, and check metric totals before serialization. Verify UI reloads and independent exports after failure. |
 | FP-106–108 | Classify before deduplication, decode navigation-bearing video lockups and preserve the exact ranked prefix at gaps. Run the synthetic pages through the actual sync payload and replay the corrected response. |
+
+## FP-111 through FP-122
+
+| Findings | Repair and verification |
+| --- | --- |
+| FP-111, FP-115, FP-116, FP-118 | Check the original window entry across creator aliases, reconcile ownership against active observations, and preserve ambiguous partial history on upgrade. Compare fresh, direct and stepped migrations and retry owner correction and deletion. |
+| FP-112–114, FP-117 | Record managed media ownership, use the same discovery rules before and after deletion, and republish current topics when selecting a destination. Repeat the disconnected, switched-root, external attachment and newly claimed movie cases. |
+| FP-119–120 | Decode primary video evidence and keep unordered fallback links out of ranking sync. Submit corrected fixtures at the same timestamp. |
+| FP-121–122 | Use wide totals for creator rankings and widen operands before computing engagement ratios. Check decoded maximum counts, sorting and display. |

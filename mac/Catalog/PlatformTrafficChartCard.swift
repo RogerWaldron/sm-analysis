@@ -122,8 +122,8 @@ struct PlatformTrafficChartCard: View {
         return activeSeriesBuckets.map { bucket in
             let slice = sampledVideos(from: bucket.videos, limit: limit)
             let views = slice.compactMap(\.views).filter { $0 > 0 }
-            let organicViews = slice.filter { !$0.isLikelyAd }.compactMap(\.views).filter { $0 > 0 }.reduce(0, +)
-            let sponsoredViews = slice.filter(\.isLikelyAd).compactMap(\.views).filter { $0 > 0 }.reduce(0, +)
+            let organicViews = slice.filter { !$0.isLikelyAd }.compactMap(\.views).filter { $0 > 0 }.reduce(0.0) { $0 + Double($1) }
+            let sponsoredViews = slice.filter(\.isLikelyAd).compactMap(\.views).filter { $0 > 0 }.reduce(0.0) { $0 + Double($1) }
             let velocities = slice.compactMap(\.viewsPerDay)
             let outliers = CohortOutlierDetector.detect(in: slice.map {
                 OutlierMetricItem(id: $0.id, views: $0.views, likes: $0.likes, comments: $0.comments, shares: $0.shares)
@@ -136,9 +136,9 @@ struct PlatformTrafficChartCard: View {
                 totalCount: bucket.videos.count,
                 sampledCount: views.count,
                 medianViews: AnalyticsCore.median(views) ?? 0,
-                totalViews: Double(views.reduce(0, +)),
-                organicViews: Double(organicViews),
-                sponsoredViews: Double(sponsoredViews),
+                totalViews: organicViews + sponsoredViews,
+                organicViews: organicViews,
+                sponsoredViews: sponsoredViews,
                 medianVelocity: AnalyticsCore.median(velocities) ?? 0,
                 maxViews: Double(views.max() ?? 0),
                 outlierCount: outliers.count

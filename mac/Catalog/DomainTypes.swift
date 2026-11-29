@@ -274,15 +274,15 @@ struct EngagementMetrics: Hashable, Sendable {
     var engagementRate: Double? {
         guard let views, views > 0 else { return nil }
         guard likes != nil || comments != nil || shares != nil else { return nil }
-        let total = (likes ?? 0) + (comments ?? 0) + (shares ?? 0)
-        return Double(total) / Double(views)
+        let total = Double(likes ?? 0) + Double(comments ?? 0) + Double(shares ?? 0)
+        return total / Double(views)
     }
 
     var weightedEngagementRate: Double? {
         guard let views, views > 0 else { return nil }
         guard likes != nil || comments != nil || shares != nil else { return nil }
-        let weighted = (likes ?? 0) + 3 * (comments ?? 0) + 5 * (shares ?? 0)
-        return Double(weighted) / Double(views)
+        let weighted = Double(likes ?? 0) + 3 * Double(comments ?? 0) + 5 * Double(shares ?? 0)
+        return weighted / Double(views)
     }
 }
 

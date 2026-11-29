@@ -96,7 +96,7 @@ struct DerivedTopicCreator: Identifiable, Sendable {
     let handle: CreatorHandle
     let videoCount: Int
     let sponsoredCount: Int
-    let totalViews: Int
+    let totalViews: Int128
     let bestViews: Int?
     let outlierVideoCount: Int
     let bestVideoOutlier: PostOutlierSummary?
@@ -245,18 +245,16 @@ enum AnalyticsCore {
         guard !items.isEmpty else { return [] }
         let grouped = Dictionary(grouping: items, by: \.handle)
 
-        let cohortItems: [OutlierMetricItem<CreatorHandle>] = grouped.map { handle, group in
-            let views = group.compactMap(\.metrics.views)
-            let likes = group.compactMap(\.metrics.likes)
-            let comments = group.compactMap(\.metrics.comments)
-            let shares = group.compactMap(\.metrics.shares)
-            return OutlierMetricItem(
-                id: handle,
-                views: views.isEmpty ? nil : views.reduce(0, +),
-                likes: likes.isEmpty ? nil : likes.reduce(0, +),
-                comments: comments.isEmpty ? nil : comments.reduce(0, +),
-                shares: shares.isEmpty ? nil : shares.reduce(0, +)
-            )
+        let totals = grouped.mapValues { group in
+            func sum(_ metric: KeyPath<EngagementMetrics, Int?>) -> Int128? {
+                let counts = group.compactMap { $0.metrics[keyPath: metric] }
+                return counts.isEmpty ? nil : counts.reduce(Int128.zero) { $0 + Int128($1) }
+            }
+            return (views: sum(\.views), likes: sum(\.likes), comments: sum(\.comments), shares: sum(\.shares))
+        }
+        let cohortItems = totals.map { handle, counts in
+            OutlierMetricItem(id: handle, totalViews: counts.views, likes: counts.likes,
+                              comments: counts.comments, shares: counts.shares)
         }
         let creatorOutliers = CohortOutlierDetector.detect(in: cohortItems)
 
@@ -270,7 +268,7 @@ enum AnalyticsCore {
                 handle: displayHandle,
                 videoCount: group.count,
                 sponsoredCount: group.filter(\.isLikelyAd).count,
-                totalViews: viewsList.reduce(0, +),
+                totalViews: totals[handle]?.views ?? 0,
                 bestViews: viewsList.max(),
                 outlierVideoCount: matchingOutliers.count,
                 bestVideoOutlier: matchingOutliers.max { $0.maxMultiplier < $1.maxMultiplier },

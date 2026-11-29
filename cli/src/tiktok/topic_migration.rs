@@ -3,12 +3,6 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, params};
 
 pub(super) fn migrate(tx: &Connection) -> Result<()> {
-    tx.create_scalar_function(
-        "legacy_term",
-        1,
-        rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
-        |ctx| Ok(ctx.get::<String>(0)?.trim().to_lowercase()),
-    )?;
     // Window scopes embed the window name and term. Keep any colliding check's observations and ID.
     tx.create_scalar_function(
         "canonical_window_scope",
@@ -37,7 +31,6 @@ pub(super) fn migrate(tx: &Connection) -> Result<()> {
         tx.execute_batch("CREATE TEMP TABLE affected_term(term TEXT PRIMARY KEY);
             INSERT OR IGNORE INTO affected_term SELECT term FROM topic_export_alias WHERE legacy_term(alias)!=term;")?;
         tx.execute_batch(include_str!("collect_topic_exports.sql"))?;
-        tx.execute_batch(include_str!("repair_merged_checks.sql"))?;
         tx.execute_batch("CREATE TEMP TABLE accepted_position AS SELECT c.term,c.window,c.session_mode,c.session_label,
             c.scraped_at,j.key AS post FROM completed_ranking c,json_each(c.assignments) j WHERE c.term IN affected_term;")?;
         return finish_migration(tx);
@@ -56,7 +49,6 @@ pub(super) fn migrate(tx: &Connection) -> Result<()> {
     }
     tx.execute_batch(include_str!("migrate_window_checks.sql"))?;
 
-    tx.execute_batch(include_str!("repair_merged_checks.sql"))?;
     let mut stmt = tx.prepare("SELECT m.term,m.window,m.session_mode,m.session_label,m.platform,m.post,
         m.first_seen_at,m.last_seen_at,v.favorite FROM window_membership m JOIN video v USING(platform,post)
         WHERE m.term IN affected_term")?;

@@ -320,10 +320,7 @@ pub(super) fn download(db: &mut Connection, database: &Path, id: &str, post: &st
             fs::rename(staging.path(), &lesson)?;
         }
     }
-    tx.execute(
-        "UPDATE video SET attached_movie=? WHERE platform='tiktok' AND post=?",
-        params![movie.to_string_lossy(), post],
-    )?;
+    super::media::attach(&tx, "tiktok", post, &movie)?;
     tx.commit()?;
     index(db, database, id).context("movie saved; updating its offline index")?;
     Ok(())
@@ -748,10 +745,7 @@ pub(super) fn download_url(
             &root,
         )?;
     }
-    tx.execute(
-        "UPDATE video SET attached_movie=? WHERE platform='tiktok' AND post=?",
-        params![movie.to_string_lossy(), link.post_id],
-    )?;
+    super::media::attach(&tx, "tiktok", &link.post_id, &movie)?;
     super::queue_post_exports(&tx, "tiktok", std::slice::from_ref(&link.post_id))?;
     tx.execute("INSERT OR IGNORE INTO pending_hashtag_export VALUES (catalog_term(?1),'tiktok')", [resolved_topic])?;
     tx.commit()?;
@@ -1033,10 +1027,7 @@ pub(super) fn download_youtube_url(
             &root,
         )?;
     }
-    tx.execute(
-        "UPDATE video SET attached_movie=? WHERE platform='youtube' AND post=?",
-        params![movie.to_string_lossy(), link.post_id],
-    )?;
+    super::media::attach(&tx, "youtube", &link.post_id, &movie)?;
     super::queue_post_exports(&tx, "youtube", std::slice::from_ref(&link.post_id))?;
     tx.execute("INSERT OR IGNORE INTO pending_hashtag_export VALUES (catalog_term(?1),'youtube')", [resolved_topic])?;
     tx.commit()?;
@@ -1132,10 +1123,7 @@ fn import_disk_lessons(db: &mut Connection, root: &Path) -> Result<()> {
             },
             root,
         ).is_err() { continue; }
-        tx.execute(
-            "UPDATE video SET attached_movie=?1 WHERE platform=?2 AND post=?3",
-            params![movie_file.to_string_lossy(), platform_str, post_id],
-        )?;
+        super::media::attach(&tx, platform_str, &post_id, &movie_file)?;
         tx.commit()?;
     }
     Ok(())
@@ -1223,10 +1211,7 @@ pub(super) fn organize_media(db: &mut Connection, database: &Path) -> Result<usi
         let target_movie = target_lesson.join("source.mp4");
         touched_pairs.insert((term.clone(), platform.clone()));
 
-        tx.execute(
-            "UPDATE video SET attached_movie=?1 WHERE platform=?2 AND post=?3",
-            params![target_movie.to_string_lossy(), &platform, &post_id],
-        )?;
+        super::media::attach(&tx, &platform, &post_id, &target_movie)?;
         if current_movie == target_movie {
             tx.commit()?;
             continue;

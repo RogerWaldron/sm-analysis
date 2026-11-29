@@ -460,7 +460,7 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
         )
     };
     let query = format!(
-        "SELECT v.platform,v.post,a.creator_id,v.handle,o.checked,{},{},{},{},COALESCE(v.attached_movie,{}),
+        "SELECT v.platform,v.post,a.creator_id,v.handle,o.checked,{},{},{},{},{},
             (SELECT json_group_array(tag ORDER BY tag) FROM hashtag WHERE platform=v.platform AND post=v.post AND check_id=(
                 SELECT check_id FROM observed_video WHERE platform=v.platform AND post=v.post AND tags_known ORDER BY checked DESC,check_id DESC LIMIT 1)),
             o.likes,o.comments,o.shares,o.views,{},o.session_mode,o.session_label,
@@ -484,7 +484,7 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
         latest("title"),
         latest("topic"),
         latest("thumbnail"),
-        latest("movie"),
+        super::media::LIBRARY_MOVIE,
         latest("cover_url")
     );
     let mut list = db.prepare(&query)?;
