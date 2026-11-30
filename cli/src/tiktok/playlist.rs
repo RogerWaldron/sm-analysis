@@ -284,6 +284,7 @@ pub(super) fn download(db: &mut Connection, database: &Path, id: &str, post: &st
             "recordingId":format!("tiktok:{post}"),"movie":"source.mp4","lessonLabels":[],"demonstrationIntervals":[],
             "subtitleTracks":prepared.subtitle_tracks, "timedSubtitles":prepared.timed_subtitles});
         write_json(&staging.path().join("lesson.json"), &data)?;
+        reserve_download(db, "tiktok", post, &movie, &staging)?;
         pending = Some(staging);
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -650,6 +651,7 @@ pub(super) fn download_url(
             "timedSubtitles": [],
         });
         write_json(&staging.path().join("lesson.json"), &data)?;
+        reserve_download(db, "tiktok", &link.post_id, &movie, &staging)?;
         pending = Some(staging);
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -800,17 +802,45 @@ pub(super) fn is_youtube_url(raw: &str) -> bool {
     parse_youtube_url(raw).is_some()
 }
 
-// Retain evidence for the bytes we verified or staged, even if the final pathname changes again.
+// Commit the staged identity before any rename. A competing download can replace the
+// reservation only while the destination is absent, under the same writer lock as publication.
+fn reserve_download(
+    db: &mut Connection, platform: &str, post: &str, movie: &Path, staging: &tempfile::TempDir,
+) -> Result<()> {
+    let identity = super::media::file_identity(&staging.path().join("source.mp4"))?
+        .context("staged movie is unavailable")?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !movie.try_exists()? {
+        let path = super::media::file_location(movie).context("cannot resolve movie location")?;
+        tx.execute("INSERT INTO pending_movie_publication(platform,post,path,identity) VALUES (?1,?2,?3,?4)
+            ON CONFLICT(platform,post,path) DO UPDATE SET identity=excluded.identity",
+            params![platform, post, path.to_str(), identity])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 fn publish_download(
     db: &Connection, platform: &str, post: &str, lesson: &Path, staging: Option<tempfile::TempDir>,
 ) -> Result<String> {
     let movie = lesson.join("source.mp4");
+    let path = super::media::file_location(&movie).context("cannot resolve movie location")?;
+    let key = params![platform, post, path.to_str()];
+    let reserved: Option<String> = db.query_row(
+        "SELECT identity FROM pending_movie_publication WHERE platform=?1 AND post=?2 AND path=?3",
+        key, |row| row.get(0),
+    ).optional()?;
     if movie.is_file() {
+        if let Some(identity) = reserved
+            && super::media::file_identity(&movie)?.as_ref() == Some(&identity) {
+            return Ok(identity);
+        }
         return super::media::verify_cached_movie(db, platform, post, &movie);
     }
     let staging = staging.context("movie disappeared during download; retry")?;
     let source = staging.path().join("source.mp4");
     let identity = super::media::file_identity(&source)?.context("staged movie is unavailable")?;
+    ensure!(reserved.as_ref() == Some(&identity), "staged movie reservation changed; retry");
     if lesson.exists() {
         // Preserve existing lesson annotations when restoring a missing movie.
         tempfile::TempPath::from_path(source).persist_noclobber(movie)
@@ -961,6 +991,7 @@ pub(super) fn download_youtube_url(
             "timedSubtitles": [],
         });
         write_json(&staging.path().join("lesson.json"), &data)?;
+        reserve_download(db, "youtube", &link.post_id, &movie, &staging)?;
         pending = Some(staging);
     }
 

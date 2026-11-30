@@ -20,6 +20,19 @@ extension Video {
     }
 }
 
+enum AdTopics {
+    static func choices(in ads: [Video]) -> [String] {
+        ads.compactMap(\.topic).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }.sorted().uniqued(by: AnalyticsCore.normalizedTerm)
+    }
+
+    static func ads(_ ads: [Video], matching selected: String?) -> [Video] {
+        guard let selected else { return ads }
+        let key = AnalyticsCore.normalizedTerm(selected)
+        return ads.filter { $0.topic.map(AnalyticsCore.normalizedTerm) == key }
+    }
+}
+
 enum AdSort: String, CaseIterable, Identifiable {
     case views = "Views"
     case velocity = "Velocity (views/day)"
@@ -140,7 +153,7 @@ struct AdExplorerView: View {
     }
 
     private var topics: [String] {
-        Array(Set(platformAds.compactMap(\.topic).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })).sorted()
+        AdTopics.choices(in: platformAds)
     }
 
     private var brands: [String] {
@@ -152,11 +165,7 @@ struct AdExplorerView: View {
     }
 
     private var topicScopedAds: [Video] {
-        platformAds.filter { video in
-            selectedTopic.map { topic in
-                video.topic?.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(topic) == .orderedSame
-            } ?? true
-        }
+        AdTopics.ads(platformAds, matching: selectedTopic)
     }
 
     private var adOutliers: [PostKey: PostOutlierSummary] {
@@ -278,8 +287,8 @@ struct AdExplorerView: View {
         }
         .onChange(of: platformFilter) { _, newPlatform in
             activeSessionID = ResearchSessionStore.activeProfileID(for: newPlatform)
-            if let topic = selectedTopic, !topics.contains(where: { $0.caseInsensitiveCompare(topic) == .orderedSame }) {
-                selectedTopic = nil
+            if let topic = selectedTopic {
+                selectedTopic = topics.first { AnalyticsCore.normalizedTerm($0) == AnalyticsCore.normalizedTerm(topic) }
             }
             selectedBrand = nil
             selectedFormat = nil
@@ -377,9 +386,12 @@ struct AdExplorerView: View {
             SwissHairline()
 
             SwissFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
-                Picker("Search term", selection: $selectedTopic) {
+                Picker("Search term", selection: Binding(
+                    get: { selectedTopic.map(AnalyticsCore.normalizedTerm) },
+                    set: { key in selectedTopic = topics.first { AnalyticsCore.normalizedTerm($0) == key } }
+                )) {
                     Text("All terms").tag(String?.none)
-                    ForEach(topics, id: \.self) { Text($0).tag(Optional($0)) }
+                    ForEach(topics, id: \.self) { Text($0).tag(Optional(AnalyticsCore.normalizedTerm($0))) }
                 }
                 .labelsHidden()
                 .controlSize(.small)
@@ -607,7 +619,10 @@ struct AdExplorerView: View {
 
     private func downloadSingle(_ ad: Video) {
         guard !busy else { return }
-        let url = AnalyticsCore.postURL(for: ad)?.absoluteString ?? "https://www.tiktok.com/@\(ad.handle)/video/\(ad.postId)"
+        guard let url = ad.downloadURL?.absoluteString else {
+            coordinator.status = .failed("Cannot construct a download URL for \(ad.postId).")
+            return
+        }
         let cookiePath: String?
         if ad.platform == .youtube {
             cookiePath = resolvedDownloadAuthPath(for: ad)
@@ -646,7 +661,10 @@ struct AdExplorerView: View {
             for (idx, ad) in posts.enumerated() {
                 if Task.isCancelled { break }
                 coordinator.updateActivity("Downloading ad \(idx + 1) of \(posts.count) · @\(ad.handle)")
-                let url = AnalyticsCore.postURL(for: ad)?.absoluteString ?? "https://www.tiktok.com/@\(ad.handle)/video/\(ad.postId)"
+                guard let url = ad.downloadURL?.absoluteString else {
+                    errors.append("Cannot construct a download URL for \(ad.postId).")
+                    continue
+                }
                 let topic = ad.topic ?? selectedTopic
                 let cookiePath = resolvedDownloadAuthPath(for: ad) ?? (ad.platform == .tiktok ? fallbackTikTokCookiePath : nil)
                 do {

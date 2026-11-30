@@ -318,7 +318,22 @@ esac
             serde_json::from_slice(&fs::read(root.join("index.json")).unwrap()).unwrap();
         assert_eq!(index["entries"][0]["outcome"], "available");
     }
+    let conn = rusqlite::Connection::open(&database).unwrap();
+    conn.execute_batch("CREATE TRIGGER fail_attachment BEFORE UPDATE OF attached_movie ON video
+        BEGIN SELECT RAISE(ABORT,'interrupted attachment'); END;").unwrap();
+    let interrupted = run(&["download", "123", "81"]);
+    assert!(String::from_utf8_lossy(&interrupted.stderr).contains("interrupted attachment"));
+    conn.execute_batch("DROP TRIGGER fail_attachment").unwrap();
+    let movie = root.join("81/source.mp4");
+    let staged = root.join("original.mp4");
+    fs::rename(&movie, &staged).unwrap();
+    fs::write(&movie, b"different footage").unwrap();
+    ok(&["library"]);
+    let replacement = run(&["download", "123", "81"]);
+    assert!(String::from_utf8_lossy(&replacement.stderr).contains("could not be verified"));
+    fs::rename(&staged, &movie).unwrap();
     ok(&["download", "123", "81"]);
+    assert_eq!(conn.query_row("SELECT count(*) FROM pending_movie_publication", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     serving.join().unwrap();
     let lesson = root.join("81/lesson.json");
     let mut metadata: Value = serde_json::from_slice(&fs::read(&lesson).unwrap()).unwrap();
@@ -969,10 +984,12 @@ fn a_gapped_complete_window_allows_a_corrected_retry_at_the_same_time() {
     let db = Catalog::new();
     db.sync(1000, vec![ranked(1, 1)], json!({}));
     let options = json!({"complete":true});
-    let gap = db.sync(2000, vec![ranked(2, 99)], options.clone());
-    assert_eq!(gap["prunedCount"], 0);
-    assert_eq!(gap["saved"], 0);
-    assert!(gap["errors"][0].as_str().unwrap().contains("consecutive"));
+    for malformed in [vec![ranked(2, 99)], vec![ranked(2, 99), ranked(2, 100)], vec![ranked(1, 1), ranked(2, 1)]] {
+        let rejected = db.sync(2000, malformed, options.clone());
+        assert_eq!(rejected["prunedCount"], 0);
+        assert_eq!(rejected["saved"], 0);
+        assert!(rejected["errors"][0].as_str().unwrap().contains("consecutive"));
+    }
     assert_eq!(db.json(&["library"])["videos"][0]["postId"], "v1");
     let retry = db.sync(2000, vec![ranked(1, 1), ranked(2, 2)], options);
     assert_eq!(retry["errors"], json!([]));
@@ -1029,6 +1046,71 @@ fn historical_shorts_pruning_is_independent_of_a_later_format_correction() {
         record(400, "tea", Some("YouTube Short"), true);
         let export: Value = serde_json::from_slice(&fs::read(media.join("coffee/youtube/hashtags.json")).unwrap()).unwrap();
         assert_eq!(export["totalPosts"], 1);
+    }
+}
+
+#[test]
+fn historical_short_uses_the_handle_seen_in_the_ranked_account() {
+    for owner_first in [true, false] {
+        let db = Catalog::new();
+        let sight = |owner, at, topic, work, format: Option<&str>| {
+            let mut check = json!({"platform":"youtube","creator":owner,"checkedAt":at,"singlePost":true,
+                "source":"test","status":"complete","videos":[{"postId":"first","topic":topic,
+                    "creativeFormat":format,"formatConfirmed":format.is_some()}]});
+            if work {
+                check["sessionMode"] = json!("authenticated");
+                check["sessionLabel"] = json!("Work");
+            }
+            db.save(&check);
+        };
+        sight("youtube_shorts", 50, "neutral", false, None);
+        sight("youtube_shorts", 100, "coffee", false, None);
+        if owner_first { sight("author", 300, "tea", true, None); }
+        db.sync(200, vec![ranked(2, 1)], json!({"term":"coffee","window":"youtube_shorts","complete":true}));
+        if !owner_first { sight("author", 300, "tea", true, None); }
+        sight("author", 400, "tea", true, Some("YouTube Short"));
+        let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+        assert_eq!(conn.query_row("SELECT removed_at FROM window_removal WHERE term='coffee' AND post='first'",
+            [], |r| r.get::<_, i64>(0)).unwrap(), 200);
+    }
+}
+
+#[test]
+fn format_migration_verifies_original_scope_and_path_spelling_before_pinning() {
+    for (version, single, playlist, alias) in [(24, true, None, true), (24, false, None, true),
+        (24, false, Some("https://example.org/list"), true), (25, false, None, false)] {
+        let db = Catalog::new();
+        let root = db.0.path().join("media");
+        let physical = root.join("physical");
+        let link = root.join("alias");
+        fs::create_dir_all(&physical).unwrap();
+        std::os::unix::fs::symlink(&physical, &link).unwrap();
+        fs::write(physical.join("clip.mov"), b"movie").unwrap();
+        db.ok(&["media-folder", root.to_str().unwrap()]);
+        let movie = if alias { link.join("clip.mov") } else { physical.join("clip.mov").canonicalize().unwrap() };
+        let mut videos = vec![json!({"postId":"first","topic":"coffee","creativeFormat":"YouTube Short","moviePath":movie})];
+        if playlist.is_some() {
+            videos.push(json!({"postId":"another","views":7,"creativeFormat":"YouTube Long-Form"}));
+            videos.push(json!({"postId":"third","hashtags":["other"]}));
+        }
+        db.save(&json!({"platform":"youtube","creator":"author","checkedAt":100,"source":"test","status":"complete",
+            "singlePost":single,"playlistUrl":playlist,"videos":videos}));
+        db.save(&json!({"platform":"youtube","creator":"author","checkedAt":300,"source":"test","status":"complete",
+            "singlePost":true,"videos":[{"postId":"first","topic":"tea","creativeFormat":"YouTube Long-Form","formatConfirmed":true}]}));
+        let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+        if version == 24 {
+            conn.execute_batch("DROP TABLE format_observation; DROP TABLE window_digest_topic;").unwrap();
+            conn.execute("UPDATE observation SET movie=?1 WHERE topic='coffee'", [movie.to_str()]).unwrap();
+        } else {
+            conn.execute("DELETE FROM format_observation WHERE checked=100", []).unwrap();
+        }
+        conn.pragma_update(None, "user_version", version).unwrap();
+        let report = db.sync(200, vec![ranked(2, 1)], json!({"term":"coffee","window":"youtube_shorts","complete":true}));
+        assert_eq!(report["errors"], json!([]));
+        assert!(conn.prepare("SELECT 1 FROM format_observation WHERE post='first' AND checked=100 AND format='YouTube Short'")
+            .unwrap().exists([]).unwrap(), "version {version}, single {single}, playlist {playlist:?}, alias {alias}");
+        assert_eq!(conn.query_row("SELECT removed_at FROM window_removal WHERE term='coffee' AND post='first'",
+            [], |r| r.get::<_, i64>(0)).unwrap(), 200);
     }
 }
 
@@ -1292,7 +1374,7 @@ fn upgrading_v11_preserves_scope_and_recovers_chronological_rank() {
     assert_eq!(db.json(&["library"])["nicheCreators"].as_array().unwrap().len(), 2);
     let conn = rusqlite::Connection::open(path).unwrap();
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 25);
+    assert_eq!(version, 26);
 }
 
 #[test]
@@ -3972,13 +4054,16 @@ fn explicit_attachment_cleanup_follows_overlapping_roots() {
 
 #[test]
 fn restored_post_retains_only_its_current_attachment() {
-    for reused in [true, false] {
+    for (reused, recipient, lesson) in [(true, "42", false), (false, "42", false), (true, "43", false), (true, "43", true)] {
         let db = Catalog::new();
         let root = db.0.path().join("a");
         let other = db.0.path().join("b");
         fs::create_dir(&root).unwrap();
         fs::create_dir(&other).unwrap();
-        let movie = root.join("old.mov");
+        let movie = if lesson { root.join("source.mp4") } else { root.join("old.mov") };
+        if lesson {
+            fs::write(root.join("lesson.json"), r#"{"recordingId":"tiktok:42","postId":"42"}"#).unwrap();
+        }
         fs::write(&movie, b"original").unwrap();
         db.ok(&["media-folder", root.to_str().unwrap()]);
         db.save(&check(
@@ -3997,7 +4082,7 @@ fn restored_post_retains_only_its_current_attachment() {
         }
         db.save(&check(
             2000,
-            json!([{"postId":"42","topic":"coffee","moviePath":new_movie}]),
+            json!([{"postId":recipient,"topic":"coffee","moviePath":new_movie}]),
         ));
         assert!(db.json(&["media-folder", root.to_str().unwrap()])["publicationError"].is_null());
         assert!(new_movie.exists());
@@ -4005,6 +4090,7 @@ fn restored_post_retains_only_its_current_attachment() {
         db.ok(&["delete-topic", "coffee"]);
         if !reused { db.ok(&["media-folder", other.to_str().unwrap()]); }
         assert!(!new_movie.exists());
+        assert!(!root.join("lesson.json").exists());
     }
 }
 

@@ -992,7 +992,11 @@ fn legacy_window_posts(
                AND m.term=?2 AND m.session_mode=?3 AND m.session_label=?4
                AND (m.window!=?6 OR m.first_seen_at<=?5))
            AND catalog_window(v.platform,
-               {format_sql},v.handle,
+               {format_sql},
+               (SELECT c.handle FROM observed_video h JOIN account_check c ON c.id=h.check_id
+                WHERE (h.platform,h.post)=(v.platform,v.post) AND h.checked<=?5
+                  AND h.session_mode=?3 AND catalog_session_key(?3,h.session_label)=catalog_session_key(?3,?4)
+                ORDER BY c.handle IN ('youtube_creator','youtube_shorts','unknown'), h.checked DESC,h.check_id DESC LIMIT 1),
                EXISTS(SELECT 1 FROM hashtag h WHERE h.platform=v.platform AND h.post=v.post
                    AND h.tag IN ('short','shorts') AND h.check_id=(SELECT check_id FROM observed_video tags
                    WHERE tags.platform=v.platform AND tags.post=v.post AND tags.tags_known AND tags.checked<=?5
@@ -1057,15 +1061,13 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
     let complete = input
         .complete
         .unwrap_or(ranks.len() == TOP_TRACKED_RANK as usize);
-    let authoritative = input.prune
-        && complete
-        && entry_count > 0
-        && assignments.len() == entry_count
+    let valid_assignments = assignments.len() == entry_count
         && !assignments.contains_key("")
         && ranks.len() == entry_count
         && ranks
             .iter()
             .all(|rank| (1..=TOP_TRACKED_RANK).contains(rank));
+    let authoritative = input.prune && complete && entry_count > 0 && valid_assignments;
     let instant = params![
         term,
         window_str,
@@ -1096,9 +1098,11 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
             });
         }
     }
-    if sealed.is_none() && authoritative && !ranks.iter().copied().eq(1..=entry_count as i64) {
+    if sealed.is_none() && input.prune && complete
+        && (!valid_assignments || !ranks.iter().copied().eq(1..=entry_count as i64))
+    {
         return Ok(SyncWindowReport {
-            errors: vec!["a complete ranking must contain consecutive ranks starting at 1".into()],
+            errors: vec!["a complete ranking must contain distinct posts with consecutive ranks starting at 1".into()],
             ..Default::default()
         });
     }
@@ -1628,28 +1632,41 @@ fn remember_youtube_format(db: &Connection, post: &str, format: &str, at: i64, c
     Ok(())
 }
 
-fn recover_single_post_formats(db: &Connection) -> Result<()> {
+fn recover_check_formats(db: &Connection) -> Result<()> {
     // Earlier regular checks kept the format in their digest and omitted confidence.
     // Admit a historical inference only when the reconstructed measurement matches in full.
     let mut stmt = db.prepare("SELECT c.digest,json_object(
-        'platform',c.platform,'creator',c.handle,'checkedAt',c.checked,'singlePost',json('true'),
+        'platform',c.platform,'creator',c.handle,'checkedAt',c.checked,
+        'singlePost',json(CASE WHEN c.scope='post:'||min(o.post) THEN 'true' ELSE 'false' END),
+        'playlistUrl',CASE WHEN c.scope!='post:'||min(o.post) THEN nullif(c.scope,'') END,
         'status',c.status,'reason',c.reason,'source',c.source,'sessionMode',c.session_mode,'sessionLabel',c.session_label,
-        'videos',json_array(json_object('postId',o.post,'publishedAt',o.published,'title',o.title,'topic',o.topic,
+        'videos',json_group_array(json_object('postId',o.post,'publishedAt',o.published,'title',o.title,'topic',o.topic,
+            'creativeFormat',CASE WHEN c.checked=v.format_observed_at THEN v.creative_format END,
             'thumbnailPath',o.thumbnail,'thumbnailUrl',o.cover_url,'moviePath',o.movie,
             'likes',o.likes,'comments',o.comments,'shares',o.shares,'views',o.views,
             'hashtags',json(CASE WHEN o.tags_known THEN (SELECT json_group_array(tag) FROM
-                (SELECT tag FROM hashtag h WHERE (h.check_id,h.platform,h.post)=(o.check_id,o.platform,o.post) ORDER BY tag)) END))))
+                (SELECT tag FROM hashtag h WHERE (h.check_id,h.platform,h.post)=(o.check_id,o.platform,o.post) ORDER BY tag)) END))
+            ORDER BY o.post)),
+        json_group_array(o.post) FILTER (WHERE c.checked<v.format_observed_at)
         FROM account_check c JOIN active_observation o ON o.check_id=c.id
         JOIN video v ON (v.platform,v.post)=(o.platform,o.post)
-        WHERE c.platform='youtube' AND c.scope='post:'||o.post AND c.checked<v.format_observed_at")?;
+        WHERE c.platform='youtube' AND (c.scope='post:'||o.post OR c.scope NOT LIKE 'post:%')
+        GROUP BY c.id HAVING max(c.checked<v.format_observed_at)")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let digest: String = row.get(0)?;
         let mut check: Check = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        let overwritten: BTreeSet<String> = serde_json::from_str(&row.get::<_, String>(2)?)?;
         for format in ["YouTube Short", "YouTube Long-Form"] {
-            check.videos[0].creative_format = Some(format.to_owned());
+            for video in &mut check.videos {
+                if overwritten.contains(&video.post_id) {
+                    video.creative_format = Some(format.to_owned());
+                }
+            }
             if check_digest(&check)? == digest {
-                remember_youtube_format(db, &check.videos[0].post_id, format, check.checked_at, false)?;
+                for post in &overwritten {
+                    remember_youtube_format(db, post, format, check.checked_at, false)?;
+                }
                 break;
             }
         }
@@ -2138,7 +2155,7 @@ fn connect(path: &Path) -> Result<Connection> {
         )?;
         ensure!(empty, "selected database already contains other tables");
         tx.execute_batch(include_str!("schema.sql"))?;
-    } else if app == CREATOR_DB_APP_ID && (1..=25).contains(&version) {
+    } else if app == CREATOR_DB_APP_ID && (1..=26).contains(&version) {
         if version < 2 {
             tx.execute_batch(
                 "ALTER TABLE account_check ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated'));
@@ -2391,7 +2408,7 @@ fn connect(path: &Path) -> Result<Connection> {
     }
     tx.commit()?;
     db.pragma_update(None, "foreign_keys", true)?;
-    if version < 25 {
+    if version < 26 {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prior: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if prior < 20 {
@@ -2435,7 +2452,10 @@ fn connect(path: &Path) -> Result<Connection> {
         }
         if prior < 25 {
             tx.execute_batch(include_str!("migrate_v25.sql"))?;
-            recover_single_post_formats(&tx)?;
+        }
+        if prior < 26 {
+            recover_check_formats(&tx)?;
+            tx.execute_batch(include_str!("migrate_v26.sql"))?;
         }
         tx.commit()?;
     }

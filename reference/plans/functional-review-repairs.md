@@ -162,3 +162,12 @@
 | FP-177–178 | Record explicit Shorts URL evidence and resolve historical pruning as of the scrape time. Compare both correction orders, manual overrides and exported cohorts. |
 | FP-179–180, FP-182 | Normalize duration text and reconcile card and player evidence before finalizing a ranked window. Check the 100th reel for padded durations, watch-only evidence and duplicate card orders. |
 | FP-181 | Use the same topic equality for gallery choices and membership. Check distinct German terms and equivalent Unicode spellings. |
+
+## FP-183 through FP-195
+
+| Findings | Repair and verification |
+| --- | --- |
+| FP-183–185, FP-191–192 | Reconcile duplicate and player evidence before assigning final ranks, parse the player assignment and reject mismatched enrichment. Check reversed cards, chained statements, conflicts and a favorite promoted to rank 50. |
+| FP-186–188, FP-194 | Use historical handle evidence, reconstruct formats before normalizing legacy paths and validate complete inputs before writing. Compare both observation orders, check scopes, aliases and corrected retries. |
+| FP-189, FP-193 | Persist staged download evidence across rollback and transfer file ownership to live references. Retry an interrupted publication and delete a movie reused by a different post. |
+| FP-190, FP-195 | Use a neutral download URL for catalog posts and normalized topic keys for ads. Check classification after downloading an inferred Short and filtering distinct German topics. |

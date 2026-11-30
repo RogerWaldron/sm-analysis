@@ -169,14 +169,21 @@ enum YouTubeLocalScraper {
         var order: [String] = []
         var byID: [String: NichePost] = [:]
         var conflictingIDs = Set<String>()
+        var ambiguousIDs = Set<String>()
 
         func absorb(_ batch: [NichePost]) {
             for post in batch {
                 if let previous = byID[post.postId] {
-                    guard let format = post.knownYouTubeShort else { continue }
+                    guard let format = post.knownYouTubeShort else {
+                        if previous.knownYouTubeShort == nil, previous.isYouTubeShort != post.isYouTubeShort {
+                            ambiguousIDs.insert(post.postId)
+                        }
+                        continue
+                    }
                     if let known = previous.knownYouTubeShort, known != format {
                         conflictingIDs.insert(post.postId)
                     } else if previous.knownYouTubeShort == nil {
+                        ambiguousIDs.remove(post.postId)
                         byID[post.postId] = post
                     }
                 } else {
@@ -187,7 +194,7 @@ enum YouTubeLocalScraper {
         }
 
         func verifiedPrefix() -> [NichePost] {
-            order.prefix { !conflictingIDs.contains($0) }.compactMap { byID[$0] }
+            order.prefix { !conflictingIDs.contains($0) && !ambiguousIDs.contains($0) }.compactMap { byID[$0] }
         }
 
         func hasEnoughCards() -> Bool {
@@ -244,12 +251,22 @@ enum YouTubeLocalScraper {
             $0.isYouTubeShort == wantShorts || (!wantShorts && $0.knownYouTubeShort == nil)
         }[...]
         var posts: [NichePost] = []
-        while posts.count < targetCount && !candidates.isEmpty {
+        collect: while posts.count < targetCount && !candidates.isEmpty {
             try Task.checkCancellation()
-            let batch = candidates.prefix(targetCount - posts.count)
+            // Fill the visible ranks before applying the frozen-favorite enrichment rule.
+            let limit = posts.count < RankingWindow.visibleLimit ? min(targetCount, RankingWindow.visibleLimit) : targetCount
+            let batch = candidates.prefix(limit - posts.count)
             let ranked = batch.enumerated().map { $0.element.withRank(posts.count + $0.offset + 1) }
             let enriched = await finalizeParsedPosts(ranked, authHeader: authHeader, skipEnrichmentIDs: skipEnrichmentIDs, httpLoader: httpLoader)
-            posts.append(contentsOf: enriched.filter { $0.isYouTubeShort == wantShorts })
+            for (card, post) in zip(ranked, enriched) {
+                if let known = card.knownYouTubeShort, let resolved = post.knownYouTubeShort, known != resolved {
+                    verifiedPrimaryResults = false
+                    break collect
+                }
+                if post.isYouTubeShort == wantShorts {
+                    posts.append(post.withRank(posts.count + 1))
+                }
+            }
             candidates = candidates.dropFirst(batch.count)
         }
         try Task.checkCancellation()
@@ -458,6 +475,9 @@ enum YouTubeLocalScraper {
     static func parseWatchPageDetails(html: String, expectedVideoID: String? = nil) -> YouTubeVideoDetails {
         let player = scriptObject(from: html, markers: ["ytInitialPlayerResponse = ", "ytInitialPlayerResponse="]) as? [String: Any]
         let video = player?["videoDetails"] as? [String: Any]
+        if let expectedVideoID, let actualID = video?["videoId"] as? String, actualID != expectedVideoID {
+            return YouTubeVideoDetails(title: nil, views: nil, likes: nil, publishedAt: nil, handle: nil, lengthSeconds: nil)
+        }
         let lengthSeconds: Int? = {
             guard expectedVideoID == nil || video?["videoId"] as? String == expectedVideoID else { return nil }
             return (video?["lengthSeconds"] as? String).flatMap(Int.init) ?? (video?["lengthSeconds"] as? Int)
@@ -1138,16 +1158,30 @@ enum YouTubeLocalScraper {
 
     private static func scriptObject(from html: String, markers: [String]) -> Any? {
         for marker in markers {
-            guard let start = html.range(of: marker)?.upperBound else { continue }
-            guard let end = html[start...].range(of: ";</script>")?.lowerBound
-                ?? html[start...].range(of: ";\n")?.lowerBound
-                ?? html[start...].range(of: "</script>")?.lowerBound else { continue }
-            let slice = String(html[start..<end])
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .trimmingCharacters(in: CharacterSet(charactersIn: ";"))
-            if let data = slice.data(using: .utf8),
-               let obj = try? JSONSerialization.jsonObject(with: data) {
-                return obj
+            guard let assignment = html.range(of: marker)?.upperBound else { continue }
+            let bytes = html.utf8[assignment...].drop(while: { [9, 10, 13, 32].contains($0) })
+            guard bytes.first == UInt8(ascii: "{") || bytes.first == UInt8(ascii: "[") else { continue }
+            var depth = 0
+            var quoted = false
+            var escaped = false
+            for index in bytes.indices {
+                let byte = bytes[index]
+                if quoted {
+                    if escaped { escaped = false }
+                    else if byte == UInt8(ascii: "\\") { escaped = true }
+                    else if byte == UInt8(ascii: "\"") { quoted = false }
+                } else {
+                    switch byte {
+                    case UInt8(ascii: "\""): quoted = true
+                    case UInt8(ascii: "{"), UInt8(ascii: "["): depth += 1
+                    case UInt8(ascii: "}"), UInt8(ascii: "]"): depth -= 1
+                    default: break
+                    }
+                    if depth == 0 {
+                        if let value = try? JSONSerialization.jsonObject(with: Data(bytes[...index])) { return value }
+                        break
+                    }
+                }
             }
         }
         return nil

@@ -68,6 +68,9 @@ fn remember_identity(
 ) -> Result<()> {
     if let Some(path) = file_location(path).filter(|file| file.starts_with(root)) {
         if identity.is_some() {
+            // A committed explicit acquisition supersedes the staged publication.
+            db.execute("DELETE FROM pending_movie_publication WHERE platform=?1 AND post=?2 AND path=?3",
+                rusqlite::params![platform,post,path.to_str()])?;
             db.execute("DELETE FROM managed_media_file WHERE platform=?1 AND post=?2
                 AND path!=?3 AND catalog_media_path(path)=?3", rusqlite::params![platform,post,path.to_str()])?;
         }
@@ -200,7 +203,8 @@ fn recorded_identity(
         .query_row(
             // An alias unresolved during an offline upgrade may resolve on this drive now.
             "SELECT CASE WHEN COUNT(identity)=COUNT(*) AND MIN(identity)=MAX(identity) THEN MIN(identity) END
-             FROM managed_media_file WHERE platform=?1 AND post=?2 AND (path=?3 OR catalog_media_path(path)=?3)
+             FROM (SELECT identity FROM managed_media_file WHERE platform=?1 AND post=?2 AND (path=?3 OR catalog_media_path(path)=?3)
+                   UNION ALL SELECT identity FROM pending_movie_publication WHERE platform=?1 AND post=?2 AND path=?3)
              HAVING COUNT(*)>0",
             rusqlite::params![key.0, key.1, file_location(path).as_deref().unwrap_or(path).to_str()],
             |r| r.get(0),
@@ -655,16 +659,24 @@ pub(super) fn finish_pending_cleanup(db: &mut Connection) -> Result<()> {
             errors.push(format!("cleaning {}: {error}", path.display()));
             continue;
         }
-        if let Some((platform, post)) = recording.split_once(':')
-            && let Some(file) = file_location(&path)
+        if let Some(file) = file_location(&path)
+            && file.starts_with(&root)
             && retained.contains(&file)
             && identity.is_some() && file_identity(&file)? == identity {
-            tx.execute("INSERT OR IGNORE INTO managed_media_file(platform,post,path,root,identity)
-                SELECT ?1,?2,?3,?4,?5 WHERE EXISTS (
-                    SELECT 1 FROM active_observation WHERE platform=?1 AND post=?2
-                      AND (catalog_media_path(movie)=?3 OR catalog_media_path(thumbnail)=?3)
-                    UNION ALL SELECT 1 FROM video WHERE platform=?1 AND post=?2 AND catalog_media_path(attached_movie)=?3)",
-                rusqlite::params![platform,post,file.to_str(),root_key,identity])?;
+            tx.execute("INSERT INTO managed_media_file(platform,post,path,root,identity)
+                SELECT platform,post,?1,?2,?3 FROM (
+                    SELECT platform,post FROM active_observation WHERE catalog_media_path(movie)=?1 OR catalog_media_path(thumbnail)=?1
+                    UNION SELECT platform,post FROM video WHERE catalog_media_path(attached_movie)=?1
+                ) WHERE true ON CONFLICT(platform,post,path) DO UPDATE SET
+                    root=excluded.root,identity=excluded.identity,discovered=0",
+                rusqlite::params![file.to_str(),root_key,identity])?;
+            // A reused lesson may still identify the retired recording in its sidecar.
+            // Keep that cleanup evidence until the last live reference releases the movie.
+            if !sidecar_identity.is_empty() && !tx.prepare(
+                "SELECT 1 FROM managed_media_file WHERE path=?1 AND platform||':'||post=?2 AND NOT discovered"
+            )?.exists(rusqlite::params![file.to_str(),recording])? {
+                continue;
+            }
         }
         tx.execute(
             "DELETE FROM pending_media_cleanup WHERE root=?1 AND path=?2 AND recording=?3",

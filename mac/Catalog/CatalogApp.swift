@@ -882,7 +882,7 @@ struct CatalogView: View {
             route = .allVideos
         }
         if nicheQuery.caseInsensitiveCompare(term) == .orderedSame { nicheQuery = "" }
-        if adTopic?.caseInsensitiveCompare(term) == .orderedSame { adTopic = nil }
+        if adTopic.map(AnalyticsCore.normalizedTerm) == AnalyticsCore.normalizedTerm(term) { adTopic = nil }
         run(["delete-topic", term])
     }
 
@@ -891,7 +891,7 @@ struct CatalogView: View {
     }
 
     private func downloadCatalogVideo(_ video: Video) async throws -> String {
-        guard let url = AnalyticsCore.postURL(for: video)?.absoluteString else {
+        guard let url = video.downloadURL?.absoluteString else {
             throw NSError(domain: "SMAnalysis", code: 1, userInfo: [NSLocalizedDescriptionKey: "Cannot construct post URL for \(video.postId)."])
         }
         let cookiePath: String?

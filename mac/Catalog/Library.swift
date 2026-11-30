@@ -641,6 +641,9 @@ struct Video: Decodable, Identifiable, Sendable {
     }
 
     var platformLabel: String { platform.displayName }
+    // Downloading a catalog entry must not turn an inferred format into URL evidence.
+    var downloadURL: URL? { platform.postURL(postId: postId, handle: handle) }
+
     var isYouTubeShort: Bool {
         ContentClassifier.isYouTubeShort(
             platform: platform,

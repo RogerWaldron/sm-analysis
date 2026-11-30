@@ -290,6 +290,9 @@ struct CatalogTests {
             "lengthText": ["simpleText": " 26:04 "]]]
         let fixtures: [([[String: Any]], [String])] = [
             ([padded] + reels, ids), ([inferred, padded] + reels, ids), ([padded, inferred] + reels, ids),
+            (head + [generic, inferred] + reels, Array(ids.prefix(3))),
+            (head + [inferred, generic] + reels, Array(ids.prefix(3))),
+            ([generic, inferred, first] + reels, expected),
             ([generic, first] + reels, expected), ([first, generic] + reels, expected),
             ([webCard("/shorts/" + firstID)] + reels, expected), ([playlist] + reels, ids),
             (head + [webCard("/shorts/conflicting")] + reels, Array(ids.prefix(3))),
@@ -314,17 +317,31 @@ struct CatalogTests {
             try expectEqual(scrape.posts.map(\.postId), wanted)
             try expectEqual(scrape.isComplete, wanted.count == 100)
         }
-        let search = try JSONSerialization.data(withJSONObject: ["contents": [inferred] + reels])
-        let searchHTML = "<script>var ytInitialData = " + String(decoding: search, as: UTF8.self) + ";</script>"
-        for playerID in [firstID, "another0001"] {
-            let watchHTML = "<script>var ytInitialPlayerResponse = {\"videoDetails\":{\"videoId\":\"\(playerID)\",\"lengthSeconds\":\"1564\"}};</script>"
+        for (card, playerID, wanted) in [(inferred, firstID, ids), (inferred, "another0001", expected),
+                                         (first as [String: Any], firstID, [])] {
+            let search = try JSONSerialization.data(withJSONObject: ["contents": [card] + reels])
+            let searchHTML = "<script>var ytInitialData = " + String(decoding: search, as: UTF8.self) + ";</script>"
+            let player = try JSONSerialization.data(withJSONObject: ["videoDetails": ["videoId": playerID,
+                "lengthSeconds": "1564", "viewCount": "1943", "title": "Quoted \"}]\" text"]])
+            let watchHTML = "<meta name=\"title\" content=\"Other title\"><script>var ytInitialPlayerResponse = "
+                + String(decoding: player, as: UTF8.self) + "; var config = {};</script>"
+            if playerID != firstID {
+                try expect(!YouTubeLocalScraper.parseWatchPageDetails(html: watchHTML, expectedVideoID: firstID).hasAnyValue,
+                           "A response identifying another player supplies no measurements")
+            }
             let scrape = try await YouTubeLocalScraper.scrapeWindowVideos(topic: "coffee", window: .youtubeShorts,
                 localBaseURL: "http://fixture.invalid", skipEnrichmentIDs: Set(ids)) { request in
-                    let watch = request.url?.path == "/watch" && request.url?.query == "v=" + firstID
-                    return (Data((watch ? watchHTML : searchHTML).utf8), makeHTTPResponse(url: request.url!))
+                    let url = request.url!
+                    let html = url.path != "/watch" ? searchHTML :
+                        (url.query == "v=" + firstID ? watchHTML : #"<script>{"viewCount":"37"}</script>"#)
+                    return (Data(html.utf8), makeHTTPResponse(url: url))
                 }
-            try expectEqual(scrape.posts.map(\.postId), playerID == firstID ? ids : expected)
-            try expect(scrape.isComplete, "The spare candidate fills the final rank")
+            try expectEqual(scrape.posts.map(\.postId), wanted)
+            try expectEqual(scrape.isComplete, wanted.count == 100)
+            if wanted == ids {
+                try expectEqual(scrape.posts[49].views, 37)
+                try expectEqual(scrape.posts[50].views, nil)
+            }
         }
         do {
             _ = try await YouTubeLocalScraper.scrapeWindowVideos(topic: "coffee", window: .youtubeShorts,
@@ -655,10 +672,12 @@ struct CatalogTests {
         }
         let termLibrary = Library(videos: termVideos)
         try expectEqual(filter.searchTerms(in: termLibrary).count, 3)
+        try expectEqual(AdTopics.choices(in: termVideos).count, 3)
         for (term, wanted) in [("Maße", ["0"]), ("Masse", ["1"]), ("CAFÉ", ["2", "3"])] {
             var exact = GalleryFilter()
             exact.searchTerm = term
             try expectEqual(exact.apply(to: termLibrary).map(\.postId).sorted(), wanted)
+            try expectEqual(AdTopics.ads(termVideos, matching: term).map(\.postId), wanted)
         }
         try expect(AnalyticsCore.video(shared, matchesTerm: "coffee"), "A membership matches even after a second topic is seen")
         try expectEqual(shared.rankHistory(for: shared.windowMemberships[0]).map(\.rank), [8])
@@ -1459,6 +1478,8 @@ struct CatalogTests {
         let ytShort = try decodeVideo(platform: "youtube", postId: "yts1", handle: "youtube_shorts", title: "Quick ASL #shorts", views: 80_000)
         let ytLong = try decodeVideo(platform: "youtube", postId: "ytl1", handle: "DeafAcademy", title: "Complete ASL Course", views: 20_000)
         let lib = Library(videos: [tt, ytShort, ytLong])
+        try expectEqual(ytShort.downloadURL?.absoluteString, "https://www.youtube.com/watch?v=yts1")
+        try expectEqual(tt.downloadURL, AnalyticsCore.postURL(for: tt))
 
         var f = GalleryFilter()
         try expectEqual(f.apply(to: lib).count, 3)
