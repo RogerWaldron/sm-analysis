@@ -1492,7 +1492,7 @@ fn upgrading_v11_preserves_scope_and_recovers_chronological_rank() {
     assert_eq!(db.json(&["library"])["nicheCreators"].as_array().unwrap().len(), 2);
     let conn = rusqlite::Connection::open(path).unwrap();
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 27);
+    assert_eq!(version, 28);
 }
 
 #[test]
@@ -4306,4 +4306,109 @@ fn cleanup_uses_the_same_discovery_identity_as_the_library() {
     assert_eq!(db.json(&["library"])["videos"][0]["downloaded"], false);
     assert!(!movie.exists());
     assert_eq!(fs::read(root.join("original.mov")).unwrap(), b"first post");
+}
+
+#[test]
+fn a_historical_format_correction_preserves_measurements_and_scoped_drops() {
+    for (favorite, ranked_correction) in [(false, false), (true, false), (false, true), (true, true)] {
+        for late in [false, true] {
+            let db = Catalog::new();
+            let check = |at, term, format, confirmed, views| json!({"platform":"youtube","creator":"author",
+                "source":"test","status":"complete","singlePost":true,"checkedAt":at,
+                "videos":[{"postId":"v1","topic":term,"creativeFormat":format,"formatConfirmed":confirmed,"views":views}]});
+            let (before, after, term) = if favorite {
+                ("YouTube Long-Form", "YouTube Short", "tea")
+            } else {
+                ("YouTube Short", "YouTube Long-Form", "coffee")
+            };
+            db.save(&check(100, "coffee", before, false, 42));
+            if favorite { db.ok(&["set-favorite","v1","--platform","youtube","--favorite","true"]); }
+            let correct = || {
+                if ranked_correction {
+                    let window = if favorite { "youtube_shorts" } else { "youtube_long" };
+                    let entry = json!({"rank":1,"creator":"author","formatConfirmed":true,"video":{"postId":"v1","views":89}});
+                    let report = db.sync(150, vec![entry], json!({"term":term,"window":window,"complete":false}));
+                    assert_eq!(report["saved"], 1);
+                } else {
+                    db.save(&check(150, term, after, true, 89));
+                }
+            };
+            if !late { correct(); }
+            db.sync(200, vec![ranked(2, 1)], json!({"term":"coffee","window":"youtube_shorts","complete":true}));
+            if late { correct(); }
+            let history = db.json(&["history","v1","--platform","youtube"]);
+            assert_eq!(history[0]["views"], 42);
+            assert_eq!(history[1]["views"], 89);
+            if favorite {
+                let lib = db.json(&["library"]);
+                let v = lib["videos"].as_array().unwrap().iter().find(|v| v["postId"]=="v1").unwrap();
+                assert!(v["windowMemberships"].as_array().unwrap().iter().any(|m| m["term"]=="coffee" && m["status"]=="dropped"));
+            }
+        }
+    }
+}
+
+#[test]
+fn replay_after_favoriting_keeps_the_original_removal() {
+    let db = Catalog::new();
+    let check = |at, term| json!({"platform":"youtube","creator":"author","checkedAt":at,"singlePost":true,
+        "source":"test","status":"complete","videos":[{"postId":"v1","topic":term,"creativeFormat":"YouTube Short"}]});
+    db.save(&check(50, "neutral"));
+    db.save(&check(100, "coffee"));
+    let options = json!({"term":"coffee","window":"youtube_shorts","complete":true});
+    db.sync(200, vec![ranked(2, 1)], options);
+    db.ok(&["set-favorite","v1","--platform","youtube","--favorite","true"]);
+    db.save(&check(100, "coffee"));
+    let mut sighting = ranked(1, 51);
+    sighting["video"]["views"] = json!(999);
+    let report = db.sync(300, vec![sighting], json!({"term":"coffee","window":"youtube_shorts","complete":false}));
+    assert_eq!(report["saved"], 1);
+    assert_eq!(report["skippedFrozenFavorites"], 0);
+    let history = db.json(&["history", "v1", "--platform", "youtube"]);
+    assert_eq!(history.as_array().unwrap().last().unwrap()["views"], 999);
+}
+
+#[test]
+fn deleting_an_interrupted_copy_preserves_replacement_footage() {
+    for replaced in [false, true] {
+        let db = Catalog::new();
+        let root = db.0.path().join("media");
+        fs::create_dir(&root).unwrap();
+        db.ok(&["media-folder", root.to_str().unwrap()]);
+        let source = root.join("legacy.mov");
+        fs::write(&source, b"original").unwrap();
+        db.save(&check(50, json!([{"postId":"42","topic":"coffee","moviePath":source}])));
+        let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+        conn.execute_batch("CREATE TRIGGER stop BEFORE UPDATE OF attached_movie ON video
+            BEGIN SELECT RAISE(ABORT,'test interruption'); END;").unwrap();
+        assert!(!db.cmd(&["organize-media"]).status.success());
+        conn.execute_batch("DROP TRIGGER stop").unwrap();
+        let dest = root.join("coffee/asl/tiktok/Content/42/source.mp4");
+        assert_eq!(fs::read(&dest).unwrap(), b"original");
+        if replaced {
+            fs::rename(&dest, root.join("previous.mov")).unwrap();
+            fs::write(&dest, b"replacement").unwrap();
+        }
+        db.ok(&["delete-topic","coffee"]);
+        assert_eq!(dest.exists(), replaced);
+        if replaced { assert_eq!(fs::read(dest).unwrap(), b"replacement"); }
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM pending_movie_publication", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+}
+
+#[test]
+fn external_playback_verifies_the_file_without_claiming_it_for_cleanup() {
+    let db = Catalog::new();
+    let movie = db.0.path().join("external.mov");
+    fs::write(&movie, b"original").unwrap();
+    db.save(&check(50, json!([{"postId":"42","topic":"coffee"}])));
+    db.ok(&["attach-movie","42",movie.to_str().unwrap()]);
+    assert_eq!(db.json(&["library"])["videos"][0]["downloaded"], true);
+    fs::rename(&movie, db.0.path().join("original.mov")).unwrap();
+    fs::write(&movie, b"replacement").unwrap();
+    assert!(db.json(&["library"])["videos"][0]["moviePath"].is_null());
+    db.ok(&["attach-movie","42",movie.to_str().unwrap()]);
+    assert_eq!(db.json(&["library"])["videos"][0]["downloaded"], true);
+    db.ok(&["delete-topic","coffee"]);
+    assert_eq!(fs::read(movie).unwrap(), b"replacement");
 }

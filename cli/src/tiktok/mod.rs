@@ -1,5 +1,6 @@
 mod cookies;
 mod library;
+mod legacy_prune;
 mod media;
 mod playlist;
 mod topic_migration;
@@ -743,6 +744,7 @@ fn delete_topic(db: &mut Connection, raw_term: &str) -> Result<usize> {
     for (platform, ids) in &changed { queue_post_exports(&tx, platform, ids)?; }
     let selected_root = playlist::selected_root(&tx)?;
     media::remember_discoveries(&tx, &selected_root, &posts.iter().cloned().collect())?;
+    tx.execute("DELETE FROM pruned_legacy_sample WHERE term=?1", [&term])?;
     let mut removed_posts = 0;
 
     tx.execute(
@@ -789,6 +791,7 @@ fn delete_topic(db: &mut Connection, raw_term: &str) -> Result<usize> {
             key,
             |r| r.get(0),
         )?;
+        media::retire_organizer_copies(&tx, platform, post, &term, !shared && !other_observations)?;
         if shared && !other_observations {
             // A playlist or another window still displays this observation.
             tx.execute("UPDATE observation SET topic=NULL WHERE platform=?1 AND post=?2 AND catalog_term(topic)=?3",
@@ -995,7 +998,7 @@ fn legacy_window_posts(
 ) -> Result<BTreeSet<String>> {
     let mut stmt = db.prepare(&format!(
         "SELECT DISTINCT v.post FROM video v JOIN observed_video o USING(platform,post)
-         WHERE (?7 IS NULL OR o.check_id=?7) AND v.platform=?1 AND catalog_term(o.topic)=?2 AND o.session_mode=?3
+         WHERE (?7 IS NULL OR EXISTS (SELECT 1 FROM observation changed WHERE changed.check_id=?7 AND changed.platform=v.platform AND changed.post=v.post)) AND v.platform=?1 AND catalog_term(o.topic)=?2 AND o.session_mode=?3
            AND catalog_session_key(o.session_mode,o.session_label)=catalog_session_key(?3,?4) AND o.checked<=?5
            AND NOT EXISTS (SELECT 1 FROM window_membership m WHERE m.platform=v.platform AND m.post=v.post
                AND m.term=?2 AND m.session_mode=?3 AND m.session_label=?4
@@ -1249,8 +1252,8 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
         };
 
         let entry_tx = tx.savepoint()?;
-        match store_window_check(&entry_tx, check, base, &term, window_str) {
-            Ok(check_id) => {
+        match store_check_with_window(&entry_tx, check, base, Some((&term, window_str))) {
+            Ok((check_id, inserted)) => {
                 // Even an obsolete assignment must pass the checks used for a live write
                 // before its presence can authorize pruning another post.
                 let cutoff = removed_through.unwrap_or(if existing_favorite { 0 } else { last_pruned_at });
@@ -1292,19 +1295,23 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
                     top100_count += 1;
                     "top100"
                 };
-                if existing_favorite { continue; }
-                tx.execute(
-                    "INSERT INTO window_membership(term, window, session_mode, session_label, platform, post, status, current_rank, first_seen_at, last_seen_at, removed_through)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-                     ON CONFLICT(term, window, session_mode, session_label, platform, post) DO UPDATE SET
-                        status=CASE WHEN excluded.last_seen_at >= MAX(window_membership.last_seen_at, ?11)
-                                    THEN excluded.status ELSE window_membership.status END,
-                        current_rank=CASE WHEN excluded.last_seen_at >= MAX(window_membership.last_seen_at, ?11)
-                                          THEN excluded.current_rank ELSE window_membership.current_rank END,
-                        first_seen_at=MIN(window_membership.first_seen_at, excluded.first_seen_at),
-                        last_seen_at=MAX(window_membership.last_seen_at, excluded.last_seen_at)",
-                    params![&term, window_str, session_mode_str, &session_label_key, platform_str, &post_id, status, entry.rank, input.scraped_at, input.scraped_at, last_pruned_at],
-                )?;
+                if !existing_favorite {
+                    tx.execute(
+                        "INSERT INTO window_membership(term, window, session_mode, session_label, platform, post, status, current_rank, first_seen_at, last_seen_at, removed_through)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                         ON CONFLICT(term, window, session_mode, session_label, platform, post) DO UPDATE SET
+                            status=CASE WHEN excluded.last_seen_at >= MAX(window_membership.last_seen_at, ?11)
+                                        THEN excluded.status ELSE window_membership.status END,
+                            current_rank=CASE WHEN excluded.last_seen_at >= MAX(window_membership.last_seen_at, ?11)
+                                              THEN excluded.current_rank ELSE window_membership.current_rank END,
+                            first_seen_at=MIN(window_membership.first_seen_at, excluded.first_seen_at),
+                            last_seen_at=MAX(window_membership.last_seen_at, excluded.last_seen_at)",
+                        params![&term, window_str, session_mode_str, &session_label_key, platform_str, &post_id, status, entry.rank, input.scraped_at, input.scraped_at, last_pruned_at],
+                    )?;
+                }
+                if inserted && platform == Platform::Youtube {
+                    reconcile_new_observation(&tx, platform_str, check_id)?;
+                }
             }
             Err(e) => {
                 entry_tx.finish()?;
@@ -1339,7 +1346,8 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
                 prior_posts.insert(row?);
             }
         }
-        prior_posts.extend(legacy_window_posts(&tx, &term, window, session_mode_str, &session_label_key, input.scraped_at, FORMAT_AT_SCRAPE, None)?);
+        let legacy = legacy_window_posts(&tx, &term, window, session_mode_str, &session_label_key, input.scraped_at, FORMAT_AT_SCRAPE, None)?;
+        prior_posts.extend(legacy.iter().cloned());
 
         for post_id in prior_posts {
             if seen_posts.contains(&post_id) {
@@ -1361,8 +1369,9 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
                 post.record_drop(&tx, input.scraped_at)?;
                 post.reconcile(&tx, input.scraped_at)?;
                 dropped_favorites += 1;
-            } else if post.prune(&tx, input.scraped_at)? {
-                pruned_count += 1;
+            } else {
+                if legacy.contains(&post_id) { legacy_prune::preserve(&tx, &post, input.scraped_at)?; }
+                if post.prune(&tx, input.scraped_at)? { pruned_count += 1; }
             }
         }
 
@@ -1651,17 +1660,24 @@ fn normalize_check(mut check: Check, base: &Path) -> Result<NormalizedCheck> {
 }
 
 fn store_check(tx: &Connection, check: Check, base: &Path) -> Result<i64> {
-    store_check_with_window(tx, check, base, None)
+    store_check_with_window(tx, check, base, None).map(|(id, _)| id)
 }
 
 // An ordinary check may arrive after the rankings that already established its absence.
 fn store_observation_check(tx: &Connection, check: Check, base: &Path) -> Result<()> {
     let platform = check.platform.as_str();
-    let id = store_check(tx, check, base)?;
+    let (id, inserted) = store_check_with_window(tx, check, base, None)?;
+    if inserted { reconcile_new_observation(tx, platform, id)?; }
+    Ok(())
+}
+
+fn reconcile_new_observation(tx: &Connection, platform: &str, id: i64) -> Result<()> {
+    if platform == "youtube" { legacy_prune::restore_reclassified_samples(tx, id)?; }
     let mut stmt = tx.prepare_cached("SELECT DISTINCT r.scraped_at,r.term,r.window,r.session_mode,r.session_label,r.assignments
-        FROM observed_video o JOIN completed_ranking r ON r.term=catalog_term(o.topic)
-          AND r.session_mode=o.session_mode AND catalog_session_key(r.session_mode,r.session_label)=catalog_session_key(o.session_mode,o.session_label)
-          AND r.scraped_at>=o.checked
+        FROM observed_video o JOIN observed_video prior USING(platform,post)
+        JOIN completed_ranking r ON r.term=catalog_term(prior.topic)
+          AND r.session_mode=prior.session_mode AND catalog_session_key(r.session_mode,r.session_label)=catalog_session_key(prior.session_mode,prior.session_label)
+          AND r.scraped_at>=MAX(o.checked,prior.checked)
         WHERE o.check_id=?1 AND NOT EXISTS (SELECT 1 FROM json_each(r.assignments) WHERE key=o.post)
         ORDER BY r.scraped_at,r.window")?;
     let completions = stmt.query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?,
@@ -1675,6 +1691,8 @@ fn store_observation_check(tx: &Connection, check: Check, base: &Path) -> Result
         let assigned: BTreeMap<String, i64> = serde_json::from_str(&assignments)?;
         let candidates = legacy_window_posts(tx, &term, ranking, &mode, &label, at, FORMAT_AT_SCRAPE, Some(id))?;
         for post_id in candidates.into_iter().filter(|p| !assigned.contains_key(p)) {
+            if tx.prepare_cached("SELECT 1 FROM window_removal WHERE (term,window,session_mode,session_label,platform,post)=(?1,?2,?3,?4,?5,?6) AND removed_at>=?7")?
+                .exists(params![term,window,mode,label,platform,post_id,at])? { continue; }
             queue_post_exports(tx, platform, std::slice::from_ref(&post_id))?;
             let post = WindowPost { term: &term, window: &window, mode: &mode, label: &label, platform, post: &post_id };
             let favorite: bool = tx.query_row("SELECT favorite FROM video WHERE platform=?1 AND post=?2",
@@ -1684,6 +1702,7 @@ fn store_observation_check(tx: &Connection, check: Check, base: &Path) -> Result
                 post.record_later_absences(tx, at)?;
                 post.reconcile(tx, at)?;
             } else {
+                legacy_prune::preserve(tx, &post, at)?;
                 deleted_posts |= post.prune(tx, at)?;
             }
         }
@@ -1753,10 +1772,6 @@ fn observe_format(db: &Connection, platform: &str, post: &str, format: &str, at:
              AND (?3,?2,?1='YouTube Long-Form') > (format_confirmed,format_observed_at,creative_format='YouTube Long-Form')))",
         params![format, at, confirmed, platform, post])?;
     Ok(())
-}
-
-fn store_window_check(tx: &Connection, check: Check, base: &Path, term: &str, window: &str) -> Result<i64> {
-    store_check_with_window(tx, check, base, Some((term, window)))
 }
 
 fn replay_topics(db: &Connection, topic: &Option<String>) -> Result<Vec<Option<String>>> {
@@ -1869,7 +1884,7 @@ fn validate_recovery(
     bail!("different data already exists for the recovered {term} window check")
 }
 
-fn store_check_with_window(tx: &Connection, check: Check, base: &Path, window: Option<(&str, &str)>) -> Result<i64> {
+fn store_check_with_window(tx: &Connection, check: Check, base: &Path, window: Option<(&str, &str)>) -> Result<(i64, bool)> {
     let NormalizedCheck {
         mut check,
         digest,
@@ -1883,7 +1898,7 @@ fn store_check_with_window(tx: &Connection, check: Check, base: &Path, window: O
     } else { scope };
     if let Some((term, _)) = window
         && let Some(id) = validate_recovery(tx, &check, term, &scope, &session_key)? {
-        return Ok(id);
+        return Ok((id, false));
     }
     let existing: Option<(i64, String, Option<String>)> = tx
         .query_row(
@@ -1924,7 +1939,7 @@ fn store_check_with_window(tx: &Connection, check: Check, base: &Path, window: O
                 }
             }
         }
-        return Ok(id);
+        return Ok((id, false));
     }
     if let Some((term, _)) = window {
         let legacy_scope = format!("post:{}", check.videos[0].post_id);
@@ -1949,7 +1964,7 @@ fn store_check_with_window(tx: &Connection, check: Check, base: &Path, window: O
                 tx.execute("INSERT OR IGNORE INTO window_recovery(term,platform,scope,checked,session_mode,session_key,handle,session_label,digest,digest_topic)
                     SELECT ?1,platform,?2,checked,session_mode,session_key,handle,?4,digest,?5
                     FROM account_check WHERE id=?3", params![term,scope,id,bound.session_label,bound.videos[0].topic])?;
-                return Ok(id);
+                return Ok((id, false));
             }
         }
     }
@@ -2076,7 +2091,7 @@ fn store_check_with_window(tx: &Connection, check: Check, base: &Path, window: O
             )?;
         }
     }
-    Ok(id)
+    Ok((id, true))
 }
 
 fn migrate_v15(tx: &Connection) -> Result<()> {
@@ -2205,7 +2220,7 @@ fn connect(path: &Path) -> Result<Connection> {
     db.create_scalar_function("catalog_window", 5, rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
         let platform: String = ctx.get(0)?;
         Ok(if platform == "tiktok" { "tiktok" } else if is_youtube_short_row(
-            ctx.get::<Option<String>>(1)?.as_deref(), &ctx.get::<String>(2)?, ctx.get(3)?,
+            ctx.get::<Option<String>>(1)?.as_deref(), &ctx.get::<Option<String>>(2)?.unwrap_or_default(), ctx.get(3)?,
             ctx.get::<Option<String>>(4)?.as_deref()) { "youtube_shorts" } else { "youtube_long" })
     })?;
     // SQLite table rebuilds require FK enforcement disabled outside the migration transaction.
@@ -2221,7 +2236,7 @@ fn connect(path: &Path) -> Result<Connection> {
         )?;
         ensure!(empty, "selected database already contains other tables");
         tx.execute_batch(include_str!("schema.sql"))?;
-    } else if app == CREATOR_DB_APP_ID && (1..=27).contains(&version) {
+    } else if app == CREATOR_DB_APP_ID && (1..=28).contains(&version) {
         if version < 2 {
             tx.execute_batch(
                 "ALTER TABLE account_check ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated'));
@@ -2474,7 +2489,7 @@ fn connect(path: &Path) -> Result<Connection> {
     }
     tx.commit()?;
     db.pragma_update(None, "foreign_keys", true)?;
-    if version < 27 {
+    if version < 28 {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prior: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if prior < 20 {
@@ -2528,6 +2543,13 @@ fn connect(path: &Path) -> Result<Connection> {
                 tx.execute_batch("ALTER TABLE pending_movie_publication ADD COLUMN source_identity TEXT;")?;
             }
             tx.execute_batch("PRAGMA user_version=27;")?;
+        }
+        if prior < 28 {
+            if !tx.prepare("SELECT 1 FROM pragma_table_info('pending_movie_publication') WHERE name='organizer_root'")?.exists([])? {
+                tx.execute_batch("ALTER TABLE pending_movie_publication ADD COLUMN organizer_root TEXT;
+                    ALTER TABLE pending_movie_publication ADD COLUMN organizer_term TEXT;")?;
+            }
+            tx.execute_batch(include_str!("migrate_v28.sql"))?;
         }
         tx.commit()?;
     }

@@ -66,7 +66,10 @@ pub(super) fn remember_path(
 fn remember_identity(
     db: &Connection, root: &Path, platform: &str, post: &str, path: &Path, identity: Option<&str>,
 ) -> Result<()> {
-    if let Some(path) = file_location(path).filter(|file| file.starts_with(root)) {
+    let Some(path) = file_location(path) else { return Ok(()) };
+    let key = rusqlite::params![platform,post,path.to_str()];
+    if path.starts_with(root) {
+        db.execute("DELETE FROM playback_identity WHERE platform=?1 AND post=?2 AND path=?3", key)?;
         if identity.is_some() {
             // A committed explicit acquisition supersedes the staged publication.
             db.execute("DELETE FROM pending_movie_publication WHERE platform=?1 AND post=?2 AND path=?3",
@@ -78,6 +81,13 @@ fn remember_identity(
             ON CONFLICT(platform,post,path) DO UPDATE SET discovered=0, root=excluded.root,
             identity=COALESCE(excluded.identity,managed_media_file.identity)",
             rusqlite::params![platform,post,path.to_str(),root.to_str(),identity])?;
+    } else {
+        let external_stamp = if identity.is_none() && path.is_symlink() {
+            path.canonicalize().ok().map(|p| observed_identity(&p)).transpose()?.flatten()
+        } else { None };
+        db.execute("INSERT INTO playback_identity(platform,post,path,identity) VALUES (?1,?2,?3,?4)
+            ON CONFLICT(platform,post,path) DO UPDATE SET identity=COALESCE(excluded.identity,playback_identity.identity)",
+            rusqlite::params![platform,post,path.to_str(),external_stamp.as_deref().or(identity)])?;
     }
     Ok(())
 }
@@ -225,8 +235,17 @@ fn recorded_identity(db: &Connection, key: &PostKey, path: &Path) -> Result<Medi
     })?)
 }
 
+// A present row with no stamp describes an external attachment that was offline.
+fn playback_stamp(db: &Connection, key: &PostKey, path: &Path) -> Result<Option<Option<String>>> {
+    Ok(db.prepare_cached("SELECT identity FROM playback_identity WHERE platform=?1 AND post=?2 AND path=?3")?
+        .query_row(rusqlite::params![key.0,key.1,path.to_str()], |r| r.get(0)).optional()?)
+}
+
 pub(super) fn verified_source(db: &Connection, key: &PostKey, path: &Path) -> Result<Option<String>> {
     let observed = observed_identity(path)?;
+    if let Some(original) = playback_stamp(db, key, path)? {
+        if original.is_none() || original != observed { return Ok(None) }
+    }
     Ok(match recorded_identity(db, key, path)? {
         MediaClaim::Verified(original) if Some(&original) == observed.as_ref() => observed,
         // An unresolved historical attachment alias is not evidence for its new target.
@@ -235,9 +254,46 @@ pub(super) fn verified_source(db: &Connection, key: &PostKey, path: &Path) -> Re
     })
 }
 
+// Organizer destinations are always root/term/creator/platform/bucket/post/source.mp4.
+// Use the publication root even when the user has since selected another drive.
+pub(super) fn retire_organizer_copies(db: &Connection, platform: &str, post: &str, term: &str, deleting_post: bool) -> Result<()> {
+    let mut stmt = db.prepare_cached("SELECT path,identity,organizer_root FROM pending_movie_publication
+        WHERE platform=?1 AND post=?2 AND source_identity IS NOT NULL AND (organizer_term=?3 OR organizer_term IS NULL OR ?4)")?;
+    let copies = stmt.query_map(rusqlite::params![platform,post,term,deleting_post], |r| {
+        Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?))
+    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for (file, identity, root) in copies {
+        let path = Path::new(&file);
+        // Version 27 receipts used this layout before recording the root explicitly.
+        if root.is_none() && !deleting_post && path.ancestors().nth(5).and_then(Path::file_name)
+            != Some(super::playlist::folder_for_topic_key(term).as_ref()) {
+            continue;
+        }
+        let root = root.as_deref().map(Path::new).or_else(|| path.ancestors().nth(6)).context("invalid organizer publication path")?;
+        db.execute("INSERT OR REPLACE INTO pending_media_cleanup(root,path,recording,identity)
+            VALUES (?1,?2,?3||':'||?4,?5)", rusqlite::params![root.to_str(),file,platform,post,identity])?;
+        db.execute("DELETE FROM pending_movie_publication WHERE platform=?1 AND post=?2 AND path=?3",
+            rusqlite::params![platform,post,file])?;
+    }
+    Ok(())
+}
+
 pub(super) fn playable_movie(db: &Connection, key: &PostKey, path: &Path) -> Result<bool> {
     let claim = recorded_identity(db, key, path)?;
-    Ok(claim.permits_playback(observed_identity(path)?.as_deref()))
+    let observed = observed_identity(path)?;
+    Ok(claim.permits_playback(observed.as_deref()) && external_playback_matches(db, key, path, observed.as_deref())?)
+}
+
+fn external_playback_matches(db: &Connection, key: &PostKey, path: &Path, observed: Option<&str>) -> Result<bool> {
+    let Some(expected) = playback_stamp(db, key, path)? else { return Ok(true) };
+    let target = if observed.is_none() && path.is_symlink() {
+        path.canonicalize().ok().map(|p| observed_identity(&p)).transpose()?.flatten()
+    } else { None };
+    let Some(current) = observed.or(target.as_deref()) else { return Ok(false) };
+    if let Some(stamp) = expected { return Ok(stamp == current) }
+    // The file was explicitly named before it existed. Pin its first playable identity.
+    Ok(db.execute("UPDATE playback_identity SET identity=?4 WHERE platform=?1 AND post=?2 AND path=?3
+        AND (identity IS NULL OR identity=?4)", rusqlite::params![key.0,key.1,path.to_str(),current])? > 0)
 }
 
 pub(super) fn verify_cached_movie(db: &Connection, platform: &str, post: &str, path: &Path) -> Result<String> {
@@ -395,7 +451,7 @@ fn scan_discoveries(
         if let Some(path) = candidate {
             let identity = observed_identity(path)?;
             let claim = recorded_identity(db, key, path)?;
-            if !claim.permits_playback(identity.as_deref()) {
+            if !claim.permits_playback(identity.as_deref()) || !external_playback_matches(db, key, path, identity.as_deref())? {
                 matches.insert(key.clone(), None);
                 continue;
             }

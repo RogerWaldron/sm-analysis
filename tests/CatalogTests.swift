@@ -354,10 +354,11 @@ struct CatalogTests {
         } catch FirecrawlError.invalidResponse { }
         let next: [String: Any] = ["continuationItemRenderer": ["continuationEndpoint": ["continuationCommand": ["token": "NEXT"]]]]
         // Enrichment can leave a vacancy on a page that initially appeared full.
-        for (frozen, seconds, wanted) in [(false, "1564", ids), (true, "1564", ids),
-                                         (true, "", Array(ids.prefix(50))),
-                                         (true, "42", Array(ids.prefix(50)) + [firstID] + Array(ids[50..<99]))] {
-            let rows: [[String: Any]] = Array(reels.prefix(50)) + [inferred] + Array(reels[50..<99]) + [next]
+        for (candidate, frozen, seconds, wanted) in [(inferred, false, "1564", ids), (inferred, true, "1564", ids),
+                                         (first as [String: Any], true, "1564", Array(ids.prefix(50))),
+                                         (inferred, true, "", Array(ids.prefix(50))),
+                                         (inferred, true, "42", Array(ids.prefix(50)) + [firstID] + Array(ids[50..<99]))] {
+            let rows: [[String: Any]] = Array(reels.prefix(50)) + [candidate] + Array(reels[50..<99]) + [next]
             let data = try JSONSerialization.data(withJSONObject: ["contents": rows])
             let html = #"<script>"INNERTUBE_API_KEY":"key";var ytInitialData="# + String(decoding: data, as: UTF8.self) + "</script>"
             let continuation = try JSONSerialization.data(withJSONObject: ["onResponseReceivedCommands": [
@@ -377,7 +378,7 @@ struct CatalogTests {
 
         for views in [[100, 900], [900, 100], [nil, 900], [900, nil]] as [[Int?]] {
             let duplicates: [[String: Any]] = views.map { count in
-                var card: [String: Any] = ["videoId": firstID]
+                var card: [String: Any] = ["videoId": firstID, "headline": ["simpleText": count == 900 ? "Cafe\u{301}" : "Café"]]
                 if let count { card["viewCountText"] = ["simpleText": "\(count) views"] }
                 return ["reelItemRenderer": card]
             }
@@ -390,6 +391,7 @@ struct CatalogTests {
             }
             try expectEqual(result.posts.map(\.postId), expected)
             try expectEqual(result.posts.first?.views, 900)
+            try expectEqual(result.posts.first.map { Array($0.caption.utf8) }, Array("Cafe\u{301}".utf8))
         }
         let longRows = [playlistLockup(preview: true), playlistLockup(preview: false), taggedLong] + reels
         let longData = try JSONSerialization.data(withJSONObject: ["contents": longRows])
@@ -1998,6 +2000,25 @@ struct CatalogTests {
                 }
             }
         }
+        let decoy = #"ytInitialPlayerResponse={"videoDetails":{"videoId":"first000001","lengthSeconds":"60"}}"#
+        let primary = #"<script>var ytInitialPlayerResponse={"videoDetails":{"videoId":"first000001","lengthSeconds":"1564","likeCount":"42"},"microformat":{"playerMicroformatRenderer":{"ownerProfileUrl":"https://www.youtube.com/@author"}}};</script>"#
+        let foreign = #"<script>var related={"videoId":"other000001","likeCount":"777","ownerProfileUrl":"https://www.youtube.com/@other"};</script>"#
+        for wrapper in ["<script>var sample='\(decoy)';</script>", "<script>// \(decoy)\n</script>",
+                        "<script>/* \(decoy) */</script>", "<!--<script>\(decoy)</script>-->",
+                        "<script src='external.js'>\(decoy)</script>", "<script>other.\(decoy);</script>",
+                        "<script type='text/plain'>\(decoy)</script>"] {
+            let parsed = YouTubeLocalScraper.parseWatchPageDetails(html: foreign + wrapper + primary, expectedVideoID: "first000001")
+            try expectEqual(parsed.lengthSeconds, 1564)
+            try expectEqual(parsed.likes, 42)
+            try expectEqual(parsed.handle, CreatorHandle("author"))
+        }
+
+        let actionPlayer = #"<script>window.ytInitialPlayerResponse={"videoDetails":{"videoId":"first000001"}};</script>"#
+        let actionData = #"<script>var ytInitialData={"contents":{"twoColumnWatchNextResults":{"results":{"results":{"contents":[{"videoPrimaryInfoRenderer":{"videoActions":{"accessibilityLabel":"Like this video along with 1,234 other people"}}}]}}}},"currentVideoEndpoint":{"watchEndpoint":{"videoId":"first000001"}}};</script>"#
+        try expectEqual(YouTubeLocalScraper.parseWatchPageDetails(html: foreign + actionPlayer + actionData, expectedVideoID: "first000001").likes, 1_234)
+        let unrelatedActions = actionData.replacingOccurrences(of: "first000001", with: "other000001")
+        try expectEqual(YouTubeLocalScraper.parseWatchPageDetails(html: actionPlayer + unrelatedActions, expectedVideoID: "first000001").likes, nil)
+
         let ytFallbackHTML = #"like this video along with 5,029 other people "uploadDate":"2025-05-01""#
         let ytFallback = YouTubeLocalScraper.parseWatchPageDetails(html: ytFallbackHTML)
         try expectEqual(ytFallback.likes, 5_029)

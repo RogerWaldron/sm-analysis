@@ -412,7 +412,7 @@ fn topic_folder(raw: &str) -> String {
     folder_for_topic_key(&super::topic_key(raw))
 }
 
-fn folder_for_topic_key(term: &str) -> String {
+pub(super) fn folder_for_topic_key(term: &str) -> String {
     use sha2::{Digest, Sha256};
     if !term.is_empty() && term.len() <= 180 && term.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return term.to_owned();
@@ -813,7 +813,7 @@ fn reserve_download(
     if !movie.try_exists()? {
         let path = super::media::file_location(movie).context("cannot resolve movie location")?;
         tx.execute("INSERT INTO pending_movie_publication(platform,post,path,identity) VALUES (?1,?2,?3,?4)
-            ON CONFLICT(platform,post,path) DO UPDATE SET identity=excluded.identity,source_identity=NULL",
+            ON CONFLICT(platform,post,path) DO UPDATE SET identity=excluded.identity,source_identity=NULL,organizer_term=NULL,organizer_root=NULL",
             params![platform, post, path.to_str(), identity])?;
     }
     tx.commit()?;
@@ -1288,8 +1288,8 @@ pub(super) fn organize_media(db: &mut Connection, database: &Path) -> Result<usi
                 staged = Some(copy);
                 identity
             };
-            tx.execute("INSERT OR REPLACE INTO pending_movie_publication(platform,post,path,source_identity,identity)
-                VALUES (?1,?2,?3,?4,?5)", params![platform, post_id, target_key, source_identity, identity])?;
+            tx.execute("INSERT OR REPLACE INTO pending_movie_publication(platform,post,path,source_identity,identity,organizer_root,organizer_term)
+                VALUES (?1,?2,?3,?4,?5,?6,catalog_term(?7))", params![platform, post_id, target_key, source_identity, identity,root.to_str(),term])?;
             tx.commit()?;
             tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let version: i64 = tx.query_row("PRAGMA data_version", [], |r| r.get(0))?;

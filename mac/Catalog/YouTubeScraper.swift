@@ -246,7 +246,12 @@ enum YouTubeLocalScraper {
             [card.handle.isPlaceholder ? "1" : "0", card.caption == "Post \(card.postId)" ? "1" : "0",
              card.handle.rawValue, card.caption, card.postUrl, card.thumbnailUrl ?? ""]
         }
-        let card = strongest.min { metadata($0).lexicographicallyPrecedes(metadata($1)) }
+        let card = strongest.min { left, right in
+            for (a, b) in zip(metadata(left), metadata(right)) where !a.utf8.elementsEqual(b.utf8) {
+                return a.utf8.lexicographicallyPrecedes(b.utf8)
+            }
+            return false
+        }
         return card?.updating(publishedAt: evidence.compactMap(\.publishedAt).min(),
                               views: evidence.compactMap(\.views).max(), likes: evidence.compactMap(\.likes).max(),
                               comments: evidence.compactMap(\.comments).max(), shares: evidence.compactMap(\.shares).max())
@@ -345,7 +350,7 @@ enum YouTubeLocalScraper {
         func frozen(_ post: NichePost) -> Bool {
             skipEnrichmentIDs.contains(post.postId) && post.rank > RankingWindow.visibleLimit
         }
-        let ids = parsed.filter { !frozen($0) || $0.knownYouTubeShort == nil }.map(\.postId)
+        let ids = parsed.filter { !frozen($0) || $0.knownYouTubeShort != false }.map(\.postId)
             .filter { cache.requestedPlayers.insert($0).inserted }
         let fetched = await enrichVideoDetails(for: ids, authHeader: authHeader, httpLoader: httpLoader)
         cache.details.merge(fetched) { _, new in new }
@@ -497,12 +502,21 @@ enum YouTubeLocalScraper {
             return Int(counts[0].1)
         }()
 
+        let microformat = (player?["microformat"] as? [String: Any])?["playerMicroformatRenderer"] as? [String: Any]
+        let identified = video?["videoId"] as? String
+        let allowLegacyMetadata = player == nil && !html.contains("\"videoId\"")
         let likes: Int? = {
+            if let identified {
+                let count = (video?["likeCount"] as? String).flatMap(Int.init) ?? video?["likeCount"] as? Int
+                if let count, count >= 0 { return count }
+                return watchActionLikes(in: html, videoID: identified)
+            }
+            guard allowLegacyMetadata else { return nil }
             if let m = html.firstMatch(of: /"likeCount"\s*:\s*"?(\d+)"?/),
                let n = Int(m.1), n >= 0 {
                 return n
             }
-            if let m = html.firstMatch(of: /(?i)like this video along with ([0-9,]+) other/),
+            if let m = html.firstMatch(of: /(?i)\blike this video along with ([0-9,]+) other/),
                let n = Int(String(m.1).replacingOccurrences(of: ",", with: "")), n >= 0 {
                 return n
             }
@@ -510,6 +524,10 @@ enum YouTubeLocalScraper {
         }()
 
         let publishedAt: Date? = {
+            if identified != nil {
+                return ((microformat?["publishDate"] ?? microformat?["uploadDate"]) as? String).flatMap(parseISODate)
+            }
+            guard allowLegacyMetadata else { return nil }
             let rawDate: String? =
                 html.firstMatch(of: /"publishDate"\s*:\s*"([^"]{8,40})"/).map { String($0.1) }
                 ?? html.firstMatch(of: /"uploadDate"\s*:\s*"([^"]{8,40})"/).map { String($0.1) }
@@ -518,6 +536,13 @@ enum YouTubeLocalScraper {
         }()
 
         let handle: CreatorHandle? = {
+            if identified != nil {
+                guard let raw = microformat?["ownerProfileUrl"] as? String, let url = URL(string: raw),
+                      ["youtube.com", "www.youtube.com"].contains(url.host?.lowercased()),
+                      url.lastPathComponent.hasPrefix("@"), let name = validatedHandle(url.lastPathComponent) else { return nil }
+                return CreatorHandle(name)
+            }
+            guard allowLegacyMetadata else { return nil }
             if let m = html.firstMatch(of: /"ownerProfileUrl"\s*:\s*"https?:\/\/(?:www\.)?youtube\.com\/@([A-Za-z0-9._-]{2,50})"/) {
                 let candidate = CreatorHandle(String(m.1))
                 if !candidate.isPlaceholder { return candidate }
@@ -526,6 +551,25 @@ enum YouTubeLocalScraper {
         }()
 
         return YouTubeVideoDetails(title: title, views: views, likes: likes, publishedAt: publishedAt, handle: handle, lengthSeconds: lengthSeconds)
+    }
+
+    /// Only the primary watch video's action bar owns its like button.
+    private static func watchActionLikes(in html: String, videoID: String) -> Int? {
+        guard let data = extractYTInitialData(from: html) as? [String: Any] else { return nil }
+        let endpoint = (data["currentVideoEndpoint"] as? [String: Any])?["watchEndpoint"] as? [String: Any]
+        if let id = endpoint?["videoId"] as? String, id != videoID { return nil }
+        let contents = data["contents"] as? [String: Any]
+        let watch = contents?["twoColumnWatchNextResults"] as? [String: Any]
+        let results = (watch?["results"] as? [String: Any])?["results"] as? [String: Any]
+        guard let rows = results?["contents"] as? [[String: Any]],
+              let primary = rows.compactMap({ $0["videoPrimaryInfoRenderer"] as? [String: Any] }).first,
+              let actions = primary["videoActions"] as? [String: Any],
+              let bytes = try? JSONSerialization.data(withJSONObject: actions) else { return nil }
+        let text = String(decoding: bytes, as: UTF8.self)
+        if let count = text.firstMatch(of: /"likeCount"\s*:\s*"?(\d+)"?/) { return Int(count.1) }
+        return text.firstMatch(of: /(?i)\blike this video along with ([0-9,]+) other/).flatMap {
+            Int($0.1.replacingOccurrences(of: ",", with: ""))
+        }
     }
 
     private static func decodeHTMLEntities(_ raw: String) -> String {
@@ -1150,31 +1194,52 @@ enum YouTubeLocalScraper {
     }
 
     private static func scriptObject(from html: String, assignment name: String) -> Any? {
-        let pattern = #"\b(?:\#(name)|window\s*\[\s*["']\#(name)["']\s*\])\s*=\s*(?=[{\[])"#
-        var search = html.startIndex..<html.endIndex
-        while let match = html.range(of: pattern, options: .regularExpression, range: search) {
-            search = match.upperBound..<html.endIndex
-            let bytes = html.utf8[match.upperBound...]
-            var depth = 0
-            var quoted = false
-            var escaped = false
-            for index in bytes.indices {
-                let byte = bytes[index]
-                if quoted {
-                    if escaped { escaped = false }
-                    else if byte == UInt8(ascii: "\\") { escaped = true }
-                    else if byte == UInt8(ascii: "\"") { quoted = false }
-                } else {
-                    switch byte {
-                    case UInt8(ascii: "\""): quoted = true
-                    case UInt8(ascii: "{"), UInt8(ascii: "["): depth += 1
-                    case UInt8(ascii: "}"), UInt8(ascii: "]"): depth -= 1
-                    default: break
-                    }
-                    if depth == 0 {
-                        if let value = try? JSONSerialization.jsonObject(with: Data(bytes[...index])) { return value }
-                        break
-                    }
+        // Tokenize only inline JavaScript. The first alternative consumes strings and comments
+        // so assignment-like examples inside them never enter the JSON decoder.
+        let assignment = #"(?<![\w.$])(?:(?:window\s*\.\s*)?\#(name)|window\s*\[\s*["']\#(name)["']\s*\])\s*=\s*(?=[{\[])"#
+        let skipped = #"//[^\r\n]*|/\*[\s\S]*?(?:\*/|$)|"(?:\\[\s\S]|[^"\\])*"|\x27(?:\\[\s\S]|[^\x27\\])*\x27|`(?:\\[\s\S]|[^`\\])*`"#
+        guard let tokens = try? NSRegularExpression(pattern: skipped + "|(" + assignment + ")") else { return nil }
+        for block in html.matches(of: /(?is)<!--.*?-->|<script\b([^>]*)>(.*?)<\/script\s*>/) {
+            guard let attributes = block.1, let script = block.2, script.contains(name) else { continue }
+            if attributes.contains(/(?i)(?:^|\s)src\s*=/) { continue }
+            if let type = attributes.firstMatch(of: /(?i)(?:^|\s)type\s*=\s*["']?([^\s"' >]+)/) {
+                guard ["module", "text/javascript", "application/javascript", "text/ecmascript", "application/ecmascript"]
+                    .contains(type.1.lowercased()) else { continue }
+            }
+            let source = String(script)
+            var result: Any?
+            tokens.enumerateMatches(in: source, range: NSRange(source.startIndex..., in: source)) { match, _, stop in
+                guard let match, let range = Range(match.range(at: 1), in: source),
+                      let object = jsonObject(at: range.upperBound, in: source) else { return }
+                result = object
+                stop.pointee = true
+            }
+            if let result { return result }
+        }
+        return nil
+    }
+
+    private static func jsonObject(at start: String.Index, in source: String) -> Any? {
+        let bytes = source.utf8[start...]
+        var depth = 0
+        var quoted = false
+        var escaped = false
+        for index in bytes.indices {
+            let byte = bytes[index]
+            if quoted {
+                if escaped { escaped = false }
+                else if byte == UInt8(ascii: "\\") { escaped = true }
+                else if byte == UInt8(ascii: "\"") { quoted = false }
+            } else {
+                switch byte {
+                case UInt8(ascii: "\""): quoted = true
+                case UInt8(ascii: "{"), UInt8(ascii: "["): depth += 1
+                case UInt8(ascii: "}"), UInt8(ascii: "]"): depth -= 1
+                default: break
+                }
+                if depth == 0 {
+                    if let value = try? JSONSerialization.jsonObject(with: Data(bytes[...index])) { return value }
+                    break
                 }
             }
         }

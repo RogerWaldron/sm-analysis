@@ -675,3 +675,37 @@ The prior migration checks recovered the expected historical Short for account a
 The end-to-end checks used synthetic YouTube responses and disposable catalogs. SQLite integrity and foreign-key checks passed in all 18 catalogs used for the final CLI reproduction run.
 
 The playlist probe, 103 Rust integration tests, six Rust unit tests and 34 Swift catalog test groups passed. The rebuilt macOS app passed strict signature verification.
+
+## Follow-up review of `44721bc`
+
+Scope includes media publication and recovery, ranking ingestion and replay, YouTube enrichment, and session-scoped ad topics.
+
+| ID | Severity and location | Reproduced behavior | Proposed repair and regression check |
+| --- | --- | --- | --- |
+| FP-208 | P1 · `cli/src/tiktok/window_post.rs:67` | A coffee observation at 100 inferred Short and recorded 42 views. A confirmed long-form observation at 150 recorded 89 views. Applying the coffee Shorts completion dated 200 before the confirmation deleted the measurement at 100. Chronological delivery retained both history rows. | Retain sufficient observation evidence to recompute visibility after format corrections. Compare the full history from both deliveries. |
+| FP-209 | P1 · `mac/Catalog/YouTubeScraper.swift:348` | A reel at rank 51 had a matching 1,564-second player. With the favorite frozen, the scraper skipped the player, sealed 100 ranks and pruned the incumbent 100th reel. With enrichment enabled, the conflict stopped the prefix at 50 and the CLI accepted a corrected completion at the original time. | Verify format conflicts independently of metric eligibility, including confirmed reel cards. Require identical prune decisions with the favorite frozen and active. |
+| FP-210 | P1 · `mac/Catalog/YouTubeScraper.swift:1155` | A quoted JavaScript example containing a player assignment preceded the actual assignment. Its 60-second duration and 12 views displaced the actual 1,564 seconds and 1,943 views. The scraper admitted the hashtag-only card, pruned the last reel and rejected the corrected same-time ranking. | Recognize assignments in executable script context. Exercise quoted and commented copies before the real assignment and compare the resulting ranking. |
+| FP-211 | P2 · `cli/src/tiktok/mod.rs:1680` | An ordinary check survived a coffee removal because a second topic retained the post. Favoriting the post and replaying the original check turned that past removal into a favorite drop. The next rank-51 sighting froze and lost its 999 views. Omitting the replay saved the sighting. | Distinguish a new observation from a digest-identical replay and preserve the disposition of an absence already processed. Compare the next rank and measurement in both runs. |
+| FP-212 | P2 · `cli/src/tiktok/mod.rs:1662` | A tea observation dated 150 confirmed that a favorite previously observed under coffee was a Short. In chronological order, the completed coffee Shorts ranking dated 200 recorded a drop. Delivering the tea observation last omitted the coffee membership entirely. | Revisit historical windows that used the post's classification, including other affected topics. Keep the existing scope rules when recomputing the drop. |
+| FP-213 | P2 · `mac/Catalog/YouTubeScraper.swift:501` | A related-video object placed before the requested player's metadata changed the emitted creator from author to unrelated and the likes from 42 to 777. Views stayed at the requested player's 1,943. Corrected replay saved zero entries. | Bind creator and engagement fields to the primary video and omit ambiguous fallback values. Permute the related object's position and compare the complete outgoing observation. |
+| FP-214 | P2 · `mac/Catalog/YouTubeScraper.swift:249` | Reversing duplicate reels with composed and decomposed spellings of Café preserved the 900 views and all ranks but changed the title's UTF-8 bytes. The CLI rejected the changed observation and replayed only 99 entries. | Normalize equivalent text at the serialization boundary or choose a stable byte-level tie-breaker. Require successful replay of all 100 entries in either order. |
+| FP-215 | P2 · `cli/src/tiktok/mod.rs:745` | After an organizer copy installed its destination, an injected attachment failure left a publication receipt. Deleting the topic removed the catalog post and original movie but left the installed copy and receipt. The uninterrupted control cleaned up both files. | Include pending organizer copies in deletion cleanup. Verify the destination against its receipt, protect replacements and retire the receipt on completion. |
+| FP-216 | P2 · `cli/src/tiktok/media.rs:69` | Attaching an existing movie outside the selected media folder succeeded. After a different movie replaced it at that path, Library still returned that path with downloaded=true. The same occurred for an explicit movie path supplied through record-check. | Record playback identity for external attachments independently of permission to remove a file. Check original and replacement footage using the same attachment path. |
+
+At review time, the playlist probe, 103 Rust integration tests, six Rust unit tests and 34 Swift catalog test groups passed. The additional checks used the production Swift scraper and payload builder with synthetic pages and the CLI with disposable catalogs. All 19 fixture databases passed SQLite integrity and foreign-key checks. Live YouTube pages and interactive macOS playback were outside this pass.
+
+### Repairs to FP-208 through FP-216
+
+| Findings | Verified outcome |
+| --- | --- |
+| FP-208 | Delivering the format correction before or after the completed Shorts ranking retained the observations of 42 and 89 views at their original times. The regression covers corrections delivered by ordinary checks and by rankings. |
+| FP-209–210 | Frozen and active favorites with a conflicting player duration both stopped the verified ranking at 50. The CLI accepted the corrected 100 entries at the original time with zero prunes. A quoted player assignment produced the same 100 entries as the clean page. |
+| FP-211–212 | Replaying the old observation after favoriting preserved the next rank-51 measurement of 999 views. Delivering the tea format confirmation before or after the coffee ranking produced the same coffee drop. |
+| FP-213–214 | Adding related-video metadata left the outgoing observations unchanged. Reversing the two Unicode spellings of Café produced identical titles and counts, and all 100 entries replayed successfully. |
+| FP-215–216 | Deleting the topic after an interrupted organizer copy removed its verified destination and retired its receipt. Substituting footage preserved the replacement. Library rejected a replaced external movie for both explicit attachment and record-check inputs. |
+
+Schema 28 retains observations removed by legacy YouTube classification so later evidence can restore them. Recovering measurements physically deleted before the upgrade requires the original input or a backup. Older external links acquire a playback fingerprint the first time the file is available.
+
+The end-to-end checks used synthetic YouTube pages and disposable media. SQLite integrity and foreign-key checks passed across 22 catalogs, including three version 27 upgrade cases. The upgrade cases verified external playback and cleanup when a recording belonged to two topics.
+
+The playlist probe, 107 Rust integration tests, six Rust unit tests and 34 Swift catalog test groups passed. The rebuilt macOS app passed strict signature verification.

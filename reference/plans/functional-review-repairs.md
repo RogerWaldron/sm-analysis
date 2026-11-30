@@ -180,3 +180,11 @@
 | FP-199–200, FP-206 | Validate format against the ranking window and reconcile historical observations against completed rankings at the applicable time. Compare reversed deliveries, favorite drops, and exports. |
 | FP-201–205 | Parse assignments across whitespace, bind views to the primary player, merge duplicate counts, and use enriched ranks to drive pagination. Check frozen favorites without recording fresh metrics. |
 | FP-207 | Derive ad choices and filtering from the active memberships in each projected session. Compare the two topic orders and account scopes. |
+
+## FP-208 through FP-216
+
+| Findings | Repair and verification |
+| --- | --- |
+| FP-208, FP-211–212 | Preserve recoverable observations when a legacy YouTube classification causes pruning. Reconcile new evidence across affected topics and keep identical replay idempotent. Compare both delivery orders and the next rank after favoriting. |
+| FP-209–210, FP-213–214 | Verify frozen reel duration, parse assignments in script context, scope player metadata and stabilize duplicate selection. Exercise the scraper and replay its generated CLI payloads. |
+| FP-215–216 | Journal cleanup for abandoned organizer copies and record external attachment identities separately from cleanup claims. Compare original and replacement footage. |
