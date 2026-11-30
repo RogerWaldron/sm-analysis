@@ -353,6 +353,44 @@ struct CatalogTests {
             throw TestFailure(description: "Discovery links alone must not produce ranked posts")
         } catch FirecrawlError.invalidResponse { }
         let next: [String: Any] = ["continuationItemRenderer": ["continuationEndpoint": ["continuationCommand": ["token": "NEXT"]]]]
+        // Enrichment can leave a vacancy on a page that initially appeared full.
+        for (frozen, seconds, wanted) in [(false, "1564", ids), (true, "1564", ids),
+                                         (true, "", Array(ids.prefix(50))),
+                                         (true, "42", Array(ids.prefix(50)) + [firstID] + Array(ids[50..<99]))] {
+            let rows: [[String: Any]] = Array(reels.prefix(50)) + [inferred] + Array(reels[50..<99]) + [next]
+            let data = try JSONSerialization.data(withJSONObject: ["contents": rows])
+            let html = #"<script>"INNERTUBE_API_KEY":"key";var ytInitialData="# + String(decoding: data, as: UTF8.self) + "</script>"
+            let continuation = try JSONSerialization.data(withJSONObject: ["onResponseReceivedCommands": [
+                ["appendContinuationItemsAction": ["targetId": "search-feed", "continuationItems": [reels[99]]]]]])
+            let result = try await YouTubeLocalScraper.scrapeWindowVideos(topic: "coffee", window: .youtubeShorts,
+                localBaseURL: "http://fixture.invalid", skipEnrichmentIDs: frozen ? [firstID] : []) { request in
+                let url = request.url!
+                if request.httpMethod == "POST" { return (continuation, makeHTTPResponse(url: url)) }
+                let player = #"<script>var ytInitialPlayerResponse ={"videoDetails":{"videoId":"\#(firstID)","lengthSeconds":"\#(seconds)","viewCount":"1943"}};</script>"#
+                let body = url.path == "/results" ? html : (url.query == "v=" + firstID ? player : "")
+                return (Data(body.utf8), makeHTTPResponse(url: url))
+            }
+            try expectEqual(result.posts.map(\.postId), wanted)
+            try expectEqual(result.isComplete, wanted.count == 100)
+            if seconds == "42" { try expectEqual(result.posts[50].views, nil) }
+        }
+
+        for views in [[100, 900], [900, 100], [nil, 900], [900, nil]] as [[Int?]] {
+            let duplicates: [[String: Any]] = views.map { count in
+                var card: [String: Any] = ["videoId": firstID]
+                if let count { card["viewCountText"] = ["simpleText": "\(count) views"] }
+                return ["reelItemRenderer": card]
+            }
+            let data = try JSONSerialization.data(withJSONObject: ["contents": duplicates + reels])
+            let html = "<script>var ytInitialData=" + String(decoding: data, as: UTF8.self) + "</script>"
+            let result = try await YouTubeLocalScraper.scrapeWindowVideos(topic: "coffee", window: .youtubeShorts,
+                localBaseURL: "http://fixture.invalid") { request in
+                let url = request.url!
+                return (url.path == "/results" ? Data(html.utf8) : Data(), makeHTTPResponse(url: url))
+            }
+            try expectEqual(result.posts.map(\.postId), expected)
+            try expectEqual(result.posts.first?.views, 900)
+        }
         let longRows = [playlistLockup(preview: true), playlistLockup(preview: false), taggedLong] + reels
         let longData = try JSONSerialization.data(withJSONObject: ["contents": longRows])
         let longHTML = "<script>var ytInitialData = " + String(decoding: longData, as: UTF8.self) + ";</script>"
@@ -664,6 +702,20 @@ struct CatalogTests {
         filter.searchTerm = "coffee"
         try expectEqual(filter.searchTerms(in: Library(videos: [shared])), ["coffee","food"])
         try expectEqual(filter.apply(to: Library(videos: [shared])).map(\.postKey), [shared.postKey])
+        for latest in ["coffee", "tea"] {
+            let memberships: [[String: Any]] = [("coffee", "top50", false), ("tea", "top50", false),
+                                                ("gone", "dropped", false), ("work only", "top50", true)].map { term, status, work in
+                ["term": term, "window": "youtube_long", "status": status, "sessionMode": work ? "authenticated" : "anonymous",
+                 "sessionLabel": work ? "Work" : "", "firstSeenAt": 1000, "lastSeenAt": 1000, "daysSeen": 1]
+            }
+            let raw: [String: Any] = ["postId": "ad", "platform": "youtube", "creatorId": "one", "handle": "author",
+                "title": "#ad", "topic": latest, "checkedAt": 1000, "windowMemberships": memberships]
+            let ad = try JSONDecoder().decode(Video.self, from: JSONSerialization.data(withJSONObject: raw))
+            let scoped = [ad].compactMap { $0.projected(in: .anonymous) }.filter(\.isLikelyAd)
+            try expectEqual(AdTopics.choices(in: scoped), ["coffee","tea"])
+            for term in ["coffee","tea"] { try expectEqual(AdTopics.ads(scoped, matching: term).map(\.postId), ["ad"]) }
+            try expectEqual(AdTopics.ads(scoped, matching: "work only").count, 0)
+        }
         let terms = ["Maße", "Masse", "Café", "Cafe\u{301}"]
         let termVideos = try terms.enumerated().map { index, term in
             try JSONDecoder().decode(Video.self, from: JSONSerialization.data(withJSONObject: [
@@ -1934,6 +1986,18 @@ struct CatalogTests {
         try expectEqual(ytDetails.handle, CreatorHandle("lifeactuator"), "ownerProfileUrl must take precedence over canonicalBaseUrl")
         try expect(ytDetails.publishedAt != nil, "Must parse ISO-8601 publishDate")
 
+        let related = #"<script>var related={"videoId":"another0001","viewCount":"777"};</script>"#
+        for assignment in ["=", " =", "= ", " = ", "\n=\t"] {
+            for count in ["1943", "0"] {
+                let player = "<script>window[\"ytInitialPlayerResponse\"]" + assignment
+                    + #"{"videoDetails":{"videoId":"first000001","lengthSeconds":"1564","viewCount":"\#(count)"}}; var tail={};</script>"#
+                for html in [related + player, player + related] {
+                    let result = YouTubeLocalScraper.parseWatchPageDetails(html: html, expectedVideoID: "first000001")
+                    try expectEqual(result.views, Int(count))
+                    try expectEqual(result.lengthSeconds, 1564)
+                }
+            }
+        }
         let ytFallbackHTML = #"like this video along with 5,029 other people "uploadDate":"2025-05-01""#
         let ytFallback = YouTubeLocalScraper.parseWatchPageDetails(html: ytFallbackHTML)
         try expectEqual(ytFallback.likes, 5_029)

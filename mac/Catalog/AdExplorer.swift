@@ -21,15 +21,19 @@ extension Video {
 }
 
 enum AdTopics {
+    private static func topics(of ad: Video) -> [String] {
+        [ad.topic].compactMap { $0 } + ad.windowMemberships.filter { $0.status != .dropped }.map(\.term)
+    }
+
     static func choices(in ads: [Video]) -> [String] {
-        ads.compactMap(\.topic).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        ads.flatMap(topics).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }.sorted().uniqued(by: AnalyticsCore.normalizedTerm)
     }
 
     static func ads(_ ads: [Video], matching selected: String?) -> [Video] {
         guard let selected else { return ads }
         let key = AnalyticsCore.normalizedTerm(selected)
-        return ads.filter { $0.topic.map(AnalyticsCore.normalizedTerm) == key }
+        return ads.filter { ad in topics(of: ad).contains { AnalyticsCore.normalizedTerm($0) == key } }
     }
 }
 

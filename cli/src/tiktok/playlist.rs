@@ -813,7 +813,7 @@ fn reserve_download(
     if !movie.try_exists()? {
         let path = super::media::file_location(movie).context("cannot resolve movie location")?;
         tx.execute("INSERT INTO pending_movie_publication(platform,post,path,identity) VALUES (?1,?2,?3,?4)
-            ON CONFLICT(platform,post,path) DO UPDATE SET identity=excluded.identity",
+            ON CONFLICT(platform,post,path) DO UPDATE SET identity=excluded.identity,source_identity=NULL",
             params![platform, post, path.to_str(), identity])?;
     }
     tx.commit()?;
@@ -1119,6 +1119,10 @@ fn import_disk_lessons(db: &mut Connection, root: &Path) -> Result<()> {
             .exists(params![platform_str,post_id])? {
             continue;
         }
+        let key = (platform_str.to_owned(), post_id.to_owned());
+        let Some(identity) = super::media::verified_source(&tx, &key, &movie_file)? else {
+            continue;
+        };
         let topic = meta["topic"]
             .as_str()
             .map(str::trim)
@@ -1157,7 +1161,7 @@ fn import_disk_lessons(db: &mut Connection, root: &Path) -> Result<()> {
             },
             root,
         ).is_err() { continue; }
-        super::media::attach(&tx, platform_str, &post_id, &movie_file)?;
+        super::media::attach_with_identity(&tx, platform_str, post_id, &movie_file, Some(&identity))?;
         tx.commit()?;
     }
     Ok(())
@@ -1230,7 +1234,7 @@ pub(super) fn organize_media(db: &mut Connection, database: &Path) -> Result<usi
             continue;
         }
 
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.query_row("PRAGMA data_version", [], |r| r.get(0))?;
         if version != data_version {
             anyhow::bail!("catalog changed during media organization; retry");
@@ -1250,7 +1254,7 @@ pub(super) fn organize_media(db: &mut Connection, database: &Path) -> Result<usi
             continue;
         }
         if current_movie == target_movie {
-            super::media::attach(&tx, &platform, &post_id, &target_movie)?;
+            super::media::attach_with_identity(&tx, &platform, &post_id, &target_movie, Some(&source_identity))?;
             tx.commit()?;
             continue;
         }
@@ -1262,22 +1266,44 @@ pub(super) fn organize_media(db: &mut Connection, database: &Path) -> Result<usi
         let shared = references.get(&current_movie).is_some_and(|owners| owners.iter().any(|owner| owner != &key));
         let can_move_lesson = current_movie.file_name().is_some_and(|name| name == "source.mp4")
             && !references.iter().any(|(file, owners)| file.starts_with(current_lesson) && owners.iter().any(|owner| owner != &key));
-        if can_move_lesson && current_lesson.file_name().and_then(|n| n.to_str()) == Some(post_id.as_str())
-            && !target_lesson.exists()
-        {
-            fs::rename(current_lesson, &target_lesson)?;
+        let target_key = target_movie.to_str().context("invalid destination path")?;
+        let reservation = params![platform, post_id, target_key, source_identity];
+        let move_lesson = can_move_lesson && current_lesson.file_name().and_then(|n| n.to_str()) == Some(post_id.as_str())
+            && !target_lesson.exists();
+        let mut staged = None;
+        let destination_identity = if target_movie.try_exists()? {
+            let stamp: Option<String> = tx.query_row("SELECT identity FROM pending_movie_publication
+                WHERE platform=?1 AND post=?2 AND path=?3 AND source_identity=?4",
+                reservation, |r| r.get(0)).optional()?;
+            stamp.with_context(|| format!("destination movie already exists: {}", target_movie.display()))?
         } else {
-            fs::create_dir_all(&target_lesson)?;
-            ensure!(!target_lesson.is_symlink(), "lesson directory is a symbolic link");
-            ensure!(!target_movie.try_exists()?, "destination movie already exists: {}", target_movie.display());
-            // Install the complete file without replacing an existing edit, even in a race.
-            let mut staged = NamedTempFile::new_in(&target_lesson)?;
-            std::io::copy(&mut fs::File::open(&current_movie)?, staged.as_file_mut())?;
-            staged.persist_noclobber(&target_movie)
-                .with_context(|| format!("cannot move movie to {} without replacing an existing file", target_movie.display()))?;
-        }
-
-        super::media::attach(&tx, &platform, &post_id, &target_movie)?;
+            let identity = if move_lesson {
+                source_identity.clone()
+            } else {
+                fs::create_dir_all(&target_lesson)?;
+                ensure!(!target_lesson.is_symlink(), "lesson directory is a symbolic link");
+                let mut copy = NamedTempFile::new_in(&target_lesson)?;
+                std::io::copy(&mut fs::File::open(&current_movie)?, copy.as_file_mut())?;
+                let identity = super::media::file_identity(copy.path())?.context("missing staged copy")?;
+                staged = Some(copy);
+                identity
+            };
+            tx.execute("INSERT OR REPLACE INTO pending_movie_publication(platform,post,path,source_identity,identity)
+                VALUES (?1,?2,?3,?4,?5)", params![platform, post_id, target_key, source_identity, identity])?;
+            tx.commit()?;
+            tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let version: i64 = tx.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+            ensure!(version == data_version && super::media::file_identity(&current_movie)?.as_ref() == Some(&source_identity),
+                    "catalog or source changed during media organization; retry");
+            if let Some(copy) = staged {
+                copy.persist_noclobber(&target_movie)?;
+            } else {
+                ensure!(!target_lesson.try_exists()?, "destination lesson already exists");
+                fs::rename(current_lesson, &target_lesson)?;
+            }
+            identity
+        };
+        super::media::attach_with_identity(&tx, &platform, &post_id, &target_movie, Some(&destination_identity))?;
         tx.commit()?;
         if !shared && current_movie.is_file() {
             let cleanup = db.transaction_with_behavior(TransactionBehavior::Immediate)?;

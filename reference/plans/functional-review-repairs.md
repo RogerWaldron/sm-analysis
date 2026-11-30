@@ -171,3 +171,12 @@
 | FP-186–188, FP-194 | Use historical handle evidence, reconstruct formats before normalizing legacy paths and validate complete inputs before writing. Compare both observation orders, check scopes, aliases and corrected retries. |
 | FP-189, FP-193 | Persist staged download evidence across rollback and transfer file ownership to live references. Retry an interrupted publication and delete a movie reused by a different post. |
 | FP-190, FP-195 | Use a neutral download URL for catalog posts and normalized topic keys for ads. Check classification after downloading an inferred Short and filtering distinct German topics. |
+
+## FP-196 through FP-207
+
+| Findings | Repair and verification |
+| --- | --- |
+| FP-196–198 | Check movie identity before disk import and preview. Journal organizer publication and verify source and destination on retry. Exercise the interrupted copy, original movie and replacement controls. |
+| FP-199–200, FP-206 | Validate format against the ranking window and reconcile historical observations against completed rankings at the applicable time. Compare reversed deliveries, favorite drops, and exports. |
+| FP-201–205 | Parse assignments across whitespace, bind views to the primary player, merge duplicate counts, and use enriched ranks to drive pagination. Check frozen favorites without recording fresh metrics. |
+| FP-207 | Derive ad choices and filtering from the active memberships in each projected session. Compare the two topic orders and account scopes. |

@@ -115,7 +115,8 @@ enum YouTubeLocalScraper {
         guard let url = components.url?.absoluteString else { return [] }
         let page = try await FirecrawlLocalScraper.scrapePage(url: url, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
         let parsed = try page.verified(parseVideos(from: page, now: now))
-        return await finalizeParsedPosts(parsed, authHeader: authHeader, skipEnrichmentIDs: [], httpLoader: httpLoader)
+        var cache = EnrichmentCache()
+        return await finalizeParsedPosts(parsed, authHeader: authHeader, skipEnrichmentIDs: [], cache: &cache, httpLoader: httpLoader)
     }
 
     /// Scrapes up to `targetCount` (default 100) YouTube search results dedicated to a single window
@@ -151,7 +152,8 @@ enum YouTubeLocalScraper {
         // Try direct Safari-UA fetch first (fast and preserves full Innertube API key + continuation tokens);
         // fall back to Firecrawl Local when direct HTTP fails or omits ytInitialData.
         var html = await fetchDirectHTML(url: searchURL, authHeader: authHeader, httpLoader: httpLoader) ?? ""
-        if extractYTInitialData(from: html) == nil {
+        var initial = extractYTInitialData(from: html)
+        if initial == nil {
             let fcPage = try await FirecrawlLocalScraper.scrapePage(
                 url: searchURL.absoluteString,
                 localBaseURL: localBaseURL,
@@ -159,118 +161,95 @@ enum YouTubeLocalScraper {
                 httpLoader: httpLoader
             )
             html = fcPage.html
-            if extractYTInitialData(from: html) == nil && !fcPage.showsNoResults {
+            initial = extractYTInitialData(from: html)
+            if initial == nil && !fcPage.showsNoResults {
                 throw FirecrawlError.invalidResponse("Could not verify the order of YouTube search results.")
             }
         }
 
-        var verifiedPrimaryResults = false
-        var paginationFailed = false
+        guard let initial else {
+            return RankingWindowScrape(posts: [], window: window, observedAt: now, collectionSucceeded: false)
+        }
+        var page = searchResults(in: initial)
+        let targets = page.targets
+        let apiKey = extractInnertubeAPIKey(from: html)
+        let clientVersion = extractInnertubeClientVersion(from: html) ?? "2.20261125.00.00"
+        var visitedTokens = Set<String>()
         var order: [String] = []
-        var byID: [String: NichePost] = [:]
-        var conflictingIDs = Set<String>()
-        var ambiguousIDs = Set<String>()
+        var cards: [String: [NichePost]] = [:]
+        var cache = EnrichmentCache()
 
-        func absorb(_ batch: [NichePost]) {
-            for post in batch {
-                if let previous = byID[post.postId] {
-                    guard let format = post.knownYouTubeShort else {
-                        if previous.knownYouTubeShort == nil, previous.isYouTubeShort != post.isYouTubeShort {
-                            ambiguousIDs.insert(post.postId)
-                        }
-                        continue
-                    }
-                    if let known = previous.knownYouTubeShort, known != format {
-                        conflictingIDs.insert(post.postId)
-                    } else if previous.knownYouTubeShort == nil {
-                        ambiguousIDs.remove(post.postId)
-                        byID[post.postId] = post
-                    }
-                } else {
-                    order.append(post.postId)
-                    byID[post.postId] = post
-                }
-            }
-        }
-
-        func verifiedPrefix() -> [NichePost] {
-            order.prefix { !conflictingIDs.contains($0) && !ambiguousIDs.contains($0) }.compactMap { byID[$0] }
-        }
-
-        func hasEnoughCards() -> Bool {
-            verifiedPrefix().filter { $0.isYouTubeShort == wantShorts }.count >= targetCount
-        }
-
-        if let initial = extractYTInitialData(from: html) {
-            let primary = searchResults(in: initial)
-            let decoded = parseVideos(fromItems: primary.items, now: now, stopAtMissingID: true)
-            let firstPage = decoded.posts
-            if firstPage.isEmpty && decoded.identifiedAll {
-                let page = FirecrawlLocalScraper.PageResult(markdown: "", html: html, links: [])
+        while true {
+            try Task.checkCancellation()
+            let decoded = parseVideos(fromItems: page.items, now: now, stopAtMissingID: true)
+            if visitedTokens.isEmpty && decoded.posts.isEmpty && decoded.identifiedAll {
+                let fallback = FirecrawlLocalScraper.PageResult(markdown: "", html: html, links: [])
                 let contents = (initial as? [String: Any])?["contents"] as? [Any]
-                guard primary.skippedNonVideo || page.showsNoResults || contents?.isEmpty == true else {
+                guard page.skippedNonVideo || fallback.showsNoResults || contents?.isEmpty == true else {
                     throw FirecrawlError.invalidResponse("Could not identify YouTube search results.")
                 }
             }
-            absorb(firstPage)
-            verifiedPrimaryResults = decoded.identifiedAll || hasEnoughCards()
+            for post in decoded.posts {
+                if cards[post.postId] == nil { order.append(post.postId) }
+                cards[post.postId, default: []].append(post)
+            }
 
-            if decoded.identifiedAll, conflictingIDs.isEmpty, !hasEnoughCards(),
-               let apiKey = extractInnertubeAPIKey(from: html),
-               var nextToken = primary.nextToken {
-                let clientVersion = extractInnertubeClientVersion(from: html) ?? "2.20261125.00.00"
-                var visitedTokens = Set<String>()
-                for _ in 0..<6 {
-                    if hasEnoughCards() || Task.isCancelled || !visitedTokens.insert(nextToken).inserted { break }
-                    guard let contJSON = await fetchInnertubeContinuation(
-                        apiKey: apiKey,
-                        clientVersion: clientVersion,
-                        token: nextToken,
-                        authHeader: authHeader,
-                        httpLoader: httpLoader
-                    ) else {
-                        paginationFailed = true
-                        break
-                    }
-                    let page = searchResults(in: contJSON, targets: primary.targets)
-                    let decoded = parseVideos(fromItems: page.items, now: now, stopAtMissingID: true)
-                    absorb(decoded.posts)
-                    verifiedPrimaryResults = verifiedPrimaryResults && (decoded.identifiedAll || hasEnoughCards())
-                    guard decoded.identifiedAll, conflictingIDs.isEmpty, let newToken = page.nextToken else {
-                        break
-                    }
-                    nextToken = newToken
+            var prefix: [NichePost] = []
+            for id in order {
+                guard let evidence = cards[id], let card = rankedCard(evidence) else { break }
+                if card.isYouTubeShort == wantShorts || (!wantShorts && card.knownYouTubeShort == nil) {
+                    prefix.append(card)
                 }
             }
-        }
+            var posts: [NichePost] = []
+            var candidates = prefix[...]
+            collect: while posts.count < targetCount && !candidates.isEmpty {
+                try Task.checkCancellation()
+                let limit = posts.count < RankingWindow.visibleLimit ? min(targetCount, RankingWindow.visibleLimit) : targetCount
+                let batch = candidates.prefix(limit - posts.count)
+                let ranked = batch.enumerated().map { $0.element.withRank(posts.count + $0.offset + 1) }
+                let enriched = await finalizeParsedPosts(ranked, authHeader: authHeader, skipEnrichmentIDs: skipEnrichmentIDs,
+                                                         cache: &cache, httpLoader: httpLoader)
+                for (card, post) in zip(ranked, enriched) {
+                    if let known = card.knownYouTubeShort, let resolved = post.knownYouTubeShort, known != resolved {
+                        break collect
+                    }
+                    if card.knownYouTubeShort == nil, skipEnrichmentIDs.contains(card.postId),
+                       card.rank > RankingWindow.visibleLimit, cache.details[card.postId]?.lengthSeconds == nil {
+                        break collect
+                    }
+                    if post.isYouTubeShort == wantShorts { posts.append(post.withRank(posts.count + 1)) }
+                }
+                candidates = candidates.dropFirst(batch.count)
+            }
 
-        // Rankings reflect only the dedicated search and its continuation pages.
-        // A watch page can establish long-form duration for a card with only inferred format.
-        // Keep later candidates available to fill positions vacated by enrichment.
-        var candidates = verifiedPrefix().filter {
-            $0.isYouTubeShort == wantShorts || (!wantShorts && $0.knownYouTubeShort == nil)
-        }[...]
-        var posts: [NichePost] = []
-        collect: while posts.count < targetCount && !candidates.isEmpty {
             try Task.checkCancellation()
-            // Fill the visible ranks before applying the frozen-favorite enrichment rule.
-            let limit = posts.count < RankingWindow.visibleLimit ? min(targetCount, RankingWindow.visibleLimit) : targetCount
-            let batch = candidates.prefix(limit - posts.count)
-            let ranked = batch.enumerated().map { $0.element.withRank(posts.count + $0.offset + 1) }
-            let enriched = await finalizeParsedPosts(ranked, authHeader: authHeader, skipEnrichmentIDs: skipEnrichmentIDs, httpLoader: httpLoader)
-            for (card, post) in zip(ranked, enriched) {
-                if let known = card.knownYouTubeShort, let resolved = post.knownYouTubeShort, known != resolved {
-                    verifiedPrimaryResults = false
-                    break collect
-                }
-                if post.isYouTubeShort == wantShorts {
-                    posts.append(post.withRank(posts.count + 1))
-                }
+            let result = RankingWindowScrape(posts: posts, window: window, observedAt: now, collectionSucceeded: posts.count >= targetCount)
+            guard posts.count < targetCount, decoded.identifiedAll, visitedTokens.count < 6,
+                  let token = page.nextToken, let apiKey, visitedTokens.insert(token).inserted,
+                  let continuation = await fetchInnertubeContinuation(apiKey: apiKey, clientVersion: clientVersion,
+                      token: token, authHeader: authHeader, httpLoader: httpLoader) else {
+                try Task.checkCancellation()
+                return result
             }
-            candidates = candidates.dropFirst(batch.count)
+            page = searchResults(in: continuation, targets: targets)
         }
-        try Task.checkCancellation()
-        return RankingWindowScrape(posts: posts, window: window, observedAt: now, collectionSucceeded: verifiedPrimaryResults && !paginationFailed)
+    }
+
+    // Rank belongs to the first appearance. Repeated cards can refine its format and measurements.
+    private static func rankedCard(_ evidence: [NichePost]) -> NichePost? {
+        if evidence.count == 1 { return evidence.first }
+        let confirmed = evidence.filter { $0.knownYouTubeShort != nil }
+        let strongest = confirmed.isEmpty ? evidence : confirmed
+        guard Set(strongest.map(\.isYouTubeShort)).count == 1 else { return nil }
+        func metadata(_ card: NichePost) -> [String] {
+            [card.handle.isPlaceholder ? "1" : "0", card.caption == "Post \(card.postId)" ? "1" : "0",
+             card.handle.rawValue, card.caption, card.postUrl, card.thumbnailUrl ?? ""]
+        }
+        let card = strongest.min { metadata($0).lexicographicallyPrecedes(metadata($1)) }
+        return card?.updating(publishedAt: evidence.compactMap(\.publishedAt).min(),
+                              views: evidence.compactMap(\.views).max(), likes: evidence.compactMap(\.likes).max(),
+                              comments: evidence.compactMap(\.comments).max(), shares: evidence.compactMap(\.shares).max())
     }
 
     private static func fetchDirectHTML(
@@ -347,35 +326,43 @@ enum YouTubeLocalScraper {
         return parsed
     }
 
+    private struct EnrichmentCache {
+        var requestedPlayers = Set<String>()
+        var details: [String: YouTubeVideoDetails] = [:]
+        var requestedHandles = Set<String>()
+        var handles: [String: CreatorHandle] = [:]
+    }
+
     private static func finalizeParsedPosts(
         _ parsed: [NichePost],
         authHeader: String?,
         skipEnrichmentIDs: Set<String>,
+        cache: inout EnrichmentCache,
         httpLoader: @escaping HTTPDataLoader
     ) async -> [NichePost] {
         guard !parsed.isEmpty else { return parsed }
 
-        // Skip fetching watch-page stats for favorited videos that already dropped out of Top 100
-        // and only appear at rank > 50 (frozen rule).
-        let idsToEnrich = parsed
-            .filter { post in
-                !(skipEnrichmentIDs.contains(post.postId) && post.rank > RankingWindow.visibleLimit)
-            }
-            .map(\.postId)
-
-        let enrichedMap = await enrichVideoDetails(for: idsToEnrich, authHeader: authHeader, httpLoader: httpLoader)
+        func frozen(_ post: NichePost) -> Bool {
+            skipEnrichmentIDs.contains(post.postId) && post.rank > RankingWindow.visibleLimit
+        }
+        let ids = parsed.filter { !frozen($0) || $0.knownYouTubeShort == nil }.map(\.postId)
+            .filter { cache.requestedPlayers.insert($0).inserted }
+        let fetched = await enrichVideoDetails(for: ids, authHeader: authHeader, httpLoader: httpLoader)
+        cache.details.merge(fetched) { _, new in new }
         let afterWatchEnrichment: [NichePost] = parsed.map { post in
-            guard let details = enrichedMap[post.postId] else { return post }
-            let exceedsShortLimit = (details.lengthSeconds ?? 0) > 180
+            guard let player = cache.details[post.postId] else { return post }
+            let exceedsShortLimit = (player.lengthSeconds ?? 0) > 180
+            // A frozen favorite can use the player's duration without publishing fresh metrics.
+            let details = frozen(post) ? nil : player
             let resolvedHandle: CreatorHandle = {
-                if post.handle.isPlaceholder, let h = details.handle, !h.isPlaceholder {
+                if post.handle.isPlaceholder, let h = details?.handle, !h.isPlaceholder {
                     return h
                 }
                 return post.handle
             }()
             let resolvedCaption: String = {
                 let trimmed = post.caption.trimmingCharacters(in: .whitespacesAndNewlines)
-                if (trimmed.isEmpty || trimmed == "Post \(post.postId)"), let t = details.title, !t.isEmpty {
+                if (trimmed.isEmpty || trimmed == "Post \(post.postId)"), let t = details?.title, !t.isEmpty {
                     return t
                 }
                 return post.caption
@@ -389,24 +376,22 @@ enum YouTubeLocalScraper {
                 caption: resolvedCaption,
                 postUrl: exceedsShortLimit ? "https://www.youtube.com/watch?v=\(post.postId)" : post.postUrl,
                 thumbnailUrl: post.thumbnailUrl,
-                publishedAt: details.publishedAt ?? post.publishedAt,
+                publishedAt: details?.publishedAt ?? post.publishedAt,
                 hashtags: post.hashtags,
-                views: details.views ?? post.views,
-                likes: details.likes ?? post.likes,
+                views: details?.views ?? post.views,
+                likes: details?.likes ?? post.likes,
                 comments: post.comments,
                 shares: post.shares,
                 knownYouTubeShort: exceedsShortLimit ? false : post.knownYouTubeShort
             )
         }
 
-        let remainingPlaceholders = afterWatchEnrichment
-            .filter { $0.handle.isPlaceholder && !(skipEnrichmentIDs.contains($0.postId) && $0.rank > RankingWindow.visibleLimit) }
-            .map(\.postId)
-        guard !remainingPlaceholders.isEmpty else { return afterWatchEnrichment }
-        let resolved = await resolveCreatorHandles(for: remainingPlaceholders, httpLoader: httpLoader)
-        guard !resolved.isEmpty else { return afterWatchEnrichment }
+        let remainingPlaceholders = afterWatchEnrichment.filter { $0.handle.isPlaceholder && !frozen($0) }.map(\.postId)
+        let missing = remainingPlaceholders.filter { cache.requestedHandles.insert($0).inserted }
+        let handles = await resolveCreatorHandles(for: missing, httpLoader: httpLoader)
+        cache.handles.merge(handles) { _, new in new }
         return afterWatchEnrichment.map { post in
-            guard let realHandle = resolved[post.postId] else { return post }
+            guard post.handle.isPlaceholder, !frozen(post), let realHandle = cache.handles[post.postId] else { return post }
             return NichePost(
                 rank: post.rank,
                 platform: post.platform,
@@ -473,14 +458,15 @@ enum YouTubeLocalScraper {
 
     /// Pure parser for exact YouTube watch-page HTML stats (works for both Long-Form and Shorts).
     static func parseWatchPageDetails(html: String, expectedVideoID: String? = nil) -> YouTubeVideoDetails {
-        let player = scriptObject(from: html, markers: ["ytInitialPlayerResponse = ", "ytInitialPlayerResponse="]) as? [String: Any]
+        let player = scriptObject(from: html, assignment: "ytInitialPlayerResponse") as? [String: Any]
         let video = player?["videoDetails"] as? [String: Any]
         if let expectedVideoID, let actualID = video?["videoId"] as? String, actualID != expectedVideoID {
             return YouTubeVideoDetails(title: nil, views: nil, likes: nil, publishedAt: nil, handle: nil, lengthSeconds: nil)
         }
         let lengthSeconds: Int? = {
             guard expectedVideoID == nil || video?["videoId"] as? String == expectedVideoID else { return nil }
-            return (video?["lengthSeconds"] as? String).flatMap(Int.init) ?? (video?["lengthSeconds"] as? Int)
+            let seconds = (video?["lengthSeconds"] as? String).flatMap(Int.init) ?? (video?["lengthSeconds"] as? Int)
+            return seconds.flatMap { $0 > 0 ? $0 : nil }
         }()
         let title: String? = {
             if let m = html.firstMatch(of: /<meta\s+name="title"\s+content="([^"]{2,240})"/) {
@@ -497,11 +483,18 @@ enum YouTubeLocalScraper {
         }()
 
         let views: Int? = {
-            if let m = html.firstMatch(of: /"viewCount"\s*:\s*"(\d+)"/),
-               let n = Int(m.1), n > 0 {
-                return n
+            if let video {
+                guard expectedVideoID == nil || video["videoId"] as? String == expectedVideoID else { return nil }
+                let count = (video["viewCount"] as? String).flatMap(Int.init) ?? (video["viewCount"] as? Int)
+                return count.flatMap { $0 >= 0 ? $0 : nil }
             }
-            return nil
+            // Older pages expose only a single inline count. A mixed feed cannot identify its owner.
+            if let expectedVideoID, html.matches(of: /"videoId"\s*:\s*"([^"]+)"/).contains(where: { $0.1 != expectedVideoID }) {
+                return nil
+            }
+            let counts = html.matches(of: /"viewCount"\s*:\s*"(\d+)"/)
+            guard counts.count == 1 else { return nil }
+            return Int(counts[0].1)
         }()
 
         let likes: Int? = {
@@ -1153,14 +1146,15 @@ enum YouTubeLocalScraper {
     }
 
     private static func extractYTInitialData(from html: String) -> Any? {
-        scriptObject(from: html, markers: ["var ytInitialData = ", "window[\"ytInitialData\"] = ", "ytInitialData = "])
+        scriptObject(from: html, assignment: "ytInitialData")
     }
 
-    private static func scriptObject(from html: String, markers: [String]) -> Any? {
-        for marker in markers {
-            guard let assignment = html.range(of: marker)?.upperBound else { continue }
-            let bytes = html.utf8[assignment...].drop(while: { [9, 10, 13, 32].contains($0) })
-            guard bytes.first == UInt8(ascii: "{") || bytes.first == UInt8(ascii: "[") else { continue }
+    private static func scriptObject(from html: String, assignment name: String) -> Any? {
+        let pattern = #"\b(?:\#(name)|window\s*\[\s*["']\#(name)["']\s*\])\s*=\s*(?=[{\[])"#
+        var search = html.startIndex..<html.endIndex
+        while let match = html.range(of: pattern, options: .regularExpression, range: search) {
+            search = match.upperBound..<html.endIndex
+            let bytes = html.utf8[match.upperBound...]
             var depth = 0
             var quoted = false
             var escaped = false

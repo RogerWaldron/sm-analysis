@@ -801,10 +801,12 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
 
     // Isolate filesystem existence checks and media-folder discovery in a single post-query effect phase.
     for v in &mut videos {
-        v.downloaded = v
-            .movie_path
-            .as_deref()
-            .is_some_and(|p| Path::new(p).is_file());
+        v.downloaded = false;
+        if let Some(path) = v.movie_path.as_deref().map(Path::new).filter(|p| p.is_file()) {
+            let key = (v.platform.as_str().to_owned(), v.post_id.clone());
+            v.downloaded = super::media::playable_movie(db, &key, path)?;
+            if !v.downloaded { v.movie_path = None; }
+        }
     }
     let media_folder = super::media::configured(db)?;
     let discovery_root = super::playlist::selected_root(db)?;

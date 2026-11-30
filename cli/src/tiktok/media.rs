@@ -192,46 +192,57 @@ pub(super) fn retire_discoveries(db: &Connection, platform: &str, post: &str) ->
     Ok(())
 }
 
-// A missing row denotes a first discovery. An existing row with NULL identity
-// denotes a legacy claim for which the original file could not be verified.
-fn recorded_identity(
-    db: &Connection,
-    key: &PostKey,
-    path: &Path,
-) -> Result<Option<Option<String>>> {
-    Ok(db
-        .query_row(
-            // An alias unresolved during an offline upgrade may resolve on this drive now.
-            "SELECT CASE WHEN COUNT(identity)=COUNT(*) AND MIN(identity)=MAX(identity) THEN MIN(identity) END
-             FROM (SELECT identity FROM managed_media_file WHERE platform=?1 AND post=?2 AND (path=?3 OR catalog_media_path(path)=?3)
-                   UNION ALL SELECT identity FROM pending_movie_publication WHERE platform=?1 AND post=?2 AND path=?3)
-             HAVING COUNT(*)>0",
-            rusqlite::params![key.0, key.1, file_location(path).as_deref().unwrap_or(path).to_str()],
-            |r| r.get(0),
-        )
-        .optional()?)
+enum MediaClaim {
+    Unclaimed,
+    LegacyPath,
+    Verified(String),
+    Conflicting,
 }
 
-pub(super) fn verified_source(
-    db: &Connection,
-    key: &PostKey,
-    path: &Path,
-) -> Result<Option<String>> {
+impl MediaClaim {
+    fn permits_playback(&self, observed: Option<&str>) -> bool {
+        match self {
+            Self::Unclaimed | Self::LegacyPath => true,
+            Self::Verified(stamp) => Some(stamp.as_str()) == observed,
+            Self::Conflicting => false,
+        }
+    }
+}
+
+fn recorded_identity(db: &Connection, key: &PostKey, path: &Path) -> Result<MediaClaim> {
+    Ok(db.prepare_cached(
+        "SELECT COUNT(*),COUNT(identity),MIN(identity),MAX(identity)
+         FROM (SELECT identity FROM managed_media_file WHERE platform=?1 AND post=?2 AND (path=?3 OR catalog_media_path(path)=?3)
+               UNION ALL SELECT identity FROM pending_movie_publication WHERE platform=?1 AND post=?2 AND path=?3)"
+    )?.query_row(rusqlite::params![key.0, key.1, file_location(path).as_deref().unwrap_or(path).to_str()], |r| {
+        Ok(match (r.get::<_, i64>(0)?, r.get::<_, i64>(1)?) {
+            (0, _) => MediaClaim::Unclaimed,
+            (_, 0) => MediaClaim::LegacyPath,
+            (total, known) if total == known && r.get::<_, String>(2)? == r.get::<_, String>(3)? =>
+                MediaClaim::Verified(r.get(2)?),
+            _ => MediaClaim::Conflicting,
+        })
+    })?)
+}
+
+pub(super) fn verified_source(db: &Connection, key: &PostKey, path: &Path) -> Result<Option<String>> {
     let observed = observed_identity(path)?;
-    let recorded = recorded_identity(db, key, path)?;
-    // An unresolved historical attachment alias is not evidence for its new target.
-    if recorded.is_none() && file_location(path).is_some_and(|resolved| resolved != path) {
-        return Ok(None);
-    }
-    if recorded.is_some_and(|original| original != observed) {
-        return Ok(None);
-    }
-    Ok(observed)
+    Ok(match recorded_identity(db, key, path)? {
+        MediaClaim::Verified(original) if Some(&original) == observed.as_ref() => observed,
+        // An unresolved historical attachment alias is not evidence for its new target.
+        MediaClaim::Unclaimed if file_location(path).is_none_or(|resolved| resolved == path) => observed,
+        _ => None,
+    })
+}
+
+pub(super) fn playable_movie(db: &Connection, key: &PostKey, path: &Path) -> Result<bool> {
+    let claim = recorded_identity(db, key, path)?;
+    Ok(claim.permits_playback(observed_identity(path)?.as_deref()))
 }
 
 pub(super) fn verify_cached_movie(db: &Connection, platform: &str, post: &str, path: &Path) -> Result<String> {
-    let original = recorded_identity(db, &(platform.to_owned(), post.to_owned()), path)?.flatten();
-    observed_identity(path)?.filter(|stamp| Some(stamp) == original.as_ref()).with_context(|| format!(
+    let claim = recorded_identity(db, &(platform.to_owned(), post.to_owned()), path)?;
+    observed_identity(path)?.filter(|stamp| matches!(&claim, MediaClaim::Verified(original) if original == stamp)).with_context(|| format!(
         "cached movie ownership could not be verified at {}; explicitly attach this file or move it aside and retry", path.display()
     ))
 }
@@ -383,14 +394,13 @@ fn scan_discoveries(
         ])?;
         if let Some(path) = candidate {
             let identity = observed_identity(path)?;
-            if let Some(original) = recorded_identity(db, key, path)? {
-                // Path-only legacy claims remain viewable until an explicit attachment verifies them.
-                if original.is_none() { continue; }
-                if original != identity {
-                    matches.insert(key.clone(), None);
-                    continue;
-                }
+            let claim = recorded_identity(db, key, path)?;
+            if !claim.permits_playback(identity.as_deref()) {
+                matches.insert(key.clone(), None);
+                continue;
             }
+            // A discovery cannot upgrade a path-only legacy claim into deletion authority.
+            if matches!(claim, MediaClaim::LegacyPath) { continue; }
             if discovery.is_some() {
                 remember.execute(rusqlite::params![platform, post, path.to_str(), root.to_str(), identity])?;
             }

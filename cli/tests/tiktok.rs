@@ -550,6 +550,63 @@ fn organize_media_migrates_to_niche_creator_platform_and_writes_dual_hashtags() 
 }
 
 #[test]
+fn organizing_an_interrupted_first_download_requires_the_reserved_movie() {
+    use std::os::unix::fs::MetadataExt;
+    let db = Catalog::new();
+    let root = db.0.path().join("media");
+    let lesson = root.join("coffee/author/youtube/Content/first000001");
+    fs::create_dir_all(&lesson).unwrap();
+    db.ok(&["media-folder", root.to_str().unwrap()]);
+    let movie = lesson.canonicalize().unwrap().join("source.mp4");
+    fs::write(&movie, b"original").unwrap();
+    let meta = fs::metadata(&movie).unwrap();
+    let stamp = format!("{}:{}:{}:{}:{}", meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec());
+    fs::write(lesson.join("lesson.json"), r#"{"platform":"youtube","postId":"first000001","creator":"author","topic":"coffee"}"#).unwrap();
+    let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+    conn.execute("INSERT INTO pending_movie_publication(platform,post,path,identity) VALUES ('youtube','first000001',?1,?2)",
+        [movie.to_str().unwrap(), &stamp]).unwrap();
+    let backup = root.join("original.mov");
+    fs::rename(&movie, &backup).unwrap();
+    fs::write(&movie, b"replacement").unwrap();
+    db.ok(&["organize-media"]);
+    assert_eq!(db.json(&["library"])["videos"], json!([]));
+    db.ok(&["delete-topic", "coffee"]);
+    assert_eq!(fs::read(&movie).unwrap(), b"replacement");
+    assert_eq!(conn.query_row("SELECT count(*) FROM pending_movie_publication", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    fs::rename(&backup, &movie).unwrap();
+    db.ok(&["organize-media"]);
+    assert_eq!(db.json(&["library"])["videos"][0]["downloaded"], true);
+    assert_eq!(conn.query_row("SELECT count(*) FROM pending_movie_publication", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+}
+
+#[test]
+fn organizer_retries_only_its_own_installed_copy() {
+    let db = Catalog::new();
+    let root = db.0.path().join("media");
+    fs::create_dir(&root).unwrap();
+    db.ok(&["media-folder", root.to_str().unwrap()]);
+    let original = root.join("legacy.mov");
+    fs::write(&original, b"original").unwrap();
+    db.save(&check(50, json!([{"postId":"42","topic":"coffee","moviePath":original}])));
+    let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+    conn.execute_batch("CREATE TRIGGER fail_attach BEFORE UPDATE OF attached_movie ON video
+        BEGIN SELECT RAISE(ABORT,'test interruption'); END;").unwrap();
+    assert!(String::from_utf8_lossy(&db.cmd(&["organize-media"]).stderr).contains("test interruption"));
+    conn.execute_batch("DROP TRIGGER fail_attach").unwrap();
+    let dest = root.canonicalize().unwrap().join("coffee/asl/tiktok/Content/42/source.mp4");
+    let installed = root.join("staged.mov");
+    fs::rename(&dest, &installed).unwrap();
+    fs::write(&dest, b"replacement").unwrap();
+    assert!(!db.cmd(&["organize-media"]).status.success());
+    assert_eq!(fs::read(&original).unwrap(), b"original");
+    assert_eq!(fs::read(&dest).unwrap(), b"replacement");
+    fs::rename(&installed, &dest).unwrap();
+    db.ok(&["organize-media"]);
+    assert_eq!(db.json(&["library"])["videos"][0]["moviePath"], dest.to_str().unwrap());
+    assert!(!original.exists());
+}
+
+#[test]
 fn session_mode_and_label_separate_anonymous_from_authenticated_observations() {
     let db = Catalog::new();
     db.save(&json!({
@@ -1050,6 +1107,64 @@ fn historical_shorts_pruning_is_independent_of_a_later_format_correction() {
 }
 
 #[test]
+fn a_contradictory_format_cannot_seal_either_youtube_window() {
+    for (window, wrong) in [("youtube_shorts", "YouTube Long-Form"), ("youtube_long", "YouTube Short")] {
+        let db = Catalog::new();
+        let options = json!({"window":window,"complete":true});
+        db.sync(100, vec![ranked(1, 1)], options.clone());
+        let mut bad = ranked(2, 2);
+        bad["video"]["creativeFormat"] = json!(wrong);
+        let rejected = db.sync(200, vec![ranked(3, 1), bad], options.clone());
+        assert_eq!(rejected["saved"], 0);
+        assert!(!rejected["errors"].as_array().unwrap().is_empty());
+        assert_eq!(db.json(&["library"])["videos"].as_array().unwrap().len(), 1);
+        assert_eq!(db.sync(200, vec![ranked(1, 1)], options)["errors"], json!([]));
+    }
+}
+
+#[test]
+fn historical_checks_and_future_memberships_use_event_time() {
+    for (late, future_first, favorite) in [
+        (false, false, false), (true, false, false),
+        (false, false, true), (false, true, true), (true, true, true),
+    ] {
+        let db = Catalog::new();
+        let media = db.0.path().join("media");
+        fs::create_dir(&media).unwrap();
+        db.ok(&["media-folder", media.to_str().unwrap()]);
+        let observation = |at, topic, format: Option<&str>| json!({"platform":"youtube","creator":"author",
+            "source":"test","status":"complete","singlePost":true,"checkedAt":at,
+            "videos":[{"postId":"v1","topic":topic,"creativeFormat":format}]});
+        db.save(&observation(50, "neutral", None));
+        let coffee = observation(100, "coffee", Some("YouTube Short"));
+        let shorts = json!({"term":"coffee","window":"youtube_shorts","complete":true});
+        let long = json!({"term":"coffee","window":"youtube_long","complete":true});
+        if favorite {
+            db.ok(&["set-favorite","v1","--platform","youtube","--favorite","true"]);
+        }
+        if !late { db.save(&coffee); }
+        if future_first { db.sync(300, vec![ranked(1, 1)], long.clone()); }
+        db.sync(200, vec![ranked(2, 1)], shorts.clone());
+        if late {
+            db.submit_json("record-checks", &json!([coffee]));
+            db.save(&coffee);
+        }
+        if !future_first && favorite { db.sync(300, vec![ranked(1, 1)], long); }
+        db.sync(200, vec![ranked(2, 1)], shorts);
+        if favorite {
+            let library = db.json(&["library"]);
+            let post = library["videos"].as_array().unwrap().iter().find(|p| p["postId"]=="v1").unwrap();
+            let windows = post["windowMemberships"].as_array().unwrap();
+            assert!(windows.iter().any(|m| m["window"]=="youtube_shorts" && m["status"]=="dropped"));
+            assert!(windows.iter().any(|m| m["window"]=="youtube_long" && m["currentRank"]==1));
+        } else {
+            let export: Value = serde_json::from_slice(&fs::read(media.join("coffee/youtube/hashtags.json")).unwrap()).unwrap();
+            assert_eq!(export["totalPosts"], 1);
+        }
+    }
+}
+
+#[test]
 fn historical_short_uses_the_handle_seen_in_the_ranked_account() {
     for owner_first in [true, false] {
         let db = Catalog::new();
@@ -1132,7 +1247,10 @@ fn a_direct_shorts_cache_hit_requires_its_acquired_movie() {
         }
         let result = db.cmd(&["download-url","https://www.youtube.com/shorts/first000001","--topic","tea"]);
         assert_eq!(result.status.success(), !replace);
-        let format = db.json(&["library"])["videos"][0]["creativeFormat"].clone();
+        let video = &db.json(&["library"])["videos"][0];
+        assert_eq!(video["downloaded"], !replace);
+        assert_eq!(video["moviePath"].is_null(), replace);
+        let format = video["creativeFormat"].clone();
         assert_eq!(format, if replace { "YouTube Long-Form" } else { "YouTube Short" });
         db.ok(&["delete-topic", "tea"]);
         assert_eq!(movie.exists(), replace);
@@ -1374,7 +1492,7 @@ fn upgrading_v11_preserves_scope_and_recovers_chronological_rank() {
     assert_eq!(db.json(&["library"])["nicheCreators"].as_array().unwrap().len(), 2);
     let conn = rusqlite::Connection::open(path).unwrap();
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 26);
+    assert_eq!(version, 27);
 }
 
 #[test]

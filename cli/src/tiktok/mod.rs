@@ -980,17 +980,26 @@ const FORMAT_AT_SCRAPE: &str = "CASE
     ELSE (SELECT format FROM format_observation f WHERE f.platform=v.platform AND f.post=v.post AND f.checked<=?5
           ORDER BY confirmed DESC,checked DESC,(format='YouTube Long-Form') DESC LIMIT 1) END";
 
+// A favorite's displayed first_seen_at can include earlier unranked observations in another format.
+// Use the first dated event that actually placed this post in the membership's window.
+const MEMBERSHIP_START: &str = "COALESCE((SELECT MIN(at) FROM (
+    SELECT MIN(r.scraped_at) AS at FROM rank_snapshot r WHERE
+        (r.term,r.window,r.session_mode,r.session_label,r.platform,r.post)=(m.term,m.window,m.session_mode,m.session_label,m.platform,m.post)
+    UNION ALL SELECT MIN(d.dropped_at) FROM favorite_drop d WHERE
+        (d.term,d.window,d.session_mode,d.session_label,d.platform,d.post)=(m.term,m.window,m.session_mode,m.session_label,m.platform,m.post)
+)),m.first_seen_at)";
+
 fn legacy_window_posts(
     db: &Connection, term: &str, window: RankingWindowArg, mode: &str, label: &str, at: i64,
-    format_sql: &str,
+    format_sql: &str, check_id: Option<i64>,
 ) -> Result<BTreeSet<String>> {
     let mut stmt = db.prepare(&format!(
         "SELECT DISTINCT v.post FROM video v JOIN observed_video o USING(platform,post)
-         WHERE v.platform=?1 AND catalog_term(o.topic)=?2 AND o.session_mode=?3
+         WHERE (?7 IS NULL OR o.check_id=?7) AND v.platform=?1 AND catalog_term(o.topic)=?2 AND o.session_mode=?3
            AND catalog_session_key(o.session_mode,o.session_label)=catalog_session_key(?3,?4) AND o.checked<=?5
            AND NOT EXISTS (SELECT 1 FROM window_membership m WHERE m.platform=v.platform AND m.post=v.post
                AND m.term=?2 AND m.session_mode=?3 AND m.session_label=?4
-               AND (m.window!=?6 OR m.first_seen_at<=?5))
+               AND {MEMBERSHIP_START}<=?5)
            AND catalog_window(v.platform,
                {format_sql},
                (SELECT c.handle FROM observed_video h JOIN account_check c ON c.id=h.check_id
@@ -1006,7 +1015,7 @@ fn legacy_window_posts(
                    AND ov.checked<=?5 AND ov.session_mode=?3 AND catalog_session_key(?3,ov.session_label)=catalog_session_key(?3,?4)
                    ORDER BY ov.checked DESC,ov.check_id DESC LIMIT 1))=?6"
     ))?;
-    Ok(stmt.query_map(params![window.platform().as_str(),term,mode,label,at,window.as_str()], |r| r.get(0))?
+    Ok(stmt.query_map(params![window.platform().as_str(),term,mode,label,at,window.as_str(),check_id], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?)
 }
 
@@ -1061,6 +1070,17 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
     let complete = input
         .complete
         .unwrap_or(ranks.len() == TOP_TRACKED_RANK as usize);
+    let conflicts_with_window = |entry: &SyncWindowEntry| matches!(
+        (window, entry.video.creative_format.as_deref().map(str::trim)),
+        (RankingWindowArg::YoutubeShorts, Some("YouTube Long-Form")) |
+        (RankingWindowArg::YoutubeLong, Some("YouTube Short"))
+    );
+    if input.prune && complete && let Some(entry) = input.entries.iter().find(|entry| conflicts_with_window(entry)) {
+        return Ok(SyncWindowReport {
+            errors: vec![format!("{}: video format conflicts with ranking window", entry.video.post_id)],
+            ..Default::default()
+        });
+    }
     let valid_assignments = assignments.len() == entry_count
         && !assignments.contains_key("")
         && ranks.len() == entry_count
@@ -1142,6 +1162,10 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
     }
     let mut seen_ranks = std::collections::BTreeSet::new();
     for entry in input.entries {
+        if conflicts_with_window(&entry) {
+            errors.push(format!("{}: video format conflicts with ranking window", entry.video.post_id));
+            continue;
+        }
         if entry.rank < 1 || entry.rank > TOP_TRACKED_RANK {
             continue;
         }
@@ -1304,10 +1328,10 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
         // so Anonymous and Account scrapes never overwrite or prune each other.
         let mut prior_posts: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         {
-            let mut stmt = tx.prepare(
-                "SELECT post FROM window_membership
-                 WHERE term=?1 AND window=?2 AND session_mode=?3 AND session_label=?4 AND platform=?5 AND (first_seen_at<=?6 OR EXISTS (SELECT 1 FROM video v WHERE v.platform=?5 AND v.post=window_membership.post AND v.favorite=0))",
-            )?;
+            let mut stmt = tx.prepare(&format!(
+                "SELECT post FROM window_membership m
+                 WHERE term=?1 AND window=?2 AND session_mode=?3 AND session_label=?4 AND platform=?5 AND ({MEMBERSHIP_START}<=?6 OR EXISTS (SELECT 1 FROM video v WHERE v.platform=?5 AND v.post=m.post AND v.favorite=0))"
+            ))?;
             for row in stmt.query_map(
                 params![&term, window_str, session_mode_str, &session_label_key, platform_str, input.scraped_at],
                 |r| r.get::<_, String>(0),
@@ -1315,7 +1339,7 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
                 prior_posts.insert(row?);
             }
         }
-        prior_posts.extend(legacy_window_posts(&tx, &term, window, session_mode_str, &session_label_key, input.scraped_at, FORMAT_AT_SCRAPE)?);
+        prior_posts.extend(legacy_window_posts(&tx, &term, window, session_mode_str, &session_label_key, input.scraped_at, FORMAT_AT_SCRAPE, None)?);
 
         for post_id in prior_posts {
             if seen_posts.contains(&post_id) {
@@ -1342,23 +1366,7 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
             }
         }
 
-        tx.execute(
-            "DELETE FROM account_check WHERE scope LIKE 'post:%' AND NOT EXISTS (SELECT 1 FROM observation o WHERE o.check_id = account_check.id)",
-            [],
-        )?;
-        if pruned_count > 0 {
-            tx.execute(
-                "DELETE FROM creator_account WHERE creator_id IN (SELECT id FROM creator WHERE tracked = 0)
-                 AND NOT EXISTS (SELECT 1 FROM video v WHERE v.platform = creator_account.platform AND v.handle = creator_account.handle)
-                 AND NOT EXISTS (SELECT 1 FROM account_check c WHERE c.platform = creator_account.platform AND c.handle = creator_account.handle)
-                 AND NOT EXISTS (SELECT 1 FROM playlist p WHERE p.platform = creator_account.platform AND p.handle = creator_account.handle)",
-                [],
-            )?;
-            tx.execute(
-                "DELETE FROM creator WHERE tracked = 0 AND NOT EXISTS (SELECT 1 FROM creator_account a WHERE a.creator_id = creator.id)",
-                [],
-            )?;
-        }
+        finish_window_prune(&tx, pruned_count > 0)?;
     }
 
     if saved > 0 || skipped_frozen_favorites > 0 {
@@ -1387,6 +1395,27 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
         export_error: export.err().map(|err| err.to_string()),
         errors,
     })
+}
+
+fn finish_window_prune(tx: &Connection, deleted_posts: bool) -> Result<()> {
+    tx.execute(
+        "DELETE FROM account_check WHERE scope LIKE 'post:%' AND NOT EXISTS (SELECT 1 FROM observation o WHERE o.check_id = account_check.id)",
+        [],
+    )?;
+    if deleted_posts {
+        tx.execute(
+            "DELETE FROM creator_account WHERE creator_id IN (SELECT id FROM creator WHERE tracked = 0)
+             AND NOT EXISTS (SELECT 1 FROM video v WHERE v.platform = creator_account.platform AND v.handle = creator_account.handle)
+             AND NOT EXISTS (SELECT 1 FROM account_check c WHERE c.platform = creator_account.platform AND c.handle = creator_account.handle)
+             AND NOT EXISTS (SELECT 1 FROM playlist p WHERE p.platform = creator_account.platform AND p.handle = creator_account.handle)",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM creator WHERE tracked = 0 AND NOT EXISTS (SELECT 1 FROM creator_account a WHERE a.creator_id = creator.id)",
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 fn title_has_tag(title: &str, tags: &[&str]) -> bool {
@@ -1444,7 +1473,7 @@ fn record_batch(db: &mut Connection, file: &Path) -> Result<BatchRecordReport> {
         let plat = check.platform.as_str().to_owned();
         let posts: Vec<_> = check.videos.iter().map(|video| video.post_id.trim().to_owned()).collect();
         let entry_tx = tx.savepoint()?;
-        match store_check(&entry_tx, check, base) {
+        match store_observation_check(&entry_tx, check, base) {
             Ok(_) => {
                 entry_tx.commit()?;
                 saved += 1;
@@ -1510,7 +1539,7 @@ fn record(db: &mut Connection, file: &Path) -> Result<()> {
     let platform_str = check.platform.as_str();
     let posts: Vec<_> = check.videos.iter().map(|v| v.post_id.trim().to_owned()).collect();
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    store_check(&tx, check, file.parent().context("check must be a file")?)?;
+    store_observation_check(&tx, check, file.parent().context("check must be a file")?)?;
     queue_post_exports(&tx, platform_str, &posts)?;
     tx.commit()?;
     publish_when_connected(db)
@@ -1623,6 +1652,43 @@ fn normalize_check(mut check: Check, base: &Path) -> Result<NormalizedCheck> {
 
 fn store_check(tx: &Connection, check: Check, base: &Path) -> Result<i64> {
     store_check_with_window(tx, check, base, None)
+}
+
+// An ordinary check may arrive after the rankings that already established its absence.
+fn store_observation_check(tx: &Connection, check: Check, base: &Path) -> Result<()> {
+    let platform = check.platform.as_str();
+    let id = store_check(tx, check, base)?;
+    let mut stmt = tx.prepare_cached("SELECT DISTINCT r.scraped_at,r.term,r.window,r.session_mode,r.session_label,r.assignments
+        FROM observed_video o JOIN completed_ranking r ON r.term=catalog_term(o.topic)
+          AND r.session_mode=o.session_mode AND catalog_session_key(r.session_mode,r.session_label)=catalog_session_key(o.session_mode,o.session_label)
+          AND r.scraped_at>=o.checked
+        WHERE o.check_id=?1 AND NOT EXISTS (SELECT 1 FROM json_each(r.assignments) WHERE key=o.post)
+        ORDER BY r.scraped_at,r.window")?;
+    let completions = stmt.query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?,
+        r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if completions.is_empty() { return Ok(()); }
+    let mut deleted_posts = false;
+    for (at, term, window, mode, label, assignments) in completions {
+        let ranking = RankingWindowArg::parse_db(&window)?;
+        if ranking.platform().as_str() != platform { continue; }
+        let assigned: BTreeMap<String, i64> = serde_json::from_str(&assignments)?;
+        let candidates = legacy_window_posts(tx, &term, ranking, &mode, &label, at, FORMAT_AT_SCRAPE, Some(id))?;
+        for post_id in candidates.into_iter().filter(|p| !assigned.contains_key(p)) {
+            queue_post_exports(tx, platform, std::slice::from_ref(&post_id))?;
+            let post = WindowPost { term: &term, window: &window, mode: &mode, label: &label, platform, post: &post_id };
+            let favorite: bool = tx.query_row("SELECT favorite FROM video WHERE platform=?1 AND post=?2",
+                [platform, &post_id], |r| r.get(0))?;
+            if favorite {
+                post.record_drop(tx, at)?;
+                post.record_later_absences(tx, at)?;
+                post.reconcile(tx, at)?;
+            } else {
+                deleted_posts |= post.prune(tx, at)?;
+            }
+        }
+    }
+    finish_window_prune(tx, deleted_posts)
 }
 
 fn remember_youtube_format(db: &Connection, post: &str, format: &str, at: i64, confirmed: bool) -> Result<()> {
@@ -2155,7 +2221,7 @@ fn connect(path: &Path) -> Result<Connection> {
         )?;
         ensure!(empty, "selected database already contains other tables");
         tx.execute_batch(include_str!("schema.sql"))?;
-    } else if app == CREATOR_DB_APP_ID && (1..=26).contains(&version) {
+    } else if app == CREATOR_DB_APP_ID && (1..=27).contains(&version) {
         if version < 2 {
             tx.execute_batch(
                 "ALTER TABLE account_check ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated'));
@@ -2408,7 +2474,7 @@ fn connect(path: &Path) -> Result<Connection> {
     }
     tx.commit()?;
     db.pragma_update(None, "foreign_keys", true)?;
-    if version < 26 {
+    if version < 27 {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prior: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if prior < 20 {
@@ -2456,6 +2522,12 @@ fn connect(path: &Path) -> Result<Connection> {
         if prior < 26 {
             recover_check_formats(&tx)?;
             tx.execute_batch(include_str!("migrate_v26.sql"))?;
+        }
+        if prior < 27 {
+            if !tx.prepare("SELECT 1 FROM pragma_table_info('pending_movie_publication') WHERE name='source_identity'")?.exists([])? {
+                tx.execute_batch("ALTER TABLE pending_movie_publication ADD COLUMN source_identity TEXT;")?;
+            }
+            tx.execute_batch("PRAGMA user_version=27;")?;
         }
         tx.commit()?;
     }
