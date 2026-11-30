@@ -151,3 +151,14 @@
 | FP-164 | Preserve verified topic spelling independently of the editable observation. Retry after topic deletion, including a changed measurement. |
 | FP-165–167 | Resolve navigation identity and duration across video, reel and lockup cards. Exercise complete and conflicting top-100 results through the CLI. |
 | FP-169 | Use session-aware term membership for combined counts and exact gallery filters. Compare both account orders, individual scopes and unrelated terms. |
+
+## FP-171 through FP-182
+
+| Findings | Repair and verification |
+| --- | --- |
+| FP-171–172 | Verify cached movies before reuse and preserve the acquired location of observed attachments. Repeat cache replacement and directory-alias changes through organization and deletion. |
+| FP-173, FP-176 | Require a consecutive rank prefix for pruning and retain the original ranking topic for replay. Exercise a corrected same-time ranking and a Unicode replay after deletion. |
+| FP-174–175 | Reconcile sidecar-only work across overlapping folders and transfer verified ownership to restored attachments. Check eventual cleanup after both retry sequences. |
+| FP-177–178 | Record explicit Shorts URL evidence and resolve historical pruning as of the scrape time. Compare both correction orders, manual overrides and exported cohorts. |
+| FP-179–180, FP-182 | Normalize duration text and reconcile card and player evidence before finalizing a ranked window. Check the 100th reel for padded durations, watch-only evidence and duplicate card orders. |
+| FP-181 | Use the same topic equality for gallery choices and membership. Check distinct German terms and equivalent Unicode spellings. |

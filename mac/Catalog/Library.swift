@@ -523,7 +523,8 @@ struct Video: Decodable, Identifiable, Sendable {
     }
 
     func hasSearchTerm(_ term: String) -> Bool {
-        searchTerms.contains { $0.caseInsensitiveCompare(term) == .orderedSame }
+        let key = AnalyticsCore.normalizedTerm(term)
+        return searchTerms.contains { AnalyticsCore.normalizedTerm($0) == key }
     }
 
     private struct WireObservedSession: Decodable {
@@ -837,7 +838,7 @@ struct GalleryFilter {
     func searchTerms(in library: Library) -> [String] {
         scope(library)
             .flatMap(\.searchTerms)
-            .uniqued { $0.lowercased() }
+            .uniqued(by: AnalyticsCore.normalizedTerm)
             .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
     }
 

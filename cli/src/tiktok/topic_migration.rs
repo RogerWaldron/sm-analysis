@@ -181,7 +181,7 @@ fn reconcile_legacy_observations(tx: &Connection) -> Result<()> {
     for (term, window, mode, label, at, assignments) in completions {
         let ranking = super::RankingWindowArg::parse_db(&window)?;
         let accepted: std::collections::BTreeMap<String, i64> = serde_json::from_str(&assignments)?;
-        for id in super::legacy_window_posts(tx, &term, ranking, &mode, &label, at)? {
+        for id in super::legacy_window_posts(tx, &term, ranking, &mode, &label, at, "v.creative_format")? {
             if accepted.contains_key(&id) {
                 continue;
             }

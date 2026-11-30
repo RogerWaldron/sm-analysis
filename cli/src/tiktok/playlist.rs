@@ -310,17 +310,9 @@ pub(super) fn download(db: &mut Connection, database: &Path, id: &str, post: &st
             "the existing lesson folder belongs to a different recording"
         );
     }
-    if !movie.is_file() {
-        ensure!(current, "post is no longer downloadable");
-        let staging = pending.context("movie disappeared during download; retry")?;
-        if lesson.exists() {
-            // Restore a missing movie without replacing the author's lesson annotations.
-            fs::rename(staging.path().join("source.mp4"), &movie)?;
-        } else {
-            fs::rename(staging.path(), &lesson)?;
-        }
-    }
-    super::media::attach(&tx, "tiktok", post, &movie)?;
+    ensure!(movie.is_file() || current, "post is no longer downloadable");
+    let identity = publish_download(&tx, "tiktok", post, &lesson, pending)?;
+    super::media::attach_with_identity(&tx, "tiktok", post, &movie, Some(&identity))?;
     tx.commit()?;
     index(db, database, id).context("movie saved; updating its offline index")?;
     Ok(())
@@ -694,15 +686,7 @@ pub(super) fn download_url(
             link.post_id
         );
     }
-    if !movie.is_file() {
-        let staging = pending.context("movie disappeared during download; retry")?;
-        if lesson.exists() {
-            // Restore a missing movie without replacing existing lesson annotations.
-            fs::rename(staging.path().join("source.mp4"), &movie)?;
-        } else {
-            fs::rename(staging.path(), &lesson)?;
-        }
-    }
+    let identity = publish_download(&tx, "tiktok", &link.post_id, &lesson, pending)?;
     let has_observation: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM observation WHERE platform='tiktok' AND post=?)",
         [&link.post_id],
@@ -746,7 +730,7 @@ pub(super) fn download_url(
             &root,
         )?;
     }
-    super::media::attach(&tx, "tiktok", &link.post_id, &movie)?;
+    super::media::attach_with_identity(&tx, "tiktok", &link.post_id, &movie, Some(&identity))?;
     super::queue_post_exports(&tx, "tiktok", std::slice::from_ref(&link.post_id))?;
     tx.execute("INSERT OR IGNORE INTO pending_hashtag_export VALUES (catalog_term(?1),'tiktok')", [resolved_topic])?;
     tx.commit()?;
@@ -816,6 +800,27 @@ pub(super) fn is_youtube_url(raw: &str) -> bool {
     parse_youtube_url(raw).is_some()
 }
 
+// Retain evidence for the bytes we verified or staged, even if the final pathname changes again.
+fn publish_download(
+    db: &Connection, platform: &str, post: &str, lesson: &Path, staging: Option<tempfile::TempDir>,
+) -> Result<String> {
+    let movie = lesson.join("source.mp4");
+    if movie.is_file() {
+        return super::media::verify_cached_movie(db, platform, post, &movie);
+    }
+    let staging = staging.context("movie disappeared during download; retry")?;
+    let source = staging.path().join("source.mp4");
+    let identity = super::media::file_identity(&source)?.context("staged movie is unavailable")?;
+    if lesson.exists() {
+        // Preserve existing lesson annotations when restoring a missing movie.
+        tempfile::TempPath::from_path(source).persist_noclobber(movie)
+            .context("installing the movie into the existing lesson")?;
+    } else {
+        fs::rename(staging.path(), lesson)?;
+    }
+    Ok(identity)
+}
+
 fn find_yt_dlp() -> Result<PathBuf> {
     let candidates = [
         PathBuf::from("/opt/homebrew/bin/yt-dlp"),
@@ -870,14 +875,13 @@ pub(super) fn download_youtube_url(
         )
         .optional()?;
 
-    let ytdlp = find_yt_dlp()?;
     let jar = cookie_file.map(super::cookies::youtube_jar).transpose()?;
     let cookie_file = jar.as_ref().map(|jar| jar.path());
     let channel_handle = existing_owner
         .clone()
         .or_else(|| handle_override.and_then(sanitize_youtube_handle))
         .or_else(|| {
-            let mut probe = Command::new(&ytdlp);
+            let mut probe = Command::new(find_yt_dlp().ok()?);
             probe.args(["--no-playlist", "--skip-download", "--print", "%(uploader_id)s"]);
             if let Some(cf) = cookie_file {
                 probe.arg("--cookies").arg(cf);
@@ -916,7 +920,7 @@ pub(super) fn download_youtube_url(
     if !movie.is_file() {
         let staging = tempdir_in(bucket_dir)?;
         let staged_movie = staging.path().join("source.mp4");
-        let mut cmd = Command::new(&ytdlp);
+        let mut cmd = Command::new(find_yt_dlp()?);
         cmd.args([
             "--no-playlist",
             "--no-warnings",
@@ -967,21 +971,17 @@ pub(super) fn download_youtube_url(
     );
     ensure!(resolve_creator_slug(&tx, Platform::Youtube, &channel_handle)? == creator_slug,
         "creator folder changed during download; retry");
-    if !movie.is_file() {
-        let staging = pending.context("movie disappeared during download; retry")?;
-        if lesson.exists() {
-            fs::rename(staging.path().join("source.mp4"), &movie)?;
-        } else {
-            fs::rename(staging.path(), &lesson)?;
-        }
-    }
+    let identity = publish_download(&tx, "youtube", &link.post_id, &lesson, pending)?;
     let has_observation: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM observation WHERE platform='youtube' AND post=?)",
         [&link.post_id],
         |r| r.get(0),
     )?;
+    let checked_at: i64 = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
+    if has_observation && link.is_short {
+        super::observe_format(&tx, "youtube", &link.post_id, "YouTube Short", checked_at, true)?;
+    }
     if !has_observation {
-        let checked_at: i64 = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
         store_check(
             &tx,
             Check {
@@ -1000,7 +1000,7 @@ pub(super) fn download_youtube_url(
                 },
                 session_label: None,
                 videos: vec![Observation {
-                    format_confirmed: false,
+                    format_confirmed: link.is_short,
                     post_id: link.post_id.clone(),
                     published_at: None,
                     title: None,
@@ -1029,7 +1029,7 @@ pub(super) fn download_youtube_url(
             &root,
         )?;
     }
-    super::media::attach(&tx, "youtube", &link.post_id, &movie)?;
+    super::media::attach_with_identity(&tx, "youtube", &link.post_id, &movie, Some(&identity))?;
     super::queue_post_exports(&tx, "youtube", std::slice::from_ref(&link.post_id))?;
     tx.execute("INSERT OR IGNORE INTO pending_hashtag_export VALUES (catalog_term(?1),'youtube')", [resolved_topic])?;
     tx.commit()?;

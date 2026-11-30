@@ -60,8 +60,13 @@ pub(super) fn remember_path(
     post: &str,
     path: &Path,
 ) -> Result<()> {
+    remember_identity(db, root, platform, post, path, observed_identity(path)?.as_deref())
+}
+
+fn remember_identity(
+    db: &Connection, root: &Path, platform: &str, post: &str, path: &Path, identity: Option<&str>,
+) -> Result<()> {
     if let Some(path) = file_location(path).filter(|file| file.starts_with(root)) {
-        let identity = observed_identity(&path)?;
         if identity.is_some() {
             db.execute("DELETE FROM managed_media_file WHERE platform=?1 AND post=?2
                 AND path!=?3 AND catalog_media_path(path)=?3", rusqlite::params![platform,post,path.to_str()])?;
@@ -209,13 +214,32 @@ pub(super) fn verified_source(
     path: &Path,
 ) -> Result<Option<String>> {
     let observed = observed_identity(path)?;
-    if recorded_identity(db, key, path)?.is_some_and(|original| original != observed) {
+    let recorded = recorded_identity(db, key, path)?;
+    // An unresolved historical attachment alias is not evidence for its new target.
+    if recorded.is_none() && file_location(path).is_some_and(|resolved| resolved != path) {
+        return Ok(None);
+    }
+    if recorded.is_some_and(|original| original != observed) {
         return Ok(None);
     }
     Ok(observed)
 }
 
+pub(super) fn verify_cached_movie(db: &Connection, platform: &str, post: &str, path: &Path) -> Result<String> {
+    let original = recorded_identity(db, &(platform.to_owned(), post.to_owned()), path)?.flatten();
+    observed_identity(path)?.filter(|stamp| Some(stamp) == original.as_ref()).with_context(|| format!(
+        "cached movie ownership could not be verified at {}; explicitly attach this file or move it aside and retry", path.display()
+    ))
+}
+
 pub(super) fn attach(db: &Connection, platform: &str, post: &str, path: &Path) -> Result<()> {
+    attach_with_identity(db, platform, post, path, observed_identity(path)?.as_deref())
+}
+
+pub(super) fn attach_with_identity(db: &Connection, platform: &str, post: &str, path: &Path, identity: Option<&str>) -> Result<()> {
+    if let Some(expected) = identity {
+        ensure!(file_identity(path)?.as_deref() == Some(expected), "movie changed while attaching {}; retry", path.display());
+    }
     ensure!(
         db.execute(
             "UPDATE video SET attached_movie=?1 WHERE platform=?2 AND post=?3",
@@ -230,12 +254,13 @@ pub(super) fn attach(db: &Connection, platform: &str, post: &str, path: &Path) -
     if path.is_file() {
         retire_discoveries(db, platform, post)?;
     }
-    remember_path(
+    remember_identity(
         db,
         &super::playlist::selected_root(db)?,
         platform,
         post,
         path,
+        identity,
     )
 }
 
@@ -394,11 +419,14 @@ pub(super) fn adopt_overlapping_claims(db: &Connection, selected: &Path) -> Resu
             continue;
         }
         let Some(file) = file_location(&path) else { continue };
-        if !file.starts_with(selected) || !file.starts_with(&old_root) || observed_identity(&file)?.as_ref() != Some(&identity) {
+        if !file.starts_with(selected) || !file.starts_with(&old_root) {
             continue;
         }
         let key = rusqlite::params![selected.to_str(), old_root.to_str(), path.to_str(), identity];
-        db.execute("UPDATE managed_media_file SET root=?1 WHERE root=?2 AND path=?3 AND identity=?4 AND NOT discovered", key)?;
+        if observed_identity(&file)?.as_ref() == Some(&identity) {
+            db.execute("UPDATE managed_media_file SET root=?1 WHERE root=?2 AND path=?3 AND identity=?4 AND NOT discovered", key)?;
+        }
+        // Pending cleanup rechecks the movie and sidecar independently before each unlink.
         db.execute("UPDATE OR IGNORE pending_media_cleanup SET root=?1 WHERE root=?2 AND path=?3 AND identity=?4", key)?;
     }
     Ok(())
@@ -626,6 +654,17 @@ pub(super) fn finish_pending_cleanup(db: &mut Connection) -> Result<()> {
         ) {
             errors.push(format!("cleaning {}: {error}", path.display()));
             continue;
+        }
+        if let Some((platform, post)) = recording.split_once(':')
+            && let Some(file) = file_location(&path)
+            && retained.contains(&file)
+            && identity.is_some() && file_identity(&file)? == identity {
+            tx.execute("INSERT OR IGNORE INTO managed_media_file(platform,post,path,root,identity)
+                SELECT ?1,?2,?3,?4,?5 WHERE EXISTS (
+                    SELECT 1 FROM active_observation WHERE platform=?1 AND post=?2
+                      AND (catalog_media_path(movie)=?3 OR catalog_media_path(thumbnail)=?3)
+                    UNION ALL SELECT 1 FROM video WHERE platform=?1 AND post=?2 AND catalog_media_path(attached_movie)=?3)",
+                rusqlite::params![platform,post,file.to_str(),root_key,identity])?;
         }
         tx.execute(
             "DELETE FROM pending_media_cleanup WHERE root=?1 AND path=?2 AND recording=?3",

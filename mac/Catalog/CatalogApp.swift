@@ -986,7 +986,7 @@ struct CatalogView: View {
     }
 
     private func pruneStaleFilters() {
-        if let term = filter.searchTerm, !searchTerms.contains(where: { $0.caseInsensitiveCompare(term) == .orderedSame }) {
+        if let term = filter.searchTerm, !searchTerms.contains(where: { AnalyticsCore.normalizedTerm($0) == AnalyticsCore.normalizedTerm(term) }) {
             filter.searchTerm = nil
         }
         if let tag = filter.hashtag, !tags.contains(tag) { filter.hashtag = nil }
