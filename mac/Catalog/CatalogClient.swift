@@ -135,6 +135,19 @@ enum MediaDownloadBucket: Sendable {
 
 /// Imperative shell boundary for all typed Rust CLI & temp-file JSON operations.
 enum CatalogClient {
+    static func observationTimestamp(_ date: Date) throws -> Int64 {
+        guard let seconds = Int64(exactly: date.timeIntervalSince1970.rounded(.towardZero)), seconds > 0 else {
+            throw CocoaError(.coderInvalidValue, userInfo: [NSLocalizedDescriptionKey: "Invalid observation time."])
+        }
+        return seconds
+    }
+
+    static func publicationTimestamp(_ date: Date?, observedAt: Int64) -> Int64? {
+        guard let date, let seconds = Int64(exactly: date.timeIntervalSince1970.rounded(.towardZero)),
+              seconds > 0, seconds <= observedAt else { return nil }
+        return seconds
+    }
+
     private static func withTempJSONFile<T: Encodable, R>(
         _ payload: T,
         operation: (URL) async throws -> R
@@ -162,16 +175,13 @@ enum CatalogClient {
         runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
     ) async throws -> BatchRecordReport {
         guard !posts.isEmpty else { return BatchRecordReport(saved: 0, errors: []) }
-        let tsNow = Int64(now.timeIntervalSince1970)
+        let tsNow = try observationTimestamp(now)
 
         let checks: [AccountCheckPayload] = posts.map { post in
             let format: String? = post.platform == .youtube
                 ? (post.isYouTubeShort ? "YouTube Short" : "YouTube Long-Form")
                 : nil
-            let pubTs: Int64? = post.publishedAt.flatMap { date in
-                let ts = Int64(date.timeIntervalSince1970)
-                return (ts > 0 && ts <= tsNow) ? ts : nil
-            }
+            let pubTs = publicationTimestamp(post.publishedAt, observedAt: tsNow)
             let thumb: String? = post.thumbnailUrl.flatMap { $0.hasPrefix("https://") ? $0 : nil }
             let video = VideoCheckPayload(
                 postId: post.postId,
@@ -363,7 +373,7 @@ enum CatalogClient {
         now: Date = Date(),
         runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
     ) async throws -> SyncWindowReport {
-        let tsNow = Int64(now.timeIntervalSince1970)
+        let tsNow = try observationTimestamp(now)
         let formatDefault: String? = switch window {
         case .tiktok: nil
         case .youtubeShorts: "YouTube Short"
@@ -374,10 +384,7 @@ enum CatalogClient {
             .prefix(RankingWindow.trackedLimit)
             .enumerated()
             .map { idx, post in
-                let pubTs: Int64? = post.publishedAt.flatMap { date in
-                    let ts = Int64(date.timeIntervalSince1970)
-                    return (ts > 0 && ts <= tsNow) ? ts : nil
-                }
+                let pubTs = publicationTimestamp(post.publishedAt, observedAt: tsNow)
                 let thumb: String? = post.thumbnailUrl.flatMap { $0.hasPrefix("https://") ? $0 : nil }
                 let rankValue = (1...RankingWindow.trackedLimit).contains(post.rank) ? post.rank : (idx + 1)
                 let videoPayload = VideoCheckPayload(

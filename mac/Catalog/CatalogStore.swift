@@ -472,9 +472,9 @@ final class CatalogStore {
         var resolvedOwners: [String: CreatorHandle] = [:]
         let ttResolved = ResearchSessionStore.resolveSession(forPlatform: .tiktok, term: topic, defaults: defaults)
         func appendMeasurement(_ video: Video, handle: CreatorHandle, session: SessionContext, title: String?,
-                               published: Date?, tags: [String]?, views: Int?, likes: Int?, comments: Int?, shares: Int?) {
-            let at = Int64(now().timeIntervalSince1970)
-            let publishedAt = published.map { Int64($0.timeIntervalSince1970) }.flatMap { $0 > 0 && $0 <= at ? $0 : nil }
+                               published: Date?, tags: [String]?, views: Int?, likes: Int?, comments: Int?, shares: Int?) throws {
+            let at = try CatalogClient.observationTimestamp(now())
+            let publishedAt = CatalogClient.publicationTimestamp(published, observedAt: at)
             let measured = VideoCheckPayload(postId: video.postId, publishedAt: publishedAt, title: title,
                 topic: nil, creativeFormat: nil, thumbnailUrl: nil, hashtags: tags,
                 likes: likes, comments: comments, shares: shares, views: views)
@@ -490,7 +490,7 @@ final class CatalogStore {
             let handle = video.handle.isPlaceholder ? d.handle ?? video.handle : video.handle
             if handle != video.handle { resolvedOwners[video.postId] = handle }
             guard d.views != nil || d.likes != nil || d.publishedAt != nil || d.title != nil else { continue }
-            appendMeasurement(video, handle: handle, session: .anonymous, title: d.title, published: d.publishedAt,
+            try appendMeasurement(video, handle: handle, session: .anonymous, title: d.title, published: d.publishedAt,
                               tags: nil, views: d.views, likes: d.likes, comments: nil, shares: nil)
         }
         let ttVideos = eligible.filter { $0.platform == .tiktok }
@@ -499,7 +499,7 @@ final class CatalogStore {
             guard let d = stats[video.postKey], d.hasAnyValue else { continue }
             let requestURL = AnalyticsCore.postURL(for: video)
             let context = ResearchCookies.header(ttResolved.authHeader, for: requestURL) == nil ? .anonymous : ttResolved.context
-            appendMeasurement(video, handle: video.handle, session: context, title: d.caption, published: d.publishedAt,
+            try appendMeasurement(video, handle: video.handle, session: context, title: d.caption, published: d.publishedAt,
                               tags: d.hashtags.isEmpty ? nil : d.hashtags, views: d.views, likes: d.likes, comments: d.comments, shares: d.shares)
         }
         let measuredIDs = Set(checks.filter { $0.platform == "youtube" }.compactMap { $0.videos.first?.postId })

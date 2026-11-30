@@ -188,3 +188,15 @@
 | FP-208, FP-211–212 | Preserve recoverable observations when a legacy YouTube classification causes pruning. Reconcile new evidence across affected topics and keep identical replay idempotent. Compare both delivery orders and the next rank after favoriting. |
 | FP-209–210, FP-213–214 | Verify frozen reel duration, parse assignments in script context, scope player metadata and stabilize duplicate selection. Exercise the scraper and replay its generated CLI payloads. |
 | FP-215–216 | Journal cleanup for abandoned organizer copies and record external attachment identities separately from cleanup claims. Compare original and replacement footage. |
+
+## FP-231 through FP-235
+
+| ID | Proposed fix | Verification |
+| --- | --- | --- |
+| FP-231 | Use checked whole-second conversion at the catalog boundary. Omit invalid publication dates and reject an invalid observation time before writing. | Feed an extreme relative date through both payload builders. Check ordinary fractional seconds, future dates and invalid clocks. |
+| FP-232 | Decode a nonnegative integer from a whole JSON value. Apply the same decoder to player and action counts. | Compare numeric and text integers, Boolean values and fractions. Check the accessibility fallback. |
+| FP-233 | Prefer a title from the primary player and share active HTML element traversal for document titles and metadata. | Place conflicting titles inside inert elements and compare the result to the clean page. Check both player and page fallbacks. |
+| FP-234 | Tokenize complete script attributes before deciding whether inline JavaScript is eligible. | Place attribute-like text in a quoted value, then try real bare and valued src attributes. |
+| FP-235 | Check root and nested player IDs before publishing legacy metadata. | Test mismatches in either position, a matching root alone and the legacy idless control. |
+
+For FP-235, continue scanning player assignments until one matches the requested video. Preserve the existing outcome for a solitary legacy or foreign player. Compare both assignment orders within a script and across script elements.

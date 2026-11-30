@@ -464,7 +464,19 @@ enum YouTubeLocalScraper {
 
     /// Pure parser for exact YouTube watch-page HTML stats (works for both Long-Form and Shorts).
     static func parseWatchPageDetails(html: String, expectedVideoID: String? = nil) -> YouTubeVideoDetails {
-        let assigned = scriptObject(from: html, assignment: "ytInitialPlayerResponse") as? [String: Any]
+        func suppliedIDs(_ player: [String: Any]?) -> [Any] {
+            let details = player?["videoDetails"] as? [String: Any]
+            return [player?["videoId"], details?["videoId"]].compactMap { $0 }
+        }
+        var firstPlayer: [String: Any]?
+        let matching = scriptObject(from: html, assignment: "ytInitialPlayerResponse") { object in
+            guard let player = object as? [String: Any] else { return false }
+            if firstPlayer == nil { firstPlayer = player }
+            guard let expectedVideoID else { return true }
+            let ids = suppliedIDs(player)
+            return !ids.isEmpty && ids.allSatisfy { $0 as? String == expectedVideoID }
+        }
+        let assigned = (matching as? [String: Any]) ?? firstPlayer
         let standalone: [String: Any]? = {
             guard assigned == nil else { return nil }
             var payload = html.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -477,43 +489,30 @@ enum YouTubeLocalScraper {
         }()
         let player = assigned ?? standalone
         let video = player?["videoDetails"] as? [String: Any]
-        if let expectedVideoID, let actualID = video?["videoId"] as? String, actualID != expectedVideoID {
+        let identities = suppliedIDs(player)
+        if let expectedVideoID, identities.contains(where: { $0 as? String != expectedVideoID }) {
             return YouTubeVideoDetails(title: nil, views: nil, likes: nil, publishedAt: nil, handle: nil, lengthSeconds: nil)
         }
+        let identified = (video?["videoId"] ?? player?["videoId"]) as? String
         let lengthSeconds: Int? = {
-            guard expectedVideoID == nil || video?["videoId"] as? String == expectedVideoID else { return nil }
-            let raw = video?["lengthSeconds"]
-            if let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
-            let seconds = (raw as? String).flatMap(Int.init) ?? (raw as? Int)
-            return seconds.flatMap { $0 > 0 ? $0 : nil }
+            guard expectedVideoID == nil || identified == expectedVideoID,
+                  let seconds = nonnegativeInteger(video?["lengthSeconds"]), seconds > 0 else { return nil }
+            return seconds
         }()
-        let title: String? = {
-            if let m = html.firstMatch(of: /<meta\s+name="title"\s+content="([^"]{2,240})"/) {
-                let decoded = decodeHTMLEntities(String(m.1)).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !decoded.isEmpty { return decoded }
-            }
-            if let m = html.firstMatch(of: /<title>([^<]{2,240})<\/title>/) {
-                let decoded = decodeHTMLEntities(String(m.1))
-                    .replacingOccurrences(of: " - YouTube", with: "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if !decoded.isEmpty && decoded.lowercased() != "youtube" { return decoded }
-            }
-            return nil
-        }()
+        let playerTitle = (video?["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = if let playerTitle, !playerTitle.isEmpty, expectedVideoID == nil || identified == expectedVideoID {
+            playerTitle
+        } else {
+            documentTitle(in: html)
+        }
 
         let views: Int? = {
             if let video {
-                guard expectedVideoID == nil || (standalone != nil && video["videoId"] == nil) || video["videoId"] as? String == expectedVideoID else { return nil }
-                let count = (video["viewCount"] as? String).flatMap(Int.init) ?? (video["viewCount"] as? Int)
-                return count.flatMap { $0 >= 0 ? $0 : nil }
+                guard expectedVideoID == nil || identified == expectedVideoID || standalone != nil else { return nil }
+                return nonnegativeInteger(video["viewCount"])
             }
-            // Older pages expose only a single inline count. A mixed feed cannot identify its owner.
             if expectedVideoID != nil {
-                // A standalone legacy response can contain the requested count directly.
-                guard let object = standalone,
-                      object["videoId"] == nil || object["videoId"] as? String == expectedVideoID,
-                      let raw = object["viewCount"] as? String, let count = Int(raw), count >= 0 else { return nil }
-                return count
+                return nonnegativeInteger(standalone?["viewCount"])
             }
             let counts = html.matches(of: /"viewCount"\s*:\s*"(\d+)"/)
             guard counts.count == 1 else { return nil }
@@ -521,14 +520,12 @@ enum YouTubeLocalScraper {
         }()
 
         let microformat = (player?["microformat"] as? [String: Any])?["playerMicroformatRenderer"] as? [String: Any]
-        let identified = video?["videoId"] as? String
         let standaloneDetails = standalone != nil && video != nil
         let allowLegacyMetadata = expectedVideoID == nil && player == nil && !html.localizedCaseInsensitiveContains("<script") && !html.contains("\"videoId\"")
         let likes: Int? = {
             if identified != nil || standaloneDetails {
                 let raw = video?["likeCount"] ?? standalone?["likeCount"]
-                let count = (raw as? String).flatMap(Int.init) ?? raw as? Int
-                if let count, count >= 0 { return count }
+                if let count = nonnegativeInteger(raw) { return count }
                 return identified.flatMap { watchActionLikes(in: html, videoID: $0) }
             }
             guard allowLegacyMetadata else { return nil }
@@ -583,13 +580,30 @@ enum YouTubeLocalScraper {
         let results = (watch?["results"] as? [String: Any])?["results"] as? [String: Any]
         guard let rows = results?["contents"] as? [[String: Any]],
               let primary = rows.compactMap({ $0["videoPrimaryInfoRenderer"] as? [String: Any] }).first,
-              let actions = primary["videoActions"] as? [String: Any],
-              let bytes = try? JSONSerialization.data(withJSONObject: actions) else { return nil }
-        let text = String(decoding: bytes, as: UTF8.self)
-        if let count = text.firstMatch(of: /"likeCount"\s*:\s*"?(\d+)"?/) { return Int(count.1) }
-        return text.firstMatch(of: /(?i)\blike this video along with ([0-9,]+) other/).flatMap {
-            Int($0.1.replacingOccurrences(of: ",", with: ""))
+              let actions = primary["videoActions"] as? [String: Any] else { return nil }
+        var counts = Set<Int>()
+        var labels = Set<Int>()
+        func collect(_ value: Any) {
+            if let object = value as? [String: Any] {
+                if let count = nonnegativeInteger(object["likeCount"]) { counts.insert(count) }
+                for child in object.values { collect(child) }
+            } else if let items = value as? [Any] {
+                for item in items { collect(item) }
+            } else if let text = value as? String,
+                      let match = text.firstMatch(of: /(?i)\blike this video along with ([0-9,]+) other/),
+                      let count = Int(match.1.replacingOccurrences(of: ",", with: "")) {
+                labels.insert(count)
+            }
         }
+        collect(actions)
+        let evidence = counts.isEmpty ? labels : counts
+        return evidence.count == 1 ? evidence.first : nil
+    }
+
+    private static func nonnegativeInteger(_ raw: Any?) -> Int? {
+        if let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
+        let value = (raw as? String).flatMap(Int.init) ?? raw as? Int
+        return value.flatMap { $0 >= 0 ? $0 : nil }
     }
 
     private static func decodeHTMLEntities(_ raw: String) -> String {
@@ -1213,36 +1227,97 @@ enum YouTubeLocalScraper {
         scriptObject(from: html, assignment: "ytInitialData")
     }
 
-    private static func scriptObject(from html: String, assignment name: String) -> Any? {
+    private enum PageElement {
+        case script(attributes: Substring, body: Substring)
+        case meta(Substring)
+        case title(Substring)
+    }
+
+    // Only active elements may contribute player assignments or document metadata.
+    private static func firstPageValue<T>(in html: String, _ value: (PageElement) -> T?) -> T? {
+        let tags = #/
+            (?is) <!--.*?(?:-->|$)
+            | <(noscript|textarea|title|style|xmp|iframe|noembed|noframes)(?=[\s/>])(?:[^>'"]|"[^"]*"|'[^']*')*>(.*?)(?:</\1\s*>|$)
+            | <(/?template)(?=[\s/>])(?:[^>'"]|"[^"]*"|'[^']*')*>
+            | <script(?=[\s/>])((?:[^>'"]|"[^"]*"|'[^']*')*)>(.*?)(?:</script\s*>|$)
+            | <([a-z][a-z0-9:-]*)((?:[^>'"]|"[^"]*"|'[^']*')*)>
+            /#
+        var remaining = html[...]
+        var templateDepth = 0
+        while let tag = remaining.firstMatch(of: tags) {
+            remaining = remaining[tag.range.upperBound...]
+            if let template = tag.3 {
+                templateDepth = template.hasPrefix("/") ? max(0, templateDepth - 1) : templateDepth + 1
+                continue
+            }
+            guard templateDepth == 0 else { continue }
+            let element: PageElement
+            if let attributes = tag.4, let body = tag.5 {
+                guard body.endIndex < tag.range.upperBound else { continue }
+                element = .script(attributes: attributes, body: body)
+            } else if tag.1?.lowercased() == "title", let body = tag.2 {
+                element = .title(body)
+            } else if tag.6?.lowercased() == "meta", let attributes = tag.7 {
+                element = .meta(attributes)
+            } else { continue }
+            if let result = value(element) { return result }
+        }
+        return nil
+    }
+
+    private static func attributes(in text: Substring) -> [String: String] {
+        var result: [String: String] = [:]
+        for attribute in text.matches(of: #/([^\s/="'<>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/#) {
+            let name = attribute.1.lowercased()
+            if result[name] == nil {
+                result[name] = String(attribute.2 ?? attribute.3 ?? attribute.4 ?? "")
+            }
+        }
+        return result
+    }
+
+    private static func documentTitle(in html: String) -> String? {
+        var fallback: String?
+        let metadata: String? = firstPageValue(in: html) { element in
+            switch element {
+            case let .meta(text):
+                let fields = attributes(in: text)
+                guard fields["name"]?.lowercased() == "title", let content = fields["content"] else { return nil }
+                let title = decodeHTMLEntities(content).trimmingCharacters(in: .whitespacesAndNewlines)
+                return title.isEmpty ? nil : title
+            case let .title(body) where fallback == nil:
+                let title = decodeHTMLEntities(String(body)).replacingOccurrences(of: " - YouTube", with: "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !title.isEmpty && title.lowercased() != "youtube" { fallback = title }
+                return nil
+            default: return nil
+            }
+        }
+        return metadata ?? fallback
+    }
+
+    private static func scriptObject(from html: String, assignment name: String, accepting: @escaping (Any) -> Bool = { _ in true }) -> Any? {
         // Tokenize only inline JavaScript. The first alternative consumes strings and comments
         // so assignment-like examples inside them never enter the JSON decoder.
         let assignment = #"(?<![\w.$])(?:(?:window\s*\.\s*)?\#(name)|window\s*\[\s*["']\#(name)["']\s*\])\s*=\s*(?=[{\[])"#
         let skipped = #"//[^\r\n]*|/\*[\s\S]*?(?:\*/|$)|"(?:\\[\s\S]|[^"\\])*"|\x27(?:\\[\s\S]|[^\x27\\])*\x27|`(?:\\[\s\S]|[^`\\])*`"#
         guard let tokens = try? NSRegularExpression(pattern: skipped + "|(" + assignment + ")") else { return nil }
-        var templateDepth = 0
-        // Consume raw-text elements as a whole. Template elements may nest.
-        for block in html.matches(of: /(?is)<!--.*?(?:-->|$)|<(noscript|textarea|title|style|xmp|iframe|noembed|noframes)(?=[\s\/>])(?:[^>'"]|"[^"]*"|'[^']*')*>.*?(?:<\/\1\s*>|$)|<(\/?template)(?=[\s\/>])(?:[^>'"]|"[^"]*"|'[^']*')*>|<script(?=[\s\/>])((?:[^>'"]|"[^"]*"|'[^']*')*)>(.*?)<\/script\s*>|<[a-z][a-z0-9:-]*(?:[^>'"]|"[^"]*"|'[^']*')*>/) {
-            if let tag = block.2 {
-                templateDepth = tag.hasPrefix("/") ? max(0, templateDepth - 1) : templateDepth + 1
-                continue
-            }
-            guard templateDepth == 0, let attributes = block.3, let script = block.4, script.contains(name) else { continue }
-            if attributes.contains(/(?i)(?:^|\s)src\s*=/) { continue }
-            if let type = attributes.firstMatch(of: /(?i)(?:^|\s)type\s*=\s*["']?([^\s"' >]+)/) {
-                guard ["module", "text/javascript", "application/javascript", "text/ecmascript", "application/ecmascript"]
-                    .contains(type.1.lowercased()) else { continue }
-            }
+        return firstPageValue(in: html) { element in
+            guard case let .script(text, script) = element, script.contains(name) else { return nil }
+            let fields = attributes(in: text)
+            let type = fields["type"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            guard fields["src"] == nil, ["", "module", "text/javascript", "application/javascript",
+                "text/ecmascript", "application/ecmascript"].contains(type) else { return nil }
             let source = String(script)
             var result: Any?
             tokens.enumerateMatches(in: source, range: NSRange(source.startIndex..., in: source)) { match, _, stop in
                 guard let match, let range = Range(match.range(at: 1), in: source),
-                      let object = jsonObject(at: range.upperBound, in: source) else { return }
+                      let object = jsonObject(at: range.upperBound, in: source), accepting(object) else { return }
                 result = object
                 stop.pointee = true
             }
-            if let result { return result }
+            return result
         }
-        return nil
     }
 
     private static func jsonObject(at start: String.Index, in source: String) -> Any? {

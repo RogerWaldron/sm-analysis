@@ -147,6 +147,8 @@ struct CatalogTests {
             ("AnalyticsCore & CohortOutlierDetector generics", testAnalyticsAndOutliers),
             ("AnalyticsCore scorecard opportunity scoring & creator aggregation", testScorecardAndCreatorAggregation),
             ("Unified parsers & CommentMiner with stub HTTP", testParsersAndCommentMiner),
+            ("Watch page evidence boundaries", testWatchEvidenceBoundaries),
+            ("Scrape timestamp payloads", testScrapeTimestampPayloads),
             ("Video stat enrichment, abbreviated dates & merge preservation", testVideoStatEnrichmentAndMerge),
             ("Persistence stores with isolated UserDefaults & injected Date", testPersistenceStores),
             ("FirecrawlHealthChecker & scrapers with stub HTTP", testScrapersAndHealthChecker),
@@ -1973,6 +1975,99 @@ struct CatalogTests {
         try expect(dm.message.contains(expectedRatio), "DM must mention the localized Views ÷ Followers ratio")
         try expect(dm.message.contains("problem / agitation"), "DM must reference creator's hook style")
         try expect(dm.message.contains("SignFlow ASL app"), "DM must include product context")
+    }
+
+    private static func testWatchEvidenceBoundaries() throws {
+        func parse(_ html: String) -> YouTubeVideoDetails {
+            YouTubeLocalScraper.parseWatchPageDetails(html: html, expectedVideoID: "first000001")
+        }
+        let details = #"{"videoId":"first000001","title":"Primary","viewCount":42,"likeCount":7}"#
+        func player(_ fields: String, attributes: String = "") -> String {
+            "<script" + attributes + ">var ytInitialPlayerResponse={\"videoDetails\":" + fields + "};</script>"
+        }
+        for (raw, expected) in [("true", nil), ("false", nil), ("1.5", nil), ("-1", nil),
+                                ("0", 0), ("42", 42), (#""42""#, 42)] {
+            let parsed = parse(player(#"{"videoId":"first000001","viewCount":\#(raw),"likeCount":\#(raw)}"#))
+            try expectEqual(parsed.views, expected, raw)
+            try expectEqual(parsed.likes, expected, raw)
+        }
+        let actionData = #"<script>var ytInitialData={"contents":{"twoColumnWatchNextResults":{"results":{"results":{"contents":[{"videoPrimaryInfoRenderer":{"videoActions":{"likeCount":7.5,"accessibilityLabel":"Like this video along with 42 other people"}}}]}}}}};</script>"#
+        try expectEqual(parse(player(#"{"videoId":"first000001"}"#) + actionData).likes, 42)
+
+        let meta = "<meta content='Page title' name='title'>"
+        for decoy in ["<template><meta name=\"title\" content=\"Example\"></template>",
+                      "<!--<title>Example</title>-->", "<script>const example='<title>Example</title>';</script>"] {
+            try expectEqual(parse(decoy + meta).title, "Page title")
+            try expectEqual(parse(decoy + meta + player(details)).title, "Primary")
+            try expectEqual(parse(decoy + "<title>Page title - YouTube</title>").title, "Page title")
+        }
+        try expectEqual(parse(player(details, attributes: " data-note=' src=x type=text/plain'")).views, 42)
+        for external in [" src", " src='other.js'", " type='text/plain'"] {
+            try expectEqual(parse(player(details, attributes: external)).views, nil)
+        }
+        let idless = #"{"videoDetails":{"viewCount":777,"lengthSeconds":60}}"#
+        try expectEqual(parse(idless).views, 777)
+        try expectEqual(parse(idless).lengthSeconds, nil)
+        for (root, nested) in [("foreign0001", "first000001"), ("first000001", "foreign0001"), ("foreign0001", "")] {
+            let id = nested.isEmpty ? "" : #""videoId":"\#(nested)","#
+            let response = #"{"videoId":"\#(root)","videoDetails":{\#(id)"viewCount":777}}"#
+            try expect(!parse(response).hasAnyValue, response)
+        }
+        let foreignPlayer = player(details.replacingOccurrences(of: "first000001", with: "foreign0001"))
+        let requested = player(details)
+        for page in [foreignPlayer + requested, requested + foreignPlayer] {
+            try expectEqual(parse(page).views, 42)
+            try expectEqual(parse(page.replacingOccurrences(of: "</script><script>", with: "")).views, 42)
+        }
+        try expect(!parse(foreignPlayer).hasAnyValue, "Foreign-only player supplied metadata")
+        let matching = #"{"videoId":"first000001","videoDetails":{"viewCount":777,"lengthSeconds":60}}"#
+        try expectEqual(parse(matching).views, 777)
+        try expectEqual(parse(matching).lengthSeconds, 60)
+    }
+
+    private static func testScrapeTimestampPayloads() async throws {
+        let now = Date(timeIntervalSince1970: 1000.75)
+        guard let ancient = YouTubeLocalScraper.parseRelativeDate("9223372036854775807 years ago", now: now) else {
+            throw TestFailure(description: "Expected an out-of-range relative date")
+        }
+        let dates = [ancient, Date(timeIntervalSince1970: 999.5), Date(timeIntervalSince1970: 1001)]
+        let posts = dates.enumerated().map { offset, date in
+            NichePost(rank: offset + 1, platform: .youtube, postId: "sample00" + String(offset),
+                      handle: CreatorHandle("author"), session: .anonymous, caption: "Sample", postUrl: "",
+                      thumbnailUrl: nil, publishedAt: date, hashtags: [], views: 42, likes: nil, comments: nil, shares: nil)
+        }
+        let runner: CLICommandRunner = { args in
+            let json = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: args[1])))
+            let videos: [[String: Any]]
+            let result: String
+            if args.first == "sync-window", let window = json as? [String: Any], let entries = window["entries"] as? [[String: Any]] {
+                try expectEqual(window["scrapedAt"] as? Int, 1000)
+                videos = entries.compactMap { $0["video"] as? [String: Any] }
+                result = #"{"saved":3,"skippedFrozenFavorites":0,"prunedCount":0,"droppedFavorites":0,"top50Count":3,"top100Count":0,"errors":[]}"#
+            } else if args.first == "record-checks", let checks = json as? [[String: Any]] {
+                try expectEqual(checks.compactMap { $0["checkedAt"] as? Int }, [1000, 1000, 1000])
+                videos = checks.flatMap { $0["videos"] as? [[String: Any]] ?? [] }
+                result = "3"
+            } else { throw TestFailure(description: "Unexpected payload") }
+            try expectEqual(videos.map { $0["publishedAt"] as? Int }, [nil, 999, nil])
+            return Data(result.utf8)
+        }
+        _ = try await CatalogClient.syncWindow(term: "coffee", window: .youtubeLong, posts: posts, source: "test",
+                                               session: .anonymous, now: now, runner: runner)
+        _ = try await CatalogClient.recordChecks(posts: posts, topic: "coffee", source: "test", session: .anonymous,
+                                                 now: now, runner: runner)
+        let invalid = Date(timeIntervalSince1970: .infinity)
+        let forbidden: CLICommandRunner = { _ in throw TestFailure(description: "Invalid clock reached CLI") }
+        do {
+            _ = try await CatalogClient.syncWindow(term: "coffee", window: .youtubeLong, posts: posts, source: "test",
+                                                   session: .anonymous, now: invalid, runner: forbidden)
+            throw TestFailure(description: "Invalid observation time accepted")
+        } catch let error as CocoaError where error.code == .coderInvalidValue {}
+        do {
+            _ = try await CatalogClient.recordChecks(posts: posts, topic: "coffee", source: "test", session: .anonymous,
+                                                     now: invalid, runner: forbidden)
+            throw TestFailure(description: "Invalid observation time accepted")
+        } catch let error as CocoaError where error.code == .coderInvalidValue {}
     }
 
     @MainActor
