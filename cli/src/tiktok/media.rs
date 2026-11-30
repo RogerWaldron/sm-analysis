@@ -53,13 +53,23 @@ fn observed_identity(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
-pub(super) fn remember_path(
-    db: &Connection,
-    root: &Path,
-    platform: &str,
-    post: &str,
-    path: &Path,
-) -> Result<()> {
+pub(super) fn remember_thumbnail(db: &Connection, root: &Path, platform: &str, post: &str, path: &Path) -> Result<()> {
+    let Some(path) = file_location(path).filter(|p| p.starts_with(root)) else { return Ok(()) };
+    let key = rusqlite::params![platform,post,path.to_str()];
+    // A coincident thumbnail supplies no new acquisition evidence for an existing movie.
+    if db.prepare_cached("SELECT 1 FROM observation WHERE platform=?1 AND post=?2 AND catalog_media_path(movie)=?3
+        UNION ALL SELECT 1 FROM video WHERE platform=?1 AND post=?2 AND catalog_media_path(attached_movie)=?3
+        UNION ALL SELECT 1 FROM playback_identity WHERE platform=?1 AND post=?2 AND path=?3
+        UNION ALL SELECT 1 FROM pending_movie_publication WHERE platform=?1 AND post=?2 AND path=?3
+        UNION ALL SELECT 1 FROM pruned_video WHERE ?1='youtube' AND post=?2 AND catalog_media_path(attached_movie)=?3
+        UNION ALL SELECT 1 FROM pruned_legacy_sample WHERE ?1='youtube' AND post=?2 AND catalog_media_path(sample->>'movie')=?3
+        UNION ALL SELECT 1 FROM managed_media_file WHERE platform=?1 AND post=?2 AND path=?3 AND discovered")?.exists(key)? {
+        return Ok(());
+    }
+    remember_movie(db, root, platform, post, &path)
+}
+
+pub(super) fn remember_movie(db: &Connection, root: &Path, platform: &str, post: &str, path: &Path) -> Result<()> {
     remember_identity(db, root, platform, post, path, observed_identity(path)?.as_deref())
 }
 
@@ -85,9 +95,17 @@ fn remember_identity(
         let external_stamp = if identity.is_none() && path.is_symlink() {
             path.canonicalize().ok().map(|p| observed_identity(&p)).transpose()?.flatten()
         } else { None };
+        let stamp = external_stamp.as_deref().or(identity);
+        if let Some(stamp) = stamp {
+            db.execute("DELETE FROM pending_movie_publication WHERE platform=?1 AND post=?2 AND path=?3 AND identity!=?4",
+                rusqlite::params![platform,post,path.to_str(),stamp])?;
+            db.execute("DELETE FROM managed_media_file WHERE platform=?1 AND post=?2
+                AND (path=?3 OR catalog_media_path(path)=?3) AND identity IS NOT ?4",
+                rusqlite::params![platform,post,path.to_str(),stamp])?;
+        }
         db.execute("INSERT INTO playback_identity(platform,post,path,identity) VALUES (?1,?2,?3,?4)
             ON CONFLICT(platform,post,path) DO UPDATE SET identity=COALESCE(excluded.identity,playback_identity.identity)",
-            rusqlite::params![platform,post,path.to_str(),external_stamp.as_deref().or(identity)])?;
+            rusqlite::params![platform,post,path.to_str(),stamp])?;
     }
     Ok(())
 }

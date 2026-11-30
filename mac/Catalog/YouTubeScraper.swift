@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 
 struct YouTubeVideoDetails: Equatable, Sendable {
@@ -463,14 +464,27 @@ enum YouTubeLocalScraper {
 
     /// Pure parser for exact YouTube watch-page HTML stats (works for both Long-Form and Shorts).
     static func parseWatchPageDetails(html: String, expectedVideoID: String? = nil) -> YouTubeVideoDetails {
-        let player = scriptObject(from: html, assignment: "ytInitialPlayerResponse") as? [String: Any]
+        let assigned = scriptObject(from: html, assignment: "ytInitialPlayerResponse") as? [String: Any]
+        let standalone: [String: Any]? = {
+            guard assigned == nil else { return nil }
+            var payload = html.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let head = payload.prefixMatch(of: /(?is)(?:<meta\s+(?:[^>'"]|"[^"]*"|'[^']*')*>\s*)+/) {
+                payload = String(payload[head.range.upperBound...])
+            }
+            if let script = payload.wholeMatch(of: /(?is)<script\s*>(.*?)<\/script\s*>/) { payload = String(script.1) }
+            guard payload.first == "{" else { return nil }
+            return try? JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any]
+        }()
+        let player = assigned ?? standalone
         let video = player?["videoDetails"] as? [String: Any]
         if let expectedVideoID, let actualID = video?["videoId"] as? String, actualID != expectedVideoID {
             return YouTubeVideoDetails(title: nil, views: nil, likes: nil, publishedAt: nil, handle: nil, lengthSeconds: nil)
         }
         let lengthSeconds: Int? = {
             guard expectedVideoID == nil || video?["videoId"] as? String == expectedVideoID else { return nil }
-            let seconds = (video?["lengthSeconds"] as? String).flatMap(Int.init) ?? (video?["lengthSeconds"] as? Int)
+            let raw = video?["lengthSeconds"]
+            if let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
+            let seconds = (raw as? String).flatMap(Int.init) ?? (raw as? Int)
             return seconds.flatMap { $0 > 0 ? $0 : nil }
         }()
         let title: String? = {
@@ -489,13 +503,17 @@ enum YouTubeLocalScraper {
 
         let views: Int? = {
             if let video {
-                guard expectedVideoID == nil || video["videoId"] as? String == expectedVideoID else { return nil }
+                guard expectedVideoID == nil || (standalone != nil && video["videoId"] == nil) || video["videoId"] as? String == expectedVideoID else { return nil }
                 let count = (video["viewCount"] as? String).flatMap(Int.init) ?? (video["viewCount"] as? Int)
                 return count.flatMap { $0 >= 0 ? $0 : nil }
             }
             // Older pages expose only a single inline count. A mixed feed cannot identify its owner.
-            if let expectedVideoID, html.matches(of: /"videoId"\s*:\s*"([^"]+)"/).contains(where: { $0.1 != expectedVideoID }) {
-                return nil
+            if expectedVideoID != nil {
+                // A standalone legacy response can contain the requested count directly.
+                guard let object = standalone,
+                      object["videoId"] == nil || object["videoId"] as? String == expectedVideoID,
+                      let raw = object["viewCount"] as? String, let count = Int(raw), count >= 0 else { return nil }
+                return count
             }
             let counts = html.matches(of: /"viewCount"\s*:\s*"(\d+)"/)
             guard counts.count == 1 else { return nil }
@@ -504,12 +522,14 @@ enum YouTubeLocalScraper {
 
         let microformat = (player?["microformat"] as? [String: Any])?["playerMicroformatRenderer"] as? [String: Any]
         let identified = video?["videoId"] as? String
-        let allowLegacyMetadata = player == nil && !html.contains("\"videoId\"")
+        let standaloneDetails = standalone != nil && video != nil
+        let allowLegacyMetadata = expectedVideoID == nil && player == nil && !html.localizedCaseInsensitiveContains("<script") && !html.contains("\"videoId\"")
         let likes: Int? = {
-            if let identified {
-                let count = (video?["likeCount"] as? String).flatMap(Int.init) ?? video?["likeCount"] as? Int
+            if identified != nil || standaloneDetails {
+                let raw = video?["likeCount"] ?? standalone?["likeCount"]
+                let count = (raw as? String).flatMap(Int.init) ?? raw as? Int
                 if let count, count >= 0 { return count }
-                return watchActionLikes(in: html, videoID: identified)
+                return identified.flatMap { watchActionLikes(in: html, videoID: $0) }
             }
             guard allowLegacyMetadata else { return nil }
             if let m = html.firstMatch(of: /"likeCount"\s*:\s*"?(\d+)"?/),
@@ -524,7 +544,7 @@ enum YouTubeLocalScraper {
         }()
 
         let publishedAt: Date? = {
-            if identified != nil {
+            if identified != nil || standaloneDetails {
                 return ((microformat?["publishDate"] ?? microformat?["uploadDate"]) as? String).flatMap(parseISODate)
             }
             guard allowLegacyMetadata else { return nil }
@@ -536,7 +556,7 @@ enum YouTubeLocalScraper {
         }()
 
         let handle: CreatorHandle? = {
-            if identified != nil {
+            if identified != nil || standaloneDetails {
                 guard let raw = microformat?["ownerProfileUrl"] as? String, let url = URL(string: raw),
                       ["youtube.com", "www.youtube.com"].contains(url.host?.lowercased()),
                       url.lastPathComponent.hasPrefix("@"), let name = validatedHandle(url.lastPathComponent) else { return nil }
@@ -1199,8 +1219,14 @@ enum YouTubeLocalScraper {
         let assignment = #"(?<![\w.$])(?:(?:window\s*\.\s*)?\#(name)|window\s*\[\s*["']\#(name)["']\s*\])\s*=\s*(?=[{\[])"#
         let skipped = #"//[^\r\n]*|/\*[\s\S]*?(?:\*/|$)|"(?:\\[\s\S]|[^"\\])*"|\x27(?:\\[\s\S]|[^\x27\\])*\x27|`(?:\\[\s\S]|[^`\\])*`"#
         guard let tokens = try? NSRegularExpression(pattern: skipped + "|(" + assignment + ")") else { return nil }
-        for block in html.matches(of: /(?is)<!--.*?-->|<script\b([^>]*)>(.*?)<\/script\s*>/) {
-            guard let attributes = block.1, let script = block.2, script.contains(name) else { continue }
+        var templateDepth = 0
+        // Consume raw-text elements as a whole. Template elements may nest.
+        for block in html.matches(of: /(?is)<!--.*?(?:-->|$)|<(noscript|textarea|title|style|xmp|iframe|noembed|noframes)(?=[\s\/>])(?:[^>'"]|"[^"]*"|'[^']*')*>.*?(?:<\/\1\s*>|$)|<(\/?template)(?=[\s\/>])(?:[^>'"]|"[^"]*"|'[^']*')*>|<script(?=[\s\/>])((?:[^>'"]|"[^"]*"|'[^']*')*)>(.*?)<\/script\s*>|<[a-z][a-z0-9:-]*(?:[^>'"]|"[^"]*"|'[^']*')*>/) {
+            if let tag = block.2 {
+                templateDepth = tag.hasPrefix("/") ? max(0, templateDepth - 1) : templateDepth + 1
+                continue
+            }
+            guard templateDepth == 0, let attributes = block.3, let script = block.4, script.contains(name) else { continue }
             if attributes.contains(/(?i)(?:^|\s)src\s*=/) { continue }
             if let type = attributes.firstMatch(of: /(?i)(?:^|\s)type\s*=\s*["']?([^\s"' >]+)/) {
                 guard ["module", "text/javascript", "application/javascript", "text/ecmascript", "application/ecmascript"]

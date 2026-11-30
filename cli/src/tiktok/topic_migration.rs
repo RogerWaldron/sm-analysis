@@ -87,7 +87,7 @@ pub(super) fn migrate(tx: &Connection) -> Result<()> {
                 UNION ALL SELECT removed_at FROM window_removal WHERE
                   (term,window,session_mode,session_label,platform,post)=(?1,?2,?3,?4,?5,?6))",key, |r| r.get(0))?;
             if let Some(at) = cutoff {
-                post.prune(tx, at)?;
+                post.prune(tx, at, false)?;
             }
         }
     }
@@ -203,7 +203,7 @@ fn reconcile_legacy_observations(tx: &Connection) -> Result<()> {
                 post.record_later_absences(tx, at)?;
                 post.reconcile(tx, at)?;
             } else {
-                post.prune(tx, at)?;
+                post.prune(tx, at, false)?;
             }
         }
     }

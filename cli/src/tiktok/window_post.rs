@@ -26,7 +26,9 @@ impl WindowPost<'_> {
 
     /// Remove this membership through the complete scrape's observation time.
     /// A later sighting starts a new membership with its own rank history.
-    pub(super) fn prune(&self, tx: &Connection, at: i64) -> Result<bool> {
+    pub(super) fn prune(&self, tx: &Connection, at: i64, legacy: bool) -> Result<bool> {
+        let recoverable = legacy && self.platform == "youtube";
+        if recoverable { super::legacy_prune::preserve(tx, self, at)?; }
         tx.execute("INSERT INTO window_removal(term,window,session_mode,session_label,platform,post,removed_at)
             VALUES (?1,?2,?3,?4,?5,?6,?7)
             ON CONFLICT(term,window,session_mode,session_label,platform,post) DO UPDATE SET removed_at=MAX(removed_at,excluded.removed_at)",
@@ -76,6 +78,7 @@ impl WindowPost<'_> {
         if remains {
             return Ok(false);
         }
+        if recoverable { super::legacy_prune::preserve_video(tx, self.post)?; }
         tx.execute("DELETE FROM hashtag WHERE platform=?1 AND post=?2", [self.platform,self.post])?;
         tx.execute("DELETE FROM observation WHERE platform=?1 AND post=?2", [self.platform,self.post])?;
         tx.execute(

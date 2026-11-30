@@ -2006,13 +2006,22 @@ struct CatalogTests {
         for wrapper in ["<script>var sample='\(decoy)';</script>", "<script>// \(decoy)\n</script>",
                         "<script>/* \(decoy) */</script>", "<!--<script>\(decoy)</script>-->",
                         "<script src='external.js'>\(decoy)</script>", "<script>other.\(decoy);</script>",
-                        "<script type='text/plain'>\(decoy)</script>"] {
+                        "<script type='text/plain'>\(decoy)</script>", "<template><template></template><script>\(decoy)</script></template>",
+                        "<noscript><script>\(decoy)</script></noscript>"] {
             let parsed = YouTubeLocalScraper.parseWatchPageDetails(html: foreign + wrapper + primary, expectedVideoID: "first000001")
             try expectEqual(parsed.lengthSeconds, 1564)
             try expectEqual(parsed.likes, 42)
             try expectEqual(parsed.handle, CreatorHandle("author"))
         }
 
+        let customElement = "<template-example>" + primary + "</template-example>"
+        try expectEqual(YouTubeLocalScraper.parseWatchPageDetails(html: customElement, expectedVideoID: "first000001").lengthSeconds, 1564)
+        let malformed = primary.replacingOccurrences(of: #""1564""#, with: "true")
+        try expectEqual(YouTubeLocalScraper.parseWatchPageDetails(html: malformed, expectedVideoID: "first000001").lengthSeconds, nil)
+        let unidentified = foreign.replacingOccurrences(of: #""videoId":"other000001","#, with: "")
+        let unbound = YouTubeLocalScraper.parseWatchPageDetails(html: unidentified, expectedVideoID: "first000001")
+        try expectEqual(unbound.handle, nil)
+        try expectEqual(unbound.likes, nil)
         let actionPlayer = #"<script>window.ytInitialPlayerResponse={"videoDetails":{"videoId":"first000001"}};</script>"#
         let actionData = #"<script>var ytInitialData={"contents":{"twoColumnWatchNextResults":{"results":{"results":{"contents":[{"videoPrimaryInfoRenderer":{"videoActions":{"accessibilityLabel":"Like this video along with 1,234 other people"}}}]}}}},"currentVideoEndpoint":{"watchEndpoint":{"videoId":"first000001"}}};</script>"#
         try expectEqual(YouTubeLocalScraper.parseWatchPageDetails(html: foreign + actionPlayer + actionData, expectedVideoID: "first000001").likes, 1_234)

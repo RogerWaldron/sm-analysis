@@ -744,6 +744,14 @@ fn delete_topic(db: &mut Connection, raw_term: &str) -> Result<usize> {
     for (platform, ids) in &changed { queue_post_exports(&tx, platform, ids)?; }
     let selected_root = playlist::selected_root(&tx)?;
     media::remember_discoveries(&tx, &selected_root, &posts.iter().cloned().collect())?;
+    // A completed ranking can already have removed the organizer's live post.
+    let pending_copies = tx.prepare("SELECT DISTINCT platform,post FROM pending_movie_publication
+        WHERE source_identity IS NOT NULL AND (organizer_term=?1 OR organizer_term IS NULL)")?
+        .query_map([&term], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (platform, post) in pending_copies {
+        media::retire_organizer_copies(&tx, &platform, &post, &term, false)?;
+    }
     tx.execute("DELETE FROM pruned_legacy_sample WHERE term=?1", [&term])?;
     let mut removed_posts = 0;
 
@@ -978,7 +986,7 @@ fn publish_pending_exports(db: &mut Connection) -> Result<()> {
 }
 
 const FORMAT_AT_SCRAPE: &str = "CASE
-    WHEN v.format_observed_at IS NULL THEN v.creative_format
+    WHEN v.format_observed_at IS NULL AND v.creative_format IS NOT NULL THEN v.creative_format
     WHEN v.format_observed_at<=?5 AND v.creative_format NOT IN ('YouTube Short','YouTube Long-Form') THEN v.creative_format
     ELSE (SELECT format FROM format_observation f WHERE f.platform=v.platform AND f.post=v.post AND f.checked<=?5
           ORDER BY confirmed DESC,checked DESC,(format='YouTube Long-Form') DESC LIMIT 1) END";
@@ -992,10 +1000,32 @@ const MEMBERSHIP_START: &str = "COALESCE((SELECT MIN(at) FROM (
         (d.term,d.window,d.session_mode,d.session_label,d.platform,d.post)=(m.term,m.window,m.session_mode,m.session_label,m.platform,m.post)
 )),m.first_seen_at)";
 
+// Classify at the completion time using the same evidence order for removal and recovery.
+fn dated_window_sql(format_sql: &str, include_archive: bool) -> String {
+    let archived = if include_archive {
+        "UNION ALL SELECT s.handle,s.checked,COALESCE(s.sample->>'checkId',-s.rowid),
+            s.sample->>'title',s.sample->>'known',EXISTS(SELECT 1 FROM json_each(s.tags) WHERE value IN ('short','shorts'))
+         FROM pruned_legacy_sample s WHERE s.post=v.post AND s.checked<=?5
+           AND s.mode=?3 AND s.session_key=catalog_session_key(?3,?4)"
+    } else { "" };
+    format!("(WITH history(handle,checked,id,title,tags_known,short_tag) AS (
+        SELECT c.handle,o.checked,o.check_id,o.title,o.tags_known,EXISTS(
+            SELECT 1 FROM hashtag h WHERE (h.platform,h.post,h.check_id)=(o.platform,o.post,o.check_id) AND h.tag IN ('short','shorts'))
+        FROM observed_video o JOIN account_check c ON c.id=o.check_id
+        WHERE (o.platform,o.post)=(v.platform,v.post) AND o.checked<=?5
+            AND o.session_mode=?3 AND catalog_session_key(?3,o.session_label)=catalog_session_key(?3,?4)
+        {archived})
+        SELECT catalog_window(v.platform,{format_sql},
+            (SELECT handle FROM history ORDER BY handle IN ('youtube_creator','youtube_shorts','unknown'),checked DESC,id DESC LIMIT 1),
+            COALESCE((SELECT short_tag FROM history WHERE tags_known ORDER BY checked DESC,id DESC LIMIT 1),0),
+            (SELECT title FROM history WHERE title IS NOT NULL ORDER BY checked DESC,id DESC LIMIT 1)))")
+}
+
 fn legacy_window_posts(
     db: &Connection, term: &str, window: RankingWindowArg, mode: &str, label: &str, at: i64,
     format_sql: &str, check_id: Option<i64>,
 ) -> Result<BTreeSet<String>> {
+    let classified = dated_window_sql(format_sql, false);
     let mut stmt = db.prepare(&format!(
         "SELECT DISTINCT v.post FROM video v JOIN observed_video o USING(platform,post)
          WHERE (?7 IS NULL OR EXISTS (SELECT 1 FROM observation changed WHERE changed.check_id=?7 AND changed.platform=v.platform AND changed.post=v.post)) AND v.platform=?1 AND catalog_term(o.topic)=?2 AND o.session_mode=?3
@@ -1003,20 +1033,7 @@ fn legacy_window_posts(
            AND NOT EXISTS (SELECT 1 FROM window_membership m WHERE m.platform=v.platform AND m.post=v.post
                AND m.term=?2 AND m.session_mode=?3 AND m.session_label=?4
                AND {MEMBERSHIP_START}<=?5)
-           AND catalog_window(v.platform,
-               {format_sql},
-               (SELECT c.handle FROM observed_video h JOIN account_check c ON c.id=h.check_id
-                WHERE (h.platform,h.post)=(v.platform,v.post) AND h.checked<=?5
-                  AND h.session_mode=?3 AND catalog_session_key(?3,h.session_label)=catalog_session_key(?3,?4)
-                ORDER BY c.handle IN ('youtube_creator','youtube_shorts','unknown'), h.checked DESC,h.check_id DESC LIMIT 1),
-               EXISTS(SELECT 1 FROM hashtag h WHERE h.platform=v.platform AND h.post=v.post
-                   AND h.tag IN ('short','shorts') AND h.check_id=(SELECT check_id FROM observed_video tags
-                   WHERE tags.platform=v.platform AND tags.post=v.post AND tags.tags_known AND tags.checked<=?5
-                     AND tags.session_mode=?3 AND catalog_session_key(?3,tags.session_label)=catalog_session_key(?3,?4)
-                   ORDER BY checked DESC,check_id DESC LIMIT 1)),
-               (SELECT title FROM observed_video ov WHERE ov.platform=v.platform AND ov.post=v.post AND ov.title IS NOT NULL
-                   AND ov.checked<=?5 AND ov.session_mode=?3 AND catalog_session_key(?3,ov.session_label)=catalog_session_key(?3,?4)
-                   ORDER BY ov.checked DESC,ov.check_id DESC LIMIT 1))=?6"
+           AND {classified}=?6"
     ))?;
     Ok(stmt.query_map(params![window.platform().as_str(),term,mode,label,at,window.as_str(),check_id], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?)
@@ -1252,7 +1269,7 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
         };
 
         let entry_tx = tx.savepoint()?;
-        match store_check_with_window(&entry_tx, check, base, Some((&term, window_str))) {
+        match normalize_check(check, base).and_then(|check| store_normalized_check(&entry_tx, check, Some((&term, window_str)))) {
             Ok((check_id, inserted)) => {
                 // Even an obsolete assignment must pass the checks used for a live write
                 // before its presence can authorize pruning another post.
@@ -1261,9 +1278,10 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
                     entry_tx.finish()?;
                     continue;
                 }
+                let mut evidence_changed = inserted;
                 if platform == Platform::Youtube {
                     let format = if window == RankingWindowArg::YoutubeShorts { "YouTube Short" } else { "YouTube Long-Form" };
-                    observe_format(&entry_tx, platform_str, &post_id, format, input.scraped_at, entry.format_confirmed)?;
+                    evidence_changed |= observe_format(&entry_tx, platform_str, &post_id, format, input.scraped_at, entry.format_confirmed)?;
                 }
                 entry_tx.commit()?;
                 tx.execute(
@@ -1280,6 +1298,9 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
                         favorite.record_later_absences(&tx, input.scraped_at)?;
                     }
                     if favorite.reconcile(&tx, input.scraped_at)? {
+                        if evidence_changed && platform == Platform::Youtube {
+                            reconcile_new_observation(&tx, platform_str, check_id)?;
+                        }
                         skipped_frozen_favorites += 1;
                         continue;
                     }
@@ -1309,7 +1330,7 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
                         params![&term, window_str, session_mode_str, &session_label_key, platform_str, &post_id, status, entry.rank, input.scraped_at, input.scraped_at, last_pruned_at],
                     )?;
                 }
-                if inserted && platform == Platform::Youtube {
+                if evidence_changed && platform == Platform::Youtube {
                     reconcile_new_observation(&tx, platform_str, check_id)?;
                 }
             }
@@ -1370,8 +1391,7 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
                 post.reconcile(&tx, input.scraped_at)?;
                 dropped_favorites += 1;
             } else {
-                if legacy.contains(&post_id) { legacy_prune::preserve(&tx, &post, input.scraped_at)?; }
-                if post.prune(&tx, input.scraped_at)? { pruned_count += 1; }
+                if post.prune(&tx, input.scraped_at, legacy.contains(&post_id))? { pruned_count += 1; }
             }
         }
 
@@ -1659,25 +1679,38 @@ fn normalize_check(mut check: Check, base: &Path) -> Result<NormalizedCheck> {
     })
 }
 
-fn store_check(tx: &Connection, check: Check, base: &Path) -> Result<i64> {
-    store_check_with_window(tx, check, base, None).map(|(id, _)| id)
+fn store_check(tx: &Connection, check: Check, base: &Path) -> Result<()> {
+    store_unranked_check(tx, check, base).map(|_| ())
 }
 
-// An ordinary check may arrive after the rankings that already established its absence.
+// A digest-identical replay has no new observation to reconcile.
+fn store_unranked_check(tx: &Connection, check: Check, base: &Path) -> Result<Option<i64>> {
+    let normalized = normalize_check(check, base)?;
+    if normalized.check.platform == Platform::Youtube && legacy_prune::is_archived_replay(tx, &normalized)? {
+        return Ok(None);
+    }
+    let (id, changed) = store_normalized_check(tx, normalized, None)?;
+    Ok(changed.then_some(id))
+}
+
 fn store_observation_check(tx: &Connection, check: Check, base: &Path) -> Result<()> {
     let platform = check.platform.as_str();
-    let (id, inserted) = store_check_with_window(tx, check, base, None)?;
-    if inserted { reconcile_new_observation(tx, platform, id)?; }
+    if let Some(id) = store_unranked_check(tx, check, base)? {
+        reconcile_new_observation(tx, platform, id)?;
+    }
     Ok(())
 }
 
 fn reconcile_new_observation(tx: &Connection, platform: &str, id: i64) -> Result<()> {
-    if platform == "youtube" { legacy_prune::restore_reclassified_samples(tx, id)?; }
+    if platform == "youtube" {
+        legacy_prune::restore_reclassified_samples(tx, id)?;
+        legacy_prune::retract_reclassified_drops(tx, id)?;
+    }
     let mut stmt = tx.prepare_cached("SELECT DISTINCT r.scraped_at,r.term,r.window,r.session_mode,r.session_label,r.assignments
-        FROM observed_video o JOIN observed_video prior USING(platform,post)
+        FROM observation o JOIN observed_video prior USING(platform,post) JOIN account_check changed ON changed.id=o.check_id
         JOIN completed_ranking r ON r.term=catalog_term(prior.topic)
           AND r.session_mode=prior.session_mode AND catalog_session_key(r.session_mode,r.session_label)=catalog_session_key(prior.session_mode,prior.session_label)
-          AND r.scraped_at>=MAX(o.checked,prior.checked)
+          AND r.scraped_at>=MAX(changed.checked,prior.checked)
         WHERE o.check_id=?1 AND NOT EXISTS (SELECT 1 FROM json_each(r.assignments) WHERE key=o.post)
         ORDER BY r.scraped_at,r.window")?;
     let completions = stmt.query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?,
@@ -1702,19 +1735,17 @@ fn reconcile_new_observation(tx: &Connection, platform: &str, id: i64) -> Result
                 post.record_later_absences(tx, at)?;
                 post.reconcile(tx, at)?;
             } else {
-                legacy_prune::preserve(tx, &post, at)?;
-                deleted_posts |= post.prune(tx, at)?;
+                deleted_posts |= post.prune(tx, at, true)?;
             }
         }
     }
     finish_window_prune(tx, deleted_posts)
 }
 
-fn remember_youtube_format(db: &Connection, post: &str, format: &str, at: i64, confirmed: bool) -> Result<()> {
-    db.execute("INSERT INTO format_observation(platform,post,checked,format,confirmed) VALUES ('youtube',?1,?2,?3,?4)
-        ON CONFLICT(platform,post,checked,format) DO UPDATE SET confirmed=MAX(confirmed,excluded.confirmed)",
-        params![post, at, format, confirmed])?;
-    Ok(())
+fn remember_youtube_format(db: &Connection, post: &str, format: &str, at: i64, confirmed: bool) -> Result<bool> {
+    Ok(db.execute("INSERT INTO format_observation(platform,post,checked,format,confirmed) VALUES ('youtube',?1,?2,?3,?4)
+        ON CONFLICT(platform,post,checked,format) DO UPDATE SET confirmed=excluded.confirmed
+        WHERE excluded.confirmed>format_observation.confirmed", params![post, at, format, confirmed])? > 0)
 }
 
 fn recover_check_formats(db: &Connection) -> Result<()> {
@@ -1759,10 +1790,9 @@ fn recover_check_formats(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn observe_format(db: &Connection, platform: &str, post: &str, format: &str, at: i64, confirmed: bool) -> Result<()> {
-    if platform == "youtube" && matches!(format, "YouTube Short" | "YouTube Long-Form") {
-        remember_youtube_format(db, post, format, at, confirmed)?;
-    }
+fn observe_format(db: &Connection, platform: &str, post: &str, format: &str, at: i64, confirmed: bool) -> Result<bool> {
+    let changed = platform == "youtube" && matches!(format, "YouTube Short" | "YouTube Long-Form")
+        && remember_youtube_format(db, post, format, at, confirmed)?;
     // Confirmed evidence outranks inferences. Within a confidence level prefer
     // the latest observation, then long-form on a tie. A NULL time protects a manual edit.
     db.execute("UPDATE video SET creative_format=?1,format_observed_at=?2,format_confirmed=?3
@@ -1771,7 +1801,7 @@ fn observe_format(db: &Connection, platform: &str, post: &str, format: &str, at:
              AND creative_format IN ('YouTube Short','YouTube Long-Form') AND format_observed_at IS NOT NULL
              AND (?3,?2,?1='YouTube Long-Form') > (format_confirmed,format_observed_at,creative_format='YouTube Long-Form')))",
         params![format, at, confirmed, platform, post])?;
-    Ok(())
+    Ok(changed)
 }
 
 fn replay_topics(db: &Connection, topic: &Option<String>) -> Result<Vec<Option<String>>> {
@@ -1884,12 +1914,54 @@ fn validate_recovery(
     bail!("different data already exists for the recovered {term} window check")
 }
 
-fn store_check_with_window(tx: &Connection, check: Check, base: &Path, window: Option<(&str, &str)>) -> Result<(i64, bool)> {
+fn register_video_owner(tx: &Connection, platform_str: &str, post: &str, creator: &str) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO video(platform,post,handle) VALUES (?,?,?)",
+        params![platform_str, post, creator],
+    )?;
+    let owner: String = tx.query_row(
+        "SELECT handle FROM video WHERE platform=?1 AND post=?2",
+        params![platform_str, post],
+        |r| r.get(0),
+    )?;
+    if owner != creator {
+        let is_placeholder = matches!(
+            owner.as_str(),
+            "youtube_creator" | "youtube_shorts" | "unknown"
+        );
+        let new_is_placeholder = matches!(
+            creator,
+            "youtube_creator" | "youtube_shorts" | "unknown"
+        );
+        // A schema 19 deletion could leave only an archived observation holding the old owner.
+        let retired_only = tx.prepare("SELECT 1 FROM observation WHERE platform=?1 AND post=?2
+            AND check_id IN (SELECT check_id FROM superseded_window_check)
+            AND NOT EXISTS (SELECT 1 FROM observation WHERE platform=?1 AND post=?2 AND check_id NOT IN (SELECT check_id FROM superseded_window_check))
+            AND NOT EXISTS (SELECT 1 FROM playlist_entry WHERE platform=?1 AND post=?2)
+            AND NOT EXISTS (SELECT 1 FROM rank_snapshot WHERE platform=?1 AND post=?2)
+            AND NOT EXISTS (SELECT 1 FROM window_membership WHERE platform=?1 AND post=?2)")?
+            .exists(params![platform_str, post])?;
+        if retired_only || (is_placeholder && !new_is_placeholder) {
+            tx.execute(
+                "UPDATE video SET handle=?1 WHERE platform=?2 AND post=?3",
+                params![creator, platform_str, post],
+            )?;
+        } else {
+            ensure!(
+                new_is_placeholder && !is_placeholder,
+                "post {post} on {platform_str} already belongs to @{owner}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn store_normalized_check(tx: &Connection, normalized: NormalizedCheck, window: Option<(&str, &str)>) -> Result<(i64, bool)> {
     let NormalizedCheck {
         mut check,
         digest,
         scope,
-    } = normalize_check(check, base)?;
+    } = normalized;
     let platform = check.platform;
     let platform_str = platform.as_str();
     let session_key = session_identity(check.session_mode.as_str(), check.session_label.as_deref());
@@ -2006,47 +2078,10 @@ fn store_check_with_window(tx: &Connection, check: Check, base: &Path, window: O
                 *path = location;
             }
         }
-        tx.execute(
-            "INSERT OR IGNORE INTO video(platform,post,handle) VALUES (?,?,?)",
-            params![platform_str, &v.post_id, &check.creator],
-        )?;
-        let owner: String = tx.query_row(
-            "SELECT handle FROM video WHERE platform=?1 AND post=?2",
-            params![platform_str, &v.post_id],
-            |r| r.get(0),
-        )?;
-        if owner != check.creator {
-            let is_placeholder = matches!(
-                owner.as_str(),
-                "youtube_creator" | "youtube_shorts" | "unknown"
-            );
-            let new_is_placeholder = matches!(
-                check.creator.as_str(),
-                "youtube_creator" | "youtube_shorts" | "unknown"
-            );
-            // A schema 19 deletion could leave only an archived observation holding the old owner.
-            let retired_only = tx.prepare("SELECT 1 FROM observation WHERE platform=?1 AND post=?2
-                AND check_id IN (SELECT check_id FROM superseded_window_check)
-                AND NOT EXISTS (SELECT 1 FROM observation WHERE platform=?1 AND post=?2 AND check_id NOT IN (SELECT check_id FROM superseded_window_check))
-                AND NOT EXISTS (SELECT 1 FROM playlist_entry WHERE platform=?1 AND post=?2)
-                AND NOT EXISTS (SELECT 1 FROM rank_snapshot WHERE platform=?1 AND post=?2)
-                AND NOT EXISTS (SELECT 1 FROM window_membership WHERE platform=?1 AND post=?2)")?
-                .exists(params![platform_str, &v.post_id])?;
-            if retired_only || (is_placeholder && !new_is_placeholder) {
-                tx.execute(
-                    "UPDATE video SET handle=?1 WHERE platform=?2 AND post=?3",
-                    params![&check.creator, platform_str, &v.post_id],
-                )?;
-            } else if new_is_placeholder && !is_placeholder {
-                // Keep the real creator already recorded for this post.
-            } else {
-                ensure!(
-                    owner == check.creator,
-                    "post {} on {platform_str} already belongs to @{owner}",
-                    v.post_id
-                );
-            }
+        if platform == Platform::Youtube {
+            legacy_prune::seed_archived_owner(tx, &v.post_id)?;
         }
+        register_video_owner(tx, platform_str, &v.post_id, &check.creator)?;
         if let Some(format) = v.creative_format.as_deref().map(str::trim).filter(|s| !s.is_empty())
             && (platform != Platform::Youtube || window.is_none() || !matches!(format, "YouTube Short" | "YouTube Long-Form")) {
             observe_format(tx, platform_str, &v.post_id, format, check.checked_at, v.format_confirmed)?;
@@ -2080,8 +2115,11 @@ fn store_check_with_window(tx: &Connection, check: Check, base: &Path, window: O
                     media::retire_discoveries(tx, platform_str, &v.post_id)?;
                 }
             }
-            for path in [v.movie_path.as_deref(), v.thumbnail_path.as_deref()].into_iter().flatten() {
-                media::remember_path(tx, &root, platform_str, &v.post_id, path)?;
+            if let Some(path) = v.movie_path.as_deref() {
+                media::remember_movie(tx, &root, platform_str, &v.post_id, path)?;
+            }
+            if let Some(path) = v.thumbnail_path.as_deref() {
+                media::remember_thumbnail(tx, &root, platform_str, &v.post_id, path)?;
             }
         }
         for tag in v.hashtags.unwrap_or_default() {
@@ -2132,7 +2170,7 @@ fn migrate_v15(tx: &Connection) -> Result<()> {
             post.record_drop(tx, at)?;
             post.reconcile(tx, at)?;
         } else {
-            post.prune(tx, at)?;
+            post.prune(tx, at, false)?;
         }
     }
     tx.execute_batch("DROP TABLE complete_windows;
@@ -2236,7 +2274,7 @@ fn connect(path: &Path) -> Result<Connection> {
         )?;
         ensure!(empty, "selected database already contains other tables");
         tx.execute_batch(include_str!("schema.sql"))?;
-    } else if app == CREATOR_DB_APP_ID && (1..=28).contains(&version) {
+    } else if app == CREATOR_DB_APP_ID && (1..=29).contains(&version) {
         if version < 2 {
             tx.execute_batch(
                 "ALTER TABLE account_check ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated'));
@@ -2489,7 +2527,7 @@ fn connect(path: &Path) -> Result<Connection> {
     }
     tx.commit()?;
     db.pragma_update(None, "foreign_keys", true)?;
-    if version < 28 {
+    if version < 29 {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prior: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if prior < 20 {
@@ -2550,6 +2588,9 @@ fn connect(path: &Path) -> Result<Connection> {
                     ALTER TABLE pending_movie_publication ADD COLUMN organizer_term TEXT;")?;
             }
             tx.execute_batch(include_str!("migrate_v28.sql"))?;
+        }
+        if prior < 29 {
+            tx.execute_batch(include_str!("migrate_v29.sql"))?;
         }
         tx.commit()?;
     }
