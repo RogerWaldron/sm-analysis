@@ -148,13 +148,17 @@ struct DashboardVideoSelection {
 }
 
 struct DashboardBriefCandidates {
-    let platform: Platform
-    let selection: DashboardVideoSelection
+    private let platform: Platform
+    private let selection: DashboardVideoSelection
+    private let library: Library
+    private let now: Date
     let videos: [RankingWindow: [Video]]
 
     init(platform: Platform, selection: DashboardVideoSelection, library: Library, topicVideos: [Video], scope: SessionDataScope, now: Date) {
         self.platform = platform
         self.selection = selection
+        self.library = library
+        self.now = now
         var byWindow: [RankingWindow: [Video]] = [:]
         for window in RankingWindow.allCases where window.platform == platform {
             let split = library.windowPartition(forTerm: selection.term, window: window, videos: topicVideos, scope: scope)
@@ -163,25 +167,65 @@ struct DashboardBriefCandidates {
         videos = byWindow
     }
 
-    func references(format: BriefFormat, library: Library, now: Date) -> [BriefReferenceItem] {
-        func ranked(_ window: RankingWindow, limit: Int, excluding used: Set<String> = []) -> [BriefReferenceItem] {
-            let candidates = videos[window] ?? []
-            let outliers = DashboardVideoSelection.outliers(in: candidates)
-            let ordering = DashboardVideoSelection(term: selection.term, window: window,
-                sort: platform == .youtube ? .outlier : selection.sort, recency: selection.recency, favoritesOnly: selection.favoritesOnly)
-            let ordered = ordering.topVideos(in: candidates, outliers: outliers, library: library, now: now)
-            return ordered.lazy.filter { !used.contains($0.postKey.description) }.prefix(limit).map {
-                BriefReferenceItem(video: $0, outlierNote: outliers[$0.postKey]?.best?.badgeText)
+    private struct RankedPost {
+        let video: Video
+        let outlier: PostOutlierSummary?
+
+        var reference: BriefReferenceItem {
+            BriefReferenceItem(video: video, outlierNote: outlier?.best?.badgeText)
+        }
+    }
+
+    private func ranked(_ window: RankingWindow) -> [RankedPost] {
+        let candidates = videos[window] ?? []
+        let outliers = DashboardVideoSelection.outliers(in: candidates)
+        let ordering = DashboardVideoSelection(term: selection.term, window: window,
+            sort: platform == .youtube ? .outlier : selection.sort, recency: selection.recency, favoritesOnly: selection.favoritesOnly)
+        return ordering.topVideos(in: candidates, outliers: outliers, library: library, now: now)
+            .map { RankedPost(video: $0, outlier: outliers[$0.postKey]) }
+    }
+
+    private static func mixedSelection(long: [RankedPost], shorts: [RankedPost]) -> [RankedPost] {
+        let perWindow = 3
+        let shortKeys = Set(shorts.map(\.video.postKey))
+        let distinctCount = shortKeys.union(long.map(\.video.postKey)).count
+        let reserveShort = !shorts.isEmpty && distinctCount > 1
+        let longCount = min(perWindow, long.count, distinctCount - (reserveShort ? 1 : 0))
+        let shortCount = min(perWindow, shortKeys.count, distinctCount - longCount)
+
+        // Take long-form posts in rank order while leaving enough distinct Shorts to fill their slots.
+        var sharedAllowance = shortKeys.count - shortCount
+        var selected: [RankedPost] = []
+        for post in long {
+            guard selected.count < longCount else { break }
+            if shortKeys.contains(post.video.postKey) {
+                guard sharedAllowance > 0 else { continue }
+                sharedAllowance -= 1
             }
+            selected.append(post)
         }
-        if platform == .tiktok { return ranked(.tiktok, limit: 5) }
-        switch format {
-        case .longForm: return ranked(.youtubeLong, limit: 5)
-        case .shortForm: return ranked(.youtubeShorts, limit: 5)
-        case .mixed:
-            let long = ranked(.youtubeLong, limit: 3)
-            return long + ranked(.youtubeShorts, limit: 3, excluding: Set(long.map(\.id)))
+        let used = Set(selected.map(\.video.postKey))
+        return selected + shorts.lazy.filter { !used.contains($0.video.postKey) }.prefix(shortCount)
+    }
+
+    func brief(format: BriefFormat) -> CreativeBrief? {
+        let references: [RankedPost]
+        let cohort: [RankedPost]
+        if platform == .youtube && format == .mixed {
+            let long = ranked(.youtubeLong)
+            let shorts = ranked(.youtubeShorts)
+            references = Self.mixedSelection(long: long, shorts: shorts)
+            cohort = (long + shorts).uniqued(by: \.video.postKey)
+        } else {
+            let window: RankingWindow = platform == .tiktok ? .tiktok : (format == .longForm ? .youtubeLong : .youtubeShorts)
+            cohort = ranked(window)
+            references = Array(cohort.prefix(5))
         }
+        guard !references.isEmpty else { return nil }
+        let opportunities = CommentOpportunityAnalyzer.analyze(videos: cohort.map(\.video),
+            customKeywords: library.customKeywords(forTerm: selection.term), selectedTopic: selection.term)
+        return CreativeBriefGenerator.instantBrief(topic: selection.term, platform: platform.displayName,
+            items: references.map(\.reference), opportunities: opportunities)
     }
 }
 
@@ -728,16 +772,16 @@ struct SearchTermDashboardView: View {
             let shortCount = candidates.videos[.youtubeShorts]?.count ?? 0
             Menu {
                 Button("YouTube Long-Form Brief (\(longCount))") {
-                    generateBrief(candidates, now: now, format: .longForm)
+                    generateBrief(candidates, format: .longForm)
                 }
                 .disabled(longCount == 0)
                 Button("YouTube Shorts Brief (\(shortCount))") {
-                    generateBrief(candidates, now: now, format: .shortForm)
+                    generateBrief(candidates, format: .shortForm)
                 }
                 .disabled(shortCount == 0)
                 Divider()
                 Button("Combined YouTube Brief") {
-                    generateBrief(candidates, now: now, format: .mixed)
+                    generateBrief(candidates, format: .mixed)
                 }
                 .disabled(longCount == 0 && shortCount == 0)
             } label: {
@@ -753,7 +797,7 @@ struct SearchTermDashboardView: View {
             .disabled(longCount == 0 && shortCount == 0)
         } else {
             Button("Brief") {
-                generateBrief(candidates, now: now, format: .shortForm)
+                generateBrief(candidates, format: .shortForm)
             }
             .buttonStyle(SwissOutlineButtonStyle())
             .disabled(candidates.videos[.tiktok]?.isEmpty != false)
@@ -1817,23 +1861,13 @@ struct SearchTermDashboardView: View {
         deconstructionRunner.start(videos: topBreakoutVideos, limit: 5, dependencies: batchDeconstruction(dataScope))
     }
 
-    private func generateBrief(_ candidates: DashboardBriefCandidates, now: Date, format: BriefFormat) {
-        let refs = candidates.references(format: format, library: library, now: now)
-        guard !refs.isEmpty else {
+    private func generateBrief(_ candidates: DashboardBriefCandidates, format: BriefFormat) {
+        guard let brief = candidates.brief(format: format) else {
             errorMessage = "No matching \(format.rawValue) videos saved for \"\(term)\" yet."
             return
         }
         errorMessage = nil
-        let windows = Set(refs.map(\.rankingWindow))
-        let effectiveFormat = format == .mixed && windows.count == 1
-            ? (windows.contains(.youtubeLong) ? BriefFormat.longForm : .shortForm) : format
-        generatedBrief = CreativeBriefGenerator.instantBrief(
-            topic: term,
-            platform: platformFilter.displayName,
-            format: effectiveFormat,
-            items: refs,
-            opportunities: opportunityReport
-        )
+        generatedBrief = brief
     }
 }
 

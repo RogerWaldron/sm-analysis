@@ -1780,3 +1780,22 @@ Scoped inspection is complete. The existing result list preserves the visible or
 All 221 Swift catalog tests passed, including six new regressions. The tests exercised reference construction, prompt serialization, structured generation, Markdown and the selection decision used by the view. Live Apple Intelligence output and interactive sheet actions were outside this run.
 
 The macOS app built and passed strict code-signature verification. FP-475 through FP-480 are closed in the working tree.
+
+## Dashboard brief selection at 1d823ac
+
+Starting on clean local main, trace the dashboard's YouTube brief actions through eligibility, ranking, selection across overlapping windows, reference construction and the format displayed to the user.
+
+FP-481 is open. DashboardBriefCandidates allocates up to three long-form posts before looking at Shorts. If the only eligible Short is also the leading long-form candidate, the combined brief drops Shorts even when another long-form reference is available. With three shared posts and three long-only alternatives it can return three references despite six distinct eligible posts. Preserve distinct identity and per-window order, reserve scarce candidates for the window that needs them and verify the resulting brief format.
+
+FP-482 is open. The menu accepts either YouTube format from every tab. The brief action chooses references for the requested format but supplies the opportunity report from the visible tab, reading the clock again. A long-form brief generated on the Shorts tab can quote a Shorts-only viewer request and omit a request from the long-form cohort. Use the same eligible window cohorts and captured time for both inputs. Exercise both single-format actions and the combined action with different comments in each cohort.
+
+Scoped inspection is complete. The dashboard captures a date and applies its session, favorites and recency rules before ranking. The catalog partition supplies the window for each reference. The generator can already derive the displayed format from those reference windows, and its opportunity context uses the report's top comments in the outline. FP-481 concerns the collection allocation and FP-482 concerns the inputs composed at generation. This pass covers the local dashboard brief action and deterministic output. The Explorer and live model are outside its scope.
+
+| ID | Verified outcome |
+| --- | --- |
+| FP-481 | The scarce Short appeared alongside a distinct long-form reference. Three shared posts and three long-only alternatives produced six unique references in each window’s breakout order, including when the input order was reversed. One shared identity produced one long-form reference. A separate model enumerated every way to divide the shared identities for all 84 membership-count combinations of up to six posts. It verified maximum fill, format representation, long-form priority, uniqueness and eligibility. [Allocation](../../../mac/Catalog/SearchTermDashboardView.swift#L188) · [Examples](../../../tests/CatalogMutationTests.swift#L3541) · [Bounded check](../../../tests/CatalogMutationTests.swift#L3560) |
+| FP-482 | All three brief choices produced the expected opportunity comments from each dashboard tab. A topic keyword matched an eligible long-form comment outside the five references, a nonfavorite post contributed no comment, and a shared post contributed its comment once. The exported long-form outline included the long-form request and omitted the Shorts-only request. [Generation](../../../mac/Catalog/SearchTermDashboardView.swift#L211) · [Menu action](../../../mac/Catalog/SearchTermDashboardView.swift#L1864) · [Regression](../../../tests/CatalogMutationTests.swift#L3592) |
+
+All 224 Swift catalog tests passed, including three new regressions. The tests exercise the generation method called by the menu and inspect its output. Interactive menu and sheet behavior were outside this run.
+
+The macOS app built and passed strict code-signature verification. FP-481 and FP-482 are closed in the working tree.

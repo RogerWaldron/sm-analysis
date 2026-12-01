@@ -2473,7 +2473,7 @@ extension CatalogTests {
         let library = Library(videos: rows)
         for platform in Platform.allCases {
             let choices = DashboardBriefCandidates(platform: platform, selection: selection, library: library, topicVideos: rows, scope: .anonymous, now: now)
-            let refs = choices.references(format: .mixed, library: library, now: now)
+            let refs = choices.brief(format: .mixed)?.references ?? []
             if platform == .tiktok {
                 try expectEqual(refs.count, 0)
                 try expectEqual(choices.videos[.tiktok]?.count, 0)
@@ -2481,7 +2481,7 @@ extension CatalogTests {
                 try expectEqual(refs.map(\.id), ["youtube:long", "youtube:short"])
                 try expectEqual(refs.map(\.rankingWindow), [.youtubeLong, .youtubeShorts])
                 try expectEqual(choices.videos[.youtubeShorts]?.count, 1)
-                try expectEqual(choices.references(format: .shortForm, library: library, now: now).map(\.id), ["youtube:short"])
+                try expectEqual(choices.brief(format: .shortForm)?.references.map(\.id), ["youtube:short"])
             }
         }
     }
@@ -3512,5 +3512,111 @@ extension CatalogTests {
         try expect(brief.ctaOptions.first?.contains("Join the workshop") == true, "Missing CTA masked an observed CTA")
         try expect(!brief.markdown.localizedCaseInsensitiveContains("None detected"), "Missing CTA quoted in exported copy")
         try expectEqual(try promptReferences(brief).compactMap { $0["cta"] as? String }, ["", "Join the workshop"])
+    }
+}
+
+extension CatalogTests {
+    private static func youtubeBriefPost(_ id: String, _ windows: [RankingWindow], comment: String? = nil,
+                                         favorite: Bool = true) throws -> Video {
+        let memberships = windows.map { window in
+            rankMembership("coffee").merging(["window": window.rawValue, "currentRank": 1]) { _, new in new }
+        }
+        var fields: [String: Any] = ["platform": "youtube", "topic": "coffee", "views": 100,
+                                     "favorite": favorite, "windowMemberships": memberships]
+        if let comment {
+            fields["savedComments"] = [["commentId": id, "text": comment, "scrapedAt": 1000]]
+        }
+        return try metricVideo(id, fields)
+    }
+
+    private static func youtubeBriefCandidates(_ rows: [Video], tab: RankingWindow? = nil,
+                                               keywords: [CustomOpportunityKeyword] = []) -> DashboardBriefCandidates {
+        let selection = DashboardVideoSelection(term: "coffee", window: tab, sort: .windowRank,
+                                               recency: .allTime, favoritesOnly: true)
+        return DashboardBriefCandidates(platform: .youtube, selection: selection,
+            library: Library(videos: rows, opportunityKeywords: keywords), topicVideos: rows,
+            scope: .anonymous, now: Date(timeIntervalSince1970: 2000))
+    }
+
+    static func testOverlappingBriefReferences() throws {
+        let shared = try (1...3).map { try youtubeBriefPost("a\($0)", [.youtubeLong, .youtubeShorts]) }
+        let long = try (1...3).map { try youtubeBriefPost("b\($0)", [.youtubeLong]) }
+        let scarce = try require(youtubeBriefCandidates([shared[0], long[0]]).brief(format: .mixed))
+        try expectEqual(scarce.references.map(\.id), ["youtube:b1", "youtube:a1"])
+        try expectEqual(scarce.references.map(\.rankingWindow), [.youtubeLong, .youtubeShorts])
+        try expectEqual(scarce.format, .mixed)
+
+        for rows in [shared + long, Array((shared + long).reversed())] {
+            let full = try require(youtubeBriefCandidates(rows).brief(format: .mixed))
+            try expectEqual(full.references.map(\.id), (long + shared).map(\.postKey.description))
+            try expectEqual(full.references.map(\.rankingWindow),
+                            [.youtubeLong, .youtubeLong, .youtubeLong, .youtubeShorts, .youtubeShorts, .youtubeShorts])
+        }
+        let singleton = try require(youtubeBriefCandidates([shared[0]]).brief(format: .mixed))
+        try expectEqual(singleton.format, .longForm)
+        try expectEqual(singleton.references.map(\.id), ["youtube:a1"])
+    }
+
+    static func testMixedBriefAllocationBounds() throws {
+        let long = try (0..<6).map { try youtubeBriefPost("long\($0)", [.youtubeLong]) }
+        let shorts = try (0..<6).map { try youtubeBriefPost("short\($0)", [.youtubeShorts]) }
+        let shared = try (0..<6).map { try youtubeBriefPost("both\($0)", [.youtubeLong, .youtubeShorts]) }
+        for longOnly in 0...6 {
+            for shortsOnly in 0...(6 - longOnly) {
+                for overlap in 0...(6 - longOnly - shortsOnly) {
+                    let rows = Array(long.prefix(longOnly) + shorts.prefix(shortsOnly) + shared.prefix(overlap))
+                    let refs = youtubeBriefCandidates(rows).brief(format: .mixed)?.references ?? []
+                    let longRefs = refs.filter { $0.rankingWindow == .youtubeLong }
+                    let shortRefs = refs.filter { $0.rankingWindow == .youtubeShorts }
+                    // Enumerate every split of the shared identities between the two windows.
+                    let feasible = (0...overlap).map { assignedLong in
+                        let longCount = min(3, longOnly + assignedLong)
+                        let shortCount = min(3, shortsOnly + overlap - assignedLong)
+                        return (total: longCount + shortCount, windows: [longCount, shortCount].filter { $0 > 0 }.count,
+                                long: longCount)
+                    }
+                    let best = try require(feasible.max(by: <))
+                    let description = "long-only \(longOnly), Shorts-only \(shortsOnly), shared \(overlap)"
+                    try expect(refs.count == best.total && longRefs.count == best.long && shortRefs.count == best.total - best.long,
+                               "Incomplete or unbalanced allocation for \(description)")
+                    try expect(Set(refs.map(\.id)).count == refs.count, "Repeated identity for \(description)")
+                    let longIDs = Set((long.prefix(longOnly) + shared.prefix(overlap)).map(\.postKey.description))
+                    let shortIDs = Set((shorts.prefix(shortsOnly) + shared.prefix(overlap)).map(\.postKey.description))
+                    try expect(longRefs.allSatisfy { longIDs.contains($0.id) } && shortRefs.allSatisfy { shortIDs.contains($0.id) },
+                               "Reference assigned outside its window for \(description)")
+                }
+            }
+        }
+    }
+
+    static func testDashboardBriefOpportunityCohorts() throws {
+        let longComment = "Steep curve at the chapter on grinders"
+        let shortComment = "Please add a milk steaming clip"
+        let sharedComment = "Grinding beans by hand is frustrating"
+        let keyword = CustomOpportunityKeyword(term: "coffee", category: .request, phrase: "steep curve")
+        let long = try (1...5).map { try youtubeBriefPost("long\($0)", [.youtubeLong]) }
+        let rows = try long + [
+            youtubeBriefPost("z", [.youtubeLong], comment: longComment),
+            youtubeBriefPost("short", [.youtubeShorts], comment: shortComment),
+            youtubeBriefPost("both", [.youtubeLong, .youtubeShorts], comment: sharedComment),
+            youtubeBriefPost("excluded", [.youtubeShorts], comment: "Please add an unrelated recipe", favorite: false),
+        ]
+        for tab: RankingWindow? in [.youtubeShorts, .youtubeLong, nil] {
+            let candidates = youtubeBriefCandidates(rows, tab: tab, keywords: [keyword])
+            for (format, requests): (BriefFormat, [String]) in [
+                (.longForm, [longComment]), (.shortForm, [shortComment]), (.mixed, [longComment, shortComment])
+            ] {
+                let brief = try require(candidates.brief(format: format))
+                let context = try require(brief.opportunityContext)
+                try expectEqual(brief.format, format)
+                try expectEqual(context.requests.sorted(), requests.sorted())
+                try expectEqual(context.frustrations, [sharedComment])
+                try expect(!brief.references.contains { $0.id == "youtube:z" }, "Cohort-only comment entered the reference sample")
+                if format == .longForm {
+                    try expect(brief.markdown.contains(longComment) && !brief.markdown.contains(shortComment),
+                               "Exported long-form brief quoted comments from the wrong window")
+                }
+            }
+        }
     }
 }

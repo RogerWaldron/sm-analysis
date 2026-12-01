@@ -533,3 +533,12 @@ For FP-474, use the display handle in analysis evidence. Exercise a casing-only 
 | FP-480 | Treat the deconstructor's missing CTA marker as absent. Test the structured brief and model input, including a real CTA on another reference. |
 
 Run the Swift catalog tests, build the macOS app and verify its code signature.
+
+## Dashboard brief selection at 1d823ac
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-481 | Allocate at most three distinct posts to each YouTube window. Fill as many slots as possible, represent both windows when feasible, then retain long-form priority and the ranking within each window. Exercise the scarce-Short case, six eligible identities, one-window fallback and overlapping memberships against a bounded independent allocation model. Check the format and identities in the generated brief. |
+| FP-482 | Generate the brief and its opportunity report from the ranked cohorts for the requested windows at the captured date. Count shared posts once and retain eligible comments from beyond the reference limit. Check all three menu choices from different tabs, including topic keywords and excluded posts. |
+
+Run the Swift catalog suite, build the macOS app and verify its code signature.
