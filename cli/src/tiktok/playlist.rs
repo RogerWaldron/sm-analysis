@@ -596,7 +596,7 @@ pub(super) fn discloses_ad(title: Option<&str>, tags: &[String]) -> bool {
             return true;
         }
     }
-    tags.iter().any(|tag| AD_TAGS.contains(&tag.as_str()))
+    tags.iter().filter_map(|tag| super::normalized_hashtag(tag)).any(|tag| AD_TAGS.contains(&tag.as_str()))
 }
 
 pub(super) fn download_url(
@@ -1380,7 +1380,7 @@ fn aggregate_hashtags(
     posts: &[PostMetricRow],
 ) -> Result<(usize, usize, Vec<Value>)> {
     let mut tag_stmt = db.prepare(
-        "SELECT tag FROM hashtag WHERE platform=?1 AND post=?2 AND check_id=(
+        "SELECT DISTINCT catalog_hashtag(tag) FROM hashtag WHERE platform=?1 AND post=?2 AND check_id=(
             SELECT check_id FROM observed_video WHERE platform=?1 AND post=?2 AND tags_known ORDER BY checked DESC, check_id DESC LIMIT 1
          )",
     )?;
@@ -1411,10 +1411,10 @@ fn aggregate_hashtags(
         }
         let tags = tag_stmt
             .query_map(params![&row.platform, &row.post_id], |r| {
-                r.get::<_, String>(0)
+                r.get::<_, Option<String>>(0)
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for tag in tags {
+        for tag in tags.into_iter().flatten() {
             let entry = by_tag.entry(tag).or_default();
             entry.posts.push(row.post_id.clone());
             if is_ad {
@@ -1494,7 +1494,7 @@ const TOPIC_COHORT: &str = "(
               AND catalog_session_key(r.session_mode,r.session_label)=s.session_key
               AND r.window=catalog_window(v.platform,v.creative_format,v.handle,
                   EXISTS(SELECT 1 FROM hashtag h WHERE h.platform=v.platform AND h.post=v.post
-                      AND h.tag IN ('short','shorts') AND h.check_id=s.tag_check),s.title))))";
+                      AND catalog_hashtag(h.tag) IN ('short','shorts') AND h.check_id=s.tag_check),s.title))))";
 
 /// Write niche-wide hashtag metrics into `<root>/<search_term>/<platform>/hashtags.json`.
 pub(super) fn write_niche_hashtag_metrics(

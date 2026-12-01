@@ -132,21 +132,7 @@ struct DashboardVideoSelection {
     }
 
     func organicHashtags(in videos: [Video]) -> [(tag: String, count: Int)] {
-        let compactQuery = AnalyticsCore.normalizedTerm(term)
-            .components(separatedBy: CharacterSet.alphanumerics.inverted)
-            .joined()
-        var counts: [String: Int] = [:]
-        for video in videos where !video.isLikelyAd {
-            for tag in Set(video.hashtags) {
-                if NichePost.adHashtags.contains(tag) || NichePost.genericHashtags.contains(tag) { continue }
-                if !compactQuery.isEmpty && tag == compactQuery { continue }
-                counts[tag, default: 0] += 1
-            }
-        }
-        return counts
-            .sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
-            .prefix(12)
-            .map { (tag: $0.key, count: $0.value) }
+        ContentClassifier.organicTagCounts(in: videos.lazy.filter { !$0.isLikelyAd }.map(\.hashtags), query: term)
     }
 
     func researchReport(in split: WindowPartition, library: Library, platform: Platform, sliceLabel: String, now: Date) -> String {

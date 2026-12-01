@@ -2442,6 +2442,34 @@ fn shared_hashtag_exports_are_fresh_and_legacy_slug_owners_migrate_independently
 }
 
 #[test]
+fn legacy_structured_markers_retain_disclosure_time_and_window() {
+    let db = Catalog::new();
+    let media = db.0.path().join("media");
+    fs::create_dir(&media).unwrap();
+    db.ok(&["media-folder", media.to_str().unwrap()]);
+    let mut legacy = check(100, json!([{"postId":"legacy","topic":"topic","hashtags":["ad","shorts","café","alias"]}]));
+    legacy["platform"] = json!("youtube");
+    db.save(&legacy);
+    let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+    conn.execute("UPDATE hashtag SET tag=CASE WHEN tag='alias' THEN ?1 ELSE '  #' || upper(tag) || '  ' END
+                  WHERE post='legacy'", ["##Cafe\u{301}"]).unwrap();
+
+    let library = db.json(&["library"]);
+    let long = db.sync(200, vec![ranked(1, 1)], json!({"window":"youtube_long","complete":true}));
+    let export: Value = serde_json::from_slice(&fs::read(media.join("topic/youtube/hashtags.json")).unwrap()).unwrap();
+    let shorts = db.sync(300, vec![ranked(2, 1)], json!({"window":"youtube_shorts","complete":true}));
+    assert_eq!(long["errors"], json!([]));
+    assert_eq!(shorts["errors"], json!([]));
+    assert_eq!((long["prunedCount"].as_i64(), shorts["prunedCount"].as_i64()), (Some(0), Some(1)));
+    assert_eq!(library["videos"][0]["adDisclosedAt"], 100);
+    let tags = export["hashtags"].as_array().unwrap();
+    assert_eq!(tags.len(), 3);
+    let cafe = tags.iter().find(|entry| entry["tag"] == "café").unwrap();
+    assert_eq!(cafe["postCount"], 1);
+    assert_eq!(cafe["sponsoredPostCount"], 1);
+}
+
+#[test]
 fn ad_disclosure_keeps_its_own_observation_time() {
     let db = Catalog::new();
     db.save(&check(

@@ -1037,13 +1037,13 @@ const MEMBERSHIP_START: &str = "COALESCE((SELECT MIN(at) FROM (
 fn dated_window_sql(format_sql: &str, include_archive: bool) -> String {
     let archived = if include_archive {
         "UNION ALL SELECT s.handle,s.checked,COALESCE(s.sample->>'checkId',-s.rowid),
-            s.sample->>'title',s.sample->>'known',EXISTS(SELECT 1 FROM json_each(s.tags) WHERE value IN ('short','shorts'))
+            s.sample->>'title',s.sample->>'known',EXISTS(SELECT 1 FROM json_each(s.tags) WHERE catalog_hashtag(value) IN ('short','shorts'))
          FROM pruned_legacy_sample s WHERE s.post=v.post AND s.checked<=?5
            AND s.mode=?3 AND s.session_key=catalog_session_key(?3,?4)"
     } else { "" };
     format!("(WITH history(handle,checked,id,title,tags_known,short_tag) AS (
         SELECT c.handle,o.checked,o.check_id,o.title,o.tags_known,EXISTS(
-            SELECT 1 FROM hashtag h WHERE (h.platform,h.post,h.check_id)=(o.platform,o.post,o.check_id) AND h.tag IN ('short','shorts'))
+            SELECT 1 FROM hashtag h WHERE (h.platform,h.post,h.check_id)=(o.platform,o.post,o.check_id) AND catalog_hashtag(h.tag) IN ('short','shorts'))
         FROM observed_video o JOIN account_check c ON c.id=o.check_id
         WHERE (o.platform,o.post)=(v.platform,v.post) AND o.checked<=?5
             AND o.session_mode=?3 AND catalog_session_key(?3,o.session_label)=catalog_session_key(?3,?4)
@@ -1487,6 +1487,11 @@ fn title_has_tag(title: &str, tags: &[&str]) -> bool {
     TAG.captures_iter(title).any(|cap| tags.contains(&&cap[1]))
 }
 
+fn normalized_hashtag(raw: &str) -> Option<String> {
+    let tag = raw.trim().trim_start_matches('#').to_lowercase();
+    (!tag.is_empty() && !tag.contains(char::is_whitespace) && !tag.contains('#')).then_some(tag)
+}
+
 fn is_youtube_short_row(
     creative_format: Option<&str>,
     handle: &str,
@@ -1695,11 +1700,7 @@ fn normalize_check(mut check: Check, base: &Path) -> Result<NormalizedCheck> {
         );
         if let Some(tags) = &mut video.hashtags {
             for tag in tags.iter_mut() {
-                *tag = tag.trim().trim_start_matches('#').to_lowercase();
-                ensure!(
-                    !tag.is_empty() && !tag.contains(char::is_whitespace) && !tag.contains('#'),
-                    "invalid hashtag"
-                );
+                *tag = normalized_hashtag(tag).context("invalid hashtag")?;
             }
             tags.sort();
             tags.dedup();
@@ -2415,6 +2416,10 @@ fn connect(path: &Path) -> Result<Connection> {
     })?;
     db.create_scalar_function("catalog_term", 1, rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
         Ok(topic_key(&ctx.get::<Option<String>>(0)?.unwrap_or_default()))
+    })?;
+    db.create_scalar_function("catalog_hashtag", 1, rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+        let tag = ctx.get_raw(0).as_str().ok().and_then(normalized_hashtag);
+        Ok(tag.map(|tag| icu_normalizer::ComposingNormalizerBorrowed::new_nfc().normalize(&tag).into_owned()))
     })?;
     db.create_scalar_function(
         "legacy_term",

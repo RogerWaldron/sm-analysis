@@ -369,8 +369,28 @@ enum ContentClassifier {
         "fyp", "foryou", "foryoupage", "viral", "trending", "tiktok", "xyzbca",
     ]
 
+    static func normalizedHashtag(_ raw: String) -> String? {
+        let tag = raw.trimmingCharacters(in: .whitespacesAndNewlines).drop(while: { $0 == "#" }).lowercased()
+        guard !tag.isEmpty, !tag.contains("#"), !tag.contains(where: \.isWhitespace) else { return nil }
+        return tag.precomposedStringWithCanonicalMapping
+    }
+
+    static func organicTagCounts(in organicPostTags: some Sequence<[String]>, query: String) -> [(tag: String, count: Int)] {
+        let literal = normalizedHashtag(query)
+        let compact = AnalyticsCore.normalizedTerm(query).components(separatedBy: CharacterSet.alphanumerics.inverted).joined()
+        var counts: [String: Int] = [:]
+        for tags in organicPostTags {
+            for tag in Set(tags.compactMap(normalizedHashtag)) {
+                guard tag != literal, tag != compact, !adHashtags.contains(tag), !genericHashtags.contains(tag) else { continue }
+                counts[tag, default: 0] += 1
+            }
+        }
+        return counts.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
+            .prefix(12).map { (tag: $0.key, count: $0.value) }
+    }
+
     static func titleTags(_ title: String) -> Set<String> {
-        Set(title.matches(of: /#([\p{L}\p{M}\p{N}_]+)/).map { $0.1.lowercased() })
+        Set(title.matches(of: /#([\p{L}\p{M}\p{N}_]+)/).map { $0.1.lowercased().precomposedStringWithCanonicalMapping })
     }
 
     static func isConfirmedAd(
@@ -388,7 +408,7 @@ enum ContentClassifier {
                 return true
             }
         }
-        return hashtags.contains { adHashtags.contains($0) }
+        return hashtags.lazy.compactMap(normalizedHashtag).contains(where: adHashtags.contains)
     }
 
     static func isSuspectLowEngagement(
@@ -426,7 +446,7 @@ enum ContentClassifier {
         }
         if let postUrl, postUrl.lowercased().contains("/shorts/") { return true }
         if handle.canonical == "youtube_shorts" { return true }
-        if hashtags.contains("shorts") || hashtags.contains("short") { return true }
+        if hashtags.lazy.compactMap(normalizedHashtag).contains(where: { $0 == "shorts" || $0 == "short" }) { return true }
         if let title, !titleTags(title).isDisjoint(with: ["short", "shorts"]) { return true }
         return false
     }

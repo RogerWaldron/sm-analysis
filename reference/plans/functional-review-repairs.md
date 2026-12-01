@@ -489,3 +489,22 @@ Run the registered catalog regressions and build the macOS app.
 For FP-461, resolve the total from the selected result wrapper, then its enclosing provider wrappers. Verify a direct count, conflicting inner and outer counts, an enclosing-only count and an absent count.
 
 For FP-462, skip empty text aliases during post conversion and use the first usable creator across the post, author, profile and matching permalink. Preserve a nonblank caption verbatim. Test a multiline paid disclosure, empty preferred fields, and normal precedence when both representations are usable.
+
+## Organic hashtag evidence and related searches at d55bf16
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-463 | Normalize each structured entry before testing whether a fallback is needed. Use a valid name or title from objects and retain valid strings in the same list. Exercise mixed, all-invalid and valid structured inputs through the search client. |
+| FP-464 | Share one organic tag counter between the explorer and dashboard. Canonicalize case and leading hash markers before grouping. Exclude the exact tagged query and preserve compact multiword query matching. Use canonical tags in the explorer's row buttons, filters and synthesis sample. Compare both count paths, one-vote-per-post evidence, ordering and selection with legacy spellings. |
+| FP-465 | Run structured ad markers through the same normalization used for the count. Verify ad-only topics are excluded and the established manual organic override takes precedence. |
+| FP-466 | Check generated search phrases against organic evidence supplied to the model. Accept an exact organic tag or words drawn from one supplied organic post. Exclude the current query, generic and disclosure suggestions and repeated phrases. Keep the first five eligible phrases or the deterministic fallback. Verify mixed, sponsored-only, empty and hashtag-only evidence without invoking an on-device model. |
+| FP-467 | Make selecting an organic aggregate set the content scope to Organic. Check the transition from All and Sponsored, deselection and a shared tag on a sponsored result. |
+| FP-468 | Normalize structured Short markers for window selection. Compare legacy and current spellings, TikTok and explicit long-form controls. |
+
+Run the Swift catalog tests and build the macOS app.
+
+For FP-469, normalize valid tag fields within each local TikTok observation, retain the existing agreement check and merge accepted structured tags with caption tags. Test mixed entries, all-invalid siblings, explicit empty evidence and conflicting valid sets through the local parser.
+
+For FP-470, reuse the CLI's existing hashtag normalization for stored disclosure and window marker comparisons, including archived tag evidence and export membership. Seed a temporary catalog with noncanonical spellings, then read the disclosure time, complete each YouTube window and inspect membership through the CLI. Preserve the encoding of new writes and retry digests.
+
+Extend the FP-464 counting repair to the CLI export using distinct validated tags per post. Inspect the exported counts for a legacy post carrying two variants of a single tag.

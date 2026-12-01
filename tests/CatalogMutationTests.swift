@@ -3211,3 +3211,121 @@ extension CatalogTests {
         try expectEqual(posts.first?.thumbnailUrl, "https://example.org/42.jpg")
     }
 }
+
+extension CatalogTests {
+    static func testStructuredSearchHashtags() async throws {
+        let rows: [[String: Any]] = [
+            ["id": "1", "caption": "#caption", "hashtags": ["#CAFÉ", ["name": " ", "title": "#Tea"], NSNull(), "tea"] as [Any]],
+            ["id": "2", "caption": "#cold_brew #茶", "hashtags": ["##", "bad tag", "bad#tag"]],
+            ["id": "3", "caption": "#other", "hashtags": [["name": "#first", "title": "second"]]]
+        ]
+        let result = try await alexandriaReply(["alexandria": [["results": rows]]])
+        try expectEqual(result.posts.map(\.hashtags), [["café", "tea"], ["cold_brew", "茶"], ["first"]])
+    }
+
+    static func testOrganicHashtagCounts() throws {
+        let videos = try [
+            metricVideo("a", ["hashtags": [" Tea ", "#TEA", "chai", "FYP", "cold_brew", "bad tag"]]),
+            metricVideo("b", ["hashtags": ["#Chai", "mint", "tea", "#COLD_BREW"]]),
+            metricVideo("c", ["hashtags": ["brand", "tea"], "adOverride": true]),
+        ]
+        let now = Date(timeIntervalSince1970: 1000)
+        let posts = videos.map { NichePost.catalogResult($0, term: "cold_brew", window: .tiktok, scope: .anonymous) }
+        let response = NicheSearchResponse(query: "#Cold_Brew", posts: posts, totalIndexed: nil, fetchedAt: now)
+        let dashboard = DashboardVideoSelection(term: "#Cold_Brew", window: .tiktok, sort: .windowRank, recency: .allTime, favoritesOnly: false)
+        for counts in [response.organicRelatedHashtags, dashboard.organicHashtags(in: videos)] {
+            try expectEqual(counts.map(\.tag), ["chai", "tea", "mint"])
+            try expectEqual(counts.map(\.count), [2, 2, 1])
+        }
+        let filtered = NicheResultList(response: response, scope: .organic, creator: nil, tag: "#TEA", outliersOnly: false,
+                                       sort: .apiOrder, library: Library(videos: videos), now: now)
+        try expectEqual(filtered.visible.map(\.postId), ["a", "b"])
+        try expectEqual(NicheAnalyzer.synthesisPayload(response, scope: .organic).posts.first?.hashtags, ["tea", "chai", "fyp", "cold_brew"])
+        let many = (0..<15).map { String(format: "tag%02d", $0) }
+        let bounded = ContentClassifier.organicTagCounts(in: [Array(many.reversed()) + ["ColdBrew"]], query: "Cold Brew")
+        try expectEqual(bounded.map(\.tag), Array(many.prefix(12)))
+    }
+
+    static func testStructuredHashtagDisclosures() throws {
+        let videos = try [
+            metricVideo("a", ["hashtags": [" #AD ", "promoted"]]),
+            metricVideo("b", ["hashtags": ["#Sponsored", "#Garden"], "adOverride": false]),
+            metricVideo("c", ["hashtags": ["advice"]])
+        ]
+        let posts = videos.map { NichePost.catalogResult($0, term: "tea", window: .tiktok, scope: .anonymous) }
+        try expectEqual(videos.map(\.isConfirmedAd), [true, true, false])
+        try expectEqual(posts.map(\.isLikelyAd), [true, false, false])
+        let response = NicheSearchResponse(query: "tea", posts: posts, totalIndexed: nil, fetchedAt: Date())
+        try expectEqual(response.organicRelatedHashtags.map(\.tag), ["advice", "garden"])
+    }
+
+    static func testRelatedSearchEvidence() async throws {
+        let rows: [[String: Any]] = [
+            ["id": "1", "caption": "Try loose leaf tea with honey #coldbrew"],
+            ["id": "2", "caption": "Buy TurboKettle now #ad"]
+        ]
+        let response = try await alexandriaReply(["alexandria": [["results": rows]]])
+        let all = NicheAnalyzer.synthesisPayload(response, scope: .all)
+        let fallback = NicheAnalyzer.deterministicFallback(response, scope: .all).relatedNiches
+        let proposals = ["TurboKettle", "honey kettle", "#AD", "tea", "Loose  leaf", "loose LEAF", "cold brew", "honey tea"]
+        try expectEqual(NicheAnalyzer.relatedSearches(proposals, in: all, fallback: fallback), ["Loose leaf", "cold brew", "honey tea"])
+        try expectEqual(NicheAnalyzer.relatedSearches(["TurboKettle"], in: all, fallback: fallback), ["coldbrew"])
+        let paidFocus = NicheAnalyzer.synthesisPayload(response, scope: .sponsored)
+        try expectEqual(NicheAnalyzer.relatedSearches(proposals, in: paidFocus, fallback: fallback), ["cold brew"])
+        let onlyAds = try await alexandriaReply(["alexandria": [["results": [rows[1]]]]])
+        try expectEqual(NicheAnalyzer.relatedSearches(proposals, in: NicheAnalyzer.synthesisPayload(onlyAds, scope: .all),
+            fallback: NicheAnalyzer.deterministicFallback(onlyAds, scope: .all).relatedNiches), [])
+        try expectEqual(NicheAnalyzer.relatedSearches(["leaf", "loose", "honey", "tea leaf", "honey tea", "loose leaf"],
+            in: all, fallback: fallback), ["leaf", "loose", "honey", "tea leaf", "honey tea"])
+    }
+
+    @MainActor static func testOrganicHashtagSelection() async throws {
+        let rows = [["id": "1", "caption": "#chai"], ["id": "2", "caption": "#chai #ad"]]
+        let response = try await alexandriaReply(["alexandria": [["results": rows]]])
+        try expectEqual(response.organicRelatedHashtags.first?.count, 1)
+        for initial in [NicheContentFilter.all, .sponsored, .organic] {
+            let coordinator = NicheExplorerCoordinator()
+            var scope = initial
+            if initial == .all { coordinator.activeHashtag = "chai" }
+            coordinator.toggleOrganicHashtag("chai", scope: &scope)
+            try expectEqual(scope, .organic)
+            try expectEqual(coordinator.activeHashtag, "chai")
+            let list = NicheResultList(response: response, scope: scope, creator: nil, tag: coordinator.activeHashtag,
+                                       outliersOnly: false, sort: .apiOrder, library: Library(), now: response.fetchedAt)
+            try expectEqual(list.visible.map(\.postId), ["1"])
+            coordinator.toggleOrganicHashtag("chai", scope: &scope)
+            try expectEqual(coordinator.activeHashtag, nil)
+        }
+    }
+
+    static func testStructuredShortMarkers() throws {
+        for marker in ["shorts", " #Shorts ", "#SHORT"] {
+            let video = try metricVideo("clip", ["platform": "youtube", "hashtags": [marker]])
+            try expectEqual(video.rankingWindow, .youtubeShorts)
+        }
+        let long = try metricVideo("clip", ["platform": "youtube", "hashtags": ["#Shorts"], "creativeFormat": "YouTube Long-Form"])
+        try expectEqual(long.rankingWindow, .youtubeLong)
+        try expectEqual(try metricVideo("clip", ["hashtags": ["#Shorts"]]).isYouTubeShort, false)
+    }
+
+    static func testLocalHashtagEvidence() throws {
+        let id = "12345678901"
+        func parse(_ observations: [[Any]]) throws -> [String] {
+            let rows: [[String: Any]] = observations.map { ["id": id, "desc": "#Caption", "textExtra": $0] }
+            let data = try JSONSerialization.data(withJSONObject: ["itemList": rows])
+            let html = "<script type=\"application/json\">" + String(decoding: data, as: UTF8.self) + "</script>"
+            return FirecrawlLocalScraper.parseTikTokVideoStats(html: html, expectedID: id).hashtags
+        }
+        let mixed: [Any] = [42, ["hashtagName": " #Tea "]]
+        let invalid: [Any] = [["hashtagName": "#"]]
+        try expectEqual(try parse([mixed]), ["caption", "tea"])
+        try expectEqual(try parse([invalid, mixed]), ["caption", "tea"])
+        try expectEqual(try parse([mixed, []]), ["caption"])
+        try expectEqual(try parse([mixed, [["hashtagName": "coffee"]]]), ["caption"])
+        let composed = [["hashtagName": "Café"]]
+        let decomposed = [["hashtagName": "Cafe\u{301}"]]
+        for rows in [[composed, decomposed], [decomposed, composed]] {
+            try expectEqual(try parse(rows).map { Array($0.utf8) }, ["café", "caption"].map { Array($0.utf8) })
+        }
+    }
+}

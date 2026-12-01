@@ -129,7 +129,7 @@ struct NichePost: Identifiable, Equatable, Sendable {
             postUrl: url,
             thumbnailUrl: v.thumbnailUrl,
             publishedAt: v.publishedAt.map { Date(timeIntervalSince1970: $0) },
-            hashtags: v.hashtags,
+            hashtags: v.hashtags.compactMap(ContentClassifier.normalizedHashtag).uniqued(),
             views: v.views,
             likes: v.likes,
             comments: v.comments,
@@ -139,9 +139,6 @@ struct NichePost: Identifiable, Equatable, Sendable {
             observedMetrics: v.metrics, catalogEvidence: CatalogEvidence(window: window, confirmedAd: v.isConfirmedAd, topic: v.topic)
         )
     }
-
-    static var adHashtags: Set<String> { ContentClassifier.adHashtags }
-    static var genericHashtags: Set<String> { ContentClassifier.genericHashtags }
 
     /// Pure immutable copy-update combinators so callers never hand-copy all 15 fields.
     func withRank(_ newRank: Int) -> NichePost {
@@ -204,29 +201,7 @@ struct NicheSearchResponse: Sendable {
     /// Top co-occurring hashtags computed strictly from organic (non-sponsored) posts,
     /// excluding generic filler tags, ad tags, and the exact search term.
     var organicRelatedHashtags: [(tag: String, count: Int)] {
-        let normalizedQuery = query
-            .lowercased()
-            .components(separatedBy: CharacterSet.alphanumerics.inverted)
-            .joined()
-        var counts: [String: Int] = [:]
-        for post in organicPosts {
-            for tag in Set(post.hashtags) {
-                if NichePost.adHashtags.contains(tag) || NichePost.genericHashtags.contains(tag) {
-                    continue
-                }
-                if !normalizedQuery.isEmpty && tag == normalizedQuery {
-                    continue
-                }
-                counts[tag, default: 0] += 1
-            }
-        }
-        return counts
-            .sorted { lhs, rhs in
-                if lhs.value != rhs.value { return lhs.value > rhs.value }
-                return lhs.key < rhs.key
-            }
-            .prefix(12)
-            .map { (tag: $0.key, count: $0.value) }
+        ContentClassifier.organicTagCounts(in: posts.lazy.filter { !$0.isLikelyAd }.map(\.hashtags), query: query)
     }
 }
 
@@ -593,19 +568,14 @@ enum FirecrawlAlexandriaClient {
     }
 
     private static func parseHashtags(_ raw: Any?, fallbackCaption: String) -> [String] {
-        var found: [String] = []
-        if let list = raw as? [String] {
-            found = list
-        } else if let objs = raw as? [[String: Any]] {
-            found = objs.compactMap { ($0["name"] as? String) ?? ($0["title"] as? String) }
+        let entries = raw as? [Any] ?? []
+        let tags = entries.compactMap { entry -> String? in
+            if let string = entry as? String { return ContentClassifier.normalizedHashtag(string) }
+            guard let object = entry as? [String: Any] else { return nil }
+            return (object["name"] as? String).flatMap(ContentClassifier.normalizedHashtag)
+                ?? (object["title"] as? String).flatMap(ContentClassifier.normalizedHashtag)
         }
-        if found.isEmpty {
-            found = fallbackCaption.matches(of: /#([\p{L}\p{M}\p{N}_]+)/).map { String($0.1) }
-        }
-        let normalized = found
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "#")).lowercased() }
-            .filter { !$0.isEmpty && !$0.contains(where: \.isWhitespace) && !$0.contains("#") }
-        return Array(Set(normalized)).sorted()
+        return tags.isEmpty ? ContentClassifier.titleTags(fallbackCaption).sorted() : Set(tags).sorted()
     }
 }
 
@@ -684,6 +654,31 @@ enum NicheAnalyzer {
         )
     }
 
+    static func relatedSearches(_ suggestions: [String], in payload: SynthesisPayload, fallback: [String]) -> [String] {
+        func words(_ text: String) -> [String] {
+            text.lowercased().matches(of: /[\p{L}\p{M}\p{N}]+/).map { String($0.0) }
+        }
+
+        let tagKeys = Set(payload.organicTopHashtags.map { words($0).joined() })
+        let samples = payload.posts.filter { !$0.likelyAd }.map { post in
+            Set(words(post.caption)).union(post.hashtags.flatMap(words))
+        }
+        let excluded = ContentClassifier.adHashtags.union(ContentClassifier.genericHashtags)
+        var seen: Set<String> = [words(payload.niche).joined()]
+        var accepted: [String] = []
+        for suggestion in suggestions {
+            let phrase = suggestion.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            let tokens = words(phrase)
+            let key = tokens.joined()
+            guard !key.isEmpty, !excluded.contains(key), excluded.isDisjoint(with: tokens),
+                  tagKeys.contains(key) || samples.contains(where: { $0.isSuperset(of: tokens) }),
+                  seen.insert(key).inserted else { continue }
+            accepted.append(phrase)
+            if accepted.count == 5 { break }
+        }
+        return accepted.isEmpty ? fallback : accepted
+    }
+
     static func analyze(_ response: NicheSearchResponse, scope: NicheContentFilter) async -> NicheInsights {
         let fallback = deterministicFallback(response, scope: scope)
         let model = SystemLanguageModel.default
@@ -722,15 +717,12 @@ enum NicheAnalyzer {
                 generating: GeneratedNicheSynthesis.self,
                 options: options
             )
-            let cleanNiches = result.content.relatedNiches
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
             return NicheInsights(
                 scope: scope,
                 overview: result.content.overview,
                 commonPatterns: result.content.commonPatterns,
                 whatToPostNext: result.content.whatToPostNext,
-                relatedNiches: cleanNiches.isEmpty ? fallback.relatedNiches : cleanNiches,
+                relatedNiches: relatedSearches(result.content.relatedNiches, in: payload, fallback: fallback.relatedNiches),
                 dataGaps: result.content.dataGaps,
                 generatedByModel: true
             )
@@ -816,8 +808,9 @@ struct NicheResultList {
         }
         let signals = detect(cohort.map { OutlierMetricItem(id: $0.id, metrics: $0.metrics) })
         outliers = signals
+        let selectedTag = tag.flatMap(ContentClassifier.normalizedHashtag)
         let filtered = cohort.filter { post in
-            (creator == nil || post.handle == creator) && (tag.map { post.hashtags.contains($0) } ?? true)
+            (creator == nil || post.handle == creator) && (selectedTag.map { post.hashtags.contains($0) } ?? true)
                 && (!outliersOnly || signals[post.id] != nil)
         }
         visible = Self.sorted(filtered, by: sort, outliers: signals, library: library, now: now)
@@ -1021,6 +1014,11 @@ final class NicheExplorerCoordinator {
         let warning = warnings.isEmpty ? "The catalog did not confirm the whole selection." : warnings.joined(separator: " · ")
         if count == 0 && !posts.isEmpty { return .failed(message: message + " " + warning) }
         return warnings.isEmpty && count == posts.count ? .succeeded(message) : .partial(message: message, warning: warning)
+    }
+
+    func toggleOrganicHashtag(_ tag: String, scope: inout NicheContentFilter) {
+        activeHashtag = scope == .organic && activeHashtag == tag ? nil : tag
+        scope = .organic
     }
 
     func exploreRelated(_ target: String, current: String, source: NicheSourceMode,
@@ -2087,17 +2085,10 @@ struct NicheExplorerView: View {
                 if !organicTags.isEmpty {
                     SwissFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
                         ForEach(organicTags, id: \.tag) { item in
-                            let isSelected = coordinator.activeHashtag == item.tag
+                            let isSelected = contentFilter == .organic && coordinator.activeHashtag == item.tag
                             HStack(spacing: 5) {
                                 Button {
-                                    if isSelected {
-                                        coordinator.activeHashtag = nil
-                                    } else {
-                                        coordinator.activeHashtag = item.tag
-                                        if contentFilter == .sponsored {
-                                            contentFilter = .organic
-                                        }
-                                    }
+                                    coordinator.toggleOrganicHashtag(item.tag, scope: &contentFilter)
                                 } label: {
                                     Text("#\(item.tag) \(item.count)")
                                         .font(SwissFont.microTabular)
@@ -3867,10 +3858,11 @@ enum FirecrawlLocalScraper {
         }
         func tags(_ key: String, field: String) -> Set<String> {
             let sets = items.compactMap { item -> Set<String>? in
-                guard let entries = item[key] as? [[String: Any]] else { return nil }
-                let tags = entries.compactMap { ($0[field] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    .trimmingCharacters(in: CharacterSet(charactersIn: "#")).lowercased().precomposedStringWithCanonicalMapping }
-                return Set(tags.filter { !$0.isEmpty && !$0.contains(where: \.isWhitespace) && !$0.contains("#") })
+                guard let entries = item[key] as? [Any] else { return nil }
+                let tags = entries.compactMap { entry in
+                    ((entry as? [String: Any])?[field] as? String).flatMap(ContentClassifier.normalizedHashtag)
+                }
+                return tags.isEmpty && !entries.isEmpty ? nil : Set(tags)
             }
             return agreed(sets) ?? []
         }
