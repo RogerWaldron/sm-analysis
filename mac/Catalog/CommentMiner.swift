@@ -2,6 +2,7 @@ import Foundation
 import FoundationModels
 
 struct ScrapedCommentItem: Sendable {
+    var commentID: String? = nil
     let author: String?
     let text: String
     let likes: Int?
@@ -520,41 +521,88 @@ enum CommentMiner {
     }
 
     static func parseComments(from page: FirecrawlLocalScraper.PageResult, platform: Platform) -> [ScrapedCommentItem] {
-        let rawTexts: [String] = switch platform {
-        case .tiktok:
-            {
-                var candidates: [String] = []
-                // 1. Prefer rendered TikTok DOM comment nodes when present.
-                for match in page.html.matches(of: /data-e2e="comment-level-[12]"[^>]*>(.*?)<\/(?:p|span|div)>/) {
-                    let stripped = String(match.1)
-                        .replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
-                    candidates.append(decodeBasicHTMLEntities(stripped))
-                }
-                // 2. Fallback / merge with JSON comment `"text"` payloads (filtered below to exclude
-                //    internal web/i18n keys like `pc_web_explorePage_*` before taking `.prefix(30)`).
-                for match in page.html.matches(of: /"text"\s*:\s*"([^"\\]{5,240})"/) {
-                    candidates.append(String(match.1))
-                }
-                return candidates
-            }()
-        case .youtube:
-            page.html.matches(of: /"contentText"\s*:\s*\{"runs"\s*:\s*\[\{"text"\s*:\s*"([^"\\]{5,240})"/).map { String($0.1) }
+        var structured: [ScrapedCommentItem] = []
+        var rendered: [String] = []
+        func decodeComment(_ item: [String: Any]) {
+            let text: String?
+            let id: String?
+            let author: String?
+            let likes: Int?
+            switch platform {
+            case .tiktok:
+                text = item["text"] as? String
+                id = item["cid"] as? String
+                let user = item["user"] as? [String: Any]
+                author = user?["unique_id"] as? String ?? user?["uniqueId"] as? String ?? user?["nickname"] as? String
+                likes = item["digg_count"] as? Int
+            case .youtube:
+                let content = item["contentText"] as? [String: Any]
+                let runs = content?["runs"] as? [[String: Any]]
+                text = runs?.compactMap { $0["text"] as? String }.joined() ?? content?["simpleText"] as? String
+                id = item["commentId"] as? String
+                author = (item["authorText"] as? [String: Any])?["simpleText"] as? String
+                likes = item["likeCount"] as? Int
+            }
+            if let text { structured.append(.init(commentID: id, author: author, text: text, likes: likes)) }
         }
-        return rawTexts
-            .map {
-                $0.replacingOccurrences(of: "\\n", with: " ")
-                    .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
+        func walk(_ object: Any) {
+            if let list = object as? [Any] { list.forEach(walk); return }
+            guard let fields = object as? [String: Any] else { return }
+            for (key, value) in fields.sorted(by: { $0.key < $1.key }) {
+                if platform == .tiktok, ["comments", "replies", "reply_comment"].contains(key),
+                   let items = value as? [[String: Any]] { items.forEach(decodeComment) }
+                if platform == .youtube, key == "commentRenderer", let item = value as? [String: Any] { decodeComment(item) }
+                walk(value)
             }
-            .filter { candidate in
-                candidate.count <= 320
-                    && !candidate.hasPrefix("http")
-                    && !uiChromePhrases.contains(candidate.lowercased())
-                    && CommentOpportunityAnalyzer.isProcessable(candidate)
+        }
+        func parseJSON(_ text: Substring) {
+            guard let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) else { return }
+            walk(object)
+        }
+        var commentTag: String?
+        var depth = 0
+        var text = ""
+        CatalogHTML.visitPageElements(in: page.html) { element in
+            switch element {
+            case .script(_, let body): parseJSON(body)
+            case .tag(let name, let attrs, _):
+                if let tag = commentTag {
+                    if name == tag { depth += 1 }
+                    if name == "/" + tag {
+                        depth -= 1
+                        if depth == 0 { rendered.append(decodeBasicHTMLEntities(text)); commentTag = nil }
+                    }
+                } else if platform == .tiktok,
+                          let role = CatalogHTML.attributes(in: attrs)["data-e2e"],
+                          ["comment-level-1", "comment-level-2"].contains(role) {
+                    commentTag = name
+                    depth = 1
+                    text = ""
+                }
+            case .text(let body):
+                if commentTag != nil { text += body }
+                else if body.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") { parseJSON(body) }
+            default: break
             }
-            .uniqued { $0.lowercased() }
-            .prefix(30)
-            .map { ScrapedCommentItem(author: nil, text: $0, likes: nil) }
+            return false
+        }
+        if platform == .youtube {
+            YouTubeLocalScraper.scriptObjects(from: page.html, assignment: "ytInitialData").forEach(walk)
+        }
+        func clean(_ raw: String) -> String { raw.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
+        let knownTexts = Set(structured.map { clean($0.text) })
+        let dom = rendered.filter { !knownTexts.contains(clean($0)) }.map { ScrapedCommentItem(author: nil, text: $0, likes: nil) }
+        var ids = Set<String>()
+        var anonymousTexts = Set<[String]>()
+        return (dom + structured).compactMap { item -> ScrapedCommentItem? in
+            let value = clean(item.text)
+            guard value.count <= 320, !value.hasPrefix("http"), !uiChromePhrases.contains(value.lowercased()),
+                  CommentOpportunityAnalyzer.isProcessable(value) else { return nil }
+            if let id = item.commentID {
+                guard ids.insert(id).inserted else { return nil }
+            } else if !anonymousTexts.insert([item.author ?? "", value]).inserted { return nil }
+            return .init(commentID: item.commentID, author: item.author, text: value, likes: item.likes)
+        }.prefix(30).map { $0 }
     }
 
     static func analyzeVoC(comments: [String], topic: String?) async -> VoCInsights {

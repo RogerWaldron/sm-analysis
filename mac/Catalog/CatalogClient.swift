@@ -44,6 +44,7 @@ struct NicheSavePayload: Encodable, Sendable {
 }
 
 struct CommentItemPayload: Encodable, Sendable {
+    let commentId: String?
     let author: String?
     let text: String
     let likes: Int?
@@ -174,6 +175,7 @@ enum CatalogClient {
         source: String,
         session: SessionContext,
         now: Date = Date(),
+        skipDroppedFavorites: Bool = false,
         runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
     ) async throws -> BatchRecordReport {
         guard !posts.isEmpty else { return BatchRecordReport(saved: 0, errors: []) }
@@ -212,13 +214,13 @@ enum CatalogClient {
             )
         }
 
-        return try await recordChecks(checks, runner: runner)
+        return try await recordChecks(checks, skipDroppedFavorites: skipDroppedFavorites, runner: runner)
     }
 
-    static func recordChecks(_ checks: [AccountCheckPayload], runner: CLICommandRunner) async throws -> BatchRecordReport {
+    static func recordChecks(_ checks: [AccountCheckPayload], skipDroppedFavorites: Bool = false, runner: CLICommandRunner) async throws -> BatchRecordReport {
         guard !checks.isEmpty else { return BatchRecordReport(saved: 0, errors: []) }
         return try await withTempJSONFile(checks) { file in
-            let data = try await runner(["record-checks", file.path])
+            let data = try await runner(["record-checks", file.path] + (skipDroppedFavorites ? ["--skip-dropped-favorites"] : []))
             if let report = try? JSONDecoder().decode(BatchRecordReport.self, from: data),
                (0...checks.count).contains(report.saved) {
                 return report
@@ -284,7 +286,7 @@ enum CatalogClient {
         let payload = SaveCommentsPayload(
             platform: video.platform.rawValue,
             postId: video.postId,
-            comments: comments.map { CommentItemPayload(author: $0.author, text: $0.text, likes: $0.likes) }
+            comments: comments.map { CommentItemPayload(commentId: $0.commentID, author: $0.author, text: $0.text, likes: $0.likes) }
         )
         return try await withTempJSONFile(payload) { file in
             let out = try await runner(["save-comments", file.path])
@@ -302,10 +304,10 @@ enum CatalogClient {
         runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
     ) async throws {
         var args = ["tag-video", video.postId, "--platform", video.platform.rawValue]
-        if let brand = brand?.trimmingCharacters(in: .whitespacesAndNewlines), !brand.isEmpty { args += ["--brand", brand] }
-        if let format = format?.trimmingCharacters(in: .whitespacesAndNewlines), !format.isEmpty { args += ["--format", format] }
-        if let hook = hook?.trimmingCharacters(in: .whitespacesAndNewlines), !hook.isEmpty { args += ["--hook", hook] }
-        if let cta = cta?.trimmingCharacters(in: .whitespacesAndNewlines), !cta.isEmpty { args += ["--cta", cta] }
+        if let brand = brand?.trimmingCharacters(in: .whitespacesAndNewlines) { args += ["--brand", brand] }
+        if let format = format?.trimmingCharacters(in: .whitespacesAndNewlines) { args += ["--format", format] }
+        if let hook = hook?.trimmingCharacters(in: .whitespacesAndNewlines) { args += ["--hook", hook] }
+        if let cta = cta?.trimmingCharacters(in: .whitespacesAndNewlines) { args += ["--cta", cta] }
         if let deconstruction {
             try await withTempJSONFile(deconstruction) { file in
                 _ = try await runner(args + ["--deconstruction-file", file.path])

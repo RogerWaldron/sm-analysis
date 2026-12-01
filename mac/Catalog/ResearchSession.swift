@@ -529,9 +529,13 @@ enum ResearchSessionStore {
         _ = saveProfilesResult(profiles, defaults: defaults)
     }
 
-    static func markSessionExpired(profileID: String, expired: Bool, defaults: UserDefaults = .standard) {
+    static func markSessionExpired(profileID: String, matching revision: ResearchSessionProfile? = nil, expired: Bool, defaults: UserDefaults = .standard) {
         var profiles = loadProfiles(defaults: defaults)
         guard let idx = profiles.firstIndex(where: { $0.id == profileID }) else { return }
+        if let revision {
+            let current = profiles[idx]
+            guard current.lastSignedInAt == revision.lastSignedInAt, current.authFilePath == revision.authFilePath else { return }
+        }
         let updated = profiles[idx].withExpired(expired)
         guard updated != profiles[idx] else { return }
         profiles[idx] = updated

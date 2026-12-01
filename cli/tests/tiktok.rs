@@ -4653,3 +4653,38 @@ fn outlier_count_and_age_follow_the_metric_observation() {
     db.save(&check(101_000, json!([{"postId":"0","views":10}])));
     assert!(views_outliers().is_empty());
 }
+
+#[test]
+fn crm_clear_and_stage_only_edits_are_distinct() {
+    let db = Catalog::new();
+    db.ok(&["track", "@alice"]);
+    db.ok(&["set-outreach","alice","--status","contacted","--notes","Quoted 400"]);
+    db.ok(&["set-outreach","alice","--status","active"]);
+    assert_eq!(db.json(&["library"])["creators"][0]["outreachNotes"], "Quoted 400");
+    db.ok(&["set-outreach","alice","--status","active","--notes",""]);
+    assert!(db.json(&["library"])["creators"][0]["outreachNotes"].is_null());
+}
+
+#[test]
+fn clearing_tags_preserves_unedited_fields_and_rejected_deconstruction_preserves_analysis() {
+    let db = Catalog::new();
+    db.save(&check(1000, json!([{"postId":"42","views":10}])));
+    let path = db.0.path().join("analysis.json");
+    let analysis = json!({"hookType":"question","cta":"Download"});
+    fs::write(&path, analysis.to_string()).unwrap();
+    db.ok(&["tag-video","42","--brand","Acme","--hook","Question","--format","Tutorial","--cta","Download",
+            "--deconstruction-file", path.to_str().unwrap()]);
+    db.ok(&["tag-video","42","--brand","","--hook","","--format",""]);
+    for invalid in ["{", r#"{"hookType":false}"#, r#"{"unknown":1}"#] {
+        fs::write(&path, invalid).unwrap();
+        assert!(!db.cmd(&["tag-video","42","--cta","changed","--deconstruction-file",path.to_str().unwrap()]).status.success());
+    }
+    let lib = db.json(&["library"]);
+    let video = &lib["videos"][0];
+    for key in ["brand","creativeFormat","hookType"] { assert!(video[key].is_null()); }
+    assert_eq!(video["ctaText"], "Download");
+    let retained: Value = serde_json::from_str(video["deconstructionJson"].as_str().unwrap()).unwrap();
+    assert_eq!(retained["hookType"], analysis["hookType"]);
+    assert_eq!(retained["cta"], analysis["cta"]);
+    assert_eq!(retained["onScreenHookText"], json!([]));
+}

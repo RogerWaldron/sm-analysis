@@ -346,7 +346,7 @@ enum AnalyticsCore {
     }
 
     static func median(_ values: [Int]) -> Double? {
-        median(values.map(Double.init))
+        median(values.map(Double.init), includingZero: true)
     }
 
     static func video(_ video: Video, matchesTerm term: String, includeHandle: Bool = false) -> Bool {

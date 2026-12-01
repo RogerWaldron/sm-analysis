@@ -216,8 +216,8 @@ struct BatchRefreshDependencies {
                     localBaseURL: baseURL,
                     authHeader: resolved.authHeader
                 )
-                if let profileID = resolved.profile?.id {
-                    await MainActor.run { outcome.sessionHealth.apply(to: profileID) }
+                if let profile = resolved.profile {
+                    await MainActor.run { outcome.sessionHealth.apply(to: profile) }
                 }
                 return outcome.posts
             },
@@ -241,8 +241,8 @@ struct BatchRefreshDependencies {
                         authHeader: resolved.authHeader,
                         skipEnrichmentIDs: skipIDs
                     )
-                    if let profileID = resolved.profile?.id {
-                        await MainActor.run { outcome.sessionHealth.apply(to: profileID) }
+                    if let profile = resolved.profile {
+                        await MainActor.run { outcome.sessionHealth.apply(to: profile) }
                     }
                     return try outcome.windowScrape
                 case .youtubeShorts, .youtubeLong:

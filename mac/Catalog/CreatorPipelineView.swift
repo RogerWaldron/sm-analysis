@@ -198,7 +198,7 @@ struct CreatorPipelineView: View {
                                         get: { creator.effectiveOutreach },
                                         set: { newStage in
                                             if newStage != creator.effectiveOutreach {
-                                                onUpdateOutreach(creator.id, newStage, creator.outreachNotes)
+                                                onUpdateOutreach(creator.id, newStage, nil)
                                             }
                                         }
                                     )) {

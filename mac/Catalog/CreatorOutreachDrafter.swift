@@ -132,9 +132,27 @@ enum CreatorOutreachDrafter {
         )
     }
 
+    struct RefinementInput: Equatable {
+        let draft: CreatorOutreachDraft
+        let context: String
+        let message: String
+    }
+
+    @MainActor static func refine(
+        current: () -> RefinementInput,
+        enhance: (RefinementInput) async -> (CreatorOutreachDraft?, String?),
+        publish: (CreatorOutreachDraft?, String?) -> Void
+    ) async {
+        let input = current()
+        let (result, note) = await enhance(input)
+        guard current() == input, !Task.isCancelled else { return }
+        publish(result, note)
+    }
+
     static func enhanceWithAI(
         base: CreatorOutreachDraft,
         productContext: String,
+        message: String? = nil,
         timeoutSeconds: Double = 10
     ) async -> (draft: CreatorOutreachDraft?, note: String?) {
         let model = SystemLanguageModel.default
@@ -142,6 +160,7 @@ enum CreatorOutreachDrafter {
             return (nil, "Apple Intelligence unavailable — showing structured draft.")
         }
         let payload: [String: Any] = [
+            "currentDraft": message ?? base.message,
             "creatorHandle": "@\(base.creatorHandle.rawValue)",
             "platform": base.platformLabel,
             "tone": base.tone.rawValue,
@@ -373,16 +392,19 @@ struct CreatorOutreachSheet: View {
     private func enhanceDraft() {
         enhancing = true
         statusNote = nil
-        let current = draft
-        let context = productContext
         Task {
             defer { enhancing = false }
-            let (enhanced, note) = await CreatorOutreachDrafter.enhanceWithAI(base: current, productContext: context)
-            if let enhanced {
-                draft = enhanced
-                editableMessage = enhanced.message
-            }
-            statusNote = note
+            await CreatorOutreachDrafter.refine(current: {
+                .init(draft: draft, context: productContext, message: editableMessage)
+            }, enhance: { input in
+                await CreatorOutreachDrafter.enhanceWithAI(base: input.draft, productContext: input.context, message: input.message)
+            }, publish: { enhanced, note in
+                if let enhanced {
+                    draft = enhanced
+                    editableMessage = enhanced.message
+                }
+                statusNote = note
+            })
         }
     }
 

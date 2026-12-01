@@ -932,6 +932,11 @@ final class NicheExplorerCoordinator {
         return task
     }
 
+    func publishSearch(query: String, currentQuery: String, source: NicheSourceMode, publish: () -> Void) {
+        guard !Task.isCancelled, source == .alexandria, query == currentQuery else { return }
+        publish()
+    }
+
     @discardableResult
     func runOperation(
         initialStatus: ExplorerStatus,
@@ -950,7 +955,15 @@ final class NicheExplorerCoordinator {
         return task
     }
 
+    func advance(to progress: ExplorerStatus) -> Bool {
+        guard !Task.isCancelled else { return false }
+        status = progress
+        return true
+    }
+
     func cancelAll() {
+        status = .idle
+        analysisState = .idle
         operationTask?.cancel()
         operationTask = nil
         analysisTask?.cancel()
@@ -1332,6 +1345,8 @@ struct NicheExplorerView: View {
             }
         }
         .onChange(of: query) { _, _ in
+            if coordinator.status.isSearching { coordinator.cancelAll() }
+            response = nil
             activeHashtag = nil
             activeCreatorFilter = nil
             selectedIDs.removeAll()
@@ -1350,6 +1365,7 @@ struct NicheExplorerView: View {
             }
         }
         .onChange(of: sourceMode) { _, _ in
+            if coordinator.status.isSearching { coordinator.cancelAll() }
             activeHashtag = nil
             activeCreatorFilter = nil
             selectedIDs.removeAll()
@@ -2473,6 +2489,7 @@ struct NicheExplorerView: View {
                 let suggestions = platform == .youtube
                     ? try await YouTubeLocalScraper.scrapeSuggestedSearches(keyword: q, localBaseURL: base, authHeader: authHeader)
                     : try await FirecrawlLocalScraper.scrapeSuggestedSearches(keyword: q, localBaseURL: base, authHeader: authHeader)
+                try Task.checkCancellation()
                 try await onSaveNiche(q, platform, session, suggestions, nil)
                 return .succeeded("Saved \(suggestions.count) \(platform.displayName) suggested search(es) (\(resolved.matchedReason)) for \"\(q)\" into SQLite.")
             } catch {
@@ -2494,6 +2511,7 @@ struct NicheExplorerView: View {
                 let users = platform == .youtube
                     ? try await YouTubeLocalScraper.scrapeTopCreators(topic: q, localBaseURL: base, authHeader: authHeader)
                     : try await FirecrawlLocalScraper.scrapeTopUsers(topic: q, localBaseURL: base, authHeader: authHeader)
+                try Task.checkCancellation()
                 try await onSaveNiche(q, platform, session, nil, users)
                 return .succeeded("Saved \(users.count) top \(platform.displayName) creator(s) (\(resolved.matchedReason)) for \"\(q)\" into SQLite.")
             } catch {
@@ -2534,8 +2552,8 @@ struct NicheExplorerView: View {
                 authHeader: resolved.authHeader,
                 skipEnrichmentIDs: frozenIDs
             )
-            if let profileID = resolved.profile?.id {
-                outcome.sessionHealth.apply(to: profileID)
+            if let profile = resolved.profile {
+                outcome.sessionHealth.apply(to: profile)
             }
             scrape = try outcome.windowScrape
         case .youtubeShorts, .youtubeLong:
@@ -2611,20 +2629,22 @@ struct NicheExplorerView: View {
                 let suggestions = platform == .youtube
                     ? try await YouTubeLocalScraper.scrapeSuggestedSearches(keyword: q, localBaseURL: base, authHeader: authHeader)
                     : try await FirecrawlLocalScraper.scrapeSuggestedSearches(keyword: q, localBaseURL: base, authHeader: authHeader)
+                try Task.checkCancellation()
                 try await onSaveNiche(q, platform, session, suggestions, nil)
                 notes.append("\(suggestions.count) suggestions")
             } catch { failures.append("Suggestions: \(error.localizedDescription)") }
 
-            coordinator.status = .scraping("2/3 Scraping top 10 \(platform.displayName) creators…")
+            guard coordinator.advance(to: .scraping("2/3 Scraping top 10 \(platform.displayName) creators…")) else { return .idle }
             do {
                 let users = platform == .youtube
                     ? try await YouTubeLocalScraper.scrapeTopCreators(topic: q, localBaseURL: base, authHeader: authHeader)
                     : try await FirecrawlLocalScraper.scrapeTopUsers(topic: q, localBaseURL: base, authHeader: authHeader)
+                try Task.checkCancellation()
                 try await onSaveNiche(q, platform, session, nil, users)
                 notes.append("\(users.count) creators")
             } catch { failures.append("Creators: \(error.localizedDescription)") }
 
-            coordinator.status = .scraping("3/3 Scraping \(window.shortLabel) Top 100 window…")
+            guard coordinator.advance(to: .scraping("3/3 Scraping \(window.shortLabel) Top 100 window…")) else { return .idle }
             do {
                 let summary = try await scrapeWindowPosts(
                     topic: q,
@@ -2646,6 +2666,24 @@ struct NicheExplorerView: View {
         }
     }
 
+    @MainActor static func refreshMetadata(platform: Platform,
+        suggestions: () async throws -> [String], creators: () async throws -> [ScrapedNicheUser],
+        save: ([String]?, [ScrapedNicheUser]?) async throws -> Void
+    ) async -> [String] {
+        var failures: [String] = []
+        var terms: [String]?
+        var users: [ScrapedNicheUser]?
+        do { try Task.checkCancellation(); terms = try await suggestions() }
+        catch { failures.append("\(platform.displayName) suggestions: \(error.localizedDescription)") }
+        do { try Task.checkCancellation(); users = try await creators() }
+        catch { failures.append("\(platform.displayName) creators: \(error.localizedDescription)") }
+        if (terms != nil || users != nil) && !Task.isCancelled {
+            do { try await save(terms, users) }
+            catch { failures.append("\(platform.displayName) metadata: \(error.localizedDescription)") }
+        }
+        return failures
+    }
+
     private func scrapeBothPlatforms() {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
@@ -2661,7 +2699,7 @@ struct NicheExplorerView: View {
             // is never consumed by optional suggestions/users metadata scrapes beforehand.
             for win in RankingWindow.allCases {
                 let resolved = win.platform == .tiktok ? ttResolved : ytResolved
-                coordinator.status = .scraping("Scraping \(win.shortLabel) Top 100 (\(resolved.matchedReason)) for \"\(q)\"…")
+                guard coordinator.advance(to: .scraping("Scraping \(win.shortLabel) Top 100 (\(resolved.matchedReason)) for \"\(q)\"…")) else { return .idle }
                 do {
                     let summary = try await scrapeWindowPosts(
                         topic: q,
@@ -2678,25 +2716,18 @@ struct NicheExplorerView: View {
                 }
             }
 
-            coordinator.status = .scraping("Updating suggestions & top creators for \"\(q)\"…")
-            do {
-                let ttSug = try await FirecrawlLocalScraper.scrapeSuggestedSearches(keyword: q, localBaseURL: base, authHeader: ttResolved.authHeader)
-                let ttUsers = try? await FirecrawlLocalScraper.scrapeTopUsers(topic: q, localBaseURL: base, authHeader: ttResolved.authHeader)
-                if !ttSug.isEmpty || (ttUsers?.isEmpty == false) {
-                    try await onSaveNiche(q, .tiktok, ttResolved.context, ttSug.isEmpty ? nil : ttSug, ttUsers)
-                }
-            } catch {
-                failures.append("TikTok metadata: \(error.localizedDescription)")
-            }
-
-            do {
-                let ytSug = try await YouTubeLocalScraper.scrapeSuggestedSearches(keyword: q, localBaseURL: base, authHeader: ytResolved.authHeader)
-                let ytUsers = try? await YouTubeLocalScraper.scrapeTopCreators(topic: q, localBaseURL: base, authHeader: ytResolved.authHeader)
-                if !ytSug.isEmpty || (ytUsers?.isEmpty == false) {
-                    try await onSaveNiche(q, .youtube, ytResolved.context, ytSug.isEmpty ? nil : ytSug, ytUsers)
-                }
-            } catch {
-                failures.append("YouTube metadata: \(error.localizedDescription)")
+            guard coordinator.advance(to: .scraping("Updating suggestions & top creators for \"\(q)\"…")) else { return .idle }
+            for platform in [Platform.tiktok, .youtube] {
+                let resolved = platform == .tiktok ? ttResolved : ytResolved
+                failures += await Self.refreshMetadata(platform: platform, suggestions: {
+                    platform == .tiktok
+                        ? try await FirecrawlLocalScraper.scrapeSuggestedSearches(keyword: q, localBaseURL: base, authHeader: resolved.authHeader)
+                        : try await YouTubeLocalScraper.scrapeSuggestedSearches(keyword: q, localBaseURL: base, authHeader: resolved.authHeader)
+                }, creators: {
+                    platform == .tiktok
+                        ? try await FirecrawlLocalScraper.scrapeTopUsers(topic: q, localBaseURL: base, authHeader: resolved.authHeader)
+                        : try await YouTubeLocalScraper.scrapeTopCreators(topic: q, localBaseURL: base, authHeader: resolved.authHeader)
+                }, save: { try await onSaveNiche(q, platform, resolved.context, $0, $1) })
             }
 
             return multiStepScrapeStatus(
@@ -2722,7 +2753,6 @@ struct NicheExplorerView: View {
         let currentQuery = query
         let currentSort = apiSort
         let currentLimit = resultLimit
-        let currentScope = contentFilter
 
         coordinator.runOperation(initialStatus: .searching) {
             do {
@@ -2734,8 +2764,10 @@ struct NicheExplorerView: View {
                     localBaseURL: currentLocalURL,
                     apiKey: apiKey
                 )
-                response = result
-                runAnalysis(result, scope: currentScope)
+                coordinator.publishSearch(query: currentQuery, currentQuery: query, source: sourceMode) {
+                    response = result
+                    if let activeResponse { runAnalysis(activeResponse, scope: contentFilter) }
+                }
                 return .idle
             } catch let err as FirecrawlError {
                 if case .termsRequired(let url, let message) = err {
@@ -2774,27 +2806,58 @@ enum FirecrawlLocalScraper {
         let html: String
         let links: [String]
 
-        var showsNoResults: Bool {
-            let labels = ["no results", "no results found", "no results found.", "no users found", "no suggestions found"]
-            return markdown.split(whereSeparator: \.isNewline).contains { line in
-                labels.contains(line.trimmingCharacters(in: .whitespaces).lowercased())
-            } || html.firstMatch(of: /(?i)>\s*No (?:results|users|suggestions) found[.!]?\s*</) != nil
-              || html.firstMatch(of: /"messageRenderer"\s*:\s*\{\s*"text"\s*:\s*\{\s*"runs"\s*:\s*\[\s*\{\s*"text"\s*:\s*"No results found"/) != nil
+        enum ResultKind: String { case videos, users, suggestions }
+        var showsNoResults: Bool { showsNoResults(for: .videos) }
+
+        func showsNoResults(for kind: ResultKind) -> Bool {
+            let labels = ["no results", "no results found", "no \(kind.rawValue) found"]
+            func matches(_ text: Substring) -> Bool {
+                let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: ".!")).lowercased()
+                return labels.contains(clean)
+            }
+            var found = false
+            CatalogHTML.visitPageElements(in: html) { element in
+                if case let .text(text) = element { found = matches(text) }
+                return found
+            }
+            if found || markdown.split(whereSeparator: \.isNewline).contains(where: matches) { return true }
+            return YouTubeLocalScraper.scriptObjects(from: html, assignment: "ytInitialData").contains {
+                Self.hasEmptyResultRenderer($0)
+            }
+        }
+
+        private static func hasEmptyResultRenderer(_ object: Any) -> Bool {
+            if let list = object as? [Any] { return list.contains(where: hasEmptyResultRenderer) }
+            guard let fields = object as? [String: Any] else { return false }
+            if let renderer = fields["messageRenderer"] as? [String: Any],
+               let text = renderer["text"] as? [String: Any],
+               let runs = text["runs"] as? [[String: Any]],
+               runs.compactMap({ $0["text"] as? String }).joined().lowercased() == "no results found" { return true }
+            return fields.values.contains(where: hasEmptyResultRenderer)
         }
 
         func hasEmptyList(keys: [String]) -> Bool {
-            for text in [markdown, html] {
-                guard let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}"), start < end,
-                      let root = try? JSONSerialization.jsonObject(with: Data(text[start...end].utf8)) as? [String: Any],
-                      successfulEnvelope(root) else { continue }
+            func confirmsEmpty(_ text: Substring) -> Bool {
+                guard let root = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+                      successfulEnvelope(root) else { return false }
                 let body = root["data"] as? [String: Any] ?? root
-                if successfulEnvelope(body), keys.contains(where: { (body[$0] as? [Any])?.isEmpty == true }) { return true }
+                return successfulEnvelope(body) && keys.contains { (body[$0] as? [Any])?.isEmpty == true }
             }
-            return false
+            if confirmsEmpty(markdown[...]) || confirmsEmpty(html[...]) { return true }
+            var confirmed = false
+            CatalogHTML.visitPageElements(in: html) { element in
+                switch element {
+                case .script(_, let body), .text(let body): confirmed = confirmsEmpty(body)
+                default: break
+                }
+                return confirmed
+            }
+            return confirmed
         }
 
-        func verified<T>(_ results: [T], emptyKeys: [String] = []) throws -> [T] {
-            guard !results.isEmpty || showsNoResults || hasEmptyList(keys: emptyKeys) else {
+        func verified<T>(_ results: [T], kind: ResultKind = .videos, emptyKeys: [String] = []) throws -> [T] {
+            guard !results.isEmpty || showsNoResults(for: kind) || hasEmptyList(keys: emptyKeys) else {
                 throw FirecrawlError.invalidResponse("Could not identify the requested results in the scraped page.")
             }
             return results
@@ -2928,7 +2991,7 @@ enum FirecrawlLocalScraper {
                 URLQueryItem(name: "t", value: ts),
             ])
             let page = try await scrapePage(url: searchURL, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
-            suggestions += try page.verified(extractSuggestions(from: page, original: trimmed))
+            suggestions += try page.verified(extractSuggestions(from: page, original: trimmed), kind: .suggestions)
         }
         return dedupeStrings(
             suggestions.filter { SwissLanguageFilter.isEnglishSuggestion($0) },
@@ -2976,7 +3039,7 @@ enum FirecrawlLocalScraper {
             URLQueryItem(name: "t", value: ts),
         ])
         let page = try await scrapePage(url: url, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
-        return try page.verified(parseUsers(from: page, limit: 10), emptyKeys: ["user_list", "userList"])
+        return try page.verified(parseUsers(from: page, limit: 10), kind: .users, emptyKeys: ["user_list", "userList"])
     }
 
     private static func parseUsers(from page: PageResult, limit: Int) -> [ScrapedNicheUser] {
@@ -3141,11 +3204,11 @@ enum FirecrawlLocalScraper {
         case valid
         case expired
 
-        func apply(to profileID: String, defaults: UserDefaults = .standard) {
+        func apply(to profile: ResearchSessionProfile, defaults: UserDefaults = .standard) {
             switch self {
             case .notApplicable: break
-            case .valid: ResearchSessionStore.markSessionExpired(profileID: profileID, expired: false, defaults: defaults)
-            case .expired: ResearchSessionStore.markSessionExpired(profileID: profileID, expired: true, defaults: defaults)
+            case .valid: ResearchSessionStore.markSessionExpired(profileID: profile.id, matching: profile, expired: false, defaults: defaults)
+            case .expired: ResearchSessionStore.markSessionExpired(profileID: profile.id, matching: profile, expired: true, defaults: defaults)
             }
         }
     }

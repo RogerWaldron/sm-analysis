@@ -251,6 +251,10 @@ enum CreativeDeconstructor {
         guard FileManager.default.isReadableFile(atPath: lessonURL.path) else { return }
         let data = try Data(contentsOf: lessonURL)
         guard var json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        guard json["recordingId"] as? String == "\(video.platform.rawValue):\(video.postId)",
+              (json["postId"] as? String ?? video.postId) == video.postId,
+              (json["platform"] as? String ?? video.platform.rawValue) == video.platform.rawValue,
+              (json["movie"] as? String ?? "source.mp4") == movieURL.lastPathComponent else { return }
         let encoded = try JSONEncoder().encode(deconstruction)
         json["deconstruction"] = try JSONSerialization.jsonObject(with: encoded)
         let updated = try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys])

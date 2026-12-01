@@ -2,6 +2,7 @@ import AVFoundation
 import Foundation
 import FoundationModels
 import Speech
+import UniformTypeIdentifiers
 
 // MARK: - Domain Types
 
@@ -1965,11 +1966,12 @@ enum VideoCreatorWorkspaceIO {
             let ext = srcURL.pathExtension.isEmpty ? "mp4" : srcURL.pathExtension
             let stagedName = "source.\(ext)"
             let stagedURL = root.appending(path: stagedName)
-            if fileManager.fileExists(atPath: stagedURL.path) {
-                try? fileManager.removeItem(at: stagedURL)
+            let link = root.appending(path: UUID().uuidString)
+            defer { try? fileManager.removeItem(at: link) }
+            try fileManager.createSymbolicLink(at: link, withDestinationURL: srcURL)
+            guard rename(link.path, stagedURL.path) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
             }
-            // Symlink avoids copying large MP4s during live preview iteration.
-            try fileManager.createSymbolicLink(at: stagedURL, withDestinationURL: srcURL)
             previewVideoSrc = stagedName
             exportVideoSrc = "assets/\(stagedName)"
         }
@@ -1984,37 +1986,83 @@ enum VideoCreatorWorkspaceIO {
         return (htmlURL, root, bundle)
     }
 
+    private static func sourceAssetName(_ path: String) -> String {
+        let ext = URL(fileURLWithPath: path).pathExtension
+        return "source.\(ext.isEmpty ? "mp4" : ext)"
+    }
+
+    /// Older exports could leave detached clips without a matching manifest entry.
+    /// Preserve such a folder and publish a clean sibling until its asset ownership is clear.
+    private static func exportAssets(in project: URL, owner: HyperframesStoryboard, fileManager: FileManager) throws -> [String] {
+        let assets = project.appending(path: "assets")
+        guard (try? fileManager.destinationOfSymbolicLink(atPath: assets.path)) == nil else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
+        guard fileManager.fileExists(atPath: assets.path) else { return [] }
+        let named = owner.sourceVideoPath.map(sourceAssetName)
+        return try fileManager.contentsOfDirectory(atPath: assets.path).filter { name in
+            let url = assets.appending(path: name)
+            return name == named || (url.deletingPathExtension().lastPathComponent == "source"
+                && UTType(filenameExtension: url.pathExtension)?.conforms(to: .movie) == true)
+        }
+    }
+
     /// Exports a complete standalone HyperFrames project folder ready for `npx hyperframes`.
     static func exportProject(
         storyboard: HyperframesStoryboard,
         to parentDirectory: URL,
         fileManager: FileManager = .default
     ) throws -> URL {
+        try fileManager.createDirectory(at: parentDirectory, withIntermediateDirectories: true)
+        let fd = open(parentDirectory.path, O_RDONLY)
+        guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        defer { close(fd) }
+        guard flock(fd, LOCK_EX) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+
         let slug = HyperframesHTMLCompiler.slugify(storyboard.title)
-        let projectDir = parentDirectory.appending(path: slug, directoryHint: .isDirectory)
-        try fileManager.createDirectory(at: projectDir, withIntermediateDirectories: true)
+        var destination = parentDirectory.appending(path: slug)
+        var template: URL?
+        var oldAssets: [String] = []
+        var suffix = 1
+        while fileManager.fileExists(atPath: destination.path) || (try? fileManager.destinationOfSymbolicLink(atPath: destination.path)) != nil {
+            if (try? destination.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true,
+               (try? fileManager.destinationOfSymbolicLink(atPath: destination.appending(path: "storyboard.json").path)) == nil,
+               let data = try? Data(contentsOf: destination.appending(path: "storyboard.json")),
+               let owner = try? JSONDecoder().decode(HyperframesStoryboard.self, from: data), owner.id == storyboard.id {
+                let names = try exportAssets(in: destination, owner: owner, fileManager: fileManager)
+                let recorded = owner.sourceVideoPath.map(sourceAssetName)
+                let canReplace = names.allSatisfy { $0 == recorded }
+                if template == nil || canReplace {
+                    template = destination
+                    oldAssets = names
+                }
+                if canReplace { break }
+            }
+            suffix += 1
+            destination = parentDirectory.appending(path: "\(slug)-\(suffix)")
+        }
+        let projectDir = parentDirectory.appending(path: ".export-\(UUID().uuidString)")
+        defer { try? fileManager.removeItem(at: projectDir) }
+        if let template {
+            try fileManager.copyItem(at: template, to: projectDir)
+            for asset in oldAssets {
+                try fileManager.removeItem(at: projectDir.appending(path: "assets").appending(path: asset))
+            }
+        } else {
+            try fileManager.createDirectory(at: projectDir, withIntermediateDirectories: false)
+        }
 
         var exportVideoRel: String? = nil
         if let path = storyboard.sourceVideoPath {
             let assetsDir = projectDir.appending(path: "assets", directoryHint: .isDirectory)
             try fileManager.createDirectory(at: assetsDir, withIntermediateDirectories: true)
-            let srcURL = URL(fileURLWithPath: path)
-            let ext = srcURL.pathExtension.isEmpty ? "mp4" : srcURL.pathExtension
-            let dest = assetsDir.appending(path: "source.\(ext)")
-            let source = srcURL.resolvingSymlinksInPath().standardizedFileURL
+            let source = URL(fileURLWithPath: path).resolvingSymlinksInPath()
             guard fileManager.isReadableFile(atPath: source.path) else {
                 throw CocoaError(.fileReadNoSuchFile, userInfo: [NSFilePathErrorKey: path])
             }
-            if source != dest.resolvingSymlinksInPath().standardizedFileURL {
-                let staging = assetsDir.appending(path: UUID().uuidString)
-                defer { try? fileManager.removeItem(at: staging) }
-                try fileManager.copyItem(at: source, to: staging)
-                // Both paths are in assetsDir, so rename installs the finished copy atomically.
-                guard rename(staging.path, dest.path) == 0 else {
-                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-                }
-            }
-            exportVideoRel = "assets/source.\(ext)"
+            let name = sourceAssetName(path)
+            try fileManager.copyItem(at: source, to: assetsDir.appending(path: name))
+            exportVideoRel = "assets/\(name)"
         }
 
         let bundle = HyperframesHTMLCompiler.compile(
@@ -2028,7 +2076,11 @@ enum VideoCreatorWorkspaceIO {
         try storyboard.prompt.write(to: projectDir.appending(path: "PROMPT.txt"), atomically: true, encoding: .utf8)
         let storyboardData = try JSONEncoder().encode(storyboard)
         try storyboardData.write(to: projectDir.appending(path: "storyboard.json"), options: .atomic)
-        return projectDir
+        let flags = UInt32(template == destination ? RENAME_SWAP : RENAME_EXCL)
+        guard renamex_np(projectDir.path, destination.path, flags) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        return destination
     }
 
     static func defaultExportParentDirectory(mediaFolder: String?, fileManager: FileManager = .default) -> URL {

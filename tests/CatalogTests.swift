@@ -76,7 +76,7 @@ private func decodeCreator(
     return try JSONDecoder().decode(Creator.self, from: data)
 }
 
-private actor AsyncGate {
+actor AsyncGate {
     private var started = false
     private var startWaiters: [CheckedContinuation<Void, Never>] = []
     private var releaseWaiters: [CheckedContinuation<Void, Error>] = []
@@ -134,6 +134,18 @@ private actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Owned export destinations and obsolete assets", testExportOwnership),
+            ("Export rollback and dangling preview links", testExportRollback),
+            ("Topic writes and session health revisions", testCatalogRevisions),
+            ("Niche Explorer cancellation and source changes", testExplorerRevision),
+            ("Metadata replacement and list-specific empty evidence", testMetadataOutcomes),
+            ("Conflicting player identities through discovery", testDisputedPlayerOwners),
+            ("Frozen favorites across stats and quiet refresh", testAutomaticFavoriteWrites),
+            ("Creative tag edits and stale deconstruction", testAdEdits),
+            ("Comment provenance, identity and quote fidelity", testCommentFidelity),
+            ("Research quotes, measured zeros and CSV line breaks", testReportFidelity),
+            ("Outreach refinement preserves intervening edits", testOutreachEdits),
+            ("Sidecar recording ownership", testLessonOwner),
             ("Failed TikTok search preserves a ranking", testFailedTikTokRanking),
             ("Inert TikTok search scripts preserve a ranking", testInertTikTokRanking),
             ("YouTube card and player owner agreement", testCardPlayerOwnerAgreement),
@@ -974,7 +986,7 @@ struct CatalogTests {
     private static func testAnalyticsAndOutliers() async throws {
         try expectEqual(AnalyticsCore.median([100, 300, 200]), 200.0)
         try expectEqual(AnalyticsCore.median([100, 200, 300, 400]), 250.0)
-        try expectEqual(AnalyticsCore.median([0, 0]), nil)
+        try expectEqual(AnalyticsCore.median([0, 0]), 0)
 
         let fixedNow = Date(timeIntervalSince1970: 1_700_000_000 + 10 * 86_400)
         let video = try decodeVideo(

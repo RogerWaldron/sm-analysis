@@ -303,7 +303,12 @@ enum CatalogCommand {
     /// Import a timestamped creator or playlist check from JSON.
     RecordCheck { file: PathBuf },
     /// Import a batch of timestamped checks from a JSON array in a single SQLite transaction.
-    RecordChecks { file: PathBuf },
+    RecordChecks {
+        file: PathBuf,
+        /// Exclude automatic measurements for a favorite dropped from every tracked window.
+        #[arg(long)]
+        skip_dropped_favorites: bool,
+    },
     /// Update follower/subscriber counts for multiple creators in one transaction.
     SetFollowersBatch { file: PathBuf },
     /// Override automatic ad/organic classification for a single post (auto, ad, or organic).
@@ -676,6 +681,24 @@ fn is_internal_comment_key(raw: &str) -> bool {
         return true;
     }
     text.split('.').filter(|s| !s.is_empty()).count() >= 3
+}
+
+/// Older CLI clients supplied a subset of the fields written by the macOS editor.
+fn read_deconstruction(path: &Path) -> Result<String> {
+    let mut value: serde_json::Value = crate::read(path)?;
+    let fields = value.as_object_mut().context("deconstruction must be an object")?;
+    let strings = ["hookType", "hookSummary", "creativeFormat", "marketingAngle", "appRevealTiming", "cta", "transcriptExcerpt"];
+    ensure!(strings.iter().any(|key| fields.contains_key(*key)) || fields.contains_key("onScreenHookText"),
+        "deconstruction contains no analysis fields");
+    for key in strings {
+        ensure!(fields.entry(key).or_insert_with(|| serde_json::json!("")).is_string(), "{key} must be text");
+    }
+    let lines = fields.entry("onScreenHookText").or_insert_with(|| serde_json::json!([]));
+    ensure!(lines.as_array().is_some_and(|items| items.iter().all(serde_json::Value::is_string)),
+        "onScreenHookText must contain strings");
+    ensure!(fields.entry("generatedByModel").or_insert_with(|| serde_json::json!(false)).is_boolean(),
+        "generatedByModel must be boolean");
+    Ok(value.to_string())
 }
 
 fn save_comments(db: &mut Connection, file: &Path) -> Result<usize> {
@@ -1490,7 +1513,7 @@ struct BatchRecordReport {
     errors: Vec<String>,
 }
 
-fn record_batch(db: &mut Connection, file: &Path) -> Result<BatchRecordReport> {
+fn record_batch(db: &mut Connection, file: &Path, skip_dropped_favorites: bool) -> Result<BatchRecordReport> {
     let file = fs::canonicalize(file).context("opening batch creator checks")?;
     let checks: Vec<Check> = crate::read(&file)?;
     let base = file.parent().context("check batch must be a file")?;
@@ -1501,6 +1524,15 @@ fn record_batch(db: &mut Connection, file: &Path) -> Result<BatchRecordReport> {
     for check in checks {
         let plat = check.platform.as_str().to_owned();
         let posts: Vec<_> = check.videos.iter().map(|video| video.post_id.trim().to_owned()).collect();
+        if skip_dropped_favorites {
+            ensure!(check.single_post && posts.len() == 1, "automatic measurements require one post per check");
+            let frozen = tx.query_row("SELECT EXISTS(SELECT 1 FROM video v
+                WHERE v.platform=?1 AND v.post=?2 AND v.favorite=1
+                AND EXISTS(SELECT 1 FROM window_membership w WHERE w.platform=v.platform AND w.post=v.post AND w.status='dropped')
+                AND NOT EXISTS(SELECT 1 FROM window_membership w WHERE w.platform=v.platform AND w.post=v.post AND w.status<>'dropped'))",
+                params![plat, posts[0]], |r| r.get::<_, bool>(0))?;
+            if frozen { continue; }
+        }
         let entry_tx = tx.savepoint()?;
         match store_observation_check(&entry_tx, check, base) {
             Ok(_) => {
@@ -2855,8 +2887,8 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             tx.commit()?;
         }
         CatalogCommand::RecordCheck { file } => record(&mut db, &file)?,
-        CatalogCommand::RecordChecks { file } => {
-            let report = record_batch(&mut db, &file)?;
+        CatalogCommand::RecordChecks { file, skip_dropped_favorites } => {
+            let report = record_batch(&mut db, &file, skip_dropped_favorites)?;
             println!("{}", serde_json::to_string(&report)?);
         }
         CatalogCommand::SetFollowersBatch { file } => {
@@ -3050,10 +3082,9 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             let clean_notes = notes
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
                 .map(str::to_owned);
             let updated = db.execute(
-                "UPDATE creator SET outreach_status=?1, outreach_notes=COALESCE(?2, outreach_notes) WHERE id=?3",
+                "UPDATE creator SET outreach_status=?1, outreach_notes=NULLIF(COALESCE(?2, outreach_notes),'') WHERE id=?3",
                 params![status.as_str(), clean_notes, &creator_id],
             )?;
             ensure!(updated == 1, "unknown creator ID: {creator_id}");
@@ -3067,26 +3098,19 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             cta,
             deconstruction_file,
         } => {
-            let deconstruction = match deconstruction_file {
-                Some(path) => Some(
-                    fs::read_to_string(&path)
-                        .with_context(|| format!("opening {}", path.display()))?,
-                ),
-                None => None,
-            };
+            let deconstruction = deconstruction_file.as_deref().map(read_deconstruction).transpose()?;
             let clean = |v: Option<String>| {
                 v.as_deref()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
                     .map(str::to_owned)
             };
             let updated = db.execute(
                 "UPDATE video
-                 SET brand = COALESCE(?1, brand),
-                     creative_format = COALESCE(?2, creative_format),
+                 SET brand = NULLIF(COALESCE(?1, brand), ''),
+                     creative_format = NULLIF(COALESCE(?2, creative_format), ''),
                      format_observed_at = CASE WHEN ?2 IS NULL THEN format_observed_at END,
-                     hook_type = COALESCE(?3, hook_type),
-                     cta_text = COALESCE(?4, cta_text),
+                     hook_type = NULLIF(COALESCE(?3, hook_type), ''),
+                     cta_text = NULLIF(COALESCE(?4, cta_text), ''),
                      deconstruction_json = COALESCE(?5, deconstruction_json)
                  WHERE platform=?6 AND post=?7",
                 params![

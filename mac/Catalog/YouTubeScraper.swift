@@ -10,7 +10,8 @@ struct YouTubeVideoDetails: Equatable, Sendable {
     let views: Int?
     let likes: Int?
     let publishedAt: Date?
-    let handle: CreatorHandle?
+    let owners: Set<CreatorHandle>
+    var handle: CreatorHandle? { owners.agreedValue }
     let durations: Set<Int>
 
     var title: String? { titles.agreedValue }
@@ -97,7 +98,7 @@ enum YouTubeLocalScraper {
                 for match in page.html.matches(of: /"refinementCardRenderer".*?"simpleText"\s*:\s*"([^"\\]{2,80})"/) {
                     suggestions.append(String(match.1))
                 }
-                suggestions = try page.verified(suggestions)
+                suggestions = try page.verified(suggestions, kind: .suggestions)
             }
         }
         return dedupe(suggestions.filter { SwissLanguageFilter.isEnglishSuggestion($0) }, excluding: trimmed, limit: 15)
@@ -124,7 +125,7 @@ enum YouTubeLocalScraper {
         ]
         guard let url = components.url?.absoluteString else { return [] }
         let page = try await FirecrawlLocalScraper.scrapePage(url: url, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
-        return try page.verified(parseChannels(from: page, limit: 10))
+        return try page.verified(parseChannels(from: page, limit: 10), kind: .users)
     }
 
     static func scrapeTopicVideos(
@@ -393,6 +394,7 @@ enum YouTubeLocalScraper {
             // Ranking can use the player's format evidence even when publishing fresh metrics is frozen.
             let details = frozen(post) ? nil : player
             let resolvedHandle: CreatorHandle = {
+                if player.owners.count > 1 { return CreatorHandle("youtube_creator") }
                 guard let owner = player.handle, !owner.isPlaceholder else { return post.handle }
                 if post.handle.isPlaceholder { return frozen(post) ? post.handle : owner }
                 return owner == post.handle ? owner : CreatorHandle("youtube_creator")
@@ -427,12 +429,16 @@ enum YouTubeLocalScraper {
             )
         }
 
-        let remainingPlaceholders = afterWatchEnrichment.filter { $0.handle.isPlaceholder && !frozen($0) }.map(\.postId)
+        func canResolve(_ post: NichePost) -> Bool {
+            guard post.handle.isPlaceholder, !frozen(post) else { return false }
+            return cache.details[post.postId]?.owners.isEmpty != false
+        }
+        let remainingPlaceholders = afterWatchEnrichment.filter(canResolve).map(\.postId)
         let missing = remainingPlaceholders.filter { cache.requestedHandles.insert($0).inserted }
         let handles = await resolveCreatorHandles(for: missing, httpLoader: httpLoader)
         cache.handles.merge(handles) { _, new in new }
         return afterWatchEnrichment.map { post in
-            guard post.handle.isPlaceholder, !frozen(post), let realHandle = cache.handles[post.postId] else { return post }
+            guard canResolve(post), let realHandle = cache.handles[post.postId] else { return post }
             return NichePost(
                 rank: post.rank,
                 platform: post.platform,
@@ -568,7 +574,7 @@ enum YouTubeLocalScraper {
             }
         }
         return YouTubeVideoDetails(titles: titles, views: views.agreedValue, likes: likes.agreedValue,
-                                   publishedAt: dates.agreedValue, handle: handles.agreedValue, durations: durations)
+                                   publishedAt: dates.agreedValue, owners: handles, durations: durations)
     }
 
     private static func standaloneWatchResponse(in html: String) -> (player: [String: Any], metadata: String)? {
@@ -1349,7 +1355,7 @@ enum YouTubeLocalScraper {
         return (ids.isEmpty ? !needsDocumentID : ids == [expectedID]) ? title : nil
     }
 
-    private static func scriptObjects(from html: String, assignment name: String, firstOnly: Bool = false) -> [Any] {
+    static func scriptObjects(from html: String, assignment name: String, firstOnly: Bool = false) -> [Any] {
         // Tokenize only inline JavaScript. The first alternative consumes strings and comments
         // so assignment-like examples inside them never enter the JSON decoder.
         let assignment = #"(?<![\w.$])(?:(?:window\s*\.\s*)?\#(name)|window\s*\[\s*["']\#(name)["']\s*\])\s*=\s*(?=[{\[])"#

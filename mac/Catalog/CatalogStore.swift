@@ -51,6 +51,7 @@ final class CatalogStore {
     @ObservationIgnored private var activeTask: Task<Void, Never>?
     @ObservationIgnored private var healthTask: Task<Void, Never>?
 
+    @ObservationIgnored private var topicWrites: [String: (id: UUID, task: Task<Void, Never>)] = [:]
     @ObservationIgnored private var reloadRevision = 0
     @ObservationIgnored private var publishedRevision = 0
 
@@ -173,8 +174,14 @@ final class CatalogStore {
     func updateTopicState(_ term: String, to state: TopicWorkspaceState) -> Task<Void, Never>? {
         let key = AnalyticsCore.normalizedTerm(term)
         guard !key.isEmpty else { return nil }
-        return Task { [weak self] in
+        let previous = topicWrites[key]?.task
+        let id = UUID()
+        let task = Task { [weak self] in
+            await previous?.value
             guard let self else { return }
+            defer {
+                if self.topicWrites[key]?.id == id { self.topicWrites[key] = nil }
+            }
             do {
                 try await CatalogClient.setTopicState(term: key, state: state, runner: self.cliRunner)
                 try await self.reload()
@@ -182,6 +189,8 @@ final class CatalogStore {
                 self.error = error.localizedDescription
             }
         }
+        topicWrites[key] = (id, task)
+        return task
     }
 
     @discardableResult
@@ -283,11 +292,11 @@ final class CatalogStore {
                     authHeader: ttResolved.authHeader,
                     httpLoader: httpLoader
                 )
-                if let profileID = ttResolved.profile?.id {
-                    outcome.sessionHealth.apply(to: profileID, defaults: defaults)
+                if let profile = ttResolved.profile {
+                    outcome.sessionHealth.apply(to: profile, defaults: defaults)
                 }
                 if !outcome.posts.isEmpty {
-                    _ = try await importNichePosts(outcome.posts, topic: term, source: "Auto refresh TikTok", session: ttResolved.context)
+                    _ = try await importNichePosts(outcome.posts, topic: term, source: "Auto refresh TikTok", session: ttResolved.context, skipDroppedFavorites: true)
                 }
                 if !outcome.collectionSucceeded { failures.append("TikTok (\(term)): incomplete collection") }
             } catch {
@@ -303,7 +312,7 @@ final class CatalogStore {
                     httpLoader: httpLoader
                 )
                 if !ytPosts.isEmpty {
-                    _ = try await importNichePosts(ytPosts, topic: term, source: "Auto refresh YouTube", session: ytResolved.context)
+                    _ = try await importNichePosts(ytPosts, topic: term, source: "Auto refresh YouTube", session: ytResolved.context, skipDroppedFavorites: true)
                 }
             } catch {
                 failures.append("YouTube (\(term)): \(error.localizedDescription)")
@@ -346,7 +355,7 @@ final class CatalogStore {
         try await downloadVideo(url: url, topic: topic, handle: handle, cookieFile: cookieFile, bucket: .ad)
     }
 
-    func importNichePosts(_ posts: [NichePost], topic: String, source: String, session: SessionContext) async throws -> Int {
+    func importNichePosts(_ posts: [NichePost], topic: String, source: String, session: SessionContext, skipDroppedFavorites: Bool = false) async throws -> Int {
         let owners = Dictionary(library.videos.map { ($0.postKey, $0.handle) }, uniquingKeysWith: { _, latest in latest })
         let attributedPosts = posts.map { post in
             guard post.handle.isPlaceholder, let owner = owners[post.postKey], !owner.isPlaceholder else { return post }
@@ -359,6 +368,7 @@ final class CatalogStore {
                 source: source,
                 session: session,
                 now: now(),
+                skipDroppedFavorites: skipDroppedFavorites,
                 runner: cliRunner
             )
         }
@@ -475,7 +485,7 @@ final class CatalogStore {
         let measuredIDs = Set(checks.filter { $0.platform == "youtube" }.compactMap { $0.videos.first?.postId })
         let ownersOnly = resolvedOwners.filter { !measuredIDs.contains($0.key) }
         let ownerCount = try await saveYouTubeOwners(ownersOnly)
-        let report = try await CatalogClient.recordChecks(checks, runner: cliRunner)
+        let report = try await CatalogClient.recordChecks(checks, skipDroppedFavorites: true, runner: cliRunner)
         let videosUpdated = ownerCount + report.saved
         if report.saved > 0 { try await reload() }
         if !report.issues.isEmpty { throw WindowSyncRejections(saved: videosUpdated, errors: report.issues) }

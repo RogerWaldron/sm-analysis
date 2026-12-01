@@ -8,7 +8,7 @@ private func player(_ fields: String, id: String = focusID) -> String {
     #"<script>var ytInitialPlayerResponse={"videoDetails":{"videoId":"\#(id)"\#(fields)}};</script>"#
 }
 
-private func fixtureLoader(search: String, watch: String = "") throws -> HTTPDataLoader {
+func fixtureLoader(search: String, watch: String = "") throws -> HTTPDataLoader {
     let rendered = try JSONSerialization.data(withJSONObject: ["data": ["html": search, "markdown": "", "links": []]])
     return { request in
         let url = request.url!
@@ -34,7 +34,7 @@ private func shorts(_ search: String, _ watch: String, at seconds: Double) async
 }
 
 @MainActor
-private func withCatalog(_ body: (CatalogStore, @escaping CLICommandRunner) async throws -> Void) async throws {
+func withCatalog(_ body: (CatalogStore, @escaping CLICommandRunner) async throws -> Void) async throws {
     let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: directory) }
@@ -491,7 +491,7 @@ extension CatalogTests {
     }
 }
 
-private func require<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #line) throws -> T {
+func require<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #line) throws -> T {
     guard let value else { throw TestFailure(description: "Missing fixture value at \(file):\(line)") }
     return value
 }

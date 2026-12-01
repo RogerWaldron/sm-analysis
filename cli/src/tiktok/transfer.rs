@@ -82,7 +82,42 @@ fn download_with_agent(offered_url: &str, referer: &str, movie: &Path, agent: &s
         })
 }
 
-pub(super) fn download_post_url(post_url: &str, cookie: &str, movie: &Path) -> Result<()> {
+fn playback_url(html: &str, post: &str) -> Result<String> {
+    use serde_json::Value;
+    use std::collections::BTreeSet;
+
+    fn collect(value: &Value, post: &str, urls: &mut BTreeSet<String>) {
+        match value {
+            Value::Object(fields) => {
+                if fields.get("id").is_some_and(|id| id.as_str() == Some(post) || id.as_u64().is_some_and(|n| n.to_string() == post))
+                    && let Some(url) = value.pointer("/video/playAddr").and_then(Value::as_str)
+                {
+                    urls.insert(url.to_owned());
+                }
+                for child in fields.values() { collect(child, post, urls); }
+            }
+            Value::Array(items) => { for item in items { collect(item, post, urls); } }
+            _ => {}
+        }
+    }
+
+    let mut urls = BTreeSet::new();
+    if let Ok(value) = serde_json::from_str(html) {
+        collect(&value, post, &mut urls);
+    } else {
+        let scripts = regex::Regex::new(r"(?is)<!--.*?-->|<template\b[^>]*>.*?</template\s*>|<script\b[^>]*>(.*?)</script\s*>")?;
+        for capture in scripts.captures_iter(html) {
+            if let Some(body) = capture.get(1)
+                && let Ok(value) = serde_json::from_str(body.as_str()) {
+                collect(&value, post, &mut urls);
+            }
+        }
+    }
+    ensure!(urls.len() == 1, "no unambiguous playback URL for requested TikTok post");
+    Ok(urls.pop_first().unwrap())
+}
+
+pub(super) fn download_post_url(post_url: &str, post_id: &str, cookie: &str, movie: &Path) -> Result<()> {
     const BROWSER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36";
     let page = Url::parse(post_url)?;
     let header = super::cookies::tiktok_header(cookie, &page)?;
@@ -112,14 +147,28 @@ pub(super) fn download_post_url(post_url: &str, cookie: &str, movie: &Path) -> R
             );
             Ok::<_, anyhow::Error>(response.text().await?)
         })?;
-    let play_addr = regex::Regex::new(r#""playAddr"\s*:\s*("(?:\\.|[^"\\])*")"#)?;
-    let capture = play_addr
-        .captures(&html)
-        .context("TikTok post contains no playback URL")?;
-    let url: String = serde_json::from_str(&capture[1])?;
+    let url = playback_url(&html, post_id)?;
     ensure!(
         allowed_redirect(&Url::parse(&url)?),
         "invalid TikTok playback destination"
     );
     download_with_agent(&url, post_url, movie, BROWSER_AGENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::playback_url;
+
+    #[test]
+    fn playback_belongs_to_the_requested_post() {
+        let wanted = r#"{"id":"42","video":{"playAddr":"https://v.tiktokcdn.com/42"}}"#;
+        let related = r#"{"id":"77","video":{"playAddr":"https://v.tiktokcdn.com/77"}}"#;
+        for items in [format!("{related},{wanted}"), format!("{wanted},{related}")] {
+            let html = format!("<script type='application/json'>[{}]</script>", items);
+            assert_eq!(playback_url(&html, "42").unwrap(), "https://v.tiktokcdn.com/42");
+            assert!(playback_url(&html, "8").is_err());
+        }
+        let conflict = wanted.replace("/42", "/different");
+        assert!(playback_url(&format!("[{wanted},{conflict}]"), "42").is_err());
+    }
 }

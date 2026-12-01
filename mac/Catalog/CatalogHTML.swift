@@ -48,6 +48,7 @@ enum CatalogHTML {
             } else { continue }
             if stop(element) { return }
         }
+        if templateDepth == 0, !remaining.isEmpty { _ = stop(.text(remaining)) }
     }
 
     static func decodeHTMLEntities(_ raw: String) -> String {

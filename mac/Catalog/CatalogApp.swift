@@ -691,9 +691,7 @@ struct CatalogView: View {
                         onUpdateOutreach: { status, notes in
                             var args = ["set-outreach", creator.id, "--status", status.rawValue]
                             let trimmed = notes.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !trimmed.isEmpty {
-                                args += ["--notes", trimmed]
-                            }
+                            args += ["--notes", trimmed]
                             run(args)
                         },
                         onLinkPlatform: {

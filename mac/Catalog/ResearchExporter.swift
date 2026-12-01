@@ -22,10 +22,16 @@ enum ResearchExporter {
     }
 
     static func csvEscape(_ raw: String) -> String {
-        if raw.contains(",") || raw.contains("\"") || raw.contains("\n") {
+        if raw.contains(",") || raw.contains("\"") || raw.rangeOfCharacter(from: .newlines) != nil {
             return "\"\(raw.replacingOccurrences(of: "\"", with: "\"\""))\""
         }
         return raw
+    }
+
+    static func customerQuotes(from videos: [Video]) -> [(author: String?, text: String, likes: Int?)] {
+        videos.flatMap(\.usableComments)
+            .sorted { ($0.likes ?? -1) > ($1.likes ?? -1) }
+            .map { ($0.author, $0.text, $0.likes) }
     }
 
     static func nicheReportMarkdown(
@@ -36,7 +42,7 @@ enum ResearchExporter {
         topVideos: [Video],
         outliers: [PostKey: PostOutlierSummary],
         hashtags: [(tag: String, count: Int)],
-        comments: [(handle: CreatorHandle, text: String, likes: Int?)]
+        comments: [(author: String?, text: String, likes: Int?)]
     ) -> String {
         let views = scopedVideos.compactMap(\.views).sorted()
         let medViews = AnalyticsCore.median(views).map(SwissNumber.compact) ?? "—"
@@ -79,7 +85,8 @@ enum ResearchExporter {
             lines.append("## Voice of Customer Highlights")
             lines.append("")
             for c in comments.prefix(8) {
-                lines.append("- \"\(c.text)\" — *@\(c.handle)*")
+                let signature = c.author.map { " — *\($0)*" } ?? ""
+                lines.append("- \"\(c.text)\"\(signature)")
             }
             lines.append("")
         }

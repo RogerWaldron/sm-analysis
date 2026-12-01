@@ -286,6 +286,7 @@ struct AdExplorerView: View {
                         try await onSetAdOverride(ad, state)
                     }
                 )
+                .id(ad.postKey)
                 .inspectorColumnWidth(min: 260, ideal: 310, max: 380)
             }
         }
@@ -752,6 +753,32 @@ struct AdExplorerView: View {
     }
 }
 
+struct AdTagDraft: Equatable {
+    let post: PostKey
+    var brand: String
+    var format: String
+    var hook: String
+    var cta: String
+
+    init(video: Video) {
+        post = video.postKey
+        brand = video.brand ?? ""
+        format = video.creativeFormat ?? ""
+        hook = video.hookType ?? ""
+        cta = video.ctaText ?? ""
+    }
+
+    func changes(from video: Video) -> (brand: String?, format: String?, hook: String?, cta: String?) {
+        let saved = Self(video: video)
+        return (brand == saved.brand ? nil : brand, format == saved.format ? nil : format,
+                hook == saved.hook ? nil : hook, cta == saved.cta ? nil : cta)
+    }
+
+    func publish(ifCurrent current: Self?, _ apply: () -> Void) {
+        if current == self { apply() }
+    }
+}
+
 private struct AdInspector: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let video: Video
@@ -1058,11 +1085,20 @@ private struct AdInspector: View {
         }
     }
 
+    private var editedTags: AdTagDraft {
+        var tags = AdTagDraft(video: video)
+        tags.brand = brandDraft
+        tags.format = formatDraft
+        tags.hook = hookDraft
+        tags.cta = ctaDraft
+        return tags
+    }
+
     private func syncDrafts() {
         brandDraft = video.brand ?? ""
-        formatDraft = video.creativeFormat ?? video.parsedDeconstruction?.creativeFormat ?? ""
-        hookDraft = video.hookType ?? video.parsedDeconstruction?.hookType ?? ""
-        ctaDraft = video.ctaText ?? video.parsedDeconstruction?.cta ?? ""
+        formatDraft = video.creativeFormat ?? ""
+        hookDraft = video.hookType ?? ""
+        ctaDraft = video.ctaText ?? ""
     }
 
     private func saveTags() {
@@ -1072,14 +1108,8 @@ private struct AdInspector: View {
         Task {
             defer { localBusy = false }
             do {
-                try await onTagVideo(
-                    video,
-                    brandDraft.isEmpty ? nil : brandDraft,
-                    formatDraft.isEmpty ? nil : formatDraft,
-                    hookDraft.isEmpty ? nil : hookDraft,
-                    ctaDraft.isEmpty ? nil : ctaDraft,
-                    video.parsedDeconstruction
-                )
+                let changes = editedTags.changes(from: video)
+                try await onTagVideo(video, changes.brand, changes.format, changes.hook, changes.cta, nil)
                 inspectorMessage = "Saved tags."
             } catch {
                 inspectorError = error.localizedDescription
@@ -1091,14 +1121,13 @@ private struct AdInspector: View {
         localBusy = true
         inspectorMessage = nil
         inspectorError = nil
+        let input = editedTags
         Task {
             defer { localBusy = false }
             do {
                 let decon = try await CreativeDeconstructor.deconstruct(video: video)
+                guard input == editedTags else { return }
                 try? CreativeDeconstructor.persistIntoLessonJSON(for: video, deconstruction: decon)
-                formatDraft = decon.creativeFormat
-                hookDraft = decon.hookType
-                ctaDraft = decon.cta
                 try await onTagVideo(
                     video,
                     brandDraft.isEmpty ? nil : brandDraft,
@@ -1107,6 +1136,11 @@ private struct AdInspector: View {
                     decon.cta,
                     decon
                 )
+                input.publish(ifCurrent: editedTags) {
+                    formatDraft = decon.creativeFormat
+                    hookDraft = decon.hookType
+                    ctaDraft = decon.cta
+                }
                 inspectorMessage = decon.generatedByModel ? "Deconstructed with Apple Intelligence." : "Deconstructed locally."
             } catch {
                 inspectorError = error.localizedDescription

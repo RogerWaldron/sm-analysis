@@ -633,7 +633,7 @@ pub(super) fn download_url(
     if !movie.is_file() {
         let staging = tempdir_in(bucket_dir)?;
         let staged_movie = staging.path().join("source.mp4");
-        super::transfer::download_post_url(&link.url, cookie, &staged_movie)?;
+        super::transfer::download_post_url(&link.url, &link.post_id, cookie, &staged_movie)?;
         helper::<()>(&["verify"], Some(&staged_movie)).context("checking the downloaded movie")?;
         let data = json!({
             "platform": "tiktok",

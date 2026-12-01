@@ -357,13 +357,6 @@ struct SearchTermDashboardView: View {
         return unique.filter { SwissLanguageFilter.isEnglishSuggestion($0) }
     }
 
-    private var savedComments: [(handle: CreatorHandle, text: String, likes: Int?)] {
-        topBreakoutVideos.flatMap { video in
-            video.usableComments.map { (handle: video.handle, text: $0.text, likes: $0.likes) }
-        }
-        .sorted { ($0.likes ?? -1) > ($1.likes ?? -1) }
-    }
-
     private var customKeywordsForTerm: [CustomOpportunityKeyword] {
         library.customKeywords(forTerm: term)
     }
@@ -620,7 +613,7 @@ struct SearchTermDashboardView: View {
                                 topVideos: topBreakoutVideos,
                                 outliers: outliers,
                                 hashtags: organicHashtags,
-                                comments: savedComments
+                                comments: ResearchExporter.customerQuotes(from: topBreakoutVideos)
                             )
                             let slug = term.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }.joined(separator: "-")
                             if let name = ResearchExporter.saveText(md, defaultFilename: "\(slug.isEmpty ? "niche" : slug)-report.md", fileType: .plainText) {
