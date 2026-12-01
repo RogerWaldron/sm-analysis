@@ -3,17 +3,25 @@ import SwiftUI
 enum CommandPaletteAction: Identifiable {
     case route(WorkspaceRoute, title: String, subtitle: String)
     case topic(term: String, isSaved: Bool, videoCount: Int)
-    case creator(id: String, name: String, summary: String)
+    case creator(id: String, name: String, summary: String, handles: [CreatorHandle])
     case scrapeQuery(term: String)
     case batchRefresh
 
-    var id: String {
+    enum ID: Hashable {
+        case route(WorkspaceRoute)
+        case topic(String)
+        case creator(String)
+        case discover(String)
+        case batchRefresh
+    }
+
+    var id: ID {
         switch self {
-        case .route(let r, _, _): "route:\(r.hashValue)"
-        case .topic(let term, _, _): "topic:\(term.lowercased())"
-        case .creator(let id, _, _): "creator:\(id)"
-        case .scrapeQuery(let term): "scrape:\(term.lowercased())"
-        case .batchRefresh: "action:batch-refresh"
+        case .route(let route, _, _): .route(route)
+        case .topic(let term, _, _): .topic(AnalyticsCore.normalizedTerm(term))
+        case .creator(let id, _, _, _): .creator(id)
+        case .scrapeQuery(let term): .discover(AnalyticsCore.normalizedTerm(term))
+        case .batchRefresh: .batchRefresh
         }
     }
 
@@ -21,7 +29,7 @@ enum CommandPaletteAction: Identifiable {
         switch self {
         case .route(_, let title, _): title
         case .topic(let term, _, _): term
-        case .creator(_, let name, _): name
+        case .creator(_, let name, _, _): name
         case .scrapeQuery(let term): "Explore \"\(term)\" in Niche Explorer"
         case .batchRefresh: "Refresh All Niches & Tracked Creators"
         }
@@ -41,29 +49,17 @@ enum CommandPaletteAction: Identifiable {
         switch self {
         case .route(_, _, let subtitle): subtitle
         case .topic(_, _, let count): "\(count) video\(count == 1 ? "" : "s")"
-        case .creator(_, _, let summary): summary
+        case .creator(_, _, let summary, _): summary
         case .scrapeQuery: "TikTok + YouTube"
         case .batchRefresh: "Momentum snapshot"
         }
     }
 }
 
-struct CommandPaletteSheet: View {
-    let allTerms: [String]
-    let savedNiches: Set<String>
-    let library: Library
-    let onSelect: (CommandPaletteAction) -> Void
+struct CommandPaletteIndex {
+    private let actions: [CommandPaletteAction]
 
-    @Environment(\.dismiss) private var dismiss
-    @State private var query = ""
-    @State private var selectedIndex = 0
-    @FocusState private var searchFocused: Bool
-
-    private var normalizedQuery: String {
-        query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    }
-
-    private var items: [CommandPaletteAction] {
+    init(allTerms: [String], savedNiches: Set<String>, creators: [Creator], videoCount: (String) -> Int) {
         let workspaces: [CommandPaletteAction] = [
             .route(.risingFeed, title: "Rising Feed", subtitle: "View growth, breakouts & recent ads"),
             .route(.scorecard, title: "Compare Niches", subtitle: "Scorecard across TikTok, Shorts & Long-Form"),
@@ -78,52 +74,97 @@ struct CommandPaletteSheet: View {
 
         let topicItems: [CommandPaletteAction] = allTerms.map { term in
             let q = AnalyticsCore.normalizedTerm(term)
-            let count = AnalyticsCore.videos(in: library, matchingTerm: term).count
+            let count = videoCount(term)
             return .topic(term: term, isSaved: savedNiches.contains(q), videoCount: count)
         }
 
-        let creatorItems: [CommandPaletteAction] = library.creators.filter(\.isTracked).map { creator in
-            .creator(id: creator.id, name: creator.displayName, summary: "\(creator.platformSummary) · \(creator.effectiveOutreach.label)")
+        let creatorItems: [CommandPaletteAction] = creators.filter(\.isTracked).map { creator in
+            .creator(id: creator.id, name: creator.displayName, summary: "\(creator.platformSummary) · \(creator.effectiveOutreach.label)",
+                     handles: creator.accounts.map(\.handle))
         }
 
-        let combined = workspaces + topicItems + creatorItems
-        guard !normalizedQuery.isEmpty else {
-            return Array(combined.prefix(16))
-        }
+        actions = workspaces + topicItems + creatorItems
+    }
 
-        var filtered = combined.filter { item in
-            item.title.lowercased().contains(normalizedQuery)
-                || item.detail.lowercased().contains(normalizedQuery)
-                || item.kicker.lowercased().contains(normalizedQuery)
+    func results(for query: String) -> CommandPaletteResults {
+        let limit = 16
+        let raw = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = AnalyticsCore.normalizedTerm(raw)
+        guard !key.isEmpty else { return CommandPaletteResults(items: Array(actions.prefix(limit))) }
+
+        let handleKey = CreatorHandle(key).canonical
+        var exact: [CommandPaletteAction] = []
+        var partial: [CommandPaletteAction] = []
+        for action in actions {
+            let handles: [CreatorHandle]
+            if case .creator(_, _, _, let linked) = action { handles = linked } else { handles = [] }
+            let title = AnalyticsCore.normalizedTerm(action.title)
+            if title == key || (!handleKey.isEmpty && handles.contains { $0.canonical == handleKey }) {
+                exact.append(action)
+                if exact.count == limit - 1 { break }
+            } else if partial.count < limit - 1,
+                      title.contains(key) || action.detail.lowercased().contains(key) || action.kicker.lowercased().contains(key)
+                      || (!handleKey.isEmpty && handles.contains { $0.canonical.contains(handleKey) }) {
+                partial.append(action)
+            }
         }
-        let cleanRaw = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleanRaw.isEmpty {
-            filtered.append(.scrapeQuery(term: cleanRaw))
-        }
-        return Array(filtered.prefix(16))
+        let matches = exact + partial.prefix(limit - 1 - exact.count)
+        return CommandPaletteResults(items: matches + [.scrapeQuery(term: raw)])
+    }
+}
+
+struct CommandPaletteResults {
+    let items: [CommandPaletteAction]
+
+    func selected(_ id: CommandPaletteAction.ID?) -> CommandPaletteAction? {
+        items.first { $0.id == id } ?? items.first
+    }
+
+    func adjacent(to id: CommandPaletteAction.ID?, forward: Bool) -> CommandPaletteAction.ID? {
+        guard !items.isEmpty else { return nil }
+        let current = items.firstIndex { $0.id == id } ?? 0
+        let offset = forward ? 1 : items.count - 1
+        return items[(current + offset) % items.count].id
+    }
+}
+
+struct CommandPaletteSheet: View {
+    let index: CommandPaletteIndex
+    let onSelect: (CommandPaletteAction) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    @State private var selectedID: CommandPaletteAction.ID?
+    @FocusState private var searchFocused: Bool
+
+    private func updateQuery(_ value: String) {
+        guard query != value else { return }
+        query = value
+        selectedID = nil
+    }
+
+    private func open(_ action: CommandPaletteAction) {
+        dismiss()
+        onSelect(action)
     }
 
     var body: some View {
-        let currentItems = items
-        let clampedIndex = currentItems.isEmpty ? 0 : min(max(0, selectedIndex), currentItems.count - 1)
+        let results = index.results(for: query)
+        let active = results.selected(selectedID)
 
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
                 SwissKicker("⌘K")
-                TextField("Jump to niche, creator, view, or search a new keyword…", text: $query)
+                TextField("Jump to niche, creator, view, or search a new keyword…", text: Binding(get: { query }, set: updateQuery))
                     .textFieldStyle(.plain)
                     .font(.system(size: 14, weight: .medium))
                     .focused($searchFocused)
                     .onSubmit {
-                        if currentItems.indices.contains(clampedIndex) {
-                            let target = currentItems[clampedIndex]
-                            dismiss()
-                            onSelect(target)
-                        }
+                        if let active { open(active) }
                     }
                 if !query.isEmpty {
                     Button {
-                        query = ""
+                        updateQuery("")
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.system(size: 12))
@@ -145,11 +186,10 @@ struct CommandPaletteSheet: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(currentItems.enumerated()), id: \.element.id) { index, item in
-                            let isActive = index == clampedIndex
+                        ForEach(results.items) { item in
+                            let isActive = item.id == active?.id
                             Button {
-                                dismiss()
-                                onSelect(item)
+                                open(item)
                             } label: {
                                 HStack(spacing: 12) {
                                     Text(item.kicker)
@@ -186,17 +226,16 @@ struct CommandPaletteSheet: View {
                             .id(item.id)
                             .onHover { hovering in
                                 if hovering {
-                                    selectedIndex = index
+                                    selectedID = item.id
                                 }
                             }
                             SwissHairline()
                         }
                     }
                 }
-                .onChange(of: clampedIndex) { _, newIdx in
-                    if currentItems.indices.contains(newIdx) {
-                        proxy.scrollTo(currentItems[newIdx].id, anchor: .center)
-                    }
+                .onChange(of: active?.id) { _, id in
+                    selectedID = id
+                    if let id { proxy.scrollTo(id, anchor: .center) }
                 }
             }
 
@@ -206,7 +245,7 @@ struct CommandPaletteSheet: View {
                 Text("↵ Open")
                 Text("Esc Close")
                 Spacer()
-                Text("\(currentItems.count) result\(currentItems.count == 1 ? "" : "s")")
+                Text("\(results.items.count) result\(results.items.count == 1 ? "" : "s")")
             }
             .font(SwissFont.kicker.monospacedDigit())
             .foregroundStyle(SwissColor.inkTertiary)
@@ -217,20 +256,16 @@ struct CommandPaletteSheet: View {
         .frame(minWidth: 520, idealWidth: 580, minHeight: 340, idealHeight: 420)
         .background(SwissColor.surface)
         .onAppear {
-            selectedIndex = 0
             searchFocused = true
         }
-        .onChange(of: query) { _, _ in
-            selectedIndex = 0
-        }
         .onKeyPress(.downArrow) {
-            guard !currentItems.isEmpty else { return .ignored }
-            selectedIndex = (clampedIndex + 1) % currentItems.count
+            guard let next = results.adjacent(to: active?.id, forward: true) else { return .ignored }
+            selectedID = next
             return .handled
         }
         .onKeyPress(.upArrow) {
-            guard !currentItems.isEmpty else { return .ignored }
-            selectedIndex = (clampedIndex - 1 + currentItems.count) % currentItems.count
+            guard let next = results.adjacent(to: active?.id, forward: false) else { return .ignored }
+            selectedID = next
             return .handled
         }
     }

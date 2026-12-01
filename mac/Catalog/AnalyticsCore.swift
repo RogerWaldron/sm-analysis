@@ -368,7 +368,7 @@ enum AnalyticsCore {
         guard !q.isEmpty else { return false }
         let inTopic = video.topic?.lowercased().contains(q) == true
         let inTitle = video.title?.lowercased().contains(q) == true
-        let inTags = video.hashtags.contains { $0.contains(q) }
+        let inTags = video.hashtags.contains { normalizedTerm($0).contains(q) }
         let inHandle = includeHandle && video.handle.canonical.contains(q)
         return video.windowMemberships.contains { normalizedTerm($0.term) == q } || inTopic || inTitle || inTags || inHandle
     }

@@ -1650,3 +1650,67 @@ extension CatalogTests {
         try expectEqual(valid.viewsDeltaPercent, -1)
     }
 }
+
+extension CatalogTests {
+    static func testCommandPaletteSelection() throws {
+        let a = CommandPaletteAction.route(.allVideos, title: "All", subtitle: "")
+        let b = CommandPaletteAction.topic(term: "Tea", isSaved: false, videoCount: 1)
+        let c = CommandPaletteAction.creator(id: "tea", name: "Tea", summary: "", handles: [])
+        let initial = CommandPaletteResults(items: [a, b, c])
+        try expectEqual(initial.selected(nil)?.id, .route(.allVideos))
+        try expectEqual(initial.adjacent(to: a.id, forward: false), c.id)
+        try expectEqual(initial.adjacent(to: c.id, forward: true), a.id)
+        let updated = CommandPaletteAction.creator(id: "tea", name: "Tea Studio", summary: "", handles: [])
+        let inserted = CommandPaletteResults(items: [.batchRefresh, a, b, updated])
+        try expectEqual(inserted.selected(c.id)?.title, "Tea Studio")
+        try expectEqual(inserted.adjacent(to: c.id, forward: false), b.id)
+        try expectEqual(CommandPaletteResults(items: [b, a]).selected(c.id)?.id, .topic("tea"))
+        try expectEqual(CommandPaletteResults(items: []).adjacent(to: c.id, forward: false), nil)
+        try expectEqual(CommandPaletteResults(items: []).selected(c.id)?.id, nil)
+    }
+
+    static func testCommandPaletteSearch() throws {
+        let studio = try decodeCreator(id: "winner", displayName: "Video", accounts: [
+            ("tiktok", "one", nil), ("youtube", "FieldNotes", nil),
+        ])
+        let untracked = try decodeCreator(id: "retired", displayName: "FieldNotes", accounts: [("youtube", "FieldNotes", nil)],
+                                         tracksContent: false, tracksAds: false)
+        let unlinked = try decodeCreator(id: "empty", displayName: "Studio", accounts: [])
+        let terms = (1...24).map { "Topic \($0)" }
+        var measured: [String] = []
+        let index = CommandPaletteIndex(allTerms: terms, savedNiches: [], creators: [untracked, unlinked, studio]) { term in
+            measured.append(term)
+            return 2
+        }
+        let crowded = index.results(for: "  ViDeO  ").items
+        try expectEqual(crowded.count, 16)
+        try expectEqual(crowded.first?.id, .creator("winner"))
+        guard case .scrapeQuery(let raw)? = crowded.last else { throw TestFailure(description: "Missing discovery action") }
+        try expectEqual(raw, "ViDeO")
+        try expectEqual(index.results(for: "  ").items.count, 16)
+        try expect(index.results(for: "  ").items.allSatisfy { $0.kicker != "DISCOVER" }, "An empty query must not open discovery")
+        for query in ["@FIELDNOTES", "fieldnotes", "@fieldn"] {
+            try expectEqual(index.results(for: query).items.map(\.id), [.creator("winner"), .discover(query.lowercased())])
+        }
+        let platforms = index.results(for: "TikTok").items.map(\.id)
+        try expect(platforms.contains(.creator("winner")), "A linked TikTok account must be searchable")
+        try expect(!platforms.contains(.creator("empty")), "Missing accounts must not imply a platform")
+        try expectEqual(unlinked.platformSummary, "No linked accounts")
+        try expectEqual(index.results(for: "2 videos").items.first?.id, .topic("topic 1"))
+        try expectEqual(measured, terms)
+        let rebuilt = CommandPaletteIndex(allTerms: terms, savedNiches: [], creators: []) { _ in 3 }
+        try expectEqual(rebuilt.results(for: "Topic 1").items.first?.detail, "3 videos")
+    }
+
+    static func testCommandPaletteHashtagCount() throws {
+        let matching = try metricVideo("tagged", ["hashtags": ["CoFfEe"]])
+        let other = try metricVideo("other", ["hashtags": ["Cocoa"]])
+        let library = Library(videos: [matching, other])
+        let index = CommandPaletteIndex(allTerms: ["Coffee"], savedNiches: [], creators: []) { term in
+            AnalyticsCore.videos(in: library, matchingTerm: term).count
+        }
+        try expectEqual(index.results(for: "COFFEE").items.first?.detail, "1 video")
+        let destination = library.videos.filter { $0.matchesTerm("Coffee", in: .anonymous) }
+        try expectEqual(destination.map(\.id), [matching.id])
+    }
+}

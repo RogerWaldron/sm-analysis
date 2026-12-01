@@ -1348,3 +1348,35 @@ The [repair plan](../../plans/functional-review-repairs.md#rising-feed-repairs-f
 | FP-391 | The empty state explains the separate requirements for growth, disclosure and cohort size. The KPI and command palette describe the measured change as view growth. The disclosure, ranking and cohort fixtures exercise each prerequisite. [Empty state](../../../mac/Catalog/RisingFeedView.swift#L291) |
 
 All ten findings are closed in the working tree. All 141 Swift catalog test groups, the playlist probe and 122 Rust integration tests passed. The macOS app built and passed strict code-signature verification. The idle refresh was checked through deterministic time inputs, the SwiftUI schedule binding and compilation. Interactive delivery in a running window was outside this pass.
+
+## Command palette review of 2752b6b
+
+Scope covers action identity, query matching, result limits, keyboard selection and dispatch from the catalog window. The starting tree was clean.
+
+| ID | Finding on the reviewed revision | Specialist |
+| --- | --- | --- |
+| FP-392 | The sheet stores the highlighted row as an index. If a catalog update inserts a matching topic before the selected creator, Return opens the new occupant. Route identity uses a randomized hash value in place of the route itself. | Functional core |
+| FP-393 | Results are truncated in workspace, topic, creator order. Sixteen topics with “video” in their count labels can hide a tracked creator named exactly “Video” when searching for that name. | Function composition |
+| FP-394 | The action for exploring the typed keyword is appended before truncation. At sixteen ordinary matches it disappears, so discovery is unavailable for common queries. | Function composition |
+| FP-395 | A tracked creator with display name “Studio” and linked handle “fieldnotes” cannot be found by typing @fieldnotes. The creator search only receives the display name, platforms and outreach status. | Functional core |
+| FP-396 | Each keyboard or hover selection recalculates every topic count by scanning the catalog. The matching inputs are identical across those selection changes. | Lazy evaluation |
+| FP-397 | Topic counts use a lowercased search term but compare it with the original hashtag. A post whose only match is the tag “Coffee” is missing from the coffee count and from the destination dashboard. | Function composition |
+| FP-398 | A tracked creator with no listed accounts receives “TikTok” as its platform summary and matches a TikTok search without evidence for that platform. | Functional core |
+
+The toolbar opens the sheet. The sheet selects an action, dismisses, and gives the action to CatalogView for navigation or deferred batch-sheet presentation. Discovery pre-fills the explorer query. CatalogStore provides active terms and the library provides measured topic membership and tracked creators. Arrow navigation wraps over at most sixteen rows. This path has no time-based eligibility, recursive traversal or durable writes. The seven findings above complete the scoped review.
+
+### Repair evidence
+
+The [repair plan](../../plans/functional-review-repairs.md#command-palette-repairs-for-the-review-of-2752b6b) was saved before implementation. All seven repairs are applied.
+
+| ID | Verification on the repaired working tree |
+| --- | --- |
+| FP-392 | Inserting a row ahead of the selected creator and renaming that creator preserved the destination and returned the new display name. Removal selected the first available row. Empty results and arrow-key wrapping produced the expected selections. Click and Return share the same dispatch function. [Selection regression](../../../tests/CatalogMutationTests.swift#L1655) · [Sheet](../../../mac/Catalog/CommandPaletteSheet.swift#L140) |
+| FP-393 | With 24 topic-count labels matching “video”, the tracked creator named “Video” came first. [Ranked search](../../../mac/Catalog/CommandPaletteSheet.swift#L89) · [Crowded query regression](../../../tests/CatalogMutationTests.swift#L1672) |
+| FP-394 | A crowded query returned 16 rows, including discovery as the last row with the user's trimmed spelling “ViDeO”. A whitespace-only query kept all 16 slots for catalog actions. [Regression](../../../tests/CatalogMutationTests.swift#L1672) |
+| FP-395 | Bare, @-prefixed and partial searches found the creator by the handle on its second linked account. The untracked creator with the same handle stayed out of the results. [Regression](../../../tests/CatalogMutationTests.swift#L1672) |
+| FP-396 | Instrumented topic lookup ran once for each of 24 terms at index creation. Repeated queries and result reads added no lookups. A rebuilt index returned an updated count of three. CatalogView builds this index when supplying the sheet, and local keyboard and hover state consume it. [Index construction](../../../mac/Catalog/CatalogApp.swift#L416) · [Regression](../../../tests/CatalogMutationTests.swift#L1672) |
+| FP-397 | A mixed-case “CoFfEe” tag contributed one video to both the palette count and the dashboard predicate. The cocoa-tagged control was excluded. [Shared predicate](../../../mac/Catalog/AnalyticsCore.swift#L366) · [Regression](../../../tests/CatalogMutationTests.swift#L1705) |
+| FP-398 | The unlinked creator showed “No linked accounts” and stayed out of the TikTok results. The tracked creator linked to TikTok appeared. [Summary](../../../mac/Catalog/Library.swift#L469) · [Regression](../../../tests/CatalogMutationTests.swift#L1672) |
+
+All seven findings are closed in the working tree. All 144 Swift catalog test groups, 122 Rust integration tests and the playlist probe passed. The macOS app built and passed strict code-signature verification. Keyboard and hover event bindings were inspected in source and compiled. Automated regressions exercised their selection logic. Live interaction in the sheet was outside this pass.

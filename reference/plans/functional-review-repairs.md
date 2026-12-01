@@ -351,3 +351,15 @@ Check rank provenance and creator agreement before writing a TikTok window. Veri
 | FP-389 | Check the evidence time for each measurement before cohort detection and for each momentum signal before admission. Verify partial observations on either side of the viewing time and the minimum peer count. |
 | FP-390 | Re-evaluate the shared snapshot on a minute schedule while the workspace is displayed. Advance the evaluation clock through disclosure and expiry and verify the SwiftUI schedule and app build. |
 | FP-391 | Describe the distinct prerequisites in the empty state and label positive deltas as view growth. Check the text against a one-observation ad, two-reading gain and four-post breakout. |
+
+## Command palette repairs for the review of 2752b6b
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-392 | Use typed destination identity for rows, selection, scrolling and submission. Retain a selected action across reordering and fall back to the first available action on removal or query edits. Check empty input, replacement and keyboard wrapping. |
+| FP-393 | Give exact title and handle matches precedence over substring and detail matches before applying the result limit. Check a late exact creator behind sixteen topic-detail matches. |
+| FP-394 | Reserve the final result slot for discovery on a nonblank query. Check the limit, preserved query spelling and the blank-query case. |
+| FP-395 | Include all linked handles in creator matching, supporting bare and @-prefixed searches. Verify a secondary account whose handle differs from the display name, plus an untracked control. |
+| FP-396 | Build the searchable actions and their counts at the sheet input boundary. Reuse that value for query and selection changes. Count measurement calls across repeated queries and verify a rebuilt catalog sees updated counts. |
+| FP-397 | Normalize hashtag text during shared term matching. Compare a mixed-case tag-only post and a distinct negative control through the count and dashboard predicate. |
+| FP-398 | Describe absent linked accounts explicitly. Check the summary and ensure a platform search still returns creators with actual accounts on that platform. |

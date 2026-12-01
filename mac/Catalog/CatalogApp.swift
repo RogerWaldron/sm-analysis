@@ -414,17 +414,18 @@ struct CatalogView: View {
             }
 
         case .commandPalette:
-            CommandPaletteSheet(
+            let index = CommandPaletteIndex(
                 allTerms: keptNiches + researchSearchTerms,
                 savedNiches: savedNiches,
-                library: library
-            ) { action in
+                creators: library.creators
+            ) { term in AnalyticsCore.videos(in: library, matchingTerm: term).count }
+            CommandPaletteSheet(index: index) { action in
                 switch action {
                 case .route(let target, _, _):
                     navigate(to: target)
                 case .topic(let term, _, _):
                     navigate(to: .topic(term))
-                case .creator(let id, _, _):
+                case .creator(let id, _, _, _):
                     navigate(to: .creator(id))
                 case .scrapeQuery(let term):
                     navigate(to: .nicheExplorer)

@@ -468,7 +468,7 @@ struct Creator: Decodable, Identifiable, Sendable {
     var lastCheck: Double? { accounts.compactMap(\.lastAccountCheck).max() }
     var platformSummary: String {
         let names = accounts.map(\.platformLabel).uniqued()
-        return names.isEmpty ? "TikTok" : names.joined(separator: " · ")
+        return names.isEmpty ? "No linked accounts" : names.joined(separator: " · ")
     }
 }
 
