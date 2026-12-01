@@ -50,6 +50,15 @@ enum CatalogHTML {
         }
     }
 
+    static func decodeHTMLEntities(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&#x27;", with: "'")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+    }
+
     static func attributes(in text: Substring) -> [String: String] {
         var result: [String: String] = [:]
         for attribute in text.matches(of: #/([^\s/="'<>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/#) {

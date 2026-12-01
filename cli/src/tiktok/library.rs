@@ -219,8 +219,17 @@ fn metrics_by_scope(history: &[SessionObservation], now: i64) -> Vec<ScopedMetri
 
 // Metadata updates change titles and publish dates without adding a point to the engagement chart.
 fn chart_snapshots<'a>(rows: impl DoubleEndedIterator<Item = &'a SessionObservation> + Clone) -> Vec<VideoSnapshot> {
-    let mut measured: Vec<_> = rows.clone().rev().filter(|row| row.snapshot.measured())
-        .take(60).map(|row| row.snapshot.clone()).collect();
+    // Keep the latest engagement snapshots and the latest view history. The last row
+    // must still be the latest measured observation for scoped rate calculations.
+    let mut measured = Vec::new();
+    let mut view_count = 0;
+    for snapshot in rows.clone().rev().map(|row| &row.snapshot).filter(|s| s.measured()) {
+        if measured.len() >= 60 && view_count >= 60 { break; }
+        if measured.len() < 60 || snapshot.views.is_some() {
+            measured.push(snapshot.clone());
+            view_count += usize::from(snapshot.views.is_some());
+        }
+    }
     if measured.is_empty() {
         measured.extend(rows.rev().next().map(|row| row.snapshot.clone()));
     }

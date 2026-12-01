@@ -34,7 +34,7 @@ private func shorts(_ search: String, _ watch: String, at seconds: Double) async
 }
 
 @MainActor
-private func withCatalog(_ body: (CatalogStore, CLICommandRunner) async throws -> Void) async throws {
+private func withCatalog(_ body: (CatalogStore, @escaping CLICommandRunner) async throws -> Void) async throws {
     let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: directory) }
@@ -623,5 +623,271 @@ extension CatalogTests {
             try expectEqual(FirecrawlLocalScraper.parseTikTokDate(raw, now: now), nil)
         }
         try expectEqual(FirecrawlLocalScraper.parseTikTokDate("2024-02-29", now: now)?.timeIntervalSince1970, 1_709_164_800)
+    }
+}
+
+private func tikRanking(_ html: String) async throws -> FirecrawlLocalScraper.TikTokScrapeOutcome {
+    try await FirecrawlLocalScraper.scrapeTopicVideosResult(topic: searchTopic, includeRelated: false,
+        localBaseURL: "http://fixture.invalid", httpLoader: fixtureLoader(search: html))
+}
+
+private func saveTikRanks(_ posts: [NichePost], complete: Bool = false, time: Double = 2000,
+                          runner: CLICommandRunner) async throws {
+    let report = try await CatalogClient.syncWindow(term: searchTopic, window: .tiktok, posts: posts,
+        source: "fixture", session: .anonymous, complete: complete, now: Date(timeIntervalSince1970: time), runner: runner)
+    try expectEqual(report.saved, posts.count)
+    try expectEqual(report.prunedCount, 0)
+    try expectEqual(report.errors, [])
+}
+
+private func tikRendered(_ html: String) -> [NichePost] {
+    FirecrawlLocalScraper.parseTopicVideos(from: .init(markdown: "", html: html, links: []))
+}
+
+private func tikDetailLoader(_ items: [[String: Any]]) throws -> HTTPDataLoader {
+    let body = Data(try tikHTML(["items": items]).utf8)
+    return { request in (body, makeHTTPResponse(url: request.url!)) }
+}
+
+extension CatalogTests {
+    @MainActor static func testFailedTikTokRanking() async throws {
+        let real = (0..<100).map { tikItem(10_000_000_000 + $0) }
+        let other = (0..<100).map { tikItem(20_000_000_000 + $0) }
+        let good = try tikHTML(["status_code": 0, "itemList": real])
+        let failures: [[String: Any]] = [
+            ["status_code": 1, "itemList": other],
+            ["__DEFAULT_SCOPE__": ["webapp.search-video": ["statusCode": "1", "data": other]]],
+            ["data": ["status_code": 1, "itemList": other]]
+        ]
+        try await withCatalog { _, runner in
+            let seed = try await tikRanking(good).windowScrape
+            try expectEqual(seed.isComplete, true)
+            try await saveTikRanks(seed.posts, complete: seed.isComplete, time: 1000, runner: runner)
+            for failure in failures {
+                let outcome = try await tikRanking(tikHTML(failure))
+                try expectEqual(outcome.primaryRankCount, 0)
+                try expectEqual(outcome.collectionSucceeded, false)
+                try expect((try? outcome.windowScrape) == nil, "A failed search authorized a ranked write")
+            }
+            let retry = try await tikRanking(good).windowScrape
+            try expectEqual(retry.posts.map(\.postId), real.compactMap { $0["id"] as? String })
+            try await saveTikRanks(retry.posts, complete: retry.isComplete, runner: runner)
+        }
+    }
+
+    @MainActor static func testInertTikTokRanking() async throws {
+        let real = (0..<100).map { tikItem(10_000_000_000 + $0) }
+        let other = (0..<100).map { tikItem(20_000_000_000 + $0) }
+        let live = try tikHTML(["itemList": real])
+        let requoted = live.replacingOccurrences(of: "type=\"application/json\"", with: "TYPE='application/json'")
+        let template = "<template>" + (try tikHTML(["__DEFAULT_SCOPE__": ["webapp.search-video": ["data": other]]])) + "</template>"
+        try await withCatalog { _, runner in
+            for (page, time) in [(live, 1000.0), (template + live, 2000), (live, 2000), (requoted, 2000)] {
+                let ranked = try await tikRanking(page).windowScrape
+                try expectEqual(ranked.posts.map(\.postId), real.compactMap { $0["id"] as? String })
+                try expectEqual(ranked.isComplete, true)
+                try await saveTikRanks(ranked.posts, complete: ranked.isComplete, time: time, runner: runner)
+            }
+        }
+    }
+
+    @MainActor static func testCardPlayerOwnerAgreement() async throws {
+        let watch = #"<script>var ytInitialPlayerResponse={"videoDetails":{"videoId":"first000001","viewCount":"42"},"microformat":{"playerMicroformatRenderer":{"ownerProfileUrl":"https://www.youtube.com/@bob"}}};</script>"#
+        try await withCatalog { _, runner in
+            for (owner, time) in [("alice", 1000.0), ("bob", 2000)] {
+                let search = "<article><a href='/watch?v=first000001'>Tea</a><a href='/@\(owner)'>Channel</a></article>"
+                let posts = try await YouTubeLocalScraper.scrapeTopicVideos(topic: searchTopic, localBaseURL: "http://fixture.invalid",
+                    httpLoader: fixtureLoader(search: search, watch: watch))
+                let post = try require(posts.first)
+                try expectEqual(post.views, 42)
+                try expectEqual(post.handle.isPlaceholder, owner == "alice")
+                let report = try await CatalogClient.recordChecks(posts: posts, topic: searchTopic, source: "fixture", session: .anonymous,
+                    now: Date(timeIntervalSince1970: time), runner: runner)
+                try expectEqual(report.issues, [])
+                try expectEqual(report.saved, 1)
+            }
+            let library = try await CatalogClient.fetchLibrary(runner: runner)
+            try expectEqual(library.videos.map(\.handle.rawValue), ["bob"])
+        }
+    }
+
+    @MainActor static func testTikTokDuplicateRankFields() async throws {
+        let id = 10_000_000_001, next = tikItem(10_000_000_002)
+        var a = tikItem(id, title: "Coffee #ad", views: 99), b = tikItem(id, title: "Tea", views: 42)
+        a["stats"] = ["playCount": 99, "diggCount": 7]
+        b["stats"] = ["playCount": 42, "shareCount": 3]
+        try await withCatalog { _, runner in
+            for rows in [[a, next, b], [b, next, a]] {
+                let ranked = try await tikRanking(tikHTML(["itemList": rows])).windowScrape
+                try expectEqual(ranked.posts.map(\.postId), [String(id), "10000000002"])
+                let post = try require(ranked.posts.first)
+                try expectEqual(post.views, nil)
+                try expectEqual(post.caption, "")
+                try expectEqual(post.hashtags, [])
+                try expectEqual(post.likes, 7)
+                try expectEqual(post.shares, 3)
+                try await saveTikRanks(ranked.posts, runner: runner)
+            }
+        }
+    }
+
+    @MainActor static func testMixedRenderedDestinations() async throws {
+        let watch = "<a href='/watch?v=first000001'>Tea</a>", short = "<a href='/shorts/first000001'>Tea</a>"
+        try await withCatalog { _, runner in
+            for links in [watch + short, short + watch] {
+                let page = "<article>\(links)<a href='/@author'>Channel</a></article>"
+                let posts = try await YouTubeLocalScraper.scrapeTopicVideos(topic: searchTopic, localBaseURL: "http://fixture.invalid",
+                    httpLoader: fixtureLoader(search: page))
+                try expectEqual(posts.map(\.knownYouTubeShort), [true])
+                let report = try await CatalogClient.recordChecks(posts: posts, topic: searchTopic, source: "fixture", session: .anonymous,
+                    now: Date(timeIntervalSince1970: 1000), runner: runner)
+                try expectEqual(report.issues, [])
+                try expectEqual(report.saved, 1)
+            }
+        }
+    }
+
+    @MainActor static func testCanonicalTikTokDetails() async throws {
+        let composed = "Caf\u{e9} #Th\u{e9}", decomposed = "Cafe\u{301} #The\u{301}"
+        let input = tikMarkdown("[Coffee](/@author/video/10000000001)")
+        try await withCatalog { _, runner in
+            for titles in [[composed, decomposed], [decomposed, composed]] {
+                let loader = try tikDetailLoader(titles.map { ["id": "10000000001", "desc": $0] })
+                let result = await FirecrawlLocalScraper.enrichTikTokPosts(input, httpLoader: loader)
+                let post = try require(result.first)
+                try expectEqual(Array(post.caption.utf8), Array(composed.utf8))
+                try expectEqual(post.hashtags.map { Array($0.utf8) }, [Array("thé".utf8)])
+                try await saveTikRanks(result, runner: runner)
+            }
+        }
+    }
+
+    @MainActor static func testTikTokDisclosureRefresh() async throws {
+        let id = "10000000001"
+        let input = tikMarkdown("[Search copy #ad](/@author/video/\(id))")
+        let measured = try tikDetailLoader([["id": id, "stats": ["playCount": 42]]])
+        let edited = try tikDetailLoader([["id": id, "desc": "Plain updated caption"]])
+        let kept = await FirecrawlLocalScraper.enrichTikTokPosts(input, httpLoader: measured)
+        try expectEqual(kept.first?.hashtags, ["ad"])
+        try expectEqual(kept.first?.views, 42)
+        let updated = await FirecrawlLocalScraper.enrichTikTokPosts(input, httpLoader: edited)
+        try expectEqual(updated.first?.caption, "Plain updated caption")
+        try expectEqual(updated.first?.hashtags, [])
+        try await withCatalog { _, runner in
+            try await saveTikRanks(input, time: 1000, runner: runner)
+            let suite = UUID().uuidString, defaults = UserDefaults(suiteName: suite)!
+            defer { defaults.removePersistentDomain(forName: suite) }
+            for (loader, time, disclosed) in [(measured, 2000.0, true), (edited, 3000, false), (measured, 4000, false)] {
+                let store = CatalogStore(cliRunner: runner, httpLoader: loader, defaults: defaults, now: { Date(timeIntervalSince1970: time) })
+                try await store.reload()
+                let saved = try await store.enrichVideoStats(videos: store.library.videos, topic: searchTopic)
+                try expectEqual(saved.videosUpdated, 1)
+                try expectEqual(store.library.videos.first?.isLikelyAd, disclosed)
+                try expectEqual(store.library.videos.first?.hashtags, disclosed ? ["ad"] : [])
+            }
+        }
+    }
+
+    static func testVersionedTikTokCounts() throws {
+        var item = tikItem(10_000_000_001)
+        item["statsV2"] = ["diggCount": "8", "shareCount": 0]
+        let html = try tikHTML(["itemList": [item]])
+        let ranked = try require(FirecrawlLocalScraper.parseTopicVideos(from: .init(markdown: "", html: html, links: []), primaryOnly: true).first)
+        let details = FirecrawlLocalScraper.parseTikTokVideoStats(html: html, expectedID: "10000000001")
+        for counts in [[ranked.views, ranked.likes, ranked.comments, ranked.shares], [details.views, details.likes, details.comments, details.shares]] {
+            try expectEqual(counts, [42, 8, 0, 0])
+        }
+    }
+
+    static func testActiveTikTokCardMetadata() throws {
+        let hidden = "<template><img alt='Wrong #ad'><span data-e2e='video-views'>9M</span></template>"
+        for quote in ["\"", "'"] {
+            let page = "<article><a href='/@author/video/10000000001'><img alt=\(quote)Tea leaves\(quote)></a>" +
+                "<strong data-e2e=\(quote)video-views\(quote)>42</strong><span data-e2e=\(quote)like-count\(quote)><svg><path d='M0 0'/></svg><b>7</b></span></article>"
+            for html in [page, page.replacingOccurrences(of: "<article>", with: "<article>\(hidden)")] {
+                let post = try require(tikRendered(html).first)
+                try expectEqual(post.caption, "Tea leaves")
+                try expectEqual(post.views, 42)
+                try expectEqual(post.likes, 7)
+                try expectEqual(post.hashtags, [])
+            }
+        }
+    }
+
+    static func testRenderedTikTokZero() throws {
+        for (token, expected) in [("0", 0 as Int?), ("", nil)] {
+            let html = "<article><a href='/@author/video/10000000001'><img alt=\"Tea leaves\"></a>" +
+                "<span data-e2e=\"video-views\">\(token)</span><span data-e2e=\"like-count\">\(token)</span></article>"
+            let post = try require(tikRendered(html).first)
+            try expectEqual(post.views, expected)
+            try expectEqual(post.likes, expected)
+        }
+    }
+
+    static func testTikTokMarkdownViewCount() throws {
+        for title in ["Recipe for 1M views", "Coffee"] {
+            for (metadata, expected) in [("42 views", 42 as Int?), ("1,234 views", 1234), ("**0**", 0), ("", nil)] {
+                let post = try require(tikMarkdown("[\(title)](/@author/video/10000000001)\n\(metadata)").first)
+                try expectEqual(post.caption, title)
+                try expectEqual(post.views, expected)
+            }
+        }
+    }
+
+    @MainActor static func testViewHistoryRetention() async throws {
+        try await withCatalog { store, runner in
+            let observed = Date(timeIntervalSince1970: 100_000)
+            _ = try await sync(partial(observedPost("Coffee", views: 42), at: observed.timeIntervalSince1970), store: store)
+            func likeCheck(_ i: Int) -> AccountCheckPayload {
+                let video = VideoCheckPayload(postId: focusID, publishedAt: nil, title: nil, topic: searchTopic, creativeFormat: nil,
+                    thumbnailUrl: nil, hashtags: nil, likes: i, comments: nil, shares: nil, views: nil)
+                return AccountCheckPayload(platform: "youtube", creator: "author", checkedAt: Int64(200_000 + i),
+                    singlePost: true, status: "complete", source: "fixture", sessionMode: "anonymous", sessionLabel: nil, videos: [video])
+            }
+            for range in [1...59, 60...60] {
+                let report = try await CatalogClient.recordChecks(range.map(likeCheck), runner: runner)
+                try expectEqual(report.saved, range.count)
+                try await store.reload()
+                let video = try require(store.library.videos.first)
+                try expectEqual(video.likes, range.upperBound)
+                let trend = PlatformTrafficChartCard(term: searchTopic, allTermVideos: [video], selectedPlatform: .constant(.youtube),
+                    selectedYouTubeTab: .constant(.all), onScrapePlatform: { _ in }).trendData
+                try expectEqual(trend.points.map(\.totalViews), [42])
+                try expectEqual(trend.points.map(\.date), [Calendar.current.startOfDay(for: observed)])
+            }
+        }
+    }
+
+    @MainActor static func testCreatorLatestTotals() async throws {
+        try await withCatalog { store, _ in
+            let first = observedPost("Tea", views: 42).updating(likes: 1)
+            for (post, time) in [(first, 1000.0), (observedPost("Tea").updating(likes: 3), 2000)] {
+                let report = try await sync(partial(post, at: time), store: store)
+                try expectEqual(report.saved, 1)
+                let video = try require(store.library.videos.first)
+                let inputs = [CreatorAggregationInput(video: video)]
+                let creator = try require(AnalyticsCore.deriveTopicCreators(from: inputs, postOutliers: [:], fallbackPlatform: .youtube).first)
+                try expectEqual(creator.totalViews, 42)
+                try expectEqual(creator.bestViews, 42)
+                try expectEqual(inputs[0].pairedMetrics.likeRate, time == 1000 ? 1.0 / 42.0 : nil)
+            }
+        }
+    }
+
+    static func testCreatorRatePairs() throws {
+        func sample(_ owner: String, _ id: String, views: Int?, likes: Int?) -> CreatorAggregationInput {
+            CreatorAggregationInput(platform: .youtube, handle: CreatorHandle(owner), postKey: PostKey(platform: .youtube, postId: id),
+                                    metrics: EngagementMetrics(views: views, likes: likes), isLikelyAd: false)
+        }
+        let peers = ["bob", "cam", "dan"].map { sample($0, $0, views: 100, likes: 1) }
+        let disjoint = [sample("alice", "a1", views: 100, likes: nil), sample("alice", "a2", views: nil, likes: 50)]
+        let paired = sample("alice", "a3", views: 100, likes: 50)
+        for (posts, rate) in [(disjoint, nil as Double?), ([paired], 0.5), (disjoint + [paired], 0.5)] {
+            let creators = AnalyticsCore.deriveTopicCreators(from: posts + peers, postOutliers: [:], fallbackPlatform: .youtube)
+            let alice = try require(creators.first { $0.handle == CreatorHandle("alice") })
+            let signals = try require(alice.creatorOutlier).signals
+            try expectEqual(signals.first { $0.metric == "Like rate" }?.value, rate)
+            try expect(signals.contains { $0.metric == "Likes" }, "Independent like counts should still contribute")
+        }
     }
 }

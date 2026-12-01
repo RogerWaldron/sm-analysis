@@ -120,8 +120,26 @@ struct CreatorAggregationInput: Sendable {
     let platform: Platform
     let handle: CreatorHandle
     let postKey: PostKey
-    let metrics: EngagementMetrics
+    let counts: EngagementMetrics
+    let pairedMetrics: EngagementMetrics
     let isLikelyAd: Bool
+
+    init(platform: Platform, handle: CreatorHandle, postKey: PostKey, metrics: EngagementMetrics,
+         isLikelyAd: Bool, latestCounts: EngagementMetrics? = nil) {
+        self.platform = platform
+        self.handle = handle
+        self.postKey = postKey
+        self.counts = latestCounts ?? metrics
+        self.pairedMetrics = metrics
+        self.isLikelyAd = isLikelyAd
+    }
+
+    init(video: Video) {
+        self.init(platform: video.platform, handle: video.handle, postKey: video.postKey,
+                  metrics: video.metrics, isLikelyAd: video.isLikelyAd,
+                  latestCounts: EngagementMetrics(views: video.views, likes: video.likes,
+                                                  comments: video.comments, shares: video.shares))
+    }
 }
 
 /// Pure, referentially transparent analytics functions.
@@ -150,6 +168,18 @@ enum AnalyticsCore {
         }
         guard let total = Int(exactly: (base * mult).rounded()) else { return nil }
         return includingZero || total > 0 ? total : nil
+    }
+
+    static func videoViewCount(in text: String, acceptsBareCount: Bool = false) -> Int? {
+        let lower = text.lowercased()
+        let token: String
+        if let match = lower.firstMatch(of: /(?:^|[^\w.,+\-])([0-9][0-9.,]*\s*[kmb]?)\s+views?\b/) {
+            token = match.1.trimmingCharacters(in: .whitespaces)
+        } else if acceptsBareCount {
+            token = lower.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else { return nil }
+        guard token.wholeMatch(of: /(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+\s*[kmb]|\s*[kmb])?/) != nil else { return nil }
+        return AnalyticsCore.parseCompactCount(token, includingZero: true)
     }
 
     static func computeFormatSlice(
@@ -250,21 +280,28 @@ enum AnalyticsCore {
 
         let totals = grouped.mapValues { group in
             func sum(_ metric: KeyPath<EngagementMetrics, Int?>) -> Int128? {
-                let counts = group.compactMap { $0.metrics[keyPath: metric] }
+                let counts = group.compactMap { $0.counts[keyPath: metric] }
                 return counts.isEmpty ? nil : counts.reduce(Int128.zero) { $0 + Int128($1) }
             }
-            return (views: sum(\.views), likes: sum(\.likes), comments: sum(\.comments), shares: sum(\.shares))
+            var pairedViews: Int128 = 0, pairedLikes: Int128 = 0
+            for item in group {
+                guard let views = item.pairedMetrics.views, views > 0, let likes = item.pairedMetrics.likes else { continue }
+                pairedViews += Int128(views)
+                pairedLikes += Int128(likes)
+            }
+            let rate = pairedViews > 0 ? Double(pairedLikes) / Double(pairedViews) : nil
+            return (views: sum(\.views), likes: sum(\.likes), comments: sum(\.comments), shares: sum(\.shares), likeRate: rate)
         }
         let cohortItems = totals.map { handle, counts in
             OutlierMetricItem(id: handle, totalViews: counts.views, likes: counts.likes,
-                              comments: counts.comments, shares: counts.shares)
+                              comments: counts.comments, shares: counts.shares, likeRate: counts.likeRate)
         }
         let creatorOutliers = CohortOutlierDetector.detect(in: cohortItems)
 
         let derived: [DerivedTopicCreator] = grouped.map { handle, group in
             let displayHandle = group.first?.handle ?? handle
             let platform = group.first?.platform ?? fallbackPlatform
-            let viewsList = group.compactMap(\.metrics.views)
+            let viewsList = group.compactMap(\.counts.views)
             let matchingOutliers = group.compactMap { postOutliers[$0.postKey] }
             return DerivedTopicCreator(
                 platform: platform,

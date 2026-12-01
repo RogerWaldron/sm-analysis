@@ -2786,9 +2786,9 @@ enum FirecrawlLocalScraper {
             for text in [markdown, html] {
                 guard let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}"), start < end,
                       let root = try? JSONSerialization.jsonObject(with: Data(text[start...end].utf8)) as? [String: Any],
-                      (root["status_code"] as? Int ?? 0) == 0 else { continue }
+                      successfulEnvelope(root) else { continue }
                 let body = root["data"] as? [String: Any] ?? root
-                if keys.contains(where: { (body[$0] as? [Any])?.isEmpty == true }) { return true }
+                if successfulEnvelope(body), keys.contains(where: { (body[$0] as? [Any])?.isEmpty == true }) { return true }
             }
             return false
         }
@@ -3389,7 +3389,7 @@ enum FirecrawlLocalScraper {
             postId: String,
             handle rawHandle: String,
             caption: String,
-            extraTags: [String] = [],
+            hashtags: [String]? = nil,
             views: Int? = nil,
             likes: Int? = nil,
             comments: Int? = nil,
@@ -3399,7 +3399,7 @@ enum FirecrawlLocalScraper {
         ) {
             guard !disputed.contains(postId), !postId.isEmpty,
                   postId.utf8.allSatisfy({ (48...57).contains($0) }),
-                  seen.insert(postId).inserted else { return }
+                  !seen.contains(postId) else { return }
             let handle = rawHandle
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .trimmingCharacters(in: CharacterSet(charactersIn: "@"))
@@ -3408,13 +3408,7 @@ enum FirecrawlLocalScraper {
                   handle.utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || [46, 95].contains($0) })
             else { return }
 
-            let captionTags = caption.matches(of: /#([\p{L}\p{M}\p{N}_]+)/).map { String($0.1) }
-            let allTags = Array(Set(
-                (extraTags + captionTags)
-                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "#")).lowercased() }
-                    .filter { !$0.isEmpty && !$0.contains(where: \.isWhitespace) && !$0.contains("#") }
-            )).sorted()
-
+            seen.insert(postId)
             posts.append(NichePost(
                 rank: posts.count + 1,
                 platform: .tiktok,
@@ -3425,7 +3419,7 @@ enum FirecrawlLocalScraper {
                 postUrl: "https://www.tiktok.com/@\(handle)/video/\(postId)",
                 thumbnailUrl: thumbnailUrl,
                 publishedAt: publishedAt,
-                hashtags: allTags,
+                hashtags: hashtags ?? ContentClassifier.titleTags(caption.precomposedStringWithCanonicalMapping).sorted(),
                 views: views,
                 likes: likes,
                 comments: comments,
@@ -3446,12 +3440,15 @@ enum FirecrawlLocalScraper {
         } else {
             for root in roots { collectVideoItems(in: root, into: &items) }
         }
+        var itemsByID: [String: [[String: Any]]] = [:]
         var owners: [String: CreatorHandle] = [:]
         for item in items {
-            if let id = anyString(item["id"]), let author = item["author"] as? [String: Any],
-               let raw = anyString(author["uniqueId"]) {
-                let owner = CreatorHandle(raw)
-                if let prior = owners.updateValue(owner, forKey: id), prior != owner { disputed.insert(id) }
+            guard let id = anyString(item["id"]), let author = item["author"] as? [String: Any],
+                  let raw = anyString(author["uniqueId"]) else { continue }
+            let owner = CreatorHandle(raw)
+            if let prior = owners.updateValue(owner, forKey: id), prior != owner { disputed.insert(id) }
+            if !primaryOnly || item["video"] is [String: Any] {
+                itemsByID[id, default: []].append(item)
             }
         }
         for item in items {
@@ -3462,92 +3459,26 @@ enum FirecrawlLocalScraper {
                 continue
             }
             if primaryOnly && (disputed.contains(id) || id.count < 6 || !(item["video"] is [String: Any])) { return posts }
-            let duplicate = seen.contains(id)
+            if seen.contains(id) { continue }
+            guard let group = itemsByID[id] else { continue }
+            let stats = combinedTikTokStats(group)
+            let covers = group.compactMap { ($0["video"] as? [String: Any])?["cover"] as? String }
+                .filter { $0.hasPrefix("https://") }
+            let cover = covers.first.flatMap { first in
+                covers.dropFirst().allSatisfy { $0.utf8.elementsEqual(first.utf8) } ? first : nil
+            }
             let before = posts.count
-            let desc = anyString(item["desc"]) ?? ""
-            let stats = (item["statsV2"] as? [String: Any]) ?? (item["stats"] as? [String: Any])
-            let video = item["video"] as? [String: Any]
-            var extraTags: [String] = []
-            if let textExtra = item["textExtra"] as? [[String: Any]] {
-                extraTags.append(contentsOf: textExtra.compactMap { $0["hashtagName"] as? String })
-            }
-            if let challenges = item["challenges"] as? [[String: Any]] {
-                extraTags.append(contentsOf: challenges.compactMap { $0["title"] as? String })
-            }
-            let created = exactCount(item["createTime"]).map { Date(timeIntervalSince1970: Double($0)) }
-            let cover = anyString(video?["cover"])
-            appendPost(
-                postId: id,
-                handle: handle,
-                caption: desc,
-                extraTags: extraTags,
-                views: exactCount(stats?["playCount"]),
-                likes: exactCount(stats?["diggCount"]),
-                comments: exactCount(stats?["commentCount"]),
-                shares: exactCount(stats?["shareCount"]),
-                publishedAt: created,
-                thumbnailUrl: cover?.hasPrefix("https://") == true ? cover : nil
-            )
-            if primaryOnly && !duplicate && before == posts.count { return posts }
+            appendPost(postId: id, handle: handle, caption: stats.caption ?? "", hashtags: stats.hashtags,
+                       views: stats.views, likes: stats.likes, comments: stats.comments, shares: stats.shares,
+                       publishedAt: stats.publishedAt, thumbnailUrl: cover)
+            if primaryOnly && before == posts.count { return posts }
         }
         if primaryOnly { return posts }
 
         // Rendered DOM fallback (Playwright-rendered TikTok search cards in rawHtml / html).
-        for (handle, postId, slice) in renderedTikTokCards(page.html) {
-            let views: Int? = {
-                if let m = slice.firstMatch(of: /data-e2e="video-views"[^>]*>\s*([0-9][0-9.,]*\s*[KMBkmb]?)\s*</) {
-                    return parseCompactNumber(String(m.1))
-                }
-                if let m = slice.firstMatch(of: /<strong[^>]*>\s*([0-9][0-9.,]*\s*[KMBkmb])\s*<\/strong>/) {
-                    return parseCompactNumber(String(m.1))
-                }
-                if let m = slice.firstMatch(of: /"playCount"\s*:\s*"?([0-9]+)"?/) {
-                    return Int(m.1)
-                }
-                return nil
-            }()
-
-            let likes: Int? = {
-                if let m = slice.firstMatch(of: /data-e2e="(?:like-count|search-card-like-container)"[^>]*>.*?([0-9][0-9.,]*\s*[KMBkmb]?)\s*</) {
-                    return parseCompactNumber(String(m.1))
-                }
-                if let m = slice.firstMatch(of: /"diggCount"\s*:\s*"?([0-9]+)"?/) {
-                    return Int(m.1)
-                }
-                return nil
-            }()
-
-            let caption: String = {
-                for pat in [/alt="([^"]{6,260})"/, /title="([^"]{6,260})"/] {
-                    if let m = slice.firstMatch(of: pat) {
-                        let text = String(m.1)
-                            .replacingOccurrences(of: "&amp;", with: "&")
-                            .replacingOccurrences(of: "&quot;", with: "\"")
-                            .replacingOccurrences(of: "&#39;", with: "'")
-                            .trimmingCharacters(in: .whitespacesAndNewlines)
-                        let lower = text.lowercased()
-                        if !lower.isEmpty && !lower.contains("avatar") && lower != "tiktok" {
-                            return text
-                        }
-                    }
-                }
-                return ""
-            }()
-
-            let publishedAt: Date? = {
-                if let m = slice.firstMatch(of: /"createTime"\s*:\s*"?(\d{9,11})"?/),
-                   let ts = Double(m.1), ts > 0 {
-                    return Date(timeIntervalSince1970: ts)
-                }
-                if let m = slice.firstMatch(of: /data-e2e="(?:search-card-time|video-time)"[^>]*>([^<]{2,30})</) {
-                    return parseTikTokDate(String(m.1))
-                }
-                return parseTikTokDate(slice)
-            }()
-
-            if views != nil || likes != nil || publishedAt != nil || !caption.isEmpty {
-                appendPost(postId: postId, handle: handle, caption: caption, views: views, likes: likes, publishedAt: publishedAt)
-            }
+        for card in renderedTikTokCards(page.html) {
+            appendPost(postId: card.id, handle: card.handle, caption: card.caption, views: card.views,
+                       likes: card.likes, publishedAt: card.publishedAt)
         }
 
         func destination(_ raw: String) -> (String, String)? {
@@ -3559,14 +3490,15 @@ enum FirecrawlLocalScraper {
         }
         let lines = page.markdown.components(separatedBy: .newlines)
         let cards = lines.map { line in
-            markdownDestinations(line).compactMap { link in destination(link.url).map { (link.label, $0) } }
+            markdownDestinations(line).compactMap { link in destination(link.url).map { (link.label, $0, link.end) } }
         }
         for (index, entries) in cards.enumerated() where !entries.isEmpty {
             let following = lines.indices.dropFirst(index + 1).prefix(3).prefix { !lines[$0].isEmpty && cards[$0].isEmpty }
-            let context = entries.count == 1 ? lines[index...(following.last ?? index)].joined(separator: " ") : ""
-            for (label, video) in entries {
+            let metadata = entries.count == 1 ? [String(lines[index][entries[0].2...])] + following.map { lines[$0] } : []
+            let context = metadata.joined(separator: " ")
+            for (label, video, _) in entries {
                 appendPost(postId: video.1, handle: video.0, caption: String((label ?? "").prefix(280)),
-                           views: parseCompactMetric(in: context), publishedAt: parseTikTokDate(context))
+                           views: markdownViews(metadata), publishedAt: parseTikTokDate(context))
             }
         }
         for link in page.links {
@@ -3575,20 +3507,13 @@ enum FirecrawlLocalScraper {
         return posts
     }
 
-    private static func parseCompactNumber(_ raw: String) -> Int? {
-        let cleaned = raw.lowercased().replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard cleaned.firstMatch(of: /^([0-9]+(?:\.[0-9]+)?)\s*([kmb])?$/) != nil else { return nil }
-        return AnalyticsCore.parseCompactCount(cleaned)
-    }
-
-    private static func parseCompactMetric(in text: String) -> Int? {
-        if let boldMatch = text.firstMatch(of: /\*\*([0-9]+(?:\.[0-9]+)?\s*[KMBkmb])\*\*/),
-           let value = AnalyticsCore.parseCompactCount(String(boldMatch.1)) {
-            return value
-        }
-        if let plainMatch = text.firstMatch(of: /\b([0-9]+(?:\.[0-9]+)?\s*[KMBkmb])\b/),
-           let value = AnalyticsCore.parseCompactCount(String(plainMatch.1)) {
-            return value
+    private static func markdownViews(_ lines: [String]) -> Int? {
+        let metadata = lines.map { $0.replacingOccurrences(of: "**", with: "") }
+        if let count = AnalyticsCore.videoViewCount(in: metadata.joined(separator: " ")) { return count }
+        for line in metadata {
+            if let count = AnalyticsCore.videoViewCount(in: line, acceptsBareCount: true) { return count }
+            if let token = line.firstMatch(of: /(?i)(?:^|\s)([0-9][0-9.,]*\s*[kmb])(?:\s|$)/),
+               let count = AnalyticsCore.videoViewCount(in: String(token.1), acceptsBareCount: true) { return count }
         }
         return nil
     }
@@ -3597,61 +3522,128 @@ enum FirecrawlLocalScraper {
         let trimmed = html.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") { return [trimmed] }
         var blobs: [String] = []
-        let marker = "type=\"application/json\""
-        var searchStart = html.startIndex
-        while let markerRange = html.range(of: marker, range: searchStart..<html.endIndex) {
-            guard let gt = html[markerRange.upperBound...].firstIndex(of: ">") else { break }
-            let contentStart = html.index(after: gt)
-            guard let closeRange = html.range(of: "</", range: contentStart..<html.endIndex) else { break }
-            let blob = String(html[contentStart..<closeRange.lowerBound])
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if blob.hasPrefix("{") || blob.hasPrefix("[") {
-                blobs.append(blob)
+        CatalogHTML.visitPageElements(in: html) { element in
+            guard case let .script(attributes, body) = element else { return false }
+            let fields = CatalogHTML.attributes(in: attributes)
+            if fields["src"] == nil, fields["type"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "application/json" {
+                blobs.append(String(body))
             }
-            searchStart = closeRange.upperBound
+            return false
         }
         return blobs
     }
 
-    private static func renderedTikTokCards(_ html: String) -> [(String, String, String)] {
+    private struct RenderedTikTokPost {
+        let id: String
+        let handle: String
+        let caption: String
+        let views: Int?
+        let likes: Int?
+        let publishedAt: Date?
+    }
+
+    private static func renderedTikTokCards(_ html: String) -> [RenderedTikTokPost] {
         struct Card {
             let start: String.Index
             var destinations = Set<String>()
+            var alt: String?, title: String?
+            var views: Int?, likes: Int?, strongCount: Int?
+            var date: Date?
+            var text = ""
         }
-        var frames: [(name: String, isCard: Bool)] = []
-        var cards: [Card] = []
-        var results: [(String.Index, String, String, String)] = []
+        enum Field { case views, likes, date, strong }
+        struct Frame {
+            let name: String
+            let isCard: Bool
+            let field: Field?
+            var text = ""
+        }
+        func caption(_ raw: String?) -> String? {
+            guard let raw else { return nil }
+            let text = CatalogHTML.decodeHTMLEntities(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+            return !text.isEmpty && !text.localizedCaseInsensitiveContains("avatar") && text.lowercased() != "tiktok" ? text : nil
+        }
+        var frames: [Frame] = [], cards: [Card] = []
+        var results: [(String.Index, RenderedTikTokPost)] = []
+        let voidElements: Set<String> = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]
         CatalogHTML.visitPageElements(in: html) { element in
-            guard case let .tag(name, attributes, _) = element else { return false }
-            if name.hasPrefix("/") {
-                guard let frame = frames.last, name == "/" + frame.name else { return false }
-                frames.removeLast()
-                if frame.isCard, let card = cards.popLast(), card.destinations.count == 1,
-                   let path = card.destinations.first,
-                   let match = path.wholeMatch(of: /\/@([A-Za-z0-9._]{2,40})\/video\/(\d{6,25})\/?/) {
-                    results.append((card.start, String(match.1), String(match.2), String(html[card.start..<attributes.startIndex])))
+            switch element {
+            case let .text(text):
+                for i in cards.indices { cards[i].text += " " + text }
+                for i in frames.indices where frames[i].field != nil { frames[i].text += text }
+            case let .tag(name, attributes, _):
+                if name.hasPrefix("/") {
+                    guard let frame = frames.last, name == "/" + frame.name else { return false }
+                    frames.removeLast()
+                    if let field = frame.field {
+                        let count = AnalyticsCore.videoViewCount(in: frame.text, acceptsBareCount: true)
+                        for i in cards.indices {
+                            switch field {
+                            case .views: cards[i].views = cards[i].views ?? count
+                            case .likes: cards[i].likes = cards[i].likes ?? count
+                            case .date: cards[i].date = cards[i].date ?? parseTikTokDate(frame.text)
+                            case .strong:
+                                if frame.text.range(of: #"[kmb]\s*$"#, options: [.regularExpression, .caseInsensitive]) != nil {
+                                    cards[i].strongCount = cards[i].strongCount ?? count
+                                }
+                            }
+                        }
+                    }
+                    if frame.isCard, let card = cards.popLast(), card.destinations.count == 1,
+                       let path = card.destinations.first,
+                       let match = path.wholeMatch(of: /\/@([A-Za-z0-9._]{2,40})\/video\/(\d{6,25})\/?/) {
+                        let post = RenderedTikTokPost(id: String(match.2), handle: String(match.1),
+                            caption: card.alt ?? card.title ?? "", views: card.views ?? card.strongCount,
+                            likes: card.likes, publishedAt: card.date ?? parseTikTokDate(card.text))
+                        if !post.caption.isEmpty || post.views != nil || post.likes != nil || post.publishedAt != nil {
+                            results.append((card.start, post))
+                        }
+                    }
+                    return false
                 }
-                return false
-            }
-            guard ["article", "li", "div", "a"].contains(name) else { return false }
-            let fields = CatalogHTML.attributes(in: attributes)
-            let isCard = name != "div" || ["search_top-item", "search-card-container", "search-video-item"]
-                .contains(fields["data-e2e"] ?? "")
-            frames.append((name, isCard))
-            if isCard { cards.append(Card(start: attributes.startIndex)) }
-            if name == "a", let href = fields["href"], let url = URLComponents(string: href),
-               url.host.map({ ["www.tiktok.com", "tiktok.com", "m.tiktok.com"].contains($0.lowercased()) }) ?? true,
-               url.path.contains("/video/") {
-                for i in cards.indices { cards[i].destinations.insert(url.path) }
+                let fields = CatalogHTML.attributes(in: attributes)
+                let role = fields["data-e2e"]
+                let isCard = ["article", "li", "a"].contains(name) || (name == "div" &&
+                    ["search_top-item", "search-card-container", "search-video-item"].contains(role))
+                if isCard { cards.append(Card(start: attributes.startIndex)) }
+                guard !cards.isEmpty else { return false }
+                let field: Field? = switch role {
+                case "video-views": .views
+                case "like-count", "search-card-like-container": .likes
+                case "search-card-time", "video-time": .date
+                default: name == "strong" && !frames.contains(where: { $0.field != nil }) ? .strong : nil
+                }
+                let selfClosing = !isCard && attributes.hasSuffix("/")
+                if !voidElements.contains(name) && !selfClosing {
+                    frames.append(Frame(name: name, isCard: isCard, field: field))
+                }
+                for i in cards.indices {
+                    cards[i].alt = cards[i].alt ?? caption(fields["alt"])
+                    cards[i].title = cards[i].title ?? caption(fields["title"])
+                }
+                if name == "a", let href = fields["href"], let url = URLComponents(string: href),
+                   url.scheme.map({ ["https", "http"].contains($0.lowercased()) }) ?? true,
+                   url.host.map({ ["www.tiktok.com", "tiktok.com", "m.tiktok.com"].contains($0.lowercased()) }) ?? true,
+                   url.path.contains("/video/") {
+                    for i in cards.indices { cards[i].destinations.insert(url.path) }
+                }
+            default: break
             }
             return false
         }
-        return results.sorted { $0.0 < $1.0 }.map { ($0.1, $0.2, $0.3) }
+        return results.sorted { $0.0 < $1.0 }.map(\.1)
+    }
+
+    private static func successfulEnvelope(_ object: [String: Any]) -> Bool {
+        ["status_code", "statusCode"].allSatisfy { key in
+            object[key] == nil || exactCount(object[key]) == 0
+        }
     }
 
     private static func primaryVideoRows(_ roots: [Any]) -> [Any]? {
         func list(_ object: [String: Any]) -> [Any]? {
-            (object["itemList"] ?? object["item_list"]) as? [Any]
+            guard successfulEnvelope(object) else { return nil }
+            return (object["itemList"] ?? object["item_list"]) as? [Any]
         }
         var scoped: [[Any]] = [], generic: [[Any]] = []
         var hasSearchScope = false
@@ -3660,12 +3652,12 @@ enum FirecrawlLocalScraper {
                 for key in ["webapp.search-video", "webapp.search-detail"] {
                     guard let value = scope[key] else { continue }
                     hasSearchScope = true
-                    guard let search = value as? [String: Any] else { continue }
+                    guard successfulEnvelope(object), let search = value as? [String: Any], successfulEnvelope(search) else { continue }
                     if let rows = list(search) ?? search["data"] as? [Any]
                         ?? (search["data"] as? [String: Any]).flatMap(list) { scoped.append(rows) }
                 }
             }
-            guard object["type"] == nil || object["type"] as? String == "search" else { continue }
+            guard successfulEnvelope(object), object["type"] == nil || object["type"] as? String == "search" else { continue }
             if let rows = list(object) ?? (object["data"] as? [String: Any]).flatMap(list) { generic.append(rows) }
         }
         let candidates = hasSearchScope ? scoped : generic
@@ -3675,6 +3667,7 @@ enum FirecrawlLocalScraper {
 
     private static func collectVideoItems(in value: Any, detail: Bool = false, into results: inout [[String: Any]]) {
         if let dict = value as? [String: Any] {
+            guard successfulEnvelope(dict) else { return }
             if let id = anyString(dict["id"]),
                id.utf8.allSatisfy({ (48...57).contains($0) }),
                id.count >= 10,
@@ -3708,6 +3701,8 @@ enum FirecrawlLocalScraper {
         let shares: Int?
         let publishedAt: Date?
 
+        var observedHashtags: [String]? { caption != nil || !hashtags.isEmpty ? hashtags : nil }
+
         var hasAnyValue: Bool {
             caption != nil || !hashtags.isEmpty || views != nil || likes != nil || comments != nil || shares != nil || publishedAt != nil
         }
@@ -3732,10 +3727,43 @@ enum FirecrawlLocalScraper {
         return nil
     }
 
+    private static func agreed<T: Equatable>(_ values: [T]) -> T? {
+        guard let first = values.first, values.dropFirst().allSatisfy({ $0 == first }) else { return nil }
+        return first
+    }
+
+    private static func combinedTikTokStats(_ items: [[String: Any]]) -> TikTokVideoStats {
+        let caption = agreed(items.compactMap { item -> String? in
+            guard let raw = item["desc"] as? String else { return nil }
+            let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return text.isEmpty ? nil : text.precomposedStringWithCanonicalMapping
+        })
+        let counts = items.map { ($0["statsV2"] as? [String: Any], $0["stats"] as? [String: Any]) }
+        func count(_ key: String) -> Int? {
+            agreed(counts.compactMap { newer, older in exactCount(newer?[key]) ?? exactCount(older?[key]) })
+        }
+        func tags(_ key: String, field: String) -> Set<String> {
+            let sets = items.compactMap { item -> Set<String>? in
+                guard let entries = item[key] as? [[String: Any]] else { return nil }
+                let tags = entries.compactMap { ($0[field] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "#")).lowercased().precomposedStringWithCanonicalMapping }
+                return Set(tags.filter { !$0.isEmpty && !$0.contains(where: \.isWhitespace) && !$0.contains("#") })
+            }
+            return agreed(sets) ?? []
+        }
+        let hashtags = ContentClassifier.titleTags(caption ?? "")
+            .union(tags("textExtra", field: "hashtagName")).union(tags("challenges", field: "title"))
+        let created = agreed(items.compactMap { exactCount($0["createTime"]) }.filter { $0 > 0 })
+        return TikTokVideoStats(caption: caption, hashtags: hashtags.sorted(),
+                                views: count("playCount"), likes: count("diggCount"),
+                                comments: count("commentCount"), shares: count("shareCount"),
+                                publishedAt: created.map { Date(timeIntervalSince1970: Double($0)) })
+    }
+
     /// Pure parser for embedded stats JSON in a public TikTok video HTML response.
     static func parseTikTokVideoStats(html: String, expectedID: String? = nil) -> TikTokVideoStats {
         var identified = false
-        var matches: [TikTokVideoStats] = []
+        var matches: [[String: Any]] = []
         var selectedID = expectedID
         for blob in extractEmbeddedJSONBlobs(from: html) {
             guard let data = blob.data(using: .utf8),
@@ -3744,45 +3772,9 @@ enum FirecrawlLocalScraper {
             collectVideoItems(in: obj, detail: true, into: &found)
             identified = identified || !found.isEmpty
             if selectedID == nil { selectedID = found.first.flatMap { anyString($0["id"]) } }
-            for item in found where anyString(item["id"]) == selectedID {
-                let stats = (item["statsV2"] as? [String: Any]) ?? (item["stats"] as? [String: Any])
-                let created = exactCount(item["createTime"]).flatMap { $0 > 0 ? Date(timeIntervalSince1970: Double($0)) : nil }
-                let desc = anyString(item["desc"])?.trimmingCharacters(in: .whitespacesAndNewlines)
-                var tags: [String] = []
-                if let textExtra = item["textExtra"] as? [[String: Any]] {
-                    tags.append(contentsOf: textExtra.compactMap { $0["hashtagName"] as? String })
-                }
-                if let challenges = item["challenges"] as? [[String: Any]] {
-                    tags.append(contentsOf: challenges.compactMap { $0["title"] as? String })
-                }
-                if let desc {
-                    tags.append(contentsOf: desc.matches(of: /#([\p{L}\p{M}\p{N}_]+)/).map { String($0.1) })
-                }
-                let normalizedTags = Array(Set(
-                    tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "#")).lowercased() }
-                        .filter { !$0.isEmpty && !$0.contains(where: \.isWhitespace) && !$0.contains("#") }
-                )).sorted()
-                let parsed = TikTokVideoStats(
-                    caption: (desc?.isEmpty == false) ? desc : nil,
-                    hashtags: normalizedTags,
-                    views: exactCount(stats?["playCount"]),
-                    likes: exactCount(stats?["diggCount"]),
-                    comments: exactCount(stats?["commentCount"]),
-                    shares: exactCount(stats?["shareCount"]),
-                    publishedAt: created
-                )
-                if parsed.hasAnyValue { matches.append(parsed) }
-            }
+            matches.append(contentsOf: found.filter { anyString($0["id"]) == selectedID })
         }
-        if !matches.isEmpty {
-            func agreed<T: Hashable>(_ key: KeyPath<TikTokVideoStats, T?>) -> T? {
-                let values = Set(matches.compactMap { $0[keyPath: key] })
-                return values.count == 1 ? values.first : nil
-            }
-            return TikTokVideoStats(caption: agreed(\.caption), hashtags: Set(matches.flatMap(\.hashtags)).sorted(),
-                                    views: agreed(\.views), likes: agreed(\.likes), comments: agreed(\.comments),
-                                    shares: agreed(\.shares), publishedAt: agreed(\.publishedAt))
-        }
+        if !matches.isEmpty { return combinedTikTokStats(matches) }
         if identified || (expectedID != nil && html.firstMatch(of: /"id"\s*:\s*"?[0-9]+/) != nil) {
             return TikTokVideoStats(caption: nil, hashtags: [], views: nil, likes: nil, comments: nil, shares: nil, publishedAt: nil)
         }
@@ -3792,7 +3784,7 @@ enum FirecrawlLocalScraper {
         let shares = html.firstMatch(of: /"shareCount"\s*:\s*"?(\d+)"?(?=\s*[,}\s<]|$)/).flatMap { Int($0.1) }
         let created = html.firstMatch(of: /"createTime"\s*:\s*"?(\d{9,11})"?/).flatMap { Double($0.1) }.map { Date(timeIntervalSince1970: $0) }
         let caption: String? = html.firstMatch(of: /"desc"\s*:\s*"([^"\\]{3,280})"/).map {
-            String($0.1).trimmingCharacters(in: .whitespacesAndNewlines)
+            String($0.1).trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping
         }
         let captionTags = (caption ?? "").matches(of: /#([\p{L}\p{M}\p{N}_]+)/).map { String($0.1).lowercased() }
         return TikTokVideoStats(
@@ -3830,15 +3822,11 @@ enum FirecrawlLocalScraper {
         guard !statsById.isEmpty else { return posts }
         return posts.map { post in
             guard let stats = statsById[post.postId] else { return post }
-            let resolvedCaption: String = {
-                if let c = stats.caption, !c.isEmpty { return c }
-                return post.caption
-            }()
-            let mergedTags = Array(Set(post.hashtags + stats.hashtags)).sorted()
+            let tags = stats.caption != nil ? stats.hashtags : Array(Set(post.hashtags + stats.hashtags)).sorted()
             return post.updating(
-                caption: resolvedCaption,
+                caption: stats.caption,
                 publishedAt: stats.publishedAt,
-                hashtags: mergedTags,
+                hashtags: tags,
                 views: stats.views,
                 likes: stats.likes,
                 comments: stats.comments,

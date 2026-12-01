@@ -134,6 +134,20 @@ private actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Failed TikTok search preserves a ranking", testFailedTikTokRanking),
+            ("Inert TikTok search scripts preserve a ranking", testInertTikTokRanking),
+            ("YouTube card and player owner agreement", testCardPlayerOwnerAgreement),
+            ("Duplicate TikTok rank evidence", testTikTokDuplicateRankFields),
+            ("YouTube card link format agreement", testMixedRenderedDestinations),
+            ("Equivalent TikTok details replay", testCanonicalTikTokDetails),
+            ("TikTok caption replacement and sparse refresh", testTikTokDisclosureRefresh),
+            ("Versioned TikTok counts", testVersionedTikTokCounts),
+            ("Active TikTok card metadata", testActiveTikTokCardMetadata),
+            ("Zero and unknown TikTok card counts", testRenderedTikTokZero),
+            ("TikTok Markdown count provenance", testTikTokMarkdownViewCount),
+            ("View history across likes-only checks", testViewHistoryRetention),
+            ("Creator totals after a sparse check", testCreatorLatestTotals),
+            ("Creator like rates require paired posts", testCreatorRatePairs),
             ("Ranked TikTok script provenance", testTikTokScriptProvenance),
             ("Disputed TikTok ranked owner", testTikTokDisputedOwner),
             ("Momentum measurement time", testMomentumMeasurementTime),

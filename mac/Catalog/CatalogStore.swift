@@ -470,7 +470,7 @@ final class CatalogStore {
             let requestURL = AnalyticsCore.postURL(for: video)
             let context = ResearchCookies.header(ttResolved.authHeader, for: requestURL) == nil ? .anonymous : ttResolved.context
             try appendMeasurement(video, handle: video.handle, session: context, title: d.caption, published: d.publishedAt,
-                              tags: d.hashtags.isEmpty ? nil : d.hashtags, views: d.views, likes: d.likes, comments: d.comments, shares: d.shares)
+                              tags: d.observedHashtags, views: d.views, likes: d.likes, comments: d.comments, shares: d.shares)
         }
         let measuredIDs = Set(checks.filter { $0.platform == "youtube" }.compactMap { $0.videos.first?.postId })
         let ownersOnly = resolvedOwners.filter { !measuredIDs.contains($0.key) }

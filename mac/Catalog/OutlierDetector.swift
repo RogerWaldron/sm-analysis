@@ -60,16 +60,17 @@ struct OutlierMetricItem<ID: Hashable & Sendable>: Sendable {
 
     init(id: ID, views: Int?, likes: Int?, comments: Int?, shares: Int?) {
         self.init(id: id, totalViews: views.map(Int128.init(_:)), likes: likes.map(Int128.init(_:)),
-                  comments: comments.map(Int128.init(_:)), shares: shares.map(Int128.init(_:)))
+                  comments: comments.map(Int128.init(_:)), shares: shares.map(Int128.init(_:)),
+                  likeRate: EngagementMetrics(views: views, likes: likes).likeRate)
     }
 
-    init(id: ID, totalViews: Int128?, likes: Int128?, comments: Int128?, shares: Int128?) {
+    init(id: ID, totalViews: Int128?, likes: Int128?, comments: Int128?, shares: Int128?, likeRate: Double?) {
         self.id = id
         self.views = totalViews
         self.likes = likes
         self.comments = comments
         self.shares = shares
-        if let totalViews, totalViews > 0, let likes { likeRate = Double(likes) / Double(totalViews) }
+        self.likeRate = likeRate
     }
 }
 

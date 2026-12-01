@@ -393,10 +393,9 @@ enum YouTubeLocalScraper {
             // Ranking can use the player's format evidence even when publishing fresh metrics is frozen.
             let details = frozen(post) ? nil : player
             let resolvedHandle: CreatorHandle = {
-                if post.handle.isPlaceholder, let h = details?.handle, !h.isPlaceholder {
-                    return h
-                }
-                return post.handle
+                guard let owner = player.handle, !owner.isPlaceholder else { return post.handle }
+                if post.handle.isPlaceholder { return frozen(post) ? post.handle : owner }
+                return owner == post.handle ? owner : CreatorHandle("youtube_creator")
             }()
             let resolvedCaption = post.hasObservedCaption ? post.caption : (details?.title ?? post.caption)
             let tags = resolvedCaption == post.caption ? post.hashtags
@@ -633,15 +632,6 @@ enum YouTubeLocalScraper {
         return value.flatMap { $0 >= 0 ? $0 : nil }
     }
 
-    private static func decodeHTMLEntities(_ raw: String) -> String {
-        raw.replacingOccurrences(of: "&amp;", with: "&")
-            .replacingOccurrences(of: "&quot;", with: "\"")
-            .replacingOccurrences(of: "&#39;", with: "'")
-            .replacingOccurrences(of: "&#x27;", with: "'")
-            .replacingOccurrences(of: "&lt;", with: "<")
-            .replacingOccurrences(of: "&gt;", with: ">")
-    }
-
     private static func parseISODate(_ raw: String) -> Date? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let isoFractional = ISO8601DateFormatter()
@@ -824,7 +814,7 @@ enum YouTubeLocalScraper {
 
     private struct RenderedVideoLink {
         let id: String
-        let short: Bool
+        var short: Bool
         let title: String
         var cardTitle: String?
         let label: String
@@ -834,7 +824,7 @@ enum YouTubeLocalScraper {
 
         var explicitTitle: String {
             if !title.isEmpty { return title }
-            let visible = YouTubeLocalScraper.decodeHTMLEntities(text).trimmingCharacters(in: .whitespacesAndNewlines)
+            let visible = CatalogHTML.decodeHTMLEntities(text).trimmingCharacters(in: .whitespacesAndNewlines)
             return visible
         }
 
@@ -872,12 +862,14 @@ enum YouTubeLocalScraper {
                     if Set(card.links.map { links[$0].id }).count == 1 {
                         let owner = card.owners.agreedValue
                         let anchors = card.links.map { links[$0] }
-                        let titles = [anchors.map(\.title), anchors.map { decodeHTMLEntities($0.text) }, anchors.map(\.anchorTitle)]
+                        let titles = [anchors.map(\.title), anchors.map { CatalogHTML.decodeHTMLEntities($0.text) }, anchors.map(\.anchorTitle)]
                         let title = titles.lazy.map { tier in
                             tier.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping }
                                 .filter { !$0.isEmpty }.sorted().first
                         }.compactMap { $0 }.first ?? ""
+                        let hasShortsDestination = anchors.contains(where: \.short)
                         for index in card.links {
+                            links[index].short = hasShortsDestination
                             links[index].owner = owner
                             links[index].cardText = card.text
                             links[index].cardTitle = title
@@ -893,7 +885,7 @@ enum YouTubeLocalScraper {
                     if let video = videoDestination(href), video.id.wholeMatch(of: /[A-Za-z0-9_-]{11}/) != nil {
                         let index = links.count
                         links.append(RenderedVideoLink(id: video.id, short: video.short,
-                            title: decodeHTMLEntities(fields["title"] ?? ""), label: decodeHTMLEntities(fields["aria-label"] ?? "")))
+                            title: CatalogHTML.decodeHTMLEntities(fields["title"] ?? ""), label: CatalogHTML.decodeHTMLEntities(fields["aria-label"] ?? "")))
                         activeLink = index
                         if !cards.isEmpty { cards[cards.count - 1].links.append(index) }
                     } else if !cards.isEmpty, let url = URLComponents(string: href),
@@ -972,7 +964,7 @@ enum YouTubeLocalScraper {
             let labelMetadata = !link.explicitTitle.isEmpty && link.label.hasPrefix(link.explicitTitle + " by ")
                 ? String(link.label.dropFirst(link.explicitTitle.count + 4)) : ""
             let context = (link.cardText + " " + labelMetadata).lowercased()
-            let views = videoViewCount(in: context)
+            let views = AnalyticsCore.videoViewCount(in: context)
             guard !link.anchorTitle.isEmpty || link.owner != nil || views != nil else { continue }
             appendPost(videoId: link.id, handle: link.owner ?? (link.short ? "youtube_shorts" : "youtube_creator"),
                        title: link.anchorTitle, isShort: link.short, views: views, publishedAt: parseRelativeDate(context, now: now))
@@ -998,7 +990,7 @@ enum YouTubeLocalScraper {
             }.first : nil
             for (link, video) in videos {
                 appendPost(videoId: video.id, handle: owner ?? "", title: String((link.label ?? "").prefix(160)),
-                           isShort: video.short, views: videoViewCount(in: context), publishedAt: parseRelativeDate(context, now: now))
+                           isShort: video.short, views: AnalyticsCore.videoViewCount(in: context), publishedAt: parseRelativeDate(context, now: now))
             }
         }
         for link in page.links {
@@ -1233,7 +1225,7 @@ enum YouTubeLocalScraper {
                     handle: handle,
                     title: title,
                     isShort: isReel,
-                    views: videoViewCount(in: viewsText, acceptsBareCount: true),
+                    views: AnalyticsCore.videoViewCount(in: viewsText, acceptsBareCount: true),
                     publishedAt: parseRelativeDate(publishedText, now: now),
                     thumbnailUrl: thumb
                 )
@@ -1246,7 +1238,7 @@ enum YouTubeLocalScraper {
                 let title = ((r["headline"] as? [String: Any])?["simpleText"] as? String) ?? runsText(r["headline"]) ?? ""
                 let viewsText = ((r["viewCountText"] as? [String: Any])?["simpleText"] as? String) ?? runsText(r["viewCountText"]) ?? ""
                 let thumb = (((r["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]])?.last?["url"] as? String)
-                push(renderer: r, videoId: videoId, handle: "youtube_shorts", title: title, isShort: true, views: videoViewCount(in: viewsText, acceptsBareCount: true), publishedAt: nil, thumbnailUrl: thumb)
+                push(renderer: r, videoId: videoId, handle: "youtube_shorts", title: title, isShort: true, views: AnalyticsCore.videoViewCount(in: viewsText, acceptsBareCount: true), publishedAt: nil, thumbnailUrl: thumb)
             } else if let lockup = item["lockupViewModel"] as? [String: Any] {
                 let context = lockup["rendererContext"] as? [String: Any]
                 let commands = context?["commandContext"] as? [String: Any]
@@ -1296,7 +1288,7 @@ enum YouTubeLocalScraper {
                     ?? (r["accessibilityText"] as? String) ?? ""
                 let viewsText = ((overlay?["secondaryText"] as? [String: Any])?["content"] as? String)
                     ?? (r["accessibilityText"] as? String) ?? ""
-                let views = videoViewCount(in: viewsText)
+                let views = AnalyticsCore.videoViewCount(in: viewsText)
                 push(renderer: r, videoId: videoId, handle: "youtube_shorts", title: title, isShort: true, views: views, publishedAt: nil, thumbnailUrl: nil)
             } else {
                 identifiedAll = false
@@ -1309,20 +1301,8 @@ enum YouTubeLocalScraper {
         scriptObjects(from: html, assignment: "ytInitialData", firstOnly: true).first
     }
 
-    private static func videoViewCount(in text: String, acceptsBareCount: Bool = false) -> Int? {
-        let lower = text.lowercased()
-        let token: String
-        if let match = lower.firstMatch(of: /(?:^|[^\w.,+\-])([0-9][0-9.,]*\s*[kmb]?)\s+views?\b/) {
-            token = match.1.trimmingCharacters(in: .whitespaces)
-        } else if acceptsBareCount {
-            token = lower.trimmingCharacters(in: .whitespacesAndNewlines)
-        } else { return nil }
-        guard token.wholeMatch(of: /(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+\s*[kmb]|\s*[kmb])?/) != nil else { return nil }
-        return AnalyticsCore.parseCompactCount(token, includingZero: true)
-    }
-
     private static func videoDestination(_ raw: String) -> (id: String, short: Bool)? {
-        guard let url = URLComponents(string: decodeHTMLEntities(raw)),
+        guard let url = URLComponents(string: CatalogHTML.decodeHTMLEntities(raw)),
               url.scheme.map({ ["https", "http"].contains($0.lowercased()) }) ?? true,
               url.host.map({ $0.lowercased() == "youtube.com" || $0.lowercased().hasSuffix(".youtube.com") }) ?? true
         else { return nil }
@@ -1348,10 +1328,10 @@ enum YouTubeLocalScraper {
                     ids.insert(fields["content"].flatMap(videoDestination)?.id ?? "")
                 }
                 guard fields["name"]?.lowercased() == "title", let content = fields["content"] else { return false }
-                let title = decodeHTMLEntities(content).trimmingCharacters(in: .whitespacesAndNewlines)
+                let title = CatalogHTML.decodeHTMLEntities(content).trimmingCharacters(in: .whitespacesAndNewlines)
                 if metadata == nil, !title.isEmpty { metadata = title }
             case let .title(body) where fallback == nil:
-                let title = decodeHTMLEntities(String(body)).replacingOccurrences(of: " - YouTube", with: "")
+                let title = CatalogHTML.decodeHTMLEntities(String(body)).replacingOccurrences(of: " - YouTube", with: "")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 if !title.isEmpty && title.lowercased() != "youtube" { fallback = title }
             default: break

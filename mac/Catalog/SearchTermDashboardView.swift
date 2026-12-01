@@ -305,15 +305,7 @@ struct SearchTermDashboardView: View {
 
     private var topWinningCreators: [DerivedTopicCreator] {
         let derived = AnalyticsCore.deriveTopicCreators(
-            from: scopedVideos.map {
-                CreatorAggregationInput(
-                    platform: $0.platform,
-                    handle: $0.handle,
-                    postKey: $0.postKey,
-                    metrics: $0.metrics,
-                    isLikelyAd: $0.isLikelyAd
-                )
-            },
+            from: scopedVideos.map(CreatorAggregationInput.init(video:)),
             postOutliers: outliers,
             fallbackPlatform: platformFilter
         )

@@ -232,3 +232,22 @@ Exercise each reported input through the existing scraper and catalog harness. F
 ## FP-265 through FP-274
 
 Check rank provenance and creator agreement before writing a TikTok window. Verify historical digest compatibility in both retry orders. Use each metric’s observation time for cohorts and feed signals. Bind HTML and Markdown measurements to card metadata, combine complementary detail evidence, prefer observed reel captions and round-trip calendar dates. Exercise each reported counterexample through its production entry point.
+
+## FP-275 through FP-288
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-275 | Check status at the owning search envelopes. Reject a failed ranking and accept the successful retry. |
+| FP-276 | Read active JSON scripts with parsed attributes. Add an inert scoped list to a populated window and replay the live list. |
+| FP-277 | Reconcile card and matching player attribution. Import conflicting owners followed by a verified owner. |
+| FP-278 | Retain the first rank and reconcile fields across duplicate rows. Reverse disputed and complementary rows through sync. |
+| FP-279 | Combine same-card destination evidence. Reverse watch and Shorts links and replay. |
+| FP-280 | Normalize caption and hashtag spellings before agreement. Replay reversed canonically equivalent details. |
+| FP-281 | Carry observed empty hashtags through both TikTok refresh paths. Replace an ad caption and perform a counts-only refresh. |
+| FP-282 | Apply count precedence per field. Check overlapping and complementary versioned metrics in ranking and detail. |
+| FP-283 | Read active card attributes and text. Vary quoting and insert inert metadata. |
+| FP-284 | Admit measured zero for video counts. Compare zero and missing rendered counts. |
+| FP-285 | Parse metrics in Markdown metadata following the link. Check title counts, plain counts and missing metadata. |
+| FP-286 | Preserve dated view measurements for the chart. Cross the 60-check boundary with likes-only observations. |
+| FP-287 | Use independent latest counts for creator totals. Verify total and best views after a sparse refresh. |
+| FP-288 | Compute creator rates over paired posts. Compare disjoint inputs with a genuinely measured high rate. |
