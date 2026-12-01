@@ -387,3 +387,14 @@ Check rank provenance and creator agreement before writing a TikTok window. Veri
 | FP-410 | Retain an evidence snapshot for the editor. Update an untouched template immediately. Preserve edited or refined wording when settings change, and require the user to apply the new settings or keep the current ones before copying or refining. Exercise no-op, change, apply and revert sequences. |
 | FP-411 | Validate both returned strings before updating the draft. Exercise blank subject, blank message and valid generated copy, preserving identity and evidence. |
 | FP-412 | Bind refinement to the sheet's task lifetime and captured input. Invalidate it on copy and editor changes. Verify cancellation, superseded input and successful publication through a controlled generator. |
+
+## Catalog metric display repairs for the review of 0a03d8c
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-413 | Select compact units by magnitude and return the missing-value glyph for nonfinite inputs. Test signed threshold pairs, small fractional rounding, integer limits and nonfinite values. |
+| FP-414 | Build one chronological series per card evaluation, keeping the last valid view count at each timestamp as ordered by the source. Check repeated timestamps, missing fields and reversed distinct timestamps through the chart's input. |
+| FP-415 | Admit nonnegative view samples before subtracting endpoints. Verify decreasing counts, measured zero and both integer extremes. |
+| FP-416 | Count distinct measured instants, show the measurement's own date for a single point and describe an empty history explicitly. Verify a likes-only latest check, an empty history and a legacy payload with a measured current row. |
+| FP-417 | Construct batch gains only from measured, nonnegative endpoints with a positive increase. Make relative gain optional at zero. Check real report text for zero and positive baselines and exercise invalid, unchanged and decreasing counts. |
+| FP-418 | Sort equal gains by platform and post ID before taking the visible prefix. Compare the first five rows across reversed inputs, including posts with the same ID on different platforms. |

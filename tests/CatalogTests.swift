@@ -174,6 +174,10 @@ struct CatalogTests {
             ("Creator CRM per-account statistics", testCreatorAccountStats),
             ("Independent outreach writes and contact retries", testCreatorOutreachWrites),
             ("Copy before marking contacted", testOutreachCopyPrerequisites),
+            ("Signed compact metric labels and numeric boundaries", testSignedMetricLabels),
+            ("View history dates and simultaneous observations", testViewHistoryDates),
+            ("View history count boundaries and empty states", testViewHistoryMeasurements),
+            ("Batch view gains and stable top five", testBatchViewGainRanking),
             ("Outreach featured post order and ownership", testOutreachPostOrder),
             ("Outreach pitch evidence from one account and post", testOutreachAttribution),
             ("Outreach without a handle or titled post", testOutreachMissingFacts),
@@ -1280,7 +1284,7 @@ struct CatalogTests {
         try expect(logs.allSatisfy(\.succeeded), "All 3 steps should succeed")
         try expect(summary.contains("Refresh complete: 1 video snapshot(s) saved, 1 creator(s) updated."), "Unexpected summary: \(summary)")
         try expectEqual(deltas.count, 1)
-        try expectEqual(deltas[0].deltaViews, 1_500)
+        try expectEqual(deltas[0].change.views, 1_500)
     }
 
     @MainActor

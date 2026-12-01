@@ -130,8 +130,8 @@ struct HelpView: View {
                     icon: "chart.line.uptrend.xyaxis",
                     tint: .mint
                 ) {
-                    bullet("Snapshot Delta", "latest views − previous snapshot views, with percentage gain = (delta ÷ previous views) × 100%.")
-                    bullet("Where It Appears", "Powers the Rising Feed, Batch Refresh Accelerating Videos report, and per-video Snapshot History sparklines.")
+                    bullet("Snapshot Delta", "Subtract the earlier view count from the later one. A percentage is available when the earlier count is above zero.")
+                    bullet("Where It Appears", "Rising Feed shows gains since the previous measurement. Batch Refresh compares counts before and after the run. Each video’s View History shows the net change across the displayed measurements.")
                 }
 
                 helpCard(
@@ -412,7 +412,7 @@ struct AnalyticsHelpView: View {
                 ) {
                     bullet("Why Repeat Snapshots Matter", "A single scrape shows total views; repeat scrapes across days create multi-point observation history in SQLite so you can separate videos and competitor ads that are still accelerating this week from ones that have flatlined.")
                     bullet("How to Run It", "Click Refresh All in the main toolbar or in Niche → Compare Niches. Pick Kept Niches or All Active Terms, toggle TikTok, YouTube Shorts + Long-Form, and Tracked Creators' Followers, then click Start Batch Refresh.")
-                    bullet("Momentum Delta Report", "When the batch finishes, the sheet highlights the top Accelerating Videos that gained the most views since your previous snapshot (with exact +views and +% gain) and updates your Trend charts and Ad Velocity (views/day) automatically.")
+                    bullet("Momentum Delta Report", "When the batch finishes, Accelerating Videos shows the five largest gains since the run began. Each row includes the view increase and, when the starting count was positive, the percentage gain. Trend charts and Ad Velocity also update automatically.")
                 }
 
                 card(

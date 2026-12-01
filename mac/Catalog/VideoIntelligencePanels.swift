@@ -194,60 +194,78 @@ struct VideoRankHistoryCard: View {
     }
 }
 
-/// Persistent view-growth timeline chart rendered from SQLite `observed_video` snapshots.
+struct SnapshotViewHistory {
+    let points: [DatedCount]
+
+    init(video: Video) {
+        var viewsByTime: [Double: Int] = [:]
+        for snapshot in video.snapshots ?? [] {
+            guard let views = snapshot.views, views >= 0 else { continue }
+            viewsByTime[snapshot.checkedAt] = views
+        }
+        // Older catalog payloads may only include the current observation.
+        if (video.snapshots ?? []).isEmpty, let views = video.metrics.views, views >= 0 {
+            viewsByTime[video.checkedAt] = views
+        }
+        points = viewsByTime.map { DatedCount(value: $0.value, checkedAt: $0.key) }
+            .sorted { $0.checkedAt < $1.checkedAt }
+    }
+
+    var netChange: ViewCountChange? {
+        guard points.count >= 2 else { return nil }
+        return ViewCountChange(from: points.first?.value, to: points.last?.value)
+    }
+
+    var insufficientHistoryMessage: String? {
+        guard points.count < 2 else { return nil }
+        if let point = points.first {
+            return "One view measurement on \(checkDate(point.checkedAt)). A later measurement will show the change."
+        }
+        return "No view measurements recorded."
+    }
+}
+
 struct VideoSnapshotTimelineCard: View {
     let video: Video
 
-    private var datedViews: [VideoSnapshot] {
-        (video.snapshots ?? []).filter { $0.views != nil }
-    }
-
-    private var netDelta: (views: Int, percent: Double?)? {
-        guard datedViews.count >= 2,
-              let first = datedViews.first?.views,
-              let last = datedViews.last?.views else { return nil }
-        let diff = last - first
-        let pct = first > 0 ? Double(diff) / Double(first) : nil
-        return (diff, pct)
-    }
-
     var body: some View {
+        let history = SnapshotViewHistory(video: video)
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                SwissKicker("Snapshot History (\(max(1, video.snapshots?.count ?? video.observationCount ?? 1)))")
+                SwissKicker("View History (\(history.points.count))")
                 Spacer()
-                if let net = netDelta {
-                    let sign = net.views >= 0 ? "+" : ""
-                    let pctStr = net.percent.map { " (\(sign)\(($0 * 100).formatted(.number.precision(.fractionLength(1))))%)" } ?? ""
-                    Text("\(sign)\(SwissNumber.compact(net.views))\(pctStr)")
+                if let net = history.netChange {
+                    Text(SwissNumber.changeLabel(net))
                         .font(SwissFont.microTabular)
                         .foregroundStyle(net.views > 0 ? SwissColor.positive : SwissColor.inkSecondary)
                 }
             }
 
-            if datedViews.count >= 2 {
-                Chart(datedViews) { snap in
-                    if let views = snap.views {
-                        AreaMark(
-                            x: .value("Date", snap.date),
-                            y: .value("Views", views)
-                        )
-                        .foregroundStyle(SwissColor.ink.opacity(0.08))
+            if let message = history.insufficientHistoryMessage {
+                Text(message)
+                    .font(SwissFont.micro)
+                    .foregroundStyle(SwissColor.inkTertiary)
+            } else {
+                Chart(history.points, id: \.checkedAt) { point in
+                    AreaMark(
+                        x: .value("Date", Date(timeIntervalSince1970: point.checkedAt)),
+                        y: .value("Views", point.value)
+                    )
+                    .foregroundStyle(SwissColor.ink.opacity(0.08))
 
-                        LineMark(
-                            x: .value("Date", snap.date),
-                            y: .value("Views", views)
-                        )
-                        .foregroundStyle(SwissColor.ink)
-                        .lineStyle(StrokeStyle(lineWidth: 1.5))
+                    LineMark(
+                        x: .value("Date", Date(timeIntervalSince1970: point.checkedAt)),
+                        y: .value("Views", point.value)
+                    )
+                    .foregroundStyle(SwissColor.ink)
+                    .lineStyle(StrokeStyle(lineWidth: 1.5))
 
-                        PointMark(
-                            x: .value("Date", snap.date),
-                            y: .value("Views", views)
-                        )
-                        .foregroundStyle(SwissColor.accent)
-                        .symbolSize(24)
-                    }
+                    PointMark(
+                        x: .value("Date", Date(timeIntervalSince1970: point.checkedAt)),
+                        y: .value("Views", point.value)
+                    )
+                    .foregroundStyle(SwissColor.accent)
+                    .symbolSize(24)
                 }
                 .chartXAxis {
                     AxisMarks(values: .automatic(desiredCount: 3)) { _ in
@@ -270,22 +288,18 @@ struct VideoSnapshotTimelineCard: View {
                 .frame(height: 112)
 
                 VStack(spacing: 3) {
-                    ForEach(Array(datedViews.suffix(4).reversed().enumerated()), id: \.offset) { _, snap in
+                    ForEach(history.points.suffix(4).reversed(), id: \.checkedAt) { point in
                         HStack {
-                            Text(snap.date.formatted(date: .abbreviated, time: .shortened))
+                            Text(checkDate(point.checkedAt))
                                 .font(SwissFont.microTabular)
                                 .foregroundStyle(SwissColor.inkSecondary)
                             Spacer()
-                            Text(snap.views.map { "\(SwissNumber.compact($0)) views" } ?? "—")
+                            Text("\(SwissNumber.compact(point.value)) views")
                                 .font(SwissFont.microTabular)
                                 .foregroundStyle(SwissColor.ink)
                         }
                     }
                 }
-            } else {
-                Text("1 snapshot recorded (\(checkDate(video.checkedAt))). Run Refresh All on another day to chart view growth over time.")
-                    .font(SwissFont.micro)
-                    .foregroundStyle(SwissColor.inkTertiary)
             }
         }
     }

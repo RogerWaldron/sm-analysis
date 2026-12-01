@@ -2041,3 +2041,92 @@ extension CatalogTests {
         try expect(!published, "A superseded request started or published")
     }
 }
+
+extension CatalogTests {
+    static func testSignedMetricLabels() throws {
+        for (value, unit, divisor) in [(1000, "K", 1000), (1500, "K", 1000), (1_000_000, "M", 1_000_000)] {
+            for signed in [value, -value] {
+                let scaled = Double(signed) / Double(divisor)
+                try expectEqual(SwissNumber.compact(signed), scaled.formatted(.number.precision(.fractionLength(1))) + unit)
+            }
+        }
+        try expectEqual(SwissNumber.compact(12.5), "13")
+        try expectEqual(SwissNumber.compact(-12.5), "-13")
+        for value in [Double(Int.min), Double(Int.max), -Double.greatestFiniteMagnitude] {
+            try expect(SwissNumber.compact(value).hasSuffix("M"), "Large finite magnitude should retain its unit")
+        }
+        for value in [Double.nan, .infinity, -.infinity] { try expectEqual(SwissNumber.compact(value), "—") }
+    }
+
+    static func testViewHistoryDates() throws {
+        let earlier = [["checkedAt": 100, "views": 15], ["checkedAt": 100, "views": 20],
+                       ["checkedAt": 100, "likes": 9]]
+        let later = [["checkedAt": 500, "views": 25], ["checkedAt": 1100, "likes": 7]]
+        for rows in [earlier + later, later + earlier] {
+            let history = SnapshotViewHistory(video: try metricVideo("history", ["snapshots": rows]))
+            try expectEqual(history.points.map(\.checkedAt), [100, 500])
+            try expectEqual(history.points.map(\.value), [20, 25])
+            try expectEqual(history.netChange?.views, 5)
+            try expectEqual(history.netChange?.fraction, 0.25)
+            try expectEqual(history.insufficientHistoryMessage, nil)
+        }
+        let sameInstant = SnapshotViewHistory(video: try metricVideo("same", ["snapshots": earlier]))
+        try expectEqual(sameInstant.points.count, 1)
+        try expect(sameInstant.netChange == nil, "Two checks at one instant should produce one chart point")
+    }
+
+    static func testViewHistoryMeasurements() throws {
+        let rows = [["checkedAt": 10, "views": Int.min], ["checkedAt": 20, "views": Int.max],
+                    ["checkedAt": 30, "views": 0]]
+        let decline = SnapshotViewHistory(video: try metricVideo("decline", ["snapshots": rows]))
+        try expectEqual(decline.points.map(\.value), [Int.max, 0])
+        try expectEqual(decline.netChange?.views, -Int.max)
+        try expectEqual(decline.netChange?.fraction, -1)
+
+        let partial = [["checkedAt": 10, "views": 0], ["checkedAt": 86410, "likes": 3]]
+        for (fields, expectedTime): ([String: Any], Double?) in [
+            (["snapshots": [["checkedAt": 86410, "likes": 3]], "observationCount": 4], nil),
+            (["snapshots": partial, "checkedAt": 86410], 10),
+            (["views": 0, "checkedAt": 12345], 12345),
+            ([:], nil)
+        ] {
+            let history = SnapshotViewHistory(video: try metricVideo("history", fields))
+            try expectEqual(history.points.map(\.checkedAt), expectedTime.map { [$0] } ?? [])
+            try expect(history.netChange == nil, "A single point cannot establish change")
+            let message = try require(history.insufficientHistoryMessage)
+            if let expectedTime {
+                try expect(message.contains(checkDate(expectedTime)), "A single reading must show its own date")
+            } else {
+                try expectEqual(message, "No view measurements recorded.")
+            }
+        }
+    }
+
+    static func testBatchViewGainRanking() throws {
+        let tied = try ["e", "b", "c", "a", "d"].map { try metricVideo($0, ["views": 50]) }
+        let crossPlatform = try metricVideo("a", ["platform": "youtube", "views": 100])
+        let leader = try metricVideo("leader", ["views": 200])
+        let invalid = try metricVideo("invalid", ["views": Int.max])
+        let drop = try metricVideo("drop", ["views": 1])
+        let unchanged = try metricVideo("same", ["views": 2])
+        let unmeasured = try metricVideo("unknown", [:])
+        let newPost = try metricVideo("new", ["views": 150])
+        var before = Dictionary(uniqueKeysWithValues: tied.map { ($0.postKey, 0) })
+        before[crossPlatform.postKey] = 50
+        before[leader.postKey] = 100
+        before[invalid.postKey] = Int.min
+        before[drop.postKey] = 2
+        before[unchanged.postKey] = 2
+        before[unmeasured.postKey] = 2
+        let videos = tied + [crossPlatform, leader, invalid, drop, unchanged, unmeasured, newPost]
+        for ordered in [videos, Array(videos.reversed())] {
+            let items = MomentumDeltaItem.gains(before: before, after: ordered)
+            try expectEqual(items.map(\.id.description), ["tiktok:leader", "tiktok:a", "tiktok:b", "tiktok:c", "tiktok:d", "tiktok:e", "youtube:a"])
+            let leaderChange = try require(items.first).change
+            let percent = 100.0.formatted(.number.precision(.fractionLength(1)))
+            try expectEqual(SwissNumber.changeLabel(leaderChange), "+100 (+\(percent)%)")
+            try expectEqual(SwissNumber.changeLabel(items[1].change), "+50")
+            try expectEqual(items.last?.change.fraction, 1)
+        }
+    }
+}

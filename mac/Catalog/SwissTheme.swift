@@ -127,10 +127,11 @@ enum SwissMotion {
 
 enum SwissNumber {
     static func compact(_ value: Double) -> String {
-        if value >= 1_000_000 {
+        guard value.isFinite else { return "—" }
+        if value.magnitude >= 1_000_000 {
             return "\((value / 1_000_000).formatted(.number.precision(.fractionLength(1))))M"
         }
-        if value >= 1_000 {
+        if value.magnitude >= 1_000 {
             return "\((value / 1_000).formatted(.number.precision(.fractionLength(1))))K"
         }
         return "\(Int(value.rounded()))"
@@ -138,6 +139,14 @@ enum SwissNumber {
 
     static func compact(_ value: Int) -> String {
         compact(Double(value))
+    }
+
+    static func changeLabel(_ change: ViewCountChange) -> String {
+        let sign = change.views >= 0 ? "+" : ""
+        let count = sign + compact(change.views)
+        guard let fraction = change.fraction else { return count }
+        let percent = (fraction * 100).formatted(.number.precision(.fractionLength(1)))
+        return "\(count) (\(sign)\(percent)%)"
     }
 }
 

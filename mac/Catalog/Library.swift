@@ -743,17 +743,9 @@ struct Video: Decodable, Identifiable, Sendable {
             result.viewsPerDay = series.viewsPerDay
             result.latestTotals = series.latestTotals
             result.metrics = EngagementMetrics(views: latest.views, likes: latest.likes, comments: latest.comments, shares: latest.shares)
-            let delta: Int?
-            if let views = result.views, views >= 0, let previous = series.previousViews, previous >= 0 {
-                delta = views - previous
-            } else {
-                delta = nil
-            }
-            let percent = series.previousViews.flatMap { previous in
-                previous > 0 ? delta.map { Double($0) / Double(previous) } : nil
-            }
+            let change = ViewCountChange(from: series.previousViews, to: result.views)
             result.momentum = ViewMomentum(previousViews: series.previousViews, previousViewsAt: series.previousViewsAt,
-                                           viewsDelta: delta, viewsDeltaPercent: percent)
+                                           viewsDelta: change?.views, viewsDeltaPercent: change?.fraction)
             result.snapshots = series.snapshots
         } else {
             // Older CLI payloads identify the latest observation but do not label its history.

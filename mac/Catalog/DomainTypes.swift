@@ -313,6 +313,17 @@ enum LocalMedia: Equatable, Hashable, Sendable {
     }
 }
 
+struct ViewCountChange {
+    let views: Int
+    let fraction: Double?
+
+    init?(from first: Int?, to last: Int?) {
+        guard let first, first >= 0, let last, last >= 0 else { return nil }
+        views = last - first
+        fraction = first > 0 ? Double(views) / Double(first) : nil
+    }
+}
+
 /// Correlated view-delta snapshot stats bundled into a single value instead of four loose optionals.
 struct ViewMomentum: Equatable, Sendable {
     let previousViews: Int

@@ -1444,3 +1444,35 @@ The [repair plan](../../plans/functional-review-repairs.md#outreach-drafting-rep
 | FP-412 | A suspended generator returned after its owning task was cancelled and published nothing. Copy captured the current text and invalidated the request. A fresh request for identical text rejected the earlier reply and a superseded request never invoked the generator. The SwiftUI task is keyed to the request. [Sheet task](../../../mac/Catalog/CreatorOutreachSheet.swift#L224) · [Cancellation regression](../../../tests/CatalogMutationTests.swift#L2008) · [Intervening edit regression](../../../tests/CatalogMutationTests.swift#L310) |
 
 All seven findings are closed in the working tree. All 156 Swift catalog test groups, 122 Rust integration tests, seven Rust unit tests and the playlist probe passed. The macOS app built and passed strict code-signature verification. Refinement tests used controlled responses. Live Apple Intelligence generation, pasteboard access and interactive SwiftUI behavior were outside this verification.
+
+## Catalog metric display review of 0a03d8c
+
+The starting tree was clean. This pass follows metric values into catalog count, change and percentage labels, including absent, signed and extreme measurements.
+
+The catalog, topic, niche and ad inspectors all open VideoSnapshotTimelineCard. The CLI returns recent engagement and view observations in timestamp and check-ID order, so distinct observations can share a timestamp. The batch report compares the library before and after a refresh and displays five rows. This review covers those two view-change displays and their shared compact formatter. Other dashboards use their own sampling rules.
+
+| ID | Finding on the reviewed revision | Specialist |
+| --- | --- | --- |
+| FP-413 | SwissNumber.compact abbreviates 1,500 but prints a correction of −1,500 in full. For a negative Double outside the Int range or NaN it reaches a trapping conversion. Positive infinity receives an M suffix. | Total functions |
+| FP-414 | VideoSnapshotTimelineCard draws rows under their timestamp IDs. Two refreshes within the same second produce repeated chart identities and a growth claim across a zero-duration interval. The endpoints and recent rows also follow array order even if a decoded payload arrives out of order. | Collection semantics |
+| FP-415 | The timeline admits every non-nil view count. Negative counts get plotted and an Int.min snapshot followed by Int.max overflows the subtraction. The same scoped video already excludes negative counts when deriving momentum. | Total functions |
+| FP-416 | With zero view measurements the sheet still reports one snapshot dated to the latest check. With a view count followed by a later likes-only observation it presents the likes timestamp as the date of the view measurement. The header counts unrelated observations while the chart filters them. | Function composition |
+| FP-417 | The batch report displays a gain from zero to fifty as +0.0%. A negative baseline also passes its gain check, allowing impossible gains and an overflowing subtraction when the later count is Int.max. | Total functions |
+| FP-418 | BatchRefreshRunner sorts only by gain before the UI takes five rows. Six identical gains can yield different visible posts after reordering the same library. | Collection semantics |
+
+The formatter, timeline selection and batch gain calculation only need value inputs. SQLite and refresh lifecycle effects stay with their existing owners. Localized number display remains at the presentation boundary. All six findings were open at the end of inspection.
+
+### Repair evidence
+
+The [repair plan](../../plans/functional-review-repairs.md#catalog-metric-display-repairs-for-the-review-of-0a03d8c) was saved before implementation. The working tree uses the same validated change calculation for snapshot history, batch gains and scoped momentum. The CLI and SQLite both enforce nonnegative counts on new observations. Negative fixtures exercise the Swift decoder's broader input domain. [View count change](../../../mac/Catalog/DomainTypes.swift#L316) · [CLI validation](../../../cli/src/tiktok/mod.rs#L1690)
+
+| ID | Verified result |
+| --- | --- |
+| FP-413 | Positive and negative thousands and millions used the same units and precision. Half counts rounded away from zero. Both integer limits and the most negative finite Double formatted successfully. NaN and either infinity displayed the missing-value glyph. [Regression](../../../tests/CatalogMutationTests.swift#L2046) |
+| FP-414 | Same-second readings of 15 and 20 followed by a likes-only row produced one point at 20. A later 25 yielded a gain of five in either ordering of the two timestamp groups. A series containing only the repeated instant had no net change. [History](../../../mac/Catalog/VideoIntelligencePanels.swift#L197) · [Regression](../../../tests/CatalogMutationTests.swift#L2061) |
+| FP-415 | A sequence containing Int.min, Int.max and zero plotted only the latter two measurements and produced a signed change of −Int.max and a fraction of −1. [Regression](../../../tests/CatalogMutationTests.swift#L2078) |
+| FP-416 | A likes-only history reported no view measurements. A zero-view observation followed by a later likes check showed the earlier date. A legacy current observation with zero views supplied one dated reading. [Regression](../../../tests/CatalogMutationTests.swift#L2078) |
+| FP-417 | A batch gain from zero to 50 displayed “+50”. A gain from 100 to 200 included the localized 100% change. Missing baselines, missing latest counts, invalid negative baselines, unchanged counts and decreases stayed out of the report. [Batch selection](../../../mac/Catalog/BatchRefreshView.swift#L23) · [Regression](../../../tests/CatalogMutationTests.swift#L2105) |
+| FP-418 | With a larger gain and six tied gains, both input orders produced the same ordered post IDs and top five, including the cross-platform ID collision. The existing runner integration also returned the expected 1,500-view gain. [Tie regression](../../../tests/CatalogMutationTests.swift#L2105) · [Runner integration](../../../tests/CatalogTests.swift#L1241) |
+
+All six findings are verified in the working tree based on `0a03d8c`. The playlist probe, 122 Rust integration tests and all 160 Swift catalog test groups passed. The macOS app built and passed strict signature verification. Regression tests exercised the values and text consumed by the views. Interactive chart rendering was outside this verification.

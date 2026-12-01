@@ -16,17 +16,18 @@ struct BatchRefreshLogItem: Identifiable {
 
 struct MomentumDeltaItem: Identifiable {
     let id: PostKey
-    let platform: Platform
     let handle: CreatorHandle
     let title: String
-    let previousViews: Int
-    let latestViews: Int
+    let change: ViewCountChange
 
-    var platformLabel: String { platform.displayName }
-    var deltaViews: Int { latestViews - previousViews }
-    var deltaPercent: Double {
-        guard previousViews > 0 else { return 0 }
-        return Double(deltaViews) / Double(previousViews)
+    static func gains(before: [PostKey: Int], after: [Video]) -> [Self] {
+        after.compactMap { video -> Self? in
+            guard let change = ViewCountChange(from: before[video.postKey], to: video.views), change.views > 0 else { return nil }
+            return Self(id: video.postKey, handle: video.handle, title: video.name, change: change)
+        }.sorted { lhs, rhs in
+            if lhs.change.views != rhs.change.views { return lhs.change.views > rhs.change.views }
+            return (lhs.id.platform.rawValue, lhs.id.postId) < (rhs.id.platform.rawValue, rhs.id.postId)
+        }
     }
 }
 
@@ -426,17 +427,7 @@ final class BatchRefreshRunner {
             }
 
             let afterLibrary = dependencies.latestLibrary()
-            let computedDeltas = afterLibrary.videos.compactMap { v -> MomentumDeltaItem? in
-                guard let prev = beforeViews[v.postKey], let now = v.views, now > prev else { return nil }
-                return MomentumDeltaItem(
-                    id: v.postKey,
-                    platform: v.platform,
-                    handle: v.handle,
-                    title: v.name,
-                    previousViews: prev,
-                    latestViews: now
-                )
-            }.sorted { $0.deltaViews > $1.deltaViews }
+            let computedDeltas = MomentumDeltaItem.gains(before: beforeViews, after: afterLibrary.videos)
 
             let wasCancelled = Task.isCancelled || self.state.isCancelling
             if wasCancelled {
@@ -646,7 +637,7 @@ struct BatchRefreshSheet: View {
                                         .foregroundStyle(SwissColor.inkSecondary)
                                         .lineLimit(1)
                                         .frame(maxWidth: .infinity, alignment: .leading)
-                                    Text("+\(SwissNumber.compact(item.deltaViews)) (+\((item.deltaPercent * 100).formatted(.number.precision(.fractionLength(1))))%)")
+                                    Text(SwissNumber.changeLabel(item.change))
                                         .font(SwissFont.microTabular)
                                         .foregroundStyle(SwissColor.positive)
                                         .fixedSize()
