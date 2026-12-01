@@ -381,11 +381,11 @@ final class CatalogStore {
         session: SessionContext,
         allowPruning: Bool = true
     ) async throws -> SyncWindowReport {
-        let merged = mergeWithExistingStats(scrape.posts, session: session, observedAt: scrape.observedAt)
+        // A ranked observation and its retries must be derived from the captured scrape.
         var report = try await CatalogClient.syncWindow(
             term: topic,
             window: window,
-            posts: merged,
+            posts: scrape.posts,
             source: source,
             session: session,
             prune: allowPruning,
@@ -402,7 +402,7 @@ final class CatalogStore {
         }
 
         if report.saved > 0 && !Task.isCancelled {
-            await backfillMissingFollowers(for: Array(merged.prefix(RankingWindow.visibleLimit)))
+            await backfillMissingFollowers(for: Array(scrape.posts.prefix(RankingWindow.visibleLimit)))
         }
         return report
     }
@@ -413,15 +413,12 @@ final class CatalogStore {
         }
     }
 
-    private func mergeWithExistingStats(_ posts: [NichePost], session: SessionContext, observedAt: Date? = nil) -> [NichePost] {
+    private func mergeWithExistingStats(_ posts: [NichePost], session: SessionContext) -> [NichePost] {
         let scope = SessionDataScope(session: session)
         let existingByKey = Dictionary(library.videos.map { ($0.postKey, $0) }, uniquingKeysWith: { _, latest in latest })
         return posts.map { post in
             guard let existing = existingByKey[post.postKey] else { return post }
-            let previous: Video? = existing.projected(in: scope).flatMap { scoped in
-                if let observedAt, scoped.lastObservedAt > observedAt.timeIntervalSince1970 { return nil }
-                return scoped
-            }
+            let previous = existing.projected(in: scope)
             let resolvedHandle = post.handle.isPlaceholder && !existing.handle.isPlaceholder ? existing.handle : post.handle
             return NichePost(
                 rank: post.rank,
@@ -429,11 +426,11 @@ final class CatalogStore {
                 postId: post.postId,
                 handle: resolvedHandle,
                 session: post.session,
-                caption: (post.caption.isEmpty || post.caption == "Post \(post.postId)") ? (previous?.title ?? post.caption) : post.caption,
+                caption: post.hasObservedCaption ? post.caption : (previous?.title ?? post.caption),
                 postUrl: post.postUrl,
                 thumbnailUrl: post.thumbnailUrl ?? existing.thumbnailUrl,
                 publishedAt: post.publishedAt ?? previous?.publishedAt.map { Date(timeIntervalSince1970: $0) },
-                hashtags: post.hashtags.isEmpty ? (previous?.hashtags ?? []) : post.hashtags,
+                hashtags: post.observedHashtags ?? previous?.hashtags ?? [],
                 views: post.views ?? previous?.views,
                 likes: post.likes ?? previous?.likes,
                 comments: post.comments ?? previous?.comments,

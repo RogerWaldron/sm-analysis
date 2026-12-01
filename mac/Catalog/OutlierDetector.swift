@@ -109,7 +109,7 @@ enum CohortOutlierDetector {
         isRate: Bool,
         entries: [(ID, Double)]
     ) -> [(id: ID, signal: OutlierSignal)] {
-        let sortedValid = entries.filter { $0.1 > 0 }.sorted { $0.1 < $1.1 }
+        let sortedValid = entries.filter { $0.1 >= 0 }.sorted { $0.1 < $1.1 }
         guard sortedValid.count >= minimumCohortSize else { return [] }
         let peerCount = sortedValid.count - 1
 

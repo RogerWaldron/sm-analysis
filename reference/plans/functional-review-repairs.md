@@ -211,3 +211,16 @@ For FP-235, continue scanning player assignments until one matches the requested
 | FP-239 | Track foreign player identities across the page before using the document title. | Reverse an unidentified and a foreign player. Check both against a genuine title-only page. |
 | FP-240 | Read the primary action counts belonging to the requested video across action blocks. | Reverse foreign and matching actions. Exercise foreign-only and unidentified legacy actions. |
 | FP-241 | Decode standalone JSON separately and restrict HTML title extraction to document metadata. | Exercise markup in JSON strings, SVG and body titles, a real head, a legacy leading meta tag and a player title. |
+
+## FP-242 through FP-249
+
+| Finding | Change and regression check |
+| --- | --- |
+| FP-242 | Bind fallback titles to the watch document. Compare all 100 ranks after adding a foreign primary video. |
+| FP-243 | Parse discovery metadata within each video card. Import adjoining cards in both orders and verify both creators. |
+| FP-244 | Canonicalize equivalent watch titles before selection. Compare serialized captions from reversed player assignments. |
+| FP-245 | Share the format conflict decision between discovery and ranking. Check retained views and persisted confidence. |
+| FP-246 | Give the ranked writer stable observation inputs. Replay a sparse check before and after a newer measurement. |
+| FP-247 | Encode observed empty tags separately from omitted tags. Check ad classification after a caption edit and after a sparse refresh. |
+| FP-248 | Derive daily traffic from the last measured snapshot per video and day. Check repeated measurements, multiple days and publish-month mode. |
+| FP-249 | Include measured zeros in peer cohorts. Exercise a zero, an absent count and a zero peer median. |

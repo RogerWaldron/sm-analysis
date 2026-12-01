@@ -1,16 +1,16 @@
 import Foundation
 
-private struct TestFailure: Error, CustomStringConvertible {
+struct TestFailure: Error, CustomStringConvertible {
     let description: String
 }
 
-private func expect(_ condition: Bool, _ message: String, file: StaticString = #fileID, line: UInt = #line) throws {
+func expect(_ condition: Bool, _ message: String, file: StaticString = #fileID, line: UInt = #line) throws {
     if !condition {
         throw TestFailure(description: "\(file):\(line): \(message)")
     }
 }
 
-private func expectEqual<T: Equatable>(
+func expectEqual<T: Equatable>(
     _ actual: T,
     _ expected: T,
     _ message: String = "",
@@ -23,11 +23,11 @@ private func expectEqual<T: Equatable>(
     }
 }
 
-private func makeHTTPResponse(url: URL, status: Int = 200) -> HTTPURLResponse {
+func makeHTTPResponse(url: URL, status: Int = 200) -> HTTPURLResponse {
     HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
 }
 
-private func decodeVideo(
+func decodeVideo(
     platform: String,
     postId: String,
     handle: String,
@@ -134,6 +134,14 @@ private actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Watch document identity and pruning", testWatchDocumentIdentity),
+            ("Discovery card ownership", testDiscoveryCardOwnership),
+            ("Equivalent player title replay", testEquivalentPlayerTitleReplay),
+            ("Conflicting discovery format", testConflictingDiscoveryFormat),
+            ("Historical sparse ranking replay", testHistoricalSparseReplay),
+            ("Clearing and preserving observed tags", testObservedTags),
+            ("Traffic by observation day", testTrafficDays),
+            ("Breakout cohorts with measured zeros", testMeasuredZeroCohort),
             ("Shorts ranking provenance, scoped legacy visibility and unread signals", testRankingAndSignalEvidence),
             ("Save counts across window and reload cancellation", testCommittedCancellation),
             ("Primary search rankings and discovery evidence", testPrimaryRankEvidence),
@@ -2908,7 +2916,7 @@ struct CatalogTests {
                                               observedAt: Date(timeIntervalSince1970: time), collectionSucceeded: false)
             _ = try await store.syncWindowPosts(scrape, topic: "topic", window: .youtubeLong, source: "test", session: .anonymous)
         }
-        try expectEqual(await counts.snapshot(), [nil, 900])
+        try expectEqual(await counts.snapshot(), [nil, nil], "A ranked write must retain the missing count at either observation time")
     }
 
     @MainActor

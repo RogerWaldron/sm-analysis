@@ -59,6 +59,15 @@ struct NichePost: Identifiable, Sendable {
         !isLikelyAd && (likeRate ?? 0) >= 0.03
     }
 
+    var hasObservedCaption: Bool {
+        let text = caption.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !text.isEmpty && text != "Post \(postId)"
+    }
+
+    var observedHashtags: [String]? {
+        hasObservedCaption || !hashtags.isEmpty ? hashtags : nil
+    }
+
     var displayTitle: String {
         let trimmed = caption.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return "Post \(postId)" }

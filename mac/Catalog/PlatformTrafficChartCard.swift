@@ -59,7 +59,7 @@ private struct DistributionPoint: Identifiable {
     let kind: String
 }
 
-private struct TrendPoint: Identifiable {
+struct TrendPoint: Identifiable {
     let id: String
     let series: String
     let date: Date
@@ -203,33 +203,50 @@ struct PlatformTrafficChartCard: View {
         return points
     }
 
-    private var trendData: (points: [TrendPoint], usesPublishDate: Bool) {
+    var trendData: (points: [TrendPoint], usesPublishDate: Bool) {
         let limit = matchedSampleLimit
         let activePairs: [(series: String, video: Video)] = activeSeriesBuckets.flatMap { bucket in
             sampledVideos(from: bucket.videos, limit: limit).map { (bucket.label, $0) }
         }
         let withPublish = activePairs.filter { $0.video.publishedAt != nil && ($0.video.views ?? 0) > 0 }
         let usePublish = withPublish.count >= 3
-        let source = usePublish ? withPublish : activePairs.filter { ($0.video.views ?? 0) > 0 }
-        guard !source.isEmpty else { return ([], usePublish) }
-
         let cal = Calendar.current
         var buckets: [String: (series: String, date: Date, views: Double, count: Int)] = [:]
-        for item in source {
-            let rawDate = Date(timeIntervalSince1970: usePublish ? (item.video.publishedAt ?? item.video.checkedAt) : item.video.checkedAt)
-            let comps: DateComponents = usePublish
-                ? cal.dateComponents([.year, .month], from: rawDate)
-                : cal.dateComponents([.year, .month, .day], from: rawDate)
-            let bucketDate = cal.date(from: comps) ?? rawDate
-            let key = "\(item.series):\(Int(bucketDate.timeIntervalSince1970))"
-            var entry = buckets[key] ?? (series: item.series, date: bucketDate, views: 0, count: 0)
-            entry.views += Double(item.video.views ?? 0)
+        func add(_ views: Int, series: String, date: Date) {
+            let key = "\(series):\(Int(date.timeIntervalSince1970))"
+            var entry = buckets[key] ?? (series, date, 0, 0)
+            entry.views += Double(views)
             entry.count += 1
             buckets[key] = entry
         }
+
+        if usePublish {
+            for (series, video) in withPublish {
+                guard let published = video.publishedAt, let views = video.views else { continue }
+                let date = Date(timeIntervalSince1970: published)
+                let month = cal.date(from: cal.dateComponents([.year, .month], from: date)) ?? date
+                add(views, series: series, date: month)
+            }
+        } else {
+            for (series, video) in activePairs {
+                if let snapshots = video.snapshots, !snapshots.isEmpty {
+                    var latestByDay: [Date: (time: Double, views: Int)] = [:]
+                    for snapshot in snapshots {
+                        guard let views = snapshot.views else { continue }
+                        let day = cal.startOfDay(for: snapshot.date)
+                        if let latest = latestByDay[day], latest.time > snapshot.checkedAt { continue }
+                        latestByDay[day] = (snapshot.checkedAt, views)
+                    }
+                    for (day, last) in latestByDay { add(last.views, series: series, date: day) }
+                } else if let views = video.views {
+                    let day = cal.startOfDay(for: Date(timeIntervalSince1970: video.checkedAt))
+                    add(views, series: series, date: day)
+                }
+            }
+        }
         let points = buckets.map { key, val in
             TrendPoint(id: key, series: val.series, date: val.date, totalViews: val.views, videoCount: val.count)
-        }.sorted { $0.date < $1.date }
+        }.sorted { ($0.date, $0.series) < ($1.date, $1.series) }
         return (points, usePublish)
     }
 
