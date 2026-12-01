@@ -434,3 +434,13 @@ For FP-429, validate each optional summary position against 1 through 100 and ke
 | FP-435 | Encode the platform with each model example, use the catalog ad classification in the instructions and describe the actual evidence in the fallback. Resolve equal creator counts deterministically. Verify the model input and fallback with a YouTube sample without invoking the model. |
 
 For FP-435, retain the catalog's confirmed ad evidence beside the selected window through result construction and updates. Preserve the topic fallback for display. Verify that media-path evidence selects the sponsored sample, an explicit organic override still takes precedence, and a missing caption stays empty in the model input.
+
+## Niche result update repairs for 79ff42e
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-436 | Compare the query, ordered result evidence, indexed count and content filter for the analysis shown. Ignore a response's incidental fetch timestamp. Exercise a suspended analysis, changed evidence on the same ID, a filter switch and an equivalent reload. |
+| FP-437 | Use selected visible rows for controls, briefs and the import effect. Acknowledge only imported IDs. Check a hidden selection, result ordering and a new selection made during import. |
+| FP-438 | On query change consider eligible ranking windows in the preferred source for each platform. Retain the current window when possible. Check Shorts-only, both-platform, and empty results. |
+| FP-439 | Derive outliers once for a result-list evaluation and share them across filtering, sorting and row signals. Check cohort-wide evaluation count and membership with a restrictive filter. |
+| FP-440 | Derive the title from the source and its effective favorites filter. Test both sources with the stored favorites toggle on and off. |

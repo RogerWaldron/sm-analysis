@@ -22,8 +22,8 @@ private func exactCount(_ value: Any?) -> Int? {
     return nil
 }
 
-struct NichePost: Identifiable, Sendable {
-    struct CatalogEvidence: Sendable {
+struct NichePost: Identifiable, Equatable, Sendable {
+    struct CatalogEvidence: Equatable, Sendable {
         let window: RankingWindow
         let confirmedAd: Bool
         let topic: String?
@@ -242,6 +242,20 @@ enum NicheSort: String, CaseIterable, Identifiable {
         case .likes: "Most liked"
         case .newest: "Newest"
         }
+    }
+}
+
+struct NicheAnalysisInput: Equatable {
+    let query: String
+    let posts: [NichePost]
+    let indexed: Int?
+    let scope: NicheContentFilter
+
+    init(_ response: NicheSearchResponse, scope: NicheContentFilter) {
+        query = response.query
+        posts = response.posts
+        indexed = response.totalIndexed
+        self.scope = scope
     }
 }
 
@@ -884,11 +898,91 @@ enum NicheAnalyzer {
     }
 }
 
+struct NicheResultList {
+    let response: NicheSearchResponse
+    let cohort: [NichePost]
+    let outliers: [PostKey: PostOutlierSummary]
+    let visible: [NichePost]
+
+    init(response: NicheSearchResponse, scope: NicheContentFilter, creator: CreatorHandle?, tag: String?,
+         outliersOnly: Bool, sort: NicheLocalSort, library: Library, now: Date,
+         detect: ([OutlierMetricItem<PostKey>]) -> [PostKey: PostOutlierSummary] = { CohortOutlierDetector.detect(in: $0) }) {
+        self.response = response
+        cohort = switch scope {
+        case .all: response.posts
+        case .organic: response.organicPosts
+        case .sponsored: response.sponsoredPosts
+        }
+        let signals = detect(cohort.map { OutlierMetricItem(id: $0.id, metrics: $0.metrics) })
+        outliers = signals
+        let filtered = cohort.filter { post in
+            (creator == nil || post.handle == creator) && (tag.map { post.hashtags.contains($0) } ?? true)
+                && (!outliersOnly || signals[post.id] != nil)
+        }
+        visible = Self.sorted(filtered, by: sort, outliers: signals, library: library, now: now)
+    }
+
+    func selected(_ ids: Set<PostKey>) -> [NichePost] {
+        visible.filter { ids.contains($0.id) }
+    }
+
+    private static func sorted(_ filtered: [NichePost], by localSort: NicheLocalSort, outliers: [PostKey: PostOutlierSummary],
+                               library: Library, now: Date) -> [NichePost] {
+        switch localSort {
+        case .apiOrder: return filtered
+        case .outlierScore:
+            return filtered.sorted {
+                let lhs = outliers[$0.id]?.maxMultiplier ?? 0
+                let rhs = outliers[$1.id]?.maxMultiplier ?? 0
+                if lhs != rhs { return lhs > rhs }
+                return ($0.views ?? -1) > ($1.views ?? -1)
+            }
+        case .punchAboveWeight:
+            return filtered.sorted {
+                let lRatio = library.punchAboveWeight(views: $0.views, platform: $0.platform, handle: $0.handle)?.ratio ?? -1
+                let rRatio = library.punchAboveWeight(views: $1.views, platform: $1.platform, handle: $1.handle)?.ratio ?? -1
+                if lRatio != rRatio { return lRatio > rRatio }
+                return ($0.views ?? -1) > ($1.views ?? -1)
+            }
+        case .viewsPerDay:
+            func vpd(_ post: NichePost) -> Double {
+                post.publishedAt.flatMap {
+                    AnalyticsCore.viewsPerDay(views: post.views, publishedAt: $0.timeIntervalSince1970, now: now)
+                } ?? -1
+            }
+            return filtered.sorted {
+                let l = vpd($0)
+                let r = vpd($1)
+                if l != r { return l > r }
+                return ($0.views ?? -1) > ($1.views ?? -1)
+            }
+        case .newest:
+            return filtered.sorted {
+                let l = $0.publishedAt?.timeIntervalSince1970 ?? 0
+                let r = $1.publishedAt?.timeIntervalSince1970 ?? 0
+                if l != r { return l > r }
+                return ($0.views ?? -1) > ($1.views ?? -1)
+            }
+        case .views: return filtered.sorted { ($0.views ?? -1) > ($1.views ?? -1) }
+        case .likeRate: return filtered.sorted { ($0.likeRate ?? -1) > ($1.likeRate ?? -1) }
+        case .likes: return filtered.sorted { ($0.likes ?? -1) > ($1.likes ?? -1) }
+        case .shares: return filtered.sorted { ($0.shares ?? -1) > ($1.shares ?? -1) }
+        }
+    }
+}
+
 enum NicheSourceMode: String, CaseIterable, Identifiable {
     case ownDB = "Own DB"
     case alexandria = "Alexandria"
 
     var id: String { rawValue }
+
+    func resultTitle(favoritesOnly: Bool) -> String {
+        switch self {
+        case .ownDB: favoritesOnly ? "Favorites" : "Top 50 Results"
+        case .alexandria: "Search Results"
+        }
+    }
 
     func resultLibrary(_ library: Library, scope: SessionDataScope) -> Library {
         self == .ownDB ? library.scoped(to: scope) : library
@@ -896,6 +990,19 @@ enum NicheSourceMode: String, CaseIterable, Identifiable {
 }
 
 extension Library {
+    func preferredNicheWindow(term: String, current: RankingWindow, favoritesOnly: Bool,
+                              scopeForPlatform: (Platform) -> SessionDataScope) -> RankingWindow {
+        let windows: [RankingWindow] = [current, .youtubeLong, .youtubeShorts, .tiktok].uniqued()
+        for platform in [current.platform, current.platform == .youtube ? .tiktok : .youtube] {
+            let scope = scopeForPlatform(platform)
+            for window in windows where window.platform == platform {
+                let split = windowPartition(forTerm: term, window: window, scope: scope)
+                if !split.listedVideos(favoritesOnly: favoritesOnly).isEmpty { return window }
+            }
+        }
+        return current
+    }
+
     func nicheStatsTargets(for visible: Set<PostKey>) -> (videos: [Video], incompleteCount: Int) {
         let candidates = videos.filter { visible.contains($0.postKey) }
         let incomplete = candidates.filter { video in
@@ -970,14 +1077,33 @@ enum AnalysisState: Sendable {
 @Observable
 final class NicheExplorerCoordinator {
     var status: ExplorerStatus = .idle
-    var analysisState: AnalysisState = .idle
+    private(set) var analysisState: AnalysisState = .idle
+    private var analysisInput: NicheAnalysisInput?
     var activeCreatorFilter: CreatorHandle?
     var activeHashtag: String?
-    var selectedIDs = Set<PostKey>()
+    var selectedIDs = Set<PostKey>() {
+        didSet { pendingImportIDs.formIntersection(selectedIDs) }
+    }
+    @ObservationIgnored private var pendingImportIDs = Set<PostKey>()
     var inspectingVideo: Video?
 
     @ObservationIgnored private var operationTask: Task<Void, Never>?
     @ObservationIgnored private var analysisTask: Task<Void, Never>?
+
+    func importSelection(_ posts: [NichePost], save: () async throws -> Int) async -> ExplorerStatus {
+        guard !Task.isCancelled else { return .idle }
+        pendingImportIDs = selectedIDs.intersection(posts.map(\.id))
+        do {
+            let count = try await save()
+            guard !Task.isCancelled else { return .idle }
+            selectedIDs.subtract(pendingImportIDs)
+            return .succeeded("Imported \(count) post(s) into the local catalog.")
+        } catch {
+            guard !Task.isCancelled else { return .idle }
+            pendingImportIDs.removeAll()
+            return .failed(message: error.localizedDescription)
+        }
+    }
 
     func resetResults() {
         resetAnalysis()
@@ -987,7 +1113,16 @@ final class NicheExplorerCoordinator {
         inspectingVideo = nil
     }
 
+    func analysisState(for current: NicheAnalysisInput?) -> AnalysisState {
+        analysisInput == current ? analysisState : .idle
+    }
+
+    func invalidateAnalysis(unless current: NicheAnalysisInput?) {
+        if let analysisInput, analysisInput != current { resetAnalysis() }
+    }
+
     func resetAnalysis() {
+        analysisInput = nil
         analysisTask?.cancel()
         analysisTask = nil
         analysisState = .idle
@@ -1002,7 +1137,9 @@ final class NicheExplorerCoordinator {
         }
     ) -> Task<Void, Never> {
         analysisTask?.cancel()
-        analysisState = .analyzing(previous: analysisState.insights)
+        let input = NicheAnalysisInput(result, scope: scope)
+        analysisState = .analyzing(previous: analysisInput == input ? analysisState.insights : nil)
+        analysisInput = input
         let task = Task { [weak self] in
             let computed = await analyzer(result, scope)
             guard !Task.isCancelled, let self else { return }
@@ -1043,11 +1180,9 @@ final class NicheExplorerCoordinator {
 
     func cancelAll() {
         status = .idle
-        analysisState = .idle
+        resetAnalysis()
         operationTask?.cancel()
         operationTask = nil
-        analysisTask?.cancel()
-        analysisTask = nil
     }
 }
 
@@ -1093,7 +1228,6 @@ struct NicheExplorerView: View {
     @State private var showKeySheet = false
 
     private var status: ExplorerStatus { coordinator.status }
-    private var analysisState: AnalysisState { coordinator.analysisState }
     @State private var backend: FirecrawlBackend = FirecrawlKeyStore.loadBackend()
     @State private var localURLInput = FirecrawlKeyStore.loadLocalURL()
     @State private var apiKeyInput = FirecrawlKeyStore.load() ?? ""
@@ -1196,25 +1330,10 @@ struct NicheExplorerView: View {
         return base.forPlatform(platformFilter, source: sourceMode, indexed: indexed)
     }
 
-    private var cohortPosts: [NichePost] {
-        guard let current = activeResponse else { return [] }
-        return switch contentFilter {
-        case .all: current.posts
-        case .organic: current.organicPosts
-        case .sponsored: current.sponsoredPosts
-        }
-    }
-
-    private var cohortOutliers: [PostKey: PostOutlierSummary] {
-        CohortOutlierDetector.detect(in: cohortPosts.map {
-            OutlierMetricItem(id: $0.postKey, metrics: $0.metrics)
-        })
-    }
-
-    private var derivedTopCreators: [DerivedTopicCreator] {
+    private func derivedTopCreators(in list: NicheResultList) -> [DerivedTopicCreator] {
         Array(
             AnalyticsCore.deriveTopicCreators(
-                from: cohortPosts.map {
+                from: list.cohort.map {
                     CreatorAggregationInput(
                         platform: $0.platform,
                         handle: $0.handle,
@@ -1223,67 +1342,22 @@ struct NicheExplorerView: View {
                         isLikelyAd: $0.isLikelyAd
                     )
                 },
-                postOutliers: cohortOutliers,
+                postOutliers: list.outliers,
                 fallbackPlatform: platformFilter
             )
             .prefix(10)
         )
     }
 
-    private var visiblePosts: [NichePost] {
-        let byCreator = coordinator.activeCreatorFilter.map { handle in
-            cohortPosts.filter { $0.handle == handle }
-        } ?? cohortPosts
-        let byTag = coordinator.activeHashtag.map { tag in
-            byCreator.filter { $0.hashtags.contains(tag) }
-        } ?? byCreator
-        let filtered = outliersOnly ? byTag.filter { cohortOutliers[$0.id] != nil } : byTag
-        switch localSort {
-        case .apiOrder: return filtered
-        case .outlierScore:
-            let outliers = cohortOutliers
-            return filtered.sorted {
-                let lhs = outliers[$0.id]?.maxMultiplier ?? 0
-                let rhs = outliers[$1.id]?.maxMultiplier ?? 0
-                if lhs != rhs { return lhs > rhs }
-                return ($0.views ?? -1) > ($1.views ?? -1)
-            }
-        case .punchAboveWeight:
-            return filtered.sorted {
-                let lRatio = library.punchAboveWeight(views: $0.views, platform: $0.platform, handle: $0.handle)?.ratio ?? -1
-                let rRatio = library.punchAboveWeight(views: $1.views, platform: $1.platform, handle: $1.handle)?.ratio ?? -1
-                if lRatio != rRatio { return lRatio > rRatio }
-                return ($0.views ?? -1) > ($1.views ?? -1)
-            }
-        case .viewsPerDay:
-            let now = Date()
-            func vpd(_ post: NichePost) -> Double {
-                post.publishedAt.flatMap {
-                    AnalyticsCore.viewsPerDay(views: post.views, publishedAt: $0.timeIntervalSince1970, now: now)
-                } ?? -1
-            }
-            return filtered.sorted {
-                let l = vpd($0)
-                let r = vpd($1)
-                if l != r { return l > r }
-                return ($0.views ?? -1) > ($1.views ?? -1)
-            }
-        case .newest:
-            return filtered.sorted {
-                let l = $0.publishedAt?.timeIntervalSince1970 ?? 0
-                let r = $1.publishedAt?.timeIntervalSince1970 ?? 0
-                if l != r { return l > r }
-                return ($0.views ?? -1) > ($1.views ?? -1)
-            }
-        case .views: return filtered.sorted { ($0.views ?? -1) > ($1.views ?? -1) }
-        case .likeRate: return filtered.sorted { ($0.likeRate ?? -1) > ($1.likeRate ?? -1) }
-        case .likes: return filtered.sorted { ($0.likes ?? -1) > ($1.likes ?? -1) }
-        case .shares: return filtered.sorted { ($0.shares ?? -1) > ($1.shares ?? -1) }
-        }
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let list = activeResponse.map {
+            NicheResultList(response: $0, scope: contentFilter, creator: coordinator.activeCreatorFilter,
+                            tag: coordinator.activeHashtag, outliersOnly: outliersOnly, sort: localSort,
+                            library: library, now: Date())
+        }
+        let input = list.map { NicheAnalysisInput($0.response, scope: contentFilter) }
+        let analysis = coordinator.analysisState(for: input)
+        return VStack(alignment: .leading, spacing: 0) {
             if sourceMode == .ownDB {
                 let assignedNames = [ResearchSessionStore.resolveProfile(forPlatform: platformFilter, term: query, fallbackToActive: true).profile?.name].compactMap { $0 }
                 DataSourceBanner(
@@ -1293,9 +1367,9 @@ struct NicheExplorerView: View {
                 )
                 SwissHairline()
             }
-            searchHeader
+            searchHeader(list, analysisState: analysis)
             SwissHairline()
-            contentArea
+            contentArea(list, analysisState: analysis)
         }
         .onAppear {
             dataScope = SessionDataScope.preferredScope(forPlatform: platformFilter, term: query, videos: sourceCandidates, matching: matchesQuery)
@@ -1342,6 +1416,9 @@ struct NicheExplorerView: View {
                 selectedWindow = platformFilter == .tiktok ? .tiktok : .youtubeLong
             }
         }
+        .onChange(of: input) { _, current in
+            coordinator.invalidateAnalysis(unless: current)
+        }
         .onChange(of: selectedWindow) { oldWindow, newWindow in
             if platformFilter != newWindow.platform {
                 platformFilter = newWindow.platform
@@ -1371,16 +1448,9 @@ struct NicheExplorerView: View {
             if coordinator.status.isSearching { coordinator.cancelAll() }
             response = nil
             coordinator.resetResults()
-            if sourceMode == .ownDB, !normalizedQuery.isEmpty, let base = ownDBResponse {
-                let currentCount = base.posts.filter { $0.platform == platformFilter }.count
-                if currentCount == 0 {
-                    let ytCount = base.posts.filter { $0.platform == .youtube }.count
-                    let ttCount = base.posts.filter { $0.platform == .tiktok }.count
-                    if ytCount > 0 && ttCount == 0 {
-                        platformFilter = .youtube
-                    } else if ttCount > 0 && ytCount == 0 {
-                        platformFilter = .tiktok
-                    }
+            if sourceMode == .ownDB, !normalizedQuery.isEmpty {
+                selectedWindow = sourceLibrary.preferredNicheWindow(term: normalizedQuery, current: selectedWindow, favoritesOnly: favoritesOnly) { platform in
+                    SessionDataScope.preferredScope(forPlatform: platform, term: query, videos: sourceLibrary.videos, matching: matchesQuery)
                 }
             }
         }
@@ -1437,7 +1507,7 @@ struct NicheExplorerView: View {
         .background(SwissColor.surface)
     }
 
-    private var searchHeader: some View {
+    private func searchHeader(_ list: NicheResultList?, analysisState: AnalysisState) -> some View {
         let tiktokCount = baseResponse?.posts.filter { $0.platform == .tiktok }.count ?? 0
         let youtubeCount = baseResponse?.posts.filter { $0.platform == .youtube }.count ?? 0
 
@@ -1597,7 +1667,9 @@ struct NicheExplorerView: View {
                 }
             }
 
-            if let current = activeResponse {
+            if let list {
+                let current = list.response
+                let selected = list.selected(coordinator.selectedIDs)
                 SwissHairline()
                 SwissFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
                     Button("All (\(current.posts.count))") { contentFilter = .all }
@@ -1607,7 +1679,7 @@ struct NicheExplorerView: View {
                     Button("Sponsored (\(current.sponsoredPosts.count))") { contentFilter = .sponsored }
                         .buttonStyle(SwissOutlineButtonStyle(active: contentFilter == .sponsored, compact: true))
 
-                    Button("Outliers (\(cohortOutliers.count))") {
+                    Button("Outliers (\(list.outliers.count))") {
                         outliersOnly.toggle()
                     }
                     .buttonStyle(SwissOutlineButtonStyle(active: outliersOnly, compact: true))
@@ -1639,25 +1711,25 @@ struct NicheExplorerView: View {
                             .buttonStyle(SwissOutlineButtonStyle(active: true, compact: true))
                     }
 
-                    if sourceMode == .alexandria && !coordinator.selectedIDs.isEmpty {
-                        Button(status.isImporting ? "Importing…" : "Import (\(coordinator.selectedIDs.count))") {
-                            importSelected()
+                    if sourceMode == .alexandria && !selected.isEmpty {
+                        Button(status.isImporting ? "Importing…" : "Import (\(selected.count))") {
+                            importSelected(selected, query: current.query)
                         }
                         .buttonStyle(SwissPrimaryButtonStyle(compact: true))
                         .disabled(status.isBusy)
                     }
 
                     if !current.posts.isEmpty {
-                        if platformFilter == .youtube && coordinator.selectedIDs.isEmpty {
-                            let longCount = visiblePosts.filter { $0.resultWindow == .youtubeLong }.count
-                            let shortCount = visiblePosts.filter { $0.resultWindow == .youtubeShorts }.count
+                        if platformFilter == .youtube && selected.isEmpty {
+                            let longCount = list.visible.filter { $0.resultWindow == .youtubeLong }.count
+                            let shortCount = list.visible.filter { $0.resultWindow == .youtubeShorts }.count
                             Menu {
-                                Button("YouTube Long-Form Brief (\(longCount))") { generateBriefForSelection(format: .longForm) }
+                                Button("YouTube Long-Form Brief (\(longCount))") { generateBriefForSelection(list, selected: selected, format: .longForm) }
                                     .disabled(longCount == 0)
-                                Button("YouTube Shorts Brief (\(shortCount))") { generateBriefForSelection(format: .shortForm) }
+                                Button("YouTube Shorts Brief (\(shortCount))") { generateBriefForSelection(list, selected: selected, format: .shortForm) }
                                     .disabled(shortCount == 0)
                                 Divider()
-                                Button("Combined YouTube Brief") { generateBriefForSelection(format: .mixed) }
+                                Button("Combined YouTube Brief") { generateBriefForSelection(list, selected: selected, format: .mixed) }
                             } label: {
                                 Text("Brief")
                                     .font(.system(size: 11.5, weight: .medium))
@@ -1669,7 +1741,7 @@ struct NicheExplorerView: View {
                             .menuStyle(.borderlessButton)
                             .fixedSize()
                         } else {
-                            Button("Brief") { generateBriefForSelection(format: nil) }
+                            Button("Brief") { generateBriefForSelection(list, selected: selected, format: nil) }
                                 .buttonStyle(SwissOutlineButtonStyle(compact: true))
                         }
                         Button(analysisState.isAnalyzing ? "Analyzing…" : "Analyze") {
@@ -1714,7 +1786,7 @@ struct NicheExplorerView: View {
     }
 
     @ViewBuilder
-    private var contentArea: some View {
+    private func contentArea(_ list: NicheResultList?, analysisState: AnalysisState) -> some View {
         if status.isSearching {
             VStack(spacing: 10) {
                 ProgressView()
@@ -1722,7 +1794,8 @@ struct NicheExplorerView: View {
                     .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if let current = activeResponse {
+        } else if let list {
+            let current = list.response
             if current.posts.isEmpty && (sourceMode == .alexandria || (ownDBSuggestions.isEmpty && ownDBUsers.isEmpty)) {
                 let platformName = platformFilter.displayName
                 ContentUnavailableView(
@@ -1740,14 +1813,15 @@ struct NicheExplorerView: View {
                         if sourceMode == .ownDB && !ownDBSuggestions.isEmpty {
                             suggestedSearchesPanel(ownDBSuggestions)
                         }
-                        if !ownDBUsers.isEmpty || !derivedTopCreators.isEmpty {
-                            topCreatorsPanel(platformUsers: ownDBUsers, derivedCreators: derivedTopCreators)
+                        let creators = derivedTopCreators(in: list)
+                        if !ownDBUsers.isEmpty || !creators.isEmpty {
+                            topCreatorsPanel(platformUsers: ownDBUsers, derivedCreators: creators)
                         }
                         if !current.posts.isEmpty {
-                            insightsPanel(current)
-                            relatedNichesPanel(current)
+                            insightsPanel(current, outlierCount: list.outliers.count, analysisState: analysisState)
+                            relatedNichesPanel(current, analysisState: analysisState)
                         }
-                        if visiblePosts.isEmpty && !current.posts.isEmpty {
+                        if list.visible.isEmpty && !current.posts.isEmpty {
                             VStack(alignment: .leading, spacing: 6) {
                                 SwissKicker("NO MATCHES")
                                 Text(outliersOnly ? "No outliers detected in this slice" : "No posts match the current filter")
@@ -1760,8 +1834,8 @@ struct NicheExplorerView: View {
                                     .foregroundStyle(SwissColor.inkSecondary)
                             }
                             .padding(.vertical, 20)
-                        } else if !visiblePosts.isEmpty {
-                            resultsList
+                        } else if !list.visible.isEmpty {
+                            resultsList(list)
                         }
                     }
                     .padding(.horizontal, 28)
@@ -1991,7 +2065,7 @@ struct NicheExplorerView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func insightsPanel(_ response: NicheSearchResponse) -> some View {
+    private func insightsPanel(_ response: NicheSearchResponse, outlierCount: Int, analysisState: AnalysisState) -> some View {
         let organicCount = response.organicPosts.count
         let adCount = response.sponsoredPosts.count
         let organicRates = response.organicPosts.compactMap(\.likeRate).sorted()
@@ -2013,7 +2087,7 @@ struct NicheExplorerView: View {
             SwissKPIStrip(items: [
                 SwissKPIItem(label: "Returned", value: "\(response.posts.count)", detail: response.totalIndexed.map { "\(SwissNumber.compact($0)) indexed" } ?? "Local slice"),
                 SwissKPIItem(label: "Organic / Ads", value: "\(organicCount) / \(adCount)", detail: "Content split"),
-                SwissKPIItem(label: "Outliers", value: "\(cohortOutliers.count)", detail: "≥1.8× peer median", emphasize: !cohortOutliers.isEmpty),
+                SwissKPIItem(label: "Outliers", value: "\(outlierCount)", detail: "≥1.8× peer median", emphasize: outlierCount > 0),
                 SwissKPIItem(label: "Med Like Rate", value: medianRate.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))%" } ?? "—", detail: "Organic posts"),
             ])
 
@@ -2049,7 +2123,7 @@ struct NicheExplorerView: View {
     }
 
     @ViewBuilder
-    private func relatedNichesPanel(_ response: NicheSearchResponse) -> some View {
+    private func relatedNichesPanel(_ response: NicheSearchResponse, analysisState: AnalysisState) -> some View {
         let organicTags = response.organicRelatedHashtags
         let suggestedNiches = analysisState.insights?.relatedNiches ?? []
         if !organicTags.isEmpty || !suggestedNiches.isEmpty {
@@ -2118,27 +2192,27 @@ struct NicheExplorerView: View {
         }
     }
 
-    private var resultsList: some View {
+    private func resultsList(_ list: NicheResultList) -> some View {
         let hiddenCount = sourceMode == .ownDB ? ownDBWindowSplit.hiddenTop100Count : 0
         let resultsSubtitle: String = {
             if sourceMode == .ownDB {
                 if favoritesOnly {
-                    return "\(visiblePosts.count) favorited"
+                    return "\(list.visible.count) favorited"
                 }
                 let hiddenSuffix = hiddenCount > 0 ? " · \(hiddenCount) in #51–100" : ""
-                return "Top \(min(RankingWindow.visibleLimit, visiblePosts.count))\(hiddenSuffix)"
+                return "Top \(min(RankingWindow.visibleLimit, list.visible.count))\(hiddenSuffix)"
             }
-            return "\(visiblePosts.count) video\(visiblePosts.count == 1 ? "" : "s")"
+            return "\(list.visible.count) video\(list.visible.count == 1 ? "" : "s")"
         }()
 
         return VStack(alignment: .leading, spacing: 0) {
             SwissSectionHeader(
                 index: "05",
-                title: favoritesOnly ? "Favorites" : "Top 50 Results",
+                title: sourceMode.resultTitle(favoritesOnly: favoritesOnly),
                 subtitle: resultsSubtitle
             ) {
-                if sourceMode == .ownDB, onSyncStats != nil, !visiblePosts.isEmpty {
-                    let refresh = library.nicheStatsTargets(for: Set(visiblePosts.map(\.postKey)))
+                if sourceMode == .ownDB, onSyncStats != nil, !list.visible.isEmpty {
+                    let refresh = library.nicheStatsTargets(for: Set(list.visible.map(\.postKey)))
                     Button(refresh.incompleteCount == 0 ? "Sync Stats" : "Sync Stats (\(refresh.incompleteCount))") {
                         syncExplorerStats(refresh.videos)
                     }
@@ -2161,10 +2235,10 @@ struct NicheExplorerView: View {
                 Text("").frame(width: 136, alignment: .trailing)
             }
 
-            ForEach(visiblePosts) { post in
+            ForEach(list.visible) { post in
                 let catalogVideo = library.videos.first { $0.postKey == post.postKey }
                 let inCatalog = catalogVideo != nil
-                let outlier = cohortOutliers[post.id]
+                let outlier = list.outliers[post.id]
                 let tracking = library.trackingState(platform: post.platform, handle: post.handle)
                 let paw = library.punchAboveWeight(views: post.views, platform: post.platform, handle: post.handle)
                 let membership = post.catalogMembership(in: catalogVideo, term: normalizedQuery)
@@ -2433,11 +2507,11 @@ struct NicheExplorerView: View {
         }
     }
 
-    private func generateBriefForSelection(format requestedFormat: BriefFormat?) {
+    private func generateBriefForSelection(_ list: NicheResultList, selected: [NichePost], format requestedFormat: BriefFormat?) {
         let chosen: [NichePost]
         let effectiveFormat: BriefFormat
-        if !coordinator.selectedIDs.isEmpty {
-            chosen = visiblePosts.filter { coordinator.selectedIDs.contains($0.id) }
+        if !selected.isEmpty {
+            chosen = selected
             if platformFilter == .youtube {
                 let hasLong = chosen.contains { $0.resultWindow == .youtubeLong }
                 let hasShort = chosen.contains { $0.resultWindow == .youtubeShorts }
@@ -2446,8 +2520,8 @@ struct NicheExplorerView: View {
                 effectiveFormat = .shortForm
             }
         } else if platformFilter == .youtube {
-            let longPosts = visiblePosts.filter { $0.resultWindow == .youtubeLong }
-            let shortPosts = visiblePosts.filter { $0.resultWindow == .youtubeShorts }
+            let longPosts = list.visible.filter { $0.resultWindow == .youtubeLong }
+            let shortPosts = list.visible.filter { $0.resultWindow == .youtubeShorts }
             switch requestedFormat ?? .mixed {
             case .longForm:
                 chosen = Array(longPosts.prefix(5))
@@ -2460,7 +2534,7 @@ struct NicheExplorerView: View {
                 effectiveFormat = (!longPosts.isEmpty && !shortPosts.isEmpty) ? .mixed : (longPosts.isEmpty ? .shortForm : .longForm)
             }
         } else {
-            chosen = Array(visiblePosts.prefix(5))
+            chosen = Array(list.visible.prefix(5))
             effectiveFormat = .shortForm
         }
         guard !chosen.isEmpty else {
@@ -2468,7 +2542,7 @@ struct NicheExplorerView: View {
             return
         }
         if case .failed = coordinator.status { coordinator.status = .idle }
-        let outliers = cohortOutliers
+        let outliers = list.outliers
         let items = chosen.map { post in
             let matchingVideo = library.videos.first { $0.postKey == post.postKey }
             return BriefReferenceItem(
@@ -2487,7 +2561,7 @@ struct NicheExplorerView: View {
                 sampleComments: matchingVideo?.usableComments.map(\.text) ?? []
             )
         }
-        let topicName = activeResponse?.query ?? query
+        let topicName = list.response.query
         generatedBrief = CreativeBriefGenerator.instantBrief(
             topic: topicName,
             platform: platformFilter.displayName,
@@ -2828,17 +2902,11 @@ struct NicheExplorerView: View {
         coordinator.runAnalysis(result, scope: scope)
     }
 
-    private func importSelected() {
-        guard let response else { return }
-        let chosen = response.posts.filter { coordinator.selectedIDs.contains($0.id) }
+    private func importSelected(_ chosen: [NichePost], query: String) {
         guard !chosen.isEmpty else { return }
         coordinator.runOperation(initialStatus: .importing) {
-            do {
-                let imported = try await onImport(chosen, response.query, "Firecrawl Alexandria (Oriane)", .anonymous)
-                coordinator.selectedIDs.removeAll()
-                return .succeeded("Imported \(imported) post(s) into the local catalog.")
-            } catch {
-                return .failed(message: error.localizedDescription)
+            await coordinator.importSelection(chosen) {
+                try await onImport(chosen, query, "Firecrawl Alexandria (Oriane)", .anonymous)
             }
         }
     }

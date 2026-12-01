@@ -2517,3 +2517,109 @@ extension CatalogTests {
         }
     }
 }
+
+extension CatalogTests {
+    @MainActor static func testExplorerAnalysisInputChanges() async throws {
+        let video = try metricVideo("same", ["topic": "coffee", "likes": 2])
+        let post = NichePost.catalogResult(video, term: "coffee", window: .tiktok, scope: .anonymous)
+        func response(_ posts: [NichePost], time: Double = 100) -> NicheSearchResponse {
+            NicheSearchResponse(query: "coffee", posts: posts, totalIndexed: 1, fetchedAt: Date(timeIntervalSince1970: time))
+        }
+        let coordinator = NicheExplorerCoordinator()
+        let original = response([post])
+        await coordinator.runAnalysis(original, scope: .all, analyzer: NicheAnalyzer.deterministicFallback).value
+        let equivalent = NicheAnalysisInput(response([post], time: 200), scope: .all)
+        coordinator.invalidateAnalysis(unless: equivalent)
+        try expect(coordinator.analysisState(for: equivalent).insights != nil, "A refresh timestamp discarded matching insights")
+        let gate = AsyncGate()
+        let pending = coordinator.runAnalysis(original, scope: .organic) { result, scope in
+            _ = try? await gate.signalStartedAndWait()
+            return NicheAnalyzer.deterministicFallback(result, scope: scope)
+        }
+        await gate.waitUntilStarted()
+        let organic = NicheAnalysisInput(original, scope: .organic)
+        try expect(coordinator.analysisState(for: organic).insights == nil, "Previous scope's overview appeared while analyzing")
+        let changed = NicheAnalysisInput(response([post.withRank(4)]), scope: .organic)
+        try expect(!coordinator.analysisState(for: changed).isAnalyzing, "A different rank inherited pending analysis")
+        coordinator.invalidateAnalysis(unless: changed)
+        await pending.value
+        try expect(coordinator.analysisState.insights == nil, "Stale analysis landed after reload")
+        await coordinator.runAnalysis(original, scope: .organic, analyzer: NicheAnalyzer.deterministicFallback).value
+        coordinator.invalidateAnalysis(unless: NicheAnalysisInput(response([]), scope: .organic))
+        try expect(coordinator.analysisState.insights == nil, "An empty favorites list retained previous insights")
+    }
+
+    @MainActor static func testExplorerVisibleSelections() async throws {
+        let videos = try ["a", "b", "c"].map { try metricVideo($0, ["adOverride": $0 == "b"]) }
+        let posts = videos.map { NichePost.catalogResult($0, term: "coffee", window: .tiktok, scope: .anonymous) }
+        let now = Date(timeIntervalSince1970: 100)
+        let response = NicheSearchResponse(query: "coffee", posts: posts, totalIndexed: 3, fetchedAt: now)
+        let list = NicheResultList(response: response, scope: .organic, creator: nil, tag: nil, outliersOnly: false,
+                                   sort: .apiOrder, library: Library(videos: videos), now: now)
+        let coordinator = NicheExplorerCoordinator()
+        coordinator.selectedIDs = [posts[0].id, posts[1].id]
+        let submitted = list.selected(coordinator.selectedIDs)
+        try expectEqual(submitted.map(\.postId), ["a"])
+        let gate = AsyncGate()
+        let save = Task {
+            await coordinator.importSelection(submitted) {
+                try await gate.signalStartedAndWait()
+                return submitted.count
+            }
+        }
+        await gate.waitUntilStarted()
+        coordinator.selectedIDs.insert(posts[2].id)
+        try expectEqual(list.selected(coordinator.selectedIDs).map(\.postId), ["a", "c"])
+        await gate.releaseAll()
+        _ = await save.value
+        try expectEqual(coordinator.selectedIDs, [posts[1].id, posts[2].id])
+        try expect(list.selected([posts[1].id]).isEmpty, "Hidden selection entered the brief or import")
+        _ = await coordinator.importSelection([posts[2]]) {
+            coordinator.selectedIDs.remove(posts[2].id)
+            coordinator.selectedIDs.insert(posts[2].id)
+            return 1
+        }
+        try expect(coordinator.selectedIDs.contains(posts[2].id), "Acknowledgement cleared a later selection of the same post")
+    }
+
+    static func testExplorerPreferredQueryWindow() throws {
+        let short = try catalogListing("short", window: .youtubeShorts, status: "top50", rank: 4)
+        let tt = try catalogListing("tt", window: .tiktok, status: "top50", rank: 3)
+        func chosen(_ rows: [Video], _ current: RankingWindow, favorites: Bool = false) -> RankingWindow {
+            Library(videos: rows).preferredNicheWindow(term: "coffee", current: current, favoritesOnly: favorites) { _ in .anonymous }
+        }
+        try expectEqual(chosen([short], .tiktok), .youtubeShorts)
+        try expectEqual(chosen([short, tt], .tiktok), .tiktok)
+        try expectEqual(chosen([short, tt], .youtubeLong), .youtubeShorts)
+        try expectEqual(chosen([], .youtubeShorts), .youtubeShorts)
+        try expectEqual(chosen([short], .tiktok, favorites: true), .tiktok)
+        let suppressed = Library(videos: [short]).preferredNicheWindow(term: "coffee", current: .tiktok, favoritesOnly: false) {
+            $0 == .youtube ? .account("unrelated") : .anonymous
+        }
+        try expectEqual(suppressed, .tiktok)
+    }
+
+    static func testExplorerOutlierEvaluation() throws {
+        let videos = try (0..<5).map { try metricVideo("p" + String($0), ["views": $0 == 3 ? 1000 : 10]) }
+        let posts = videos.map { NichePost.catalogResult($0, term: "coffee", window: .tiktok, scope: .anonymous) }
+        let now = Date(timeIntervalSince1970: 100)
+        let response = NicheSearchResponse(query: "coffee", posts: posts, totalIndexed: 5, fetchedAt: now)
+        var inputs: [[PostKey]] = []
+        let list = NicheResultList(response: response, scope: .all, creator: posts[3].handle, tag: nil, outliersOnly: true,
+                                   sort: .outlierScore, library: Library(videos: videos), now: now) { items in
+            inputs.append(items.map(\.id))
+            return CohortOutlierDetector.detect(in: items)
+        }
+        try expectEqual(list.visible.map(\.postId), ["p3"])
+        try expect(list.outliers[posts[3].id]?.best != nil, "Filtered row lost its cohort signal")
+        try expectEqual(inputs, [posts.map(\.id)])
+    }
+
+    static func testExplorerSourceTitle() throws {
+        try expectEqual(NicheSourceMode.ownDB.resultTitle(favoritesOnly: true), "Favorites")
+        try expectEqual(NicheSourceMode.ownDB.resultTitle(favoritesOnly: false), "Top 50 Results")
+        for stored in [false, true] {
+            try expectEqual(NicheSourceMode.alexandria.resultTitle(favoritesOnly: stored), "Search Results")
+        }
+    }
+}
