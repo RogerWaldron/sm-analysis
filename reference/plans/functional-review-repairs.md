@@ -363,3 +363,15 @@ Check rank provenance and creator agreement before writing a TikTok window. Veri
 | FP-396 | Build the searchable actions and their counts at the sheet input boundary. Reuse that value for query and selection changes. Count measurement calls across repeated queries and verify a rebuilt catalog sees updated counts. |
 | FP-397 | Normalize hashtag text during shared term matching. Compare a mixed-case tag-only post and a distinct negative control through the count and dashboard predicate. |
 | FP-398 | Describe absent linked accounts explicitly. Check the summary and ensure a platform search still returns creators with actual accounts on that platform. |
+
+## Creator pipeline repairs for the review of dccbac1
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-399 | Match account handles with or without @. Derive stage-button counts from search matches before applying the selected stage, preserve pipeline-wide KPI totals, and distinguish an empty search from an empty pipeline. Test names, secondary handles, notes, stages and untracked creators. |
+| FP-400 | Build the visible rows from a single grouping of videos by creator. Compute the ratio and count once per visible creator and sort by ratio, display name and creator ID. Reverse tied inputs and assert measured zero, absent ratios and row counts. |
+| FP-401 | Use the most recent parseable niche estimate for each account. Treat conflicting estimates at the same latest instant as unknown until a later measurement resolves them. Preserve priority for a measured linked-account count. Check both input orders and an authoritative zero. |
+| FP-402 | Group the creator's posts by platform and handle before computing each account's counts and medians. Test two accounts on one platform, a shared handle across platforms and missing measurements. |
+| FP-403 | Bind stage to the loaded creator. Keep unsaved notes local to that creator and dispatch stage-only and notes-only writes independently. Verify field preservation and explicit clearing at SQLite and the editor's response to reloads. |
+| FP-404 | At both contact entry points request an atomic note default, applied by SQLite only when the stored note is empty. Test an intervening edit and retry. |
+| FP-405 | Require a nonblank message and a successful clipboard write before invoking the contact action. Keep a failed copy visible for retry. Exercise empty, rejected and successful copies using injected effects. |

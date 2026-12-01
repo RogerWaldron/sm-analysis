@@ -218,10 +218,30 @@ enum CreatorOutreachDrafter {
     }
 }
 
+enum OutreachClipboard {
+    enum CopyError: LocalizedError {
+        case emptyMessage, writeFailed
+
+        var errorDescription: String? {
+            switch self {
+            case .emptyMessage: "Enter a message before copying."
+            case .writeFailed: "The message could not be copied. Try again."
+            }
+        }
+    }
+
+    @MainActor static func copy(_ message: String, write: (String) -> Bool,
+                                then onCopied: @MainActor () async throws -> Void) async throws {
+        guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw CopyError.emptyMessage }
+        guard write(message) else { throw CopyError.writeFailed }
+        try await onCopied()
+    }
+}
+
 struct CreatorOutreachSheet: View {
     let creator: Creator
     let library: Library
-    let onMarkContacted: ((String) -> Void)?
+    let onMarkContacted: ((String) async throws -> Void)?
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -233,9 +253,10 @@ struct CreatorOutreachSheet: View {
     @State private var editableMessage: String
     @State private var enhancing = false
     @State private var statusNote: String?
-    @State private var copied = false
+    @State private var copyConfirmation: UUID?
+    @State private var copying = false
 
-    init(creator: Creator, library: Library, onMarkContacted: ((String) -> Void)? = nil) {
+    init(creator: Creator, library: Library, onMarkContacted: ((String) async throws -> Void)? = nil) {
         self.creator = creator
         self.library = library
         self.onMarkContacted = onMarkContacted
@@ -245,6 +266,7 @@ struct CreatorOutreachSheet: View {
     }
 
     var body: some View {
+        let copied = copyConfirmation != nil
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -352,9 +374,7 @@ struct CreatorOutreachSheet: View {
             HStack {
                 if let onMarkContacted {
                     Button("Copy & Mark Contacted") {
-                        copyMessage()
-                        onMarkContacted(draft.subject)
-                        dismiss()
+                        copyMessage(markContacted: onMarkContacted)
                     }
                     .buttonStyle(SwissOutlineButtonStyle())
                 }
@@ -368,6 +388,15 @@ struct CreatorOutreachSheet: View {
                 }
                 .buttonStyle(SwissPrimaryButtonStyle())
             }
+            .disabled(editableMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .disabled(copying)
+        .interactiveDismissDisabled(copying)
+        .onChange(of: editableMessage) { _, _ in copyConfirmation = nil }
+        .task(id: copyConfirmation) {
+            guard copyConfirmation != nil else { return }
+            do { try await Task.sleep(for: .milliseconds(1600)) } catch { return }
+            copyConfirmation = nil
         }
         .padding(22)
         .frame(minWidth: 520, idealWidth: 600, minHeight: 430, idealHeight: 480)
@@ -408,13 +437,29 @@ struct CreatorOutreachSheet: View {
         }
     }
 
-    private func copyMessage() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(editableMessage, forType: .string)
-        copied = true
+    private func copyMessage(markContacted: ((String) async throws -> Void)? = nil) {
+        guard !copying else { return }
+        copying = true
+        copyConfirmation = nil
+        let message = editableMessage
+        let subject = draft.subject
         Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(1600))
-            copied = false
+            defer { copying = false }
+            do {
+                try await OutreachClipboard.copy(message, write: { value in
+                    NSPasteboard.general.clearContents()
+                    return NSPasteboard.general.setString(value, forType: .string)
+                }) {
+                    copyConfirmation = UUID()
+                    if let markContacted {
+                        try await markContacted(subject)
+                        dismiss()
+                    }
+                }
+                statusNote = nil
+            } catch {
+                statusNote = error.localizedDescription
+            }
         }
     }
 }

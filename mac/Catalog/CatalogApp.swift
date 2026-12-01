@@ -50,7 +50,6 @@ struct CatalogView: View {
     @State private var adTopic: String?
     @State private var linkHandle = ""
     @State private var linkPlatform: Platform = .youtube
-    @State private var outreachNotesDraft = ""
     @State private var risingReads = RisingFeedReadState()
     @State private var risingScope: SessionDataScope?
     @State private var videoCreatorSeed: VideoCreatorSeed? = nil
@@ -389,10 +388,7 @@ struct CatalogView: View {
 
         case .draftDM(let targetCreator):
             CreatorOutreachSheet(creator: targetCreator, library: library) { subject in
-                let note = (targetCreator.outreachNotes?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
-                    ? targetCreator.outreachNotes!
-                    : "DM drafted: \(subject)"
-                run(["set-outreach", targetCreator.id, "--status", CreatorOutreachStatus.contacted.rawValue, "--notes", note])
+                try await store.markCreatorContacted(targetCreator.id, subject: subject)
             }
 
         case .observation(let video):
@@ -481,16 +477,8 @@ struct CatalogView: View {
             CreatorPipelineView(
                 library: library,
                 onOpenCreator: { navigate(to: .creator($0)) },
-                onUpdateOutreach: { creatorID, status, notes in
-                    var args = ["set-outreach", creatorID, "--status", status.rawValue]
-                    if let trimmed = notes?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
-                        args += ["--notes", trimmed]
-                    }
-                    run(args)
-                },
-                onSetTracking: { handle, platform, content, ads in
-                    try await setTrackingAsync(handle: handle, platform: platform, content: content, ads: ads)
-                }
+                onChangeStage: { id, stage in run(CreatorOutreachEdit.stage(stage).arguments(for: id)) },
+                onMarkContacted: { id, subject in try await store.markCreatorContacted(id, subject: subject) }
             )
         case .hookBank:
             HookBankView(
@@ -706,13 +694,7 @@ struct CatalogView: View {
                     CreatorCRMHeader(
                         creator: creator,
                         videos: library.videos.filter { $0.creatorId == creator.id },
-                        notesDraft: $outreachNotesDraft,
-                        onUpdateOutreach: { status, notes in
-                            var args = ["set-outreach", creator.id, "--status", status.rawValue]
-                            let trimmed = notes.trimmingCharacters(in: .whitespacesAndNewlines)
-                            args += ["--notes", trimmed]
-                            run(args)
-                        },
+                        onUpdateOutreach: { edit in run(edit.arguments(for: creator.id)) },
                         onLinkPlatform: {
                             linkHandle = ""
                             linkPlatform = creator.accounts.contains { $0.platform == .tiktok } ? .youtube : .tiktok
@@ -732,8 +714,7 @@ struct CatalogView: View {
                             activeSheet = .draftDM(creator)
                         }
                     )
-                    .onAppear { outreachNotesDraft = creator.outreachNotes ?? "" }
-                    .onChange(of: creator.id) { _, _ in outreachNotesDraft = creator.outreachNotes ?? "" }
+                    .id(creator.id)
                 }
 
                 if let playlist {

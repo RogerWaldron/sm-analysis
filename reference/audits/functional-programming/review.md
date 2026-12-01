@@ -1380,3 +1380,35 @@ The [repair plan](../../plans/functional-review-repairs.md#command-palette-repai
 | FP-398 | The unlinked creator showed “No linked accounts” and stayed out of the TikTok results. The tracked creator linked to TikTok appeared. [Summary](../../../mac/Catalog/Library.swift#L469) · [Regression](../../../tests/CatalogMutationTests.swift#L1672) |
 
 All seven findings are closed in the working tree. All 144 Swift catalog test groups, 122 Rust integration tests and the playlist probe passed. The macOS app built and passed strict code-signature verification. Keyboard and hover event bindings were inspected in source and compiled. Automated regressions exercised their selection logic. Live interaction in the sheet was outside this pass.
+
+## Creator pipeline review of dccbac1
+
+The starting tree was clean. Scope follows catalog creators through pipeline membership, search, stage totals, card evidence and outreach updates.
+
+| ID | Finding on the reviewed revision | Specialist |
+| --- | --- | --- |
+| FP-399 | CreatorPipelineView searches normalized handles with the original @ prefix. Searching “@alice” misses the linked account shown as @alice. Stage button counts also ignore the active query, and the empty message blames the stage even when search alone removed all rows. | Function composition |
+| FP-400 | The pipeline sort scans every video for each comparison, repeats the sort to test emptiness and render rows, and scans all videos again for each row's count and ratio. Equal ratios and equivalent display names retain arbitrary input order. | Lazy evaluation and functional core |
+| FP-401 | Library.buildIndices takes the first parseable niche follower count in query order. A newer estimate of 20 followers can lose to an older estimate of 100. For a 100-view post this changes its pipeline ratio from 5× to 1×. | Temporal invariants |
+| FP-402 | CreatorCRMHeader groups videos by platform but labels the statistics with each individual handle. Two TikTok handles with one post each both display the same two-post aggregate. | Function composition |
+| FP-403 | The creator detail stage picker keeps a separate status initialized only on appearance or creator change. A same-creator reload can leave an old stage selected. Saving notes then writes that old stage, and changing stage writes the notes draft even when the user only selected a stage. Clean notes also fail to follow same-creator reloads. | Functional core and state transitions |
+| FP-404 | Both Copy & Mark Contacted callbacks decide what note to write from the creator captured when the sheet opened. A later saved rate can be overwritten by the old note or a generated subject. | Function composition |
+| FP-405 | Copy & Mark Contacted ignores the pasteboard write result and permits an empty edited message. A rejected copy still changes the creator's stage and dismisses the sheet. | Function composition |
+
+The toolbar and sidebar route to CreatorPipelineView. Library supplies creator ownership, account keys, view counts and follower evidence. CatalogView dispatches stage and note edits through the CLI to SQLite. The outreach sheet owns the clipboard effect. The review covered pipeline membership and order, counts, account statistics, stage and notes ownership, and the copy prerequisite. Pitch generation and model refinement are separate from the stage transition. All seven findings were open at the end of inspection.
+
+### Repair evidence
+
+The [repair plan](../../plans/functional-review-repairs.md#creator-pipeline-repairs-for-the-review-of-dccbac1) was saved before implementation.
+
+| ID | Evidence on the repaired working tree |
+| --- | --- |
+| FP-399 | Searching by a secondary handle with or without @, or by its creator's notes, yielded one active creator. Selecting Contacted yielded zero rows while the Active button still counted one. The four tracked creators supplied the global KPI totals. [Regression](../../../tests/CatalogMutationTests.swift#L1719) |
+| FP-400 | Reversing two equally named creators at 5× preserved their ID order. Both preceded measured zero, which preceded an unavailable ratio. A post without a view count still contributed to the creator's post count. The view constructs one snapshot per body evaluation and the comparator reads its precomputed rows. [Snapshot](../../../mac/Catalog/CreatorPipelineView.swift#L3) · [Regression](../../../tests/CatalogMutationTests.swift#L1719) |
+| FP-401 | In both input orders, an estimate of 20 replaced an older 100 and produced 5×. A newer invalid string left 20 in place. Conflicting simultaneous counts yielded an unknown audience until a later valid 50 arrived. An authoritative zero overrode the estimate and yielded no ratio. [Follower index](../../../mac/Catalog/Library.swift#L113) · [Regression](../../../tests/CatalogMutationTests.swift#L1751) |
+| FP-402 | Two TikTok accounts showed separate medians of 50 and 300. The first included a measured zero and recognized a case variant of the handle. A YouTube account with the same handle had one post and no median. [Account projection](../../../mac/Catalog/CreatorCRMHeader.swift#L17) · [Regression](../../../tests/CatalogMutationTests.swift#L1776) |
+| FP-403 | The CRM picker reads the loaded stage. An untouched notes editor followed the saved note, an edited draft survived a different saved value, and its matching acknowledgement restored the saved value as the source. The real CLI preserved Negotiating when saving a note beginning with a hyphen and preserved the stored note on a stage change. [Editor](../../../mac/Catalog/CreatorCRMHeader.swift#L3) · [Database regression](../../../tests/CatalogMutationTests.swift#L1791) |
+| FP-404 | Marking the creator contacted preserved the revised rate already in SQLite. After an explicit clear, the next contact write supplied a fallback subject. A retry with a different subject preserved the first one. Both sheet callbacks use the same store operation. [Atomic write](../../../cli/src/tiktok/mod.rs#L3116) · [Regression](../../../tests/CatalogMutationTests.swift#L1791) |
+| FP-405 | The clipboard boundary rejects whitespace before writing. A rejected write stops the contact action. A successful copy passes the exact edited text and then invokes the contact action. The sheet awaits the CRM write before dismissal and surfaces errors for retry. [Copy boundary](../../../mac/Catalog/CreatorOutreachDrafter.swift#L233) · [Regression](../../../tests/CatalogMutationTests.swift#L1820) |
+
+All seven findings are closed in the working tree. All 149 Swift catalog test groups, 122 Rust integration tests and the playlist probe passed. The macOS app built and passed strict signature verification. Outreach persistence tests used a temporary SQLite database. Clipboard failure and success used injected writes. Live pasteboard use and interactive picker behavior were outside this verification.

@@ -660,6 +660,12 @@ final class CatalogStore {
         }
     }
 
+    func markCreatorContacted(_ id: String, subject: String) async throws {
+        try await mutateAndReload {
+            _ = try await cliRunner(CreatorOutreachEdit.contacted(subject: subject).arguments(for: id))
+        }
+    }
+
     func setTracking(handle: CreatorHandle, platform: Platform, content: Bool, ads: Bool) async throws {
         try await mutateAndReload {
             try await CatalogClient.setTracking(handle: handle, platform: platform, content: content, ads: ads, runner: cliRunner)

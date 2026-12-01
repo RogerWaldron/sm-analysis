@@ -142,6 +142,21 @@ enum MediaDownloadBucket: Sendable {
     case content
 }
 
+enum CreatorOutreachEdit {
+    case stage(CreatorOutreachStatus)
+    case notes(String)
+    case contacted(subject: String)
+
+    func arguments(for creatorID: String) -> [String] {
+        let command = ["set-outreach", creatorID]
+        switch self {
+        case .stage(let status): return command + ["--status", status.rawValue]
+        case .notes(let text): return command + ["--notes=\(text)"]
+        case .contacted(let subject): return command + ["--status", "contacted", "--notes-if-empty=DM drafted: \(subject)"]
+        }
+    }
+}
+
 /// Imperative shell boundary for all typed Rust CLI & temp-file JSON operations.
 enum CatalogClient {
     static func observationTimestamp(_ date: Date) throws -> Int64 {

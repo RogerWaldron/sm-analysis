@@ -1,33 +1,59 @@
 import SwiftUI
 
+struct CreatorNotesDraft {
+    private(set) var edit: String?
+
+    func text(saved: String?) -> String { edit ?? saved ?? "" }
+
+    mutating func change(_ value: String, saved: String?) {
+        edit = value == (saved ?? "") ? nil : value
+    }
+
+    mutating func reconcile(saved: String?) {
+        if edit?.trimmingCharacters(in: .whitespacesAndNewlines) == (saved ?? "") { edit = nil }
+    }
+}
+
+struct CreatorAccountStats {
+    let count: Int
+    let medianViews: Double?
+    let medianLikeRate: Double?
+
+    init(videos: [Video]) {
+        count = videos.count
+        medianViews = AnalyticsCore.median(videos.compactMap(\.views))
+        medianLikeRate = AnalyticsCore.median(videos.compactMap(\.likeRate), includingZero: true)
+    }
+
+    static func byAccount(_ videos: [Video]) -> [AccountKey: CreatorAccountStats] {
+        Dictionary(grouping: videos, by: \.accountKey).mapValues(Self.init(videos:))
+    }
+}
+
 struct CreatorCRMHeader: View {
     let creator: Creator
     let videos: [Video]
-    @Binding var notesDraft: String
-    let onUpdateOutreach: (CreatorOutreachStatus, String) -> Void
+    let onUpdateOutreach: (CreatorOutreachEdit) -> Void
     let onLinkPlatform: () -> Void
     let onSetTracking: (Bool, Bool) -> Void
     var onDraftDM: (() -> Void)? = nil
 
-    @State private var selectedStatus: CreatorOutreachStatus = .prospect
+    @State private var notes = CreatorNotesDraft()
 
-    private func platformStats(for platform: Platform) -> (count: Int, medianViews: Double?, medianLikeRate: Double?) {
-        let slice = videos.filter { $0.platform == platform }
-        let views = slice.compactMap(\.views).sorted()
-        let rates = slice.compactMap(\.likeRate).sorted()
-        return (
-            slice.count,
-            AnalyticsCore.median(views),
-            AnalyticsCore.median(rates, includingZero: true)
-        )
+    private func saveNotes() {
+        if let edit = notes.edit {
+            onUpdateOutreach(.notes(edit))
+            notes.reconcile(saved: creator.outreachNotes)
+        }
     }
 
     var body: some View {
+        let statsByAccount = CreatorAccountStats.byAccount(videos)
         VStack(alignment: .leading, spacing: 10) {
             SwissHairline()
             HStack(spacing: 10) {
                 ForEach(creator.accounts) { account in
-                    let stats = platformStats(for: account.platform)
+                    let stats = statsByAccount[account.accountKey] ?? CreatorAccountStats(videos: [])
                     let viewsText = stats.medianViews.map { " · med \(SwissNumber.compact($0))" } ?? ""
                     let rateText = stats.medianLikeRate.map { " · \((($0) * 100).formatted(.number.precision(.fractionLength(1))))%" } ?? ""
                     HStack(spacing: 6) {
@@ -76,36 +102,32 @@ struct CreatorCRMHeader: View {
 
             HStack(spacing: 10) {
                 SwissKicker("Outreach")
-                Picker("Outreach", selection: $selectedStatus) {
+                Picker("Outreach", selection: Binding(get: { creator.effectiveOutreach }, set: { stage in
+                    if stage != creator.effectiveOutreach { onUpdateOutreach(.stage(stage)) }
+                })) {
                     ForEach(CreatorOutreachStatus.allCases) { Text($0.label).tag($0) }
                 }
                 .labelsHidden()
                 .controlSize(.small)
                 .frame(maxWidth: 145)
-                .onChange(of: selectedStatus) { _, newStatus in
-                    if newStatus != creator.effectiveOutreach {
-                        onUpdateOutreach(newStatus, notesDraft)
-                    }
-                }
 
                 SwissTextField(
                     placeholder: "UGC outreach notes, rates, email…",
-                    text: $notesDraft,
+                    text: Binding(get: { notes.text(saved: creator.outreachNotes) },
+                                  set: { notes.change($0, saved: creator.outreachNotes) }),
                     font: SwissFont.micro,
-                    onSubmit: { onUpdateOutreach(selectedStatus, notesDraft) }
+                    onSubmit: saveNotes
                 )
                 .frame(maxWidth: 340)
 
-                Button("Save CRM") {
-                    onUpdateOutreach(selectedStatus, notesDraft)
-                }
-                .buttonStyle(SwissPrimaryButtonStyle(compact: true))
+                Button("Save CRM", action: saveNotes)
+                    .buttonStyle(SwissPrimaryButtonStyle(compact: true))
+                    .disabled(notes.edit == nil)
 
                 Spacer()
             }
         }
-        .onAppear { selectedStatus = creator.effectiveOutreach }
-        .onChange(of: creator.id) { _, _ in selectedStatus = creator.effectiveOutreach }
+        .onChange(of: creator.outreachNotes) { _, value in notes.reconcile(saved: value) }
     }
 }
 

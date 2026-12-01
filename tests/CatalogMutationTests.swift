@@ -1714,3 +1714,128 @@ extension CatalogTests {
         try expectEqual(destination.map(\.id), [matching.id])
     }
 }
+
+extension CatalogTests {
+    static func testPipelineRowsAndFilters() throws {
+        func creator(_ id: String, stage: String, tracked: Bool = true) throws -> Creator {
+            let fields: [String: Any] = ["id": id, "displayName": "Studio", "tracked": tracked,
+                "outreachStatus": stage, "outreachNotes": id == "b" ? "summer rates" : "",
+                "accounts": [["platform": "tiktok", "handle": id, "followerCount": 20],
+                             ["platform": "youtube", "handle": "channel" + id, "followerCount": 10]]]
+            return try JSONDecoder().decode(Creator.self, from: JSONSerialization.data(withJSONObject: fields))
+        }
+        let creators = try [creator("b", stage: "active"), creator("a", stage: "contacted"),
+                            creator("c", stage: "prospect"), creator("d", stage: "prospect"),
+                            creator("x", stage: "active", tracked: false)]
+        let videos = try [metricVideo("a", ["views": 100]), metricVideo("b", ["views": 100]),
+                          metricVideo("c", ["views": 0]), metricVideo("extra", ["creatorId": "a"])]
+        for input in [creators, Array(creators.reversed())] {
+            let library = Library(creators: input, videos: videos)
+            let pipeline = CreatorPipelineSnapshot(library: library, search: "studio", stage: nil)
+            try expectEqual(pipeline.rows.map(\.id), ["a", "b", "c", "d"])
+            try expectEqual(pipeline.rows.map(\.videoCount), [2, 1, 1, 0])
+            try expectEqual(pipeline.rows.map(\.bestRatio), [5, 5, 0, nil])
+            try expectEqual(pipeline.rows.first?.audience, 20)
+            for query in [" @ChannelB ", "channelb", "SUMMER"] {
+                let match = CreatorPipelineSnapshot(library: library, search: query, stage: .contacted)
+                try expectEqual(match.matchingCount, 1)
+                try expectEqual(match.matchingStages, [.active: 1])
+                try expectEqual(match.totals, [.active: 1, .contacted: 1, .prospect: 2])
+                try expect(match.rows.isEmpty, "The selected stage excludes the search match")
+                let active = CreatorPipelineSnapshot(library: library, search: query, stage: .active)
+                try expectEqual(active.rows.map(\.id), ["b"])
+            }
+        }
+    }
+
+    static func testPipelineFollowerEstimates() throws {
+        func estimate(_ time: Int, _ followers: String) throws -> SavedNicheCreator {
+            let fields: [String: Any] = ["platform": "tiktok", "query": followers, "handle": "owner",
+                                        "followers": followers, "scrapedAt": time, "position": 1]
+            return try JSONDecoder().decode(SavedNicheCreator.self, from: JSONSerialization.data(withJSONObject: fields))
+        }
+        let rows = try [estimate(10, "100"), estimate(20, "20"), estimate(30, "unknown")]
+        let owner = try decodeCreator(id: "owner", displayName: "Owner", accounts: [("tiktok", "owner", nil)])
+        let zero = try decodeCreator(id: "owner", displayName: "Owner", accounts: [("tiktok", "owner", 0)])
+        let post = try metricVideo("owner", ["views": 100])
+        let conflict = try estimate(20, "30")
+        let later = try estimate(40, "50")
+        for (evidence, creator, count, ratio): ([SavedNicheCreator], Creator, Int?, Double?) in [
+            (rows, owner, 20, 5), (rows + [conflict], owner, nil, nil), (rows + [conflict, later], owner, 50, 2),
+            (rows, zero, 0, nil)
+        ] {
+            for ordered in [evidence, Array(evidence.reversed())] {
+                let library = Library(creators: [creator], videos: [post], nicheCreators: ordered)
+                let row = try require(CreatorPipelineSnapshot(library: library, search: "", stage: nil).rows.first)
+                try expectEqual(row.audience, count)
+                try expectEqual(row.bestRatio, ratio)
+            }
+        }
+    }
+
+    static func testCreatorAccountStats() throws {
+        let posts = try [metricVideo("a", ["handle": "one", "views": 100, "likes": 10]),
+                         metricVideo("b", ["handle": "ONE", "views": 0]),
+                         metricVideo("c", ["handle": "two", "views": 300]),
+                         metricVideo("d", ["handle": "one", "platform": "youtube"])]
+        let stats = CreatorAccountStats.byAccount(posts)
+        try expectEqual(stats.count, 3)
+        try expectEqual(stats[posts[0].accountKey]?.count, 2)
+        try expectEqual(stats[posts[0].accountKey]?.medianViews, 50)
+        try expectEqual(stats[posts[0].accountKey]?.medianLikeRate, 0.1)
+        try expectEqual(stats[posts[2].accountKey]?.medianViews, 300)
+        try expectEqual(stats[posts[3].accountKey]?.count, 1)
+        try expectEqual(stats[posts[3].accountKey]?.medianViews, nil)
+    }
+
+    @MainActor static func testCreatorOutreachWrites() async throws {
+        var notes = CreatorNotesDraft()
+        try expectEqual(notes.text(saved: "original"), "original")
+        notes.reconcile(saved: "reloaded")
+        try expectEqual(notes.text(saved: "reloaded"), "reloaded")
+        notes.change(" mine ", saved: "reloaded")
+        notes.reconcile(saved: "other")
+        try expectEqual(notes.text(saved: "other"), " mine ")
+        notes.reconcile(saved: "mine")
+        try expectEqual(notes.edit, nil)
+        try await withCatalog { store, sqlite in
+            _ = try await sqlite(["track", "@alice"])
+            _ = try await sqlite(CreatorOutreachEdit.stage(.negotiating).arguments(for: "alice"))
+            _ = try await sqlite(CreatorOutreachEdit.notes("- revised rate").arguments(for: "alice"))
+            try await store.reload()
+            try expectEqual(store.library.creators.first?.effectiveOutreach, .negotiating)
+            try await store.markCreatorContacted("alice", subject: "First")
+            try expectEqual(store.library.creators.first?.effectiveOutreach, .contacted)
+            try expectEqual(store.library.creators.first?.outreachNotes, "- revised rate")
+            _ = try await sqlite(CreatorOutreachEdit.notes("").arguments(for: "alice"))
+            try await store.markCreatorContacted("alice", subject: "Second")
+            try await store.markCreatorContacted("alice", subject: "Retry")
+            try expectEqual(store.library.creators.first?.outreachNotes, "DM drafted: Second")
+            _ = try await sqlite(CreatorOutreachEdit.stage(.active).arguments(for: "alice"))
+            try await store.reload()
+            try expectEqual(store.library.creators.first?.outreachNotes, "DM drafted: Second")
+        }
+    }
+
+    @MainActor static func testOutreachCopyPrerequisites() async throws {
+        for (text, succeeds, writes, marks) in [(" \n", true, 0, 0), (" Edited ", false, 1, 0), (" Edited ", true, 1, 1)] {
+            var events: [String] = []
+            do {
+                try await OutreachClipboard.copy(text, write: { value in
+                    events.append(value)
+                    return succeeds
+                }) { events.append("marked") }
+                try expectEqual(marks, 1)
+            } catch let error as OutreachClipboard.CopyError {
+                try expectEqual(error, writes == 0 ? .emptyMessage : .writeFailed)
+            }
+            try expectEqual(events, Array(repeating: text, count: writes) + Array(repeating: "marked", count: marks))
+        }
+        do {
+            try await OutreachClipboard.copy("Ready", write: { _ in true }) { throw CocoaError(.fileWriteNoPermission) }
+            throw TestFailure(description: "A failed CRM save must reach the sheet")
+        } catch let error as CocoaError {
+            try expectEqual(error.code, .fileWriteNoPermission)
+        }
+    }
+}

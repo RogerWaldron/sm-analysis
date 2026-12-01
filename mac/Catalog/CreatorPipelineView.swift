@@ -1,62 +1,69 @@
 import SwiftUI
 
+struct CreatorPipelineSnapshot {
+    struct Row: Identifiable {
+        let creator: Creator
+        let videoCount: Int
+        let audience: Int?
+        let bestRatio: Double?
+        var id: String { creator.id }
+    }
+
+    let trackedCount: Int
+    let matchingCount: Int
+    let totals: [CreatorOutreachStatus: Int]
+    let matchingStages: [CreatorOutreachStatus: Int]
+    let rows: [Row]
+
+    init(library: Library, search: String, stage: CreatorOutreachStatus?) {
+        let tracked = library.creators.filter(\.isTracked)
+        trackedCount = tracked.count
+        totals = tracked.reduce(into: [:]) { $0[$1.effectiveOutreach, default: 0] += 1 }
+        let query = AnalyticsCore.normalizedTerm(search)
+        let handle = CreatorHandle(query)
+        let matches = tracked.filter { creator in
+            query.isEmpty || creator.displayName.lowercased().contains(query)
+                || creator.outreachNotes?.lowercased().contains(query) == true
+                || (!handle.isEmpty && creator.accounts.contains { $0.handle.canonical.contains(handle.canonical) })
+        }
+        matchingCount = matches.count
+        matchingStages = matches.reduce(into: [:]) { $0[$1.effectiveOutreach, default: 0] += 1 }
+        let visible = matches.filter { stage == nil || $0.effectiveOutreach == stage }
+        guard !visible.isEmpty else {
+            rows = []
+            return
+        }
+        let posts = Dictionary(grouping: library.videos, by: \.creatorId)
+        rows = visible.map { creator in
+            let videos = posts[creator.id] ?? []
+            let best = videos.lazy.compactMap {
+                library.punchAboveWeight(views: $0.views, platform: $0.platform, handle: $0.handle)?.ratio
+            }.max()
+            let audience = creator.accounts.compactMap {
+                library.followerCount(platform: $0.platform, handle: $0.handle)
+            }.max()
+            return Row(creator: creator, videoCount: videos.count, audience: audience, bestRatio: best)
+        }.sorted { lhs, rhs in
+            if lhs.bestRatio != rhs.bestRatio { return (lhs.bestRatio ?? -1) > (rhs.bestRatio ?? -1) }
+            let order = lhs.creator.displayName.localizedCaseInsensitiveCompare(rhs.creator.displayName)
+            return order == .orderedSame ? lhs.id < rhs.id : order == .orderedAscending
+        }
+    }
+}
+
 struct CreatorPipelineView: View {
     let library: Library
     let onOpenCreator: (String) -> Void
-    let onUpdateOutreach: (String, CreatorOutreachStatus, String?) -> Void
-    let onSetTracking: (CreatorHandle, Platform, Bool, Bool) async throws -> Void
+    let onChangeStage: (String, CreatorOutreachStatus) -> Void
+    let onMarkContacted: (String, String) async throws -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var statusFilter: CreatorOutreachStatus? = nil
     @State private var searchText = ""
     @State private var draftingCreator: Creator? = nil
 
-    private var trackedCreators: [Creator] {
-        library.creators.filter(\.isTracked)
-    }
-
-    private func bestRatio(for creator: Creator) -> (ratio: Double, views: Int, followers: Int)? {
-        library.videos
-            .filter { $0.creatorId == creator.id }
-            .compactMap { v -> (ratio: Double, views: Int, followers: Int)? in
-                guard let views = v.views,
-                      let paw = library.punchAboveWeight(views: views, platform: v.platform, handle: v.handle) else {
-                    return nil
-                }
-                return (paw.ratio, views, paw.followers)
-            }
-            .max { $0.ratio < $1.ratio }
-    }
-
-    private func creatorVideosCount(_ creator: Creator) -> Int {
-        library.videos.filter { $0.creatorId == creator.id }.count
-    }
-
-    private func topFollowers(_ creator: Creator) -> Int? {
-        creator.accounts.compactMap { account in
-            library.followerCount(platform: account.platform, handle: account.handle)
-        }.max()
-    }
-
-    private var filteredCreators: [Creator] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return trackedCreators.filter { creator in
-            if let statusFilter, creator.effectiveOutreach != statusFilter { return false }
-            if q.isEmpty { return true }
-            let inName = creator.displayName.lowercased().contains(q)
-            let inHandle = creator.accounts.contains { $0.handle.canonical.contains(q) }
-            let inNotes = creator.outreachNotes?.lowercased().contains(q) == true
-            return inName || inHandle || inNotes
-        }
-        .sorted { lhs, rhs in
-            let lRatio = bestRatio(for: lhs)?.ratio ?? -1
-            let rRatio = bestRatio(for: rhs)?.ratio ?? -1
-            if lRatio != rRatio { return lRatio > rRatio }
-            return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
-        }
-    }
-
     var body: some View {
+        let pipeline = CreatorPipelineSnapshot(library: library, search: searchText, stage: statusFilter)
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(alignment: .bottom, spacing: 12) {
@@ -76,14 +83,14 @@ struct CreatorPipelineView: View {
                 }
 
                 SwissFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-                    Button("All (\(trackedCreators.count))") {
+                    Button("All (\(pipeline.matchingCount))") {
                         withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
                             statusFilter = nil
                         }
                     }
                     .buttonStyle(SwissOutlineButtonStyle(active: statusFilter == nil, compact: true))
                     ForEach(CreatorOutreachStatus.allCases) { status in
-                        let count = trackedCreators.filter { $0.effectiveOutreach == status }.count
+                        let count = pipeline.matchingStages[status, default: 0]
                         Button("\(status.label) (\(count))") {
                             withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
                                 statusFilter = (statusFilter == status) ? nil : status
@@ -100,13 +107,13 @@ struct CreatorPipelineView: View {
 
             SwissHairline()
 
-            if filteredCreators.isEmpty {
+            if pipeline.rows.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     SwissKicker("EMPTY PIPELINE")
-                    Text(trackedCreators.isEmpty ? "No tracked creators yet" : "No creators match this stage")
+                    Text(pipeline.trackedCount == 0 ? "No tracked creators yet" : "No matching creators")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(SwissColor.ink)
-                    Text("Track standout creators from any Research Dashboard or Niche Explorer to manage UGC outreach here.")
+                    Text(pipeline.trackedCount == 0 ? "Track a creator from a Research Dashboard or Niche Explorer." : "Change the search or select a different stage.")
                         .font(SwissFont.body)
                         .foregroundStyle(SwissColor.inkSecondary)
                 }
@@ -118,23 +125,23 @@ struct CreatorPipelineView: View {
                         SwissKPIStrip(items: [
                             SwissKPIItem(
                                 label: "Tracked Creators",
-                                value: "\(trackedCreators.count)",
+                                value: "\(pipeline.trackedCount)",
                                 detail: "Across TikTok & YouTube"
                             ),
                             SwissKPIItem(
                                 label: "Active UGC",
-                                value: "\(trackedCreators.filter { $0.effectiveOutreach == .active }.count)",
+                                value: "\(pipeline.totals[.active, default: 0])",
                                 detail: "Live creator partners",
-                                emphasize: trackedCreators.contains { $0.effectiveOutreach == .active }
+                                emphasize: pipeline.totals[.active, default: 0] > 0
                             ),
                             SwissKPIItem(
                                 label: "In Conversation",
-                                value: "\(trackedCreators.filter { $0.effectiveOutreach == .contacted || $0.effectiveOutreach == .negotiating }.count)",
+                                value: "\(pipeline.totals[.contacted, default: 0] + pipeline.totals[.negotiating, default: 0])",
                                 detail: "Contacted or negotiating"
                             ),
                             SwissKPIItem(
                                 label: "Prospects",
-                                value: "\(trackedCreators.filter { $0.effectiveOutreach == .prospect }.count)",
+                                value: "\(pipeline.totals[.prospect, default: 0])",
                                 detail: "Ready for outreach"
                             ),
                         ])
@@ -150,9 +157,9 @@ struct CreatorPipelineView: View {
                                 Text("").frame(width: 142, alignment: .trailing)
                             }
 
-                            ForEach(filteredCreators) { creator in
-                                let ratio = bestRatio(for: creator)
-                                let audience = topFollowers(creator)
+                            ForEach(pipeline.rows) { row in
+                                let creator = row.creator
+                                let audience = row.audience
                                 HStack(spacing: 12) {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Button {
@@ -176,16 +183,16 @@ struct CreatorPipelineView: View {
                                         .foregroundStyle(audience != nil ? SwissColor.ink : SwissColor.inkTertiary)
                                         .frame(width: 78, alignment: .trailing)
 
-                                    Text("\(creatorVideosCount(creator))")
+                                    Text("\(row.videoCount)")
                                         .font(SwissFont.tabular)
                                         .foregroundStyle(SwissColor.inkSecondary)
                                         .frame(width: 56, alignment: .trailing)
 
                                     Group {
-                                        if let ratio {
-                                            Text("\(ratio.ratio.formatted(.number.precision(.fractionLength(1))))×")
+                                        if let ratio = row.bestRatio {
+                                            Text("\(ratio.formatted(.number.precision(.fractionLength(1))))×")
                                                 .font(SwissFont.tabularStrong)
-                                                .foregroundStyle(ratio.ratio >= Library.punchAboveWeightThreshold ? SwissColor.accent : SwissColor.ink)
+                                                .foregroundStyle(ratio >= Library.punchAboveWeightThreshold ? SwissColor.accent : SwissColor.ink)
                                         } else {
                                             Text("—")
                                                 .font(SwissFont.tabular)
@@ -198,7 +205,7 @@ struct CreatorPipelineView: View {
                                         get: { creator.effectiveOutreach },
                                         set: { newStage in
                                             if newStage != creator.effectiveOutreach {
-                                                onUpdateOutreach(creator.id, newStage, nil)
+                                                onChangeStage(creator.id, newStage)
                                             }
                                         }
                                     )) {
@@ -244,13 +251,7 @@ struct CreatorPipelineView: View {
         .navigationTitle("Creator Pipeline")
         .sheet(item: $draftingCreator) { target in
             CreatorOutreachSheet(creator: target, library: library) { subject in
-                let mergedNotes: String
-                if let existing = target.outreachNotes?.trimmingCharacters(in: .whitespacesAndNewlines), !existing.isEmpty {
-                    mergedNotes = existing
-                } else {
-                    mergedNotes = "DM drafted: \(subject)"
-                }
-                onUpdateOutreach(target.id, .contacted, mergedNotes)
+                try await onMarkContacted(target.id, subject)
             }
         }
     }

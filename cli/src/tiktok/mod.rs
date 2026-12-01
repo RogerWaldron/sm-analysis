@@ -387,10 +387,12 @@ enum CatalogCommand {
     /// Update a creator's UGC outreach CRM status and notes.
     SetOutreach {
         creator_id: String,
-        #[arg(long, value_enum)]
-        status: OutreachStatus,
-        #[arg(long)]
+        #[arg(long, value_enum, required_unless_present = "notes")]
+        status: Option<OutreachStatus>,
+        #[arg(long, conflicts_with = "notes_if_empty")]
         notes: Option<String>,
+        #[arg(long)]
+        notes_if_empty: Option<String>,
     },
     /// Save marketing metadata (brand, format, hook, CTA, deconstruction JSON) for a video or ad.
     TagVideo {
@@ -3115,14 +3117,15 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             creator_id,
             status,
             notes,
+            notes_if_empty,
         } => {
-            let clean_notes = notes
-                .as_deref()
-                .map(str::trim)
-                .map(str::to_owned);
             let updated = db.execute(
-                "UPDATE creator SET outreach_status=?1, outreach_notes=NULLIF(COALESCE(?2, outreach_notes),'') WHERE id=?3",
-                params![status.as_str(), clean_notes, &creator_id],
+                "UPDATE creator SET outreach_status=COALESCE(?1, outreach_status),
+                    outreach_notes=CASE WHEN ?2 IS NOT NULL THEN NULLIF(?2,'')
+                        WHEN ?3 IS NOT NULL AND NULLIF(TRIM(outreach_notes),'') IS NULL THEN NULLIF(?3,'')
+                        ELSE outreach_notes END WHERE id=?4",
+                params![status.map(OutreachStatus::as_str), notes.as_deref().map(str::trim),
+                    notes_if_empty.as_deref().map(str::trim), creator_id],
             )?;
             ensure!(updated == 1, "unknown creator ID: {creator_id}");
         }

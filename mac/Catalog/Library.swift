@@ -110,14 +110,20 @@ struct Library: Decodable, Sendable {
         var tracking: [AccountKey: (content: Bool, ads: Bool)] = [:]
         var followers: [AccountKey: Int] = [:]
 
-        // First populate from scraped niche creators, then let authoritative tracked accounts override.
+        var estimates: [AccountKey: (time: Double, count: Int?)] = [:]
         for niche in nicheCreators {
-            if let raw = niche.followers,
-               let parsed = Self.parseCompactFollowerCount(raw),
-               followers[niche.accountKey] == nil {
-                followers[niche.accountKey] = parsed
+            guard let raw = niche.followers, let count = Self.parseCompactFollowerCount(raw) else { continue }
+            let key = niche.accountKey
+            if let prior = estimates[key] {
+                if prior.time > niche.scrapedAt { continue }
+                if prior.time == niche.scrapedAt && prior.count != count {
+                    estimates[key] = (prior.time, nil)
+                    continue
+                }
             }
+            estimates[key] = (niche.scrapedAt, count)
         }
+        followers = estimates.compactMapValues(\.count)
         for creator in creators {
             let state = (content: creator.tracksContent, ads: creator.tracksAds)
             for account in creator.accounts {
