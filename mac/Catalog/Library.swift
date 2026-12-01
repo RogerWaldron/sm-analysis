@@ -139,7 +139,7 @@ struct Library: Decodable, Sendable {
     }
 
     func punchAboveWeight(views: Int?, platform: Platform, handle: CreatorHandle) -> (ratio: Double, followers: Int)? {
-        guard let views, views > 0,
+        guard let views, views >= 0,
               let followers = followerCount(platform: platform, handle: handle),
               followers > 0 else { return nil }
         return (Double(views) / Double(followers), followers)

@@ -89,6 +89,12 @@ struct NicheScorecardRow: Identifiable, Sendable {
             .compactMap { name, med in med.map { (name, $0) } }
             .max { $0.1 < $1.1 }
     }
+
+    static func highestMedianReach(in rows: [Self], format: ScorecardFormatFilter) -> (term: String, channel: String, median: Double)? {
+        rows.compactMap { row in
+            row.bestChannelLabel(for: format).map { (term: row.term, channel: $0.name, median: $0.median) }
+        }.max { $0.median < $1.median }
+    }
 }
 
 struct DerivedTopicCreator: Identifiable, Sendable {
@@ -104,10 +110,12 @@ struct DerivedTopicCreator: Identifiable, Sendable {
 
     var id: AccountKey { AccountKey(platform: platform, handle: handle) }
     var bestOutlierSignal: OutlierSignal? {
-        bestVideoOutlier?.best ?? creatorOutlier?.best
+        guard let post = bestVideoOutlier?.best else { return creatorOutlier?.best }
+        guard let creator = creatorOutlier?.best else { return post }
+        return creator.multiplier > post.multiplier ? creator : post
     }
     var bestOutlierMultiplier: Double {
-        max(bestVideoOutlier?.maxMultiplier ?? 0, creatorOutlier?.maxMultiplier ?? 0)
+        bestOutlierSignal?.multiplier ?? 0
     }
     var outlierDetailTooltip: String? {
         let lines = (bestVideoOutlier?.signals ?? []).map(\.detailText)
@@ -365,18 +373,43 @@ enum AnalyticsCore {
         }
     }
 
+    static func viewsPerDay(views: Int?, publishedAt: Double, now: Date) -> Double? {
+        let age = now.timeIntervalSince1970 - publishedAt
+        guard let views, views >= 0, age >= 0 else { return nil }
+        return Double(views) / max(1, age / 86_400)
+    }
+
     static func effectiveViewsPerDay(for video: Video, now: Date) -> Double? {
-        if let views = video.views, views > 0, let published = video.publishedAt {
-            let ageDays = max(1.0, (now.timeIntervalSince1970 - published) / 86_400.0)
-            return Double(views) / ageDays
+        if let published = video.publishedAt, video.views != nil {
+            return viewsPerDay(views: video.views, publishedAt: published, now: now)
         }
-        if let vpd = video.viewsPerDay, vpd > 0 { return vpd }
-        return nil
+        return video.viewsPerDay.flatMap { $0 >= 0 ? $0 : nil }
+    }
+
+    static func rankedByVelocity(_ videos: [Video], now: Date) -> [Video] {
+        videos.sorted { lhs, rhs in
+            let left = effectiveViewsPerDay(for: lhs, now: now) ?? -1
+            let right = effectiveViewsPerDay(for: rhs, now: now) ?? -1
+            if left != right { return left > right }
+            return (lhs.views ?? -1) > (rhs.views ?? -1)
+        }
+    }
+
+    static func rankedByMomentum(_ videos: [Video]) -> [Video] {
+        videos.sorted { lhs, rhs in
+            switch (lhs.viewsDelta, rhs.viewsDelta) {
+            case let (left?, right?) where left != right: return left > right
+            case (.some, .none): return true
+            case (.none, .some): return false
+            default: return (lhs.views ?? -1) > (rhs.views ?? -1)
+            }
+        }
     }
 
     static func compactAgeText(for publishedAt: Double?, now: Date) -> String? {
         guard let publishedAt else { return nil }
-        let days = max(0, Int((now.timeIntervalSince1970 - publishedAt) / 86_400.0))
+        let age = now.timeIntervalSince1970 - publishedAt
+        guard age >= 0, let days = Int(exactly: (age / 86_400).rounded(.down)) else { return nil }
         if days < 1 { return "0d" }
         if days < 30 { return "\(days)d" }
         if days < 365 { return "\(days / 30)mo" }
@@ -386,7 +419,8 @@ enum AnalyticsCore {
     static func isWithinRecency(_ publishedAt: Double?, maxAgeSeconds: Double?, now: Date) -> Bool {
         guard let maxAgeSeconds else { return true }
         guard let publishedAt else { return false }
-        return publishedAt >= (now.timeIntervalSince1970 - maxAgeSeconds)
+        let age = now.timeIntervalSince1970 - publishedAt
+        return age >= 0 && age <= maxAgeSeconds
     }
 
     static func postURL(for video: Video) -> URL? {

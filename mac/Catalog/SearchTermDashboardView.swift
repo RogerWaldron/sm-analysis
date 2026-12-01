@@ -220,21 +220,22 @@ struct SearchTermDashboardView: View {
         case .windowRank:
             return nil
         case .outlier:
-            return outliers.isEmpty ? "Need ≥5 peers with metrics for outliers — showing Total Views." : nil
+            return outliers.isEmpty ? "No qualifying breakouts. Showing Total Views." : nil
         case .rising:
-            let count = scopedVideos.filter { ($0.viewsDelta ?? 0) > 0 }.count
+            let count = scopedVideos.filter { $0.viewsDelta != nil }.count
             return count == 0
-                ? "No multi-snapshot growth recorded yet — run Refresh All on another day to track +views momentum."
+                ? "No measured view changes yet — run Refresh All on another day to track +views momentum."
                 : "Momentum delta available for \(count)/\(scopedVideos.count) videos."
         case .viewsPerDay:
-            let count = scopedVideos.filter { effectiveViewsPerDay(for: $0) != nil }.count
+            let now = Date()
+            let count = scopedVideos.filter { effectiveViewsPerDay(for: $0, now: now) != nil }.count
             return count == 0
-                ? "0/\(scopedVideos.count) videos have publish timestamps — falling back to Total Views."
+                ? "0/\(scopedVideos.count) videos have a daily rate — showing Total Views."
                 : "Velocity data available for \(count)/\(scopedVideos.count) videos."
         case .punchAboveWeight:
             let count = scopedVideos.filter { library.punchAboveWeight(views: $0.views, platform: $0.platform, handle: $0.handle) != nil }.count
             return count == 0
-                ? "No follower counts saved — click Fetch followers to score Views ÷ Followers."
+                ? "Views and a positive follower count are required for Views ÷ Followers."
                 : "Follower ratio available for \(count)/\(scopedVideos.count) videos."
         case .newest:
             let count = scopedVideos.filter { $0.publishedAt != nil }.count
@@ -271,19 +272,9 @@ struct SearchTermDashboardView: View {
                 return (lhs.views ?? -1) > (rhs.views ?? -1)
             }
         case .rising:
-            sorted = scopedVideos.sorted { lhs, rhs in
-                let lDelta = lhs.viewsDelta ?? -1
-                let rDelta = rhs.viewsDelta ?? -1
-                if lDelta != rDelta { return lDelta > rDelta }
-                return (lhs.views ?? -1) > (rhs.views ?? -1)
-            }
+            sorted = AnalyticsCore.rankedByMomentum(scopedVideos)
         case .viewsPerDay:
-            sorted = scopedVideos.sorted { lhs, rhs in
-                let lVpd = effectiveViewsPerDay(for: lhs) ?? -1
-                let rVpd = effectiveViewsPerDay(for: rhs) ?? -1
-                if lVpd != rVpd { return lVpd > rVpd }
-                return (lhs.views ?? -1) > (rhs.views ?? -1)
-            }
+            sorted = AnalyticsCore.rankedByVelocity(scopedVideos, now: Date())
         case .punchAboveWeight:
             sorted = scopedVideos.sorted { lhs, rhs in
                 let lRatio = library.punchAboveWeight(views: lhs.views, platform: lhs.platform, handle: lhs.handle)?.ratio ?? -1
@@ -850,7 +841,7 @@ struct SearchTermDashboardView: View {
             SwissKPIItem(
                 label: "Breakout Outliers",
                 value: "\(outliers.count)",
-                detail: outliers.isEmpty ? "Need ≥5 peers" : "≥1.8× slice median",
+                detail: outliers.isEmpty ? "Requires ≥\(CohortOutlierDetector.minimumCohortSize) measured posts per metric" : "≥\(CohortOutlierDetector.minimumMultiplier)× peer median",
                 emphasize: !outliers.isEmpty
             ),
             SwissKPIItem(
@@ -1248,7 +1239,8 @@ struct SearchTermDashboardView: View {
     }
 
     private var adsHighlightSection: some View {
-        let topAds = Array(adVideos.sorted { ($0.viewsPerDay ?? Double($0.views ?? -1)) > ($1.viewsPerDay ?? Double($1.views ?? -1)) }.prefix(4))
+        let now = Date()
+        let topAds = AnalyticsCore.rankedByVelocity(adVideos, now: now).prefix(4)
         return VStack(alignment: .leading, spacing: 10) {
             SwissSectionHeader(
                 index: "05",
@@ -1273,6 +1265,7 @@ struct SearchTermDashboardView: View {
                 }
 
                 ForEach(topAds) { ad in
+                    let velocity = effectiveViewsPerDay(for: ad, now: now)
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(ad.name)
@@ -1295,9 +1288,9 @@ struct SearchTermDashboardView: View {
                         }
                         .frame(width: 180, alignment: .leading)
 
-                        Text(ad.viewsPerDay.map { SwissNumber.compact($0) } ?? "—")
+                        Text(velocity.map { SwissNumber.compact($0) } ?? "—")
                             .font(SwissFont.tabularStrong)
-                            .foregroundStyle(ad.viewsPerDay != nil ? SwissColor.positive : SwissColor.inkTertiary)
+                            .foregroundStyle(velocity != nil ? SwissColor.positive : SwissColor.inkTertiary)
                             .frame(width: 72, alignment: .trailing)
 
                         Text(ad.daysActive.flatMap { $0 > 0 ? "\($0)d" : nil } ?? "—")

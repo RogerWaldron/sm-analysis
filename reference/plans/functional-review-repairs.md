@@ -284,3 +284,17 @@ Check rank provenance and creator agreement before writing a TikTok window. Veri
 | FP-347 | Decode both CLI counts with the same bounded acknowledgement check used for legacy record-checks output. Exercise zero, the submitted count, invalid text, negative and excessive responses on each real client method. |
 | FP-348 | Preserve a measured zero through HTTP parsing, save and library lookup. Refresh both platforms to zero, compare with absent data, and ensure zero overrides an older estimate without producing a ratio. |
 | FP-349 | Select count text with subscriber semantics from YouTube channel cards. Validate known follower units in the library fallback for older rows. Compare a mixed card, video-only card, and a legacy subscriber label supplied under videoCountText. |
+
+## Dashboard repairs for the review of b06a745
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-350 | Select one strongest signal for badge and rank. Exercise stronger post, stronger creator and equal lifts. |
+| FP-351 | Select reach highlights only from measured format medians. Exercise an empty format, a measured zero and a positive winner. |
+| FP-352 | Build sorted rows once per body evaluation and pass that value to the header, highlights, table and CSV action. Verify the binding and export paths and compile the app. |
+| FP-353 | Share the published-age calculation with niche sorting and retain valid zero fallback rates. Compare missing, zero, positive, future and observation-only inputs using a fixed date. |
+| FP-354 | Rank known daily rates first, with total views breaking ties. Capture time once per ranking and use the same calculation for displayed ad velocity. Test ranking order across mixed evidence. |
+| FP-355 | Order signed deltas explicitly with missing last. Count all measured deltas in the sort note. Check positive, zero, negative, missing and equal deltas. |
+| FP-356 | Describe the detector minimum and absence of a qualifying breakout separately. Compare the copy with actual detector outcomes for three posts, four with a breakout and a larger uniform cohort. |
+| FP-357 | Accept zero views over a positive audience. Check zero, positive and absent views with positive, absent and zero follower counts. |
+| FP-358 | Use the supplied viewing instant as the inclusive upper bound of bounded recency. Render an unavailable age for a future publication. Test immediately before, at and after both lookback endpoints, with missing dates and All Time. |

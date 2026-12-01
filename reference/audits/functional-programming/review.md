@@ -1176,3 +1176,37 @@ The scoped review covered effect ordering, state ownership, snapshot reconstruct
 The Swift test executable passed all 116 groups, including one new group per finding. Speech and platform responses were supplied by fixtures. The renderer test ran a local process and exercised real filesystem locking. The Finder target and drawer contents were checked at the values consumed by the views. Interactive Finder, speech recognition, model inference and live HyperFrames rendering were outside this pass. Older drafts can recover only the speech words already retained in their saved board.
 
 Final verification passed on the working tree based on e31e10a. `make check` passed the playlist probe, 122 Rust integration tests and all 116 Swift groups. `cargo test --locked --bin sm-analysis` passed seven Rust unit tests. `make app` built and signed the macOS bundle, which passed strict code-signature verification.
+
+## Dashboard measurement review of b06a745
+
+Scope covers the Swift decisions that aggregate catalog measurements and rank the resulting dashboard rows. The working tree started clean on local main.
+
+| ID | Finding on local main | Specialist |
+| --- | --- | --- |
+| FP-350 | DerivedTopicCreator orders by the stronger of the post and creator multipliers but its badge always prefers a post signal. A 2× post can label a row ranked by a 10× creator signal. | Function composition |
+| FP-351 | NicheScorecardView.highlightsRow selects a reach winner even if every median is absent. Selecting a format with no measurements names a topic above “No views yet”. | Functional core |
+| FP-352 | The scorecard reads its computed rows separately for the empty state, Export button, three highlights and table. Each read scopes the library, builds every topic cohort, runs outlier detection and sorts again for the same presentation. | Lazy evaluation |
+| FP-353 | AnalyticsCore.effectiveViewsPerDay and the niche result sort drop a dated post with zero views. The catalog also supplies 0/day for a measured flat interval without a publication date, which the Swift fallback discards. Future publication dates can produce a positive rate before publication. | Functional core |
+| FP-354 | The dashboard ad highlights compare lifetime views against daily rates, and Ad Explorer sorts cached rates while displaying recalculated ones. The dashboard also reads the clock separately for both sides of its velocity comparator. | Function composition |
+| FP-355 | The Rising sort uses −1 for absent deltas. A post without history ranks ahead of a known −2 correction. Its availability note counts only increases, so measured flat or declining posts appear to lack momentum data. | Functional core |
+| FP-356 | Both dashboard outlier messages interpret an empty result as insufficient data and say five peers are required. The detector accepts four measured posts including the candidate. A uniform cohort of ten can legitimately have no breakouts. | Function composition |
+| FP-357 | Library.punchAboveWeight rejects a known zero numerator even when follower count is positive. Ratio sorting and availability counts then treat a measured 0× as missing. | Functional core |
+
+The review traced display, sort and export consumers of these values. The scoped changes require no persistence migration. Calendar trend bucketing, model inference and remote collection were outside this pass.
+
+**FP-358 · P2 · Temporal invariants.** Following FP-353 into the same dashboard's age column and recency filter exposed a second clock boundary. Move the viewing clock to one second before a saved publication. The post qualifies for “Last 7d” because the predicate only checks the lower bound, and the age label clamps the future publication to “0d”. A bounded lookback should end at the viewing instant. All Time should continue to show the catalog record.
+
+### Repair evidence
+
+| Finding | Result |
+| --- | --- |
+| FP-350 | A creator with a 10× views signal and a 2× post signal now shows the 10× badge. A 12× post wins, and a tie retains the post badge. Both display and sorting read the same signal. [Creator selection](../../../mac/Catalog/AnalyticsCore.swift#L112) · [Test](../../../tests/CatalogMutationTests.swift#L1109) |
+| FP-351 | The highest-reach highlight only considers measured medians for the selected format. An empty Shorts slice produced no winner, a measured TikTok zero won over missing data, and the positive median won the combined ranking. [Selection](../../../mac/Catalog/AnalyticsCore.swift#L93) · [Test](../../../tests/CatalogMutationTests.swift#L1094) |
+| FP-352 | Source inspection found six reads of the computed rows across the populated scorecard, plus another on export. Its body now obtains one array and passes it to the header, highlights, table and CSV action. This verifies the evaluation sites. Interactive render time was not measured. [Scorecard body](../../../mac/Catalog/NicheScorecardView.swift#L92) |
+| FP-353, FP-354 | The daily-rate calculation accepts zero for dated and observation-only measurements. Missing and future-dated rates stay absent. With the viewing date held fixed, 500/day and 200/day rank ahead of zero and a post with 10,000 lifetime views but no rate. Reversing the fixture input gives the same order. The dashboard and ad explorer call the shared sorter. [Rate calculation and sort](../../../mac/Catalog/AnalyticsCore.swift#L376) · [Test](../../../tests/CatalogMutationTests.swift#L1052) |
+| FP-355 | Rising orders 25, 0 and −2 ahead of unknown changes and breaks ties using total views. The availability note counts every known delta. [Sort](../../../mac/Catalog/AnalyticsCore.swift#L398) · [Test](../../../tests/CatalogMutationTests.swift#L1052) |
+| FP-356 | The dashboard states when no post qualifies and takes the minimum cohort size from the detector. Three posts yielded no creator signal, four produced a 10× breakout, and ten equal measurements produced none. The test exercises detection, with the displayed wording checked in source. [Dashboard guidance](../../../mac/Catalog/SearchTermDashboardView.swift#L223) · [Test](../../../tests/CatalogMutationTests.swift#L1109) |
+| FP-357 | Zero views over 20 followers yielded 0× and 100 views yielded 5×. Missing views, negative views, a zero denominator and a missing account produced no ratio. [Ratio](../../../mac/Catalog/Library.swift#L141) · [Test](../../../tests/CatalogMutationTests.swift#L1079) |
+| FP-358 | The fixed-clock regression includes both ends of the seven-day interval, excludes timestamps one second outside either end, and confirms that All Time retains undated and future-dated records. The age label is absent before publication and becomes 0d at publication. [Recency](../../../mac/Catalog/AnalyticsCore.swift#L409) · [Test](../../../tests/CatalogMutationTests.swift#L1041) |
+
+All nine findings were repaired in the working tree based on b06a745. The playlist probe and 122 Rust integration tests passed. The final Swift executable passed all 121 test groups. The macOS application built and passed strict code-signature verification. The checks used local fixtures and exercised the values consumed by SwiftUI. No interactive window or live platform service was exercised.

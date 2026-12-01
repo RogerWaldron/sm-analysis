@@ -89,10 +89,11 @@ struct NicheScorecardView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let rows = self.rows
+        return VStack(alignment: .leading, spacing: 0) {
             DataSourceBanner(scope: $dataScope, videos: library.videos, includeAllAccountsOption: true)
             SwissHairline()
-            headerBar
+            headerBar(rows: rows)
             SwissHairline()
             if rows.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
@@ -123,11 +124,11 @@ struct NicheScorecardView: View {
 
                     ScrollView(.vertical) {
                         VStack(alignment: .leading, spacing: 26) {
-                            highlightsRow
+                            highlightsRow(rows: rows)
                                 .frame(width: availableWidth, alignment: .leading)
 
                             ScrollView(.horizontal, showsIndicators: availableWidth < minTableWidth) {
-                                scorecardTable(totalWidth: tableWidth)
+                                scorecardTable(rows: rows, totalWidth: tableWidth)
                                     .frame(width: tableWidth, alignment: .leading)
                             }
                             .frame(width: availableWidth, alignment: .leading)
@@ -152,7 +153,7 @@ struct NicheScorecardView: View {
         }
     }
 
-    private var headerBar: some View {
+    private func headerBar(rows: [NicheScorecardRow]) -> some View {
         let keptCount = allTerms.filter { savedNiches.contains($0.lowercased()) }.count
         return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .bottom, spacing: 12) {
@@ -171,7 +172,7 @@ struct NicheScorecardView: View {
                         .buttonStyle(SwissOutlineButtonStyle(active: scope == .keptNiches, compact: true))
                     Button("All Terms (\(allTerms.count))") { scope = .allTopics }
                         .buttonStyle(SwissOutlineButtonStyle(active: scope == .allTopics, compact: true))
-                    Button("Export CSV") { exportCSV() }
+                    Button("Export CSV") { exportCSV(rows: rows) }
                         .buttonStyle(SwissOutlineButtonStyle(compact: true))
                         .disabled(rows.isEmpty)
                     Button("Refresh All") { onBatchRefresh() }
@@ -207,9 +208,9 @@ struct NicheScorecardView: View {
         .background(SwissColor.surface)
     }
 
-    private var highlightsRow: some View {
+    private func highlightsRow(rows: [NicheScorecardRow]) -> some View {
         let active = formatFilter
-        let bestReach = rows.max { ($0.bestChannelLabel(for: active)?.median ?? -1) < ($1.bestChannelLabel(for: active)?.median ?? -1) }
+        let bestReach = NicheScorecardRow.highestMedianReach(in: rows, format: active)
         let mostOpen = rows.filter { $0.metrics(for: active).topCreatorShare != nil }.min {
             ($0.metrics(for: active).topCreatorShare ?? 1) < ($1.metrics(for: active).topCreatorShare ?? 1)
         }
@@ -220,7 +221,7 @@ struct NicheScorecardView: View {
             SwissKPIItem(
                 label: "Highest Median Reach · \(active.rawValue)",
                 value: bestReach?.term ?? "—",
-                detail: bestReach?.bestChannelLabel(for: active).map { "\($0.name) · \(SwissNumber.compact($0.median)) med" } ?? "No views yet"
+                detail: bestReach.map { "\($0.channel) · \(SwissNumber.compact($0.median)) med" } ?? "No views yet"
             ),
             SwissKPIItem(
                 label: "Most Open · \(active.rawValue)",
@@ -238,7 +239,7 @@ struct NicheScorecardView: View {
         ])
     }
 
-    private func scorecardTable(totalWidth: CGFloat) -> some View {
+    private func scorecardTable(rows: [NicheScorecardRow], totalWidth: CGFloat) -> some View {
         let active = formatFilter
         let scale = max(1.0, min(1.65, totalWidth / 920.0))
         let scoreW: CGFloat = (54 * scale).rounded()
@@ -390,7 +391,7 @@ struct NicheScorecardView: View {
     }
 
     @MainActor
-    private func exportCSV() {
+    private func exportCSV(rows: [NicheScorecardRow]) {
         let active = formatFilter
         _ = ResearchExporter.saveText(
             ResearchExporter.scorecardCSV(rows: rows, format: active),

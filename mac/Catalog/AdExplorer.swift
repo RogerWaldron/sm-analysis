@@ -194,7 +194,7 @@ struct AdExplorerView: View {
         }
         switch sort {
         case .views: return filtered.sorted { ($0.views ?? -1) > ($1.views ?? -1) }
-        case .velocity: return filtered.sorted { ($0.viewsPerDay ?? -1) > ($1.viewsPerDay ?? -1) }
+        case .velocity: return AnalyticsCore.rankedByVelocity(filtered, now: Date())
         case .daysActive: return filtered.sorted { ($0.daysActive ?? -1) > ($1.daysActive ?? -1) }
         case .outlierScore:
             return filtered.sorted {

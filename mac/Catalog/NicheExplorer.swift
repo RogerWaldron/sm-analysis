@@ -1199,10 +1199,11 @@ struct NicheExplorerView: View {
                 return ($0.views ?? -1) > ($1.views ?? -1)
             }
         case .viewsPerDay:
-            let now = Date().timeIntervalSince1970
+            let now = Date()
             func vpd(_ post: NichePost) -> Double {
-                guard let views = post.views, views > 0, let pub = post.publishedAt else { return -1 }
-                return Double(views) / max(1.0, (now - pub.timeIntervalSince1970) / 86_400.0)
+                post.publishedAt.flatMap {
+                    AnalyticsCore.viewsPerDay(views: post.views, publishedAt: $0.timeIntervalSince1970, now: now)
+                } ?? -1
             }
             return filtered.sorted {
                 let l = vpd($0)

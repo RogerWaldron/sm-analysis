@@ -1036,3 +1036,97 @@ extension CatalogTests {
         }
     }
 }
+
+extension CatalogTests {
+    static func testDashboardRecency() throws {
+        let end = 900_000.0, window = 7 * 86_400.0, now = Date(timeIntervalSince1970: end)
+        let start = end - window
+        let dates: [Double?] = [nil, start - 1, start, start + 1, end - 1, end, end + 1]
+        try expectEqual(dates.map { AnalyticsCore.isWithinRecency($0, maxAgeSeconds: window, now: now) },
+                        [false, false, true, true, true, true, false])
+        try expect(dates.allSatisfy { AnalyticsCore.isWithinRecency($0, maxAgeSeconds: nil, now: now) }, "All Time lost a catalog post")
+        try expectEqual(dates.map { AnalyticsCore.compactAgeText(for: $0, now: now) },
+                        [nil, "7d", "7d", "6d", "0d", "0d", nil])
+    }
+
+    static func testDashboardRanks() throws {
+        func post(_ id: String, views: Int, published: Double? = nil, rate: Double? = nil, delta: Int? = nil) throws -> Video {
+            var fields: [String: Any] = ["platform": "tiktok", "postId": id, "creatorId": id, "handle": id,
+                                         "checkedAt": 900_000, "views": views]
+            fields["publishedAt"] = published
+            fields["viewsPerDay"] = rate
+            fields["previousViews"] = delta.map { views - $0 }
+            fields["viewsDelta"] = delta
+            return try JSONDecoder().decode(Video.self, from: JSONSerialization.data(withJSONObject: fields))
+        }
+        let now = Date(timeIntervalSince1970: 900_000)
+        let recent = try post("recent", views: 500, published: 899_000, rate: 1, delta: 25)
+        let older = try post("older", views: 2_000, published: 36_000, rate: 700, delta: -2)
+        let undated = try post("undated", views: 10_000)
+        let flat = try post("flat", views: 20, rate: 0, delta: 0)
+        let zero = try post("zero", views: 0, published: 899_000, delta: 0)
+        let future = try post("future", views: 80, published: 901_000)
+        let posts = [undated, older, flat, future, recent, zero]
+        try expectEqual(posts.map { AnalyticsCore.effectiveViewsPerDay(for: $0, now: now) }, [nil, 200, 0, nil, 500, 0])
+        for input in [posts, Array(posts.reversed())] {
+            try expectEqual(AnalyticsCore.rankedByVelocity(input, now: now).map(\.postId),
+                            ["recent", "older", "flat", "zero", "undated", "future"])
+            try expectEqual(AnalyticsCore.rankedByMomentum(input).map(\.postId),
+                            ["recent", "flat", "zero", "older", "undated", "future"])
+        }
+    }
+
+    static func testZeroRatios() throws {
+        let creator = try decodeCreator(id: "a", displayName: "A", accounts: [("tiktok", "alice", 20), ("youtube", "alice", 0)])
+        let library = Library(creators: [creator])
+        let handle = CreatorHandle("alice")
+        func ratio(_ views: Int?, _ platform: Platform = .tiktok) -> Double? {
+            library.punchAboveWeight(views: views, platform: platform, handle: handle)?.ratio
+        }
+        try expectEqual(ratio(0), 0)
+        try expectEqual(ratio(100), 5)
+        try expectEqual(ratio(nil), nil)
+        try expectEqual(ratio(-1), nil)
+        try expectEqual(ratio(100, .youtube), nil)
+        try expectEqual(library.punchAboveWeight(views: 0, platform: .tiktok, handle: CreatorHandle("unknown"))?.ratio, nil)
+    }
+
+    static func testScorecardReachHighlight() throws {
+        let videos = try [("zero", 0), ("coffee", 400)].map { name, views in
+            try decodeVideo(platform: "tiktok", postId: name, handle: "owner", title: name, views: views)
+        }
+        let rows = ["absent", "zero", "coffee"].map {
+            AnalyticsCore.buildScorecardRow(for: $0, library: Library(videos: videos), savedNiches: [])
+        }
+        try expectEqual(NicheScorecardRow.highestMedianReach(in: rows, format: .ytShorts)?.term, nil)
+        try expectEqual(NicheScorecardRow.highestMedianReach(in: Array(rows.prefix(2)), format: .all)?.term, "zero")
+        let best = NicheScorecardRow.highestMedianReach(in: rows, format: .tiktok)
+        try expectEqual(best?.channel, "TikTok")
+        try expectEqual(best?.term, "coffee")
+        try expectEqual(best?.median, 400)
+    }
+
+    static func testCreatorLift() throws {
+        func cohort(_ views: [Int]) -> [CreatorAggregationInput] {
+            views.enumerated().map { index, count in
+                let id = String(index)
+                return CreatorAggregationInput(platform: .tiktok, handle: CreatorHandle("owner" + id),
+                    postKey: PostKey(platform: .tiktok, postId: id), metrics: EngagementMetrics(views: count), isLikelyAd: false)
+            }
+        }
+        let key = PostKey(platform: .tiktok, postId: "0")
+        let small = AnalyticsCore.deriveTopicCreators(from: cohort([100, 10, 10]), postOutliers: [:], fallbackPlatform: .tiktok)
+        let uniform = AnalyticsCore.deriveTopicCreators(from: cohort(Array(repeating: 10, count: 10)), postOutliers: [:], fallbackPlatform: .tiktok)
+        try expect((small + uniform).allSatisfy { $0.creatorOutlier == nil }, "Insufficient and uniform cohorts should both have no winner")
+        for lift in [2.0, 10, 12] {
+            let signal = OutlierSignal(metric: "Likes", value: 10 * lift, peerMedian: 10, multiplier: lift, peerCount: 3, isRate: false)
+            let creators = AnalyticsCore.deriveTopicCreators(from: cohort([100, 10, 10, 10]),
+                postOutliers: [key: PostOutlierSummary(signals: [signal])], fallbackPlatform: .tiktok)
+            let leader = try require(creators.first)
+            try expectEqual(leader.creatorOutlier?.best?.multiplier, 10)
+            try expectEqual(leader.bestOutlierSignal?.metric, lift < 10 ? "Views" : "Likes")
+            try expectEqual(leader.bestOutlierSignal?.multiplier, max(lift, 10))
+            try expectEqual(leader.bestOutlierMultiplier, max(lift, 10))
+        }
+    }
+}

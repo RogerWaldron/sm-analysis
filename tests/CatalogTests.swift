@@ -138,6 +138,11 @@ actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Publication ages and lookback endpoints", testDashboardRecency),
+            ("Daily rate and signed momentum rankings", testDashboardRanks),
+            ("Follower ratios with zero and missing measurements", testZeroRatios),
+            ("Scorecard reach requires a measured format", testScorecardReachHighlight),
+            ("Creator badges agree with ranking lift", testCreatorLift),
             ("Discovered copy follows catalog replacements", testDiscoveredCopyReplacement),
             ("Speech draft restoration across durations", testSpeechDraftRestoration),
             ("Spoken intervals stay inside the composition", testClipSpeechIntervals),
