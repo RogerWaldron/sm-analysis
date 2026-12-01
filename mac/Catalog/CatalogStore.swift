@@ -284,6 +284,7 @@ final class CatalogStore {
     func checkFirecrawlHealth(baseURL: String? = nil) -> Task<Void, Never> {
         let resolvedURL = baseURL ?? FirecrawlKeyStore.loadLocalURL(defaults: defaults)
         healthTask?.cancel()
+        localFirecrawlOnline = nil
         let task = Task { [weak self] in
             guard let self else { return }
             let online = await FirecrawlHealthChecker.checkLocal(baseURL: resolvedURL, httpLoader: self.httpLoader)

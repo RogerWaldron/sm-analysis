@@ -341,11 +341,8 @@ enum FirecrawlAlexandriaClient {
         let authToken: String?
         switch backend {
         case .local:
-            baseURLString = localBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            let localToken = environment["FIRECRAWL_LOCAL_TOKEN"]?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            authToken = (localToken?.isEmpty == false) ? localToken : nil
+            baseURLString = localBaseURL
+            authToken = FirecrawlService.localToken(environment: environment)
         case .cloud:
             baseURLString = "https://api.firecrawl.dev"
             let trimmedKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -353,9 +350,7 @@ enum FirecrawlAlexandriaClient {
             authToken = trimmedKey
         }
 
-        guard let endpoint = URL(string: "\(baseURLString)/v2/scrape") else {
-            throw FirecrawlError.apiError("Invalid Firecrawl URL: \(baseURLString)")
-        }
+        let endpoint = try FirecrawlService.baseURL(baseURLString).appending(path: "v2/scrape")
 
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
@@ -2917,20 +2912,22 @@ enum FirecrawlLocalScraper {
         localBaseURL: String,
         authHeader: String? = nil,
         scrollPasses: Int = 0,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
         httpLoader: HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async throws -> PageResult {
-        let base = localBaseURL
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let endpoint = URL(string: "\(base)/v2/scrape") else {
-            throw FirecrawlError.apiError("Invalid Firecrawl Local URL: \(base)")
-        }
+        let base = try FirecrawlService.baseURL(localBaseURL)
+        let endpoint = base.appending(path: "v2/scrape")
+        let localToken = FirecrawlService.localToken(environment: environment)
 
         func performScrape(withActions: Bool) async throws -> (HTTPURLResponse, Data) {
+            try Task.checkCancellation()
             var request = URLRequest(url: endpoint)
             request.httpMethod = "POST"
             request.timeoutInterval = withActions ? 90 : 60
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            if let localToken {
+                request.setValue("Bearer \(localToken)", forHTTPHeaderField: "Authorization")
+            }
 
             var payload: [String: Any] = [
                 "url": targetURL,
@@ -2960,8 +2957,9 @@ enum FirecrawlLocalScraper {
                 where urlError.code == .cannotConnectToHost
                     || urlError.code == .networkConnectionLost
                     || urlError.code == .cannotFindHost {
-                throw FirecrawlError.localServerUnavailable(url: base)
+                throw FirecrawlError.localServerUnavailable(url: base.absoluteString)
             }
+            try Task.checkCancellation()
             guard let http = response as? HTTPURLResponse else {
                 throw FirecrawlError.invalidResponse("Unexpected network response from Firecrawl Local.")
             }
@@ -2969,8 +2967,7 @@ enum FirecrawlLocalScraper {
         }
 
         var (http, data) = try await performScrape(withActions: scrollPasses > 0)
-        if scrollPasses > 0 && !(200...299).contains(http.statusCode) {
-            // Fall back cleanly if this local server build does not support Firecrawl scroll actions.
+        if scrollPasses > 0 && rejectedScrapeActions(status: http.statusCode, data: data) {
             (http, data) = try await performScrape(withActions: false)
         }
 
@@ -2997,6 +2994,23 @@ enum FirecrawlLocalScraper {
             throw FirecrawlError.invalidResponse("Firecrawl returned a page without content.")
         }
         return PageResult(markdown: markdown, html: html, links: links)
+    }
+
+    private static func rejectedScrapeActions(status: Int, data: Data) -> Bool {
+        guard [400, 422, 500, 501].contains(status),
+              let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return false }
+        let error = body["error"] as? [String: Any]
+        let messages = [body["error"] as? String, body["message"] as? String, error?["message"] as? String]
+        for case let message? in messages {
+            let text = message.lowercased()
+            guard text.contains(/\bactions?\b/) else { continue }
+            if status == 400 || status == 422 || text.contains(/unsupported|not supported|not implemented/) { return true }
+        }
+        let details = (body["details"] ?? error?["details"]) as? [[String: Any]] ?? []
+        return details.contains { detail in
+            (detail["path"] as? [Any])?.first as? String == "actions"
+                || (detail["keys"] as? [String])?.contains("actions") == true
+        }
     }
 
     private static func tiktokURL(path: String, queryItems: [URLQueryItem]) -> String {

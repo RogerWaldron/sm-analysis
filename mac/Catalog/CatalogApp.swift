@@ -34,6 +34,7 @@ struct CatalogView: View {
     }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage(FirecrawlKeyStore.localURLDefaultsKey) private var savedLocalURL: String?
     @State private var store = CatalogStore()
     @State private var route: WorkspaceRoute = .allVideos
     @State private var filter = GalleryFilter()
@@ -56,6 +57,7 @@ struct CatalogView: View {
 
     private var library: Library { store.library }
     private var loadState: CatalogLoadState { store.loadState }
+    private var firecrawlURL: String { FirecrawlKeyStore.resolveLocalURL(saved: savedLocalURL) }
     private var localFirecrawlOnline: Bool? { store.localFirecrawlOnline }
     private var savedNiches: Set<String> { store.savedNiches }
     private var archivedTopics: Set<String> { store.archivedTopics }
@@ -220,7 +222,7 @@ struct CatalogView: View {
                             .animation(SwissMotion.state, value: localFirecrawlOnline)
                         }
                         .buttonStyle(SwissLinkButtonStyle())
-                        .help("Firecrawl Local status (\(FirecrawlKeyStore.loadLocalURL())). Click to re-check.")
+                        .help("Firecrawl Local status (\(firecrawlURL)). Click to re-check.")
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
@@ -272,7 +274,9 @@ struct CatalogView: View {
         }
         .task {
             if !loadState.isLoaded { run() }
-            checkFirecrawlHealth()
+        }
+        .onChange(of: firecrawlURL, initial: true) { _, url in
+            store.checkFirecrawlHealth(baseURL: url)
         }
         .onChange(of: visible.map(\.id)) { _, ids in
             chosen.formIntersection(ids)
@@ -998,7 +1002,7 @@ struct CatalogView: View {
     }
 
     private func checkFirecrawlHealth() {
-        store.checkFirecrawlHealth()
+        store.checkFirecrawlHealth(baseURL: firecrawlURL)
     }
 
     private func run(_ command: [String] = []) {

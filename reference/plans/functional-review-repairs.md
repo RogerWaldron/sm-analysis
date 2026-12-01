@@ -459,3 +459,16 @@ For FP-435, retain the catalog's confirmed ad evidence beside the selected windo
 For FP-445, preserve metadata acknowledgements across a failed reload. For FP-447, report the acknowledged video and follower counts with the failing stage, including owner-only writes. Exercise a committed measurement with an injected reload failure. Preserve the dashboard's existing use of localized errors.
 
 For FP-448, keep connection edits in a sheet-owned draft. Publish settings after a successful key write, report clear and save failures in the sheet, and create the replacement credential with private permissions before publishing it. Test failure ordering with isolated preferences, plus replacement, permissions, repeated clear and a failed clear in a temporary directory.
+
+## Firecrawl connection resolution at eaf7c82
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-449 | Compare the editor's initial settings with submitted values. Keep environment-controlled URLs read-only and preserve implicit backend defaults. Exercise a saved URL shadowed by the environment, an inferred backend, and a deliberately edited preference. |
+| FP-450 | Compare credentials against the opening draft and reset the baseline after a successful Clear. Verify an untouched key causes zero writes, a rotation survives an unrelated save, explicit changes still write, and a failed write leaves preferences intact. |
+| FP-451 | Parse the service base once per request using shared HTTP URL validation. Validate edited URLs before writes, retain the blank-field default and path prefixes, and report offline for non-HTTP responses. Check invalid and valid inputs at the editor, health and scrape boundaries using recording loaders. |
+| FP-452 | Resolve the local service token consistently when constructing both local POSTs. Verify trimmed and absent tokens, distinct cloud authorization and independent target cookies with captured requests. |
+| FP-453 | Connect changed effective URLs to the catalog store's existing replaceable health task. Verify a suspended replacement initially has unknown health and ultimately publishes the new server's result. |
+| FP-454 | Classify action rejection before issuing a fallback and check cancellation before sending either request. Verify an unsupported-action response falls back once, ordinary service errors preserve their status and cancellation admits no second request. |
+
+Run the catalog regressions, playlist probe, Rust integration suite, macOS app build and strict signature check.

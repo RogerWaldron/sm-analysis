@@ -2805,24 +2805,24 @@ extension CatalogTests {
         let suite = UUID().uuidString
         let prefs = try require(UserDefaults(suiteName: suite))
         defer { prefs.removePersistentDomain(forName: suite) }
-        let original = FirecrawlConnectionDraft(backend: .local, localURL: "http://localhost:3002", key: "")
+        let original = FirecrawlConnectionDraft(defaults: prefs, environment: [:], readStoredKey: { nil })
         var draft = original
-        draft.backend = .cloud
-        draft.localURL = "http://localhost:4000"
-        draft.key = "fixture"
-        try expectEqual(original.backend, .local)
+        draft.edits.backend = .cloud
+        draft.edits.localURL = "http://localhost:4000"
+        draft.edits.key = "fixture"
+        try expectEqual(original.edits.backend, .local)
         do {
-            try draft.save(defaults: prefs, environment: [:]) { _ in throw URLError(.cannotWriteToFile) }
+            try draft.save(defaults: prefs) { _ in throw URLError(.cannotWriteToFile) }
             throw TestFailure(description: "Failed key write committed preferences")
         } catch is URLError {}
-        try expectEqual(FirecrawlKeyStore.loadBackend(defaults: prefs, environment: [:]), original.backend)
-        try expectEqual(FirecrawlKeyStore.loadLocalURL(defaults: prefs, environment: [:]), original.localURL)
+        try expectEqual(FirecrawlKeyStore.loadBackend(defaults: prefs, environment: [:]), original.edits.backend)
+        try expectEqual(FirecrawlKeyStore.loadLocalURL(defaults: prefs, environment: [:]), original.edits.localURL)
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let file = directory.appendingPathComponent("fixture.key")
         defer { try? FileManager.default.removeItem(at: directory) }
-        try draft.save(defaults: prefs, environment: [:]) { try FirecrawlKeyStore.save($0, to: file) }
+        try draft.save(defaults: prefs) { try FirecrawlKeyStore.save($0, to: file) }
         try expectEqual(FirecrawlKeyStore.loadBackend(defaults: prefs, environment: [:]), .cloud)
-        try expectEqual(FirecrawlKeyStore.loadLocalURL(defaults: prefs, environment: [:]), draft.localURL)
+        try expectEqual(FirecrawlKeyStore.loadLocalURL(defaults: prefs, environment: [:]), draft.edits.localURL)
         try FirecrawlKeyStore.save("replacement", to: file)
         try expectEqual(try String(contentsOf: file, encoding: .utf8), "replacement")
         let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
@@ -2835,5 +2835,239 @@ extension CatalogTests {
             throw TestFailure(description: "Unexpected directory cleared as a key")
         } catch is POSIXError {}
         try expect(FileManager.default.fileExists(atPath: file.path), "Clear removed a directory")
+    }
+}
+
+extension CatalogTests {
+    static func testFirecrawlOverrideEdits() throws {
+        let suite = UUID().uuidString
+        let prefs = try require(UserDefaults(suiteName: suite))
+        defer { prefs.removePersistentDomain(forName: suite) }
+        FirecrawlKeyStore.saveLocalURL("http://saved.invalid", defaults: prefs)
+        let environment = ["FIRECRAWL_API_URL": " http://override.invalid ", "FIRECRAWL_API_KEY": "fixture"]
+        var keyReads = 0
+        var draft = FirecrawlConnectionDraft(defaults: prefs, environment: environment) {
+            keyReads += 1
+            return "stored"
+        }
+        try expectEqual(keyReads, 0)
+        try draft.clearKey { _ in throw TestFailure(description: "Cleared environment-managed key") }
+        try expectEqual(draft.edits.backend, .cloud)
+        try expectEqual(draft.edits.localURL, "http://override.invalid")
+        try expect(draft.usesEnvironmentURL && draft.usesEnvironmentKey, "Environment controls should be identified")
+        try draft.save(defaults: prefs) { _ in throw TestFailure(description: "Wrote environment key") }
+        try expectEqual(FirecrawlKeyStore.loadLocalURL(defaults: prefs, environment: [:]), "http://saved.invalid")
+        try expectEqual(FirecrawlKeyStore.loadBackend(defaults: prefs, environment: [:]), .local)
+        draft.edits.backend = .local
+        try draft.save(defaults: prefs) { _ in throw TestFailure(description: "Wrote key for local backend") }
+        try expectEqual(FirecrawlKeyStore.loadBackend(defaults: prefs, environment: environment), .local)
+        var editable = FirecrawlConnectionDraft(defaults: prefs, environment: ["FIRECRAWL_API_URL": "  "]) { nil }
+        try expect(!editable.usesEnvironmentURL, "Blank override hid the editable URL")
+        editable.edits.localURL = "  "
+        try editable.save(defaults: prefs)
+        try expectEqual(FirecrawlKeyStore.loadLocalURL(defaults: prefs, environment: [:]), FirecrawlKeyStore.defaultLocalURL)
+    }
+
+    static func testFirecrawlCredentialEdits() throws {
+        let suite = UUID().uuidString
+        let prefs = try require(UserDefaults(suiteName: suite))
+        defer { prefs.removePersistentDomain(forName: suite) }
+        FirecrawlKeyStore.saveBackend(.cloud, defaults: prefs)
+        var stored = "first"
+        var draft = FirecrawlConnectionDraft(defaults: prefs, environment: [:]) { stored }
+        stored = "rotated"
+        draft.edits.localURL = "https://localhost:4000"
+        try draft.save(defaults: prefs) { stored = $0 }
+        try expectEqual(stored, "rotated")
+        try expectEqual(FirecrawlKeyStore.loadLocalURL(defaults: prefs, environment: [:]), draft.edits.localURL)
+        do {
+            try draft.clearKey { _ in throw URLError(.cannotWriteToFile) }
+            throw TestFailure(description: "Clear lost its write failure")
+        } catch is URLError {}
+        try expect(draft.canClearKey, "Failed clear changed the key baseline")
+        try draft.clearKey { stored = $0 }
+        try expectEqual(stored, "")
+        try expect(!draft.canClearKey, "Successful clear retained the previous baseline")
+        try draft.save(defaults: prefs) { _ in throw TestFailure(description: "Save repeated the clear") }
+        draft.edits.key = "first"
+        try draft.save(defaults: prefs) { stored = $0 }
+        try expectEqual(stored, "first")
+    }
+
+    static func testFirecrawlEndpointValidation() async throws {
+        let suite = UUID().uuidString
+        let prefs = try require(UserDefaults(suiteName: suite))
+        defer { prefs.removePersistentDomain(forName: suite) }
+        var draft = FirecrawlConnectionDraft(defaults: prefs, environment: [:]) { nil }
+        draft.edits.backend = .cloud
+        draft.edits.key = "edited"
+        let calls = RecordingBox<URLRequest>()
+        let record: HTTPDataLoader = { request in
+            await calls.append(request)
+            return (Data(), makeHTTPResponse(url: try require(request.url)))
+        }
+        for invalid in ["relative", "ftp://localhost", "http://", "http://localhost:65536", "http://localhost?q=x", "http://localhost/#x"] {
+            draft.edits.localURL = invalid
+            do {
+                try draft.save(defaults: prefs) { _ in throw TestFailure(description: "Invalid URL reached the key writer") }
+                throw TestFailure(description: "Persisted invalid URL")
+            } catch FirecrawlError.apiError {}
+            try expectEqual(FirecrawlKeyStore.loadBackend(defaults: prefs, environment: [:]), .local)
+            try expectEqual(FirecrawlKeyStore.loadLocalURL(defaults: prefs, environment: [:]), FirecrawlKeyStore.defaultLocalURL)
+            try expectEqual(await FirecrawlHealthChecker.checkLocal(baseURL: invalid, httpLoader: record), false)
+            do {
+                _ = try await FirecrawlLocalScraper.scrapePage(url: "https://www.tiktok.com", localBaseURL: invalid, httpLoader: record)
+                throw TestFailure(description: "Scraper accepted invalid URL")
+            } catch FirecrawlError.apiError {}
+            do {
+                _ = try await FirecrawlAlexandriaClient.searchTikTokNiche(query: "tea", sort: .views, limit: 1, backend: .local,
+                    localBaseURL: invalid, apiKey: nil, httpLoader: record)
+                throw TestFailure(description: "Alexandria accepted invalid URL")
+            } catch FirecrawlError.apiError {}
+        }
+        try expectEqual(await calls.snapshot().count, 0)
+        FirecrawlKeyStore.saveBackend(.cloud, defaults: prefs)
+        FirecrawlKeyStore.saveLocalURL("relative", defaults: prefs)
+        for env in [[:], ["FIRECRAWL_API_URL": "http://localhost/#x"]] {
+            var existing = FirecrawlConnectionDraft(defaults: prefs, environment: env) { nil }
+            existing.edits.backend = .local
+            do {
+                try existing.save(defaults: prefs)
+                throw TestFailure(description: "Activated invalid existing URL")
+            } catch FirecrawlError.apiError {}
+            try expectEqual(FirecrawlKeyStore.loadBackend(defaults: prefs, environment: env), .cloud)
+        }
+        let base = " https://[::1]:4000/proxy%2Ftenant/// "
+        let expected = "https://[::1]:4000/proxy%2Ftenant"
+        let online = await FirecrawlHealthChecker.checkLocal(baseURL: base, httpLoader: record)
+        try expect(online, "Valid service base was rejected")
+        try expectEqual(await calls.snapshot().first?.url?.absoluteString, expected)
+        let international = "https://bücher.example/代理"
+        try expectEqual(try FirecrawlService.baseURL(international).absoluteString, "https://xn--bcher-kva.example/%E4%BB%A3%E7%90%86")
+        let nonHTTP = await FirecrawlHealthChecker.checkLocal(baseURL: base) { request in
+            (Data(), URLResponse(url: try require(request.url), mimeType: nil, expectedContentLength: 0, textEncodingName: nil))
+        }
+        try expect(!nonHTTP, "Non-HTTP response was reported online")
+        try expectEqual(try FirecrawlService.baseURL(base).appending(path: "v2/scrape").absoluteString, expected + "/v2/scrape")
+    }
+
+    static func testFirecrawlRequestCredentials() async throws {
+        let requests = RecordingBox<URLRequest>()
+        let record: HTTPDataLoader = { request in
+            await requests.append(request)
+            let payload = #"{"data":{"markdown":"page","alexandria":[{"results":[]}]}}"#
+            return (Data(payload.utf8), makeHTTPResponse(url: try require(request.url)))
+        }
+        let local = "http://localhost:4000/prefix/"
+        for token in [" fixture-local ", "  "] {
+            let env = ["FIRECRAWL_LOCAL_TOKEN": token]
+            _ = try await FirecrawlLocalScraper.scrapePage(url: "https://www.tiktok.com/@fixture", localBaseURL: local,
+                authHeader: "sessionid=fixture-session", environment: env, httpLoader: record)
+            _ = try await FirecrawlAlexandriaClient.searchTikTokNiche(query: "tea", sort: .views, limit: 1, backend: .local,
+                localBaseURL: local, apiKey: "fixture-cloud", environment: env, httpLoader: record)
+        }
+        _ = try await FirecrawlAlexandriaClient.searchTikTokNiche(query: "tea", sort: .views, limit: 1, backend: .cloud,
+            localBaseURL: local, apiKey: "fixture-cloud", environment: ["FIRECRAWL_LOCAL_TOKEN": "fixture-local"], httpLoader: record)
+        let sent = await requests.snapshot()
+        try expectEqual(sent.map { $0.value(forHTTPHeaderField: "Authorization") },
+                        ["Bearer fixture-local", "Bearer fixture-local", nil, nil, "Bearer fixture-cloud"])
+        try expectEqual(sent.prefix(4).compactMap { $0.url?.absoluteString }, Array(repeating: local + "v2/scrape", count: 4))
+        try expectEqual(sent.last?.url?.absoluteString, "https://api.firecrawl.dev/v2/scrape")
+        let page = try require(sent.first)
+        let body = try require(try JSONSerialization.jsonObject(with: require(page.httpBody)) as? [String: Any])
+        try expectEqual(body["headers"] as? [String: String], ["Cookie": "sessionid=fixture-session"])
+        try expectEqual(page.value(forHTTPHeaderField: "Cookie"), nil)
+    }
+
+    @MainActor static func testFirecrawlEndpointHealth() async throws {
+        let suite = UUID().uuidString
+        let prefs = try require(UserDefaults(suiteName: suite))
+        defer { prefs.removePersistentDomain(forName: suite) }
+        let gate = AsyncGate()
+        let calls = RecordingBox<String>()
+        let store = CatalogStore(httpLoader: { request in
+            let url = try require(request.url)
+            await calls.append(url.absoluteString)
+            if url.host == "second.invalid" {
+                try await gate.holdFirstCall()
+                throw URLError(.cannotConnectToHost)
+            }
+            return (Data(), makeHTTPResponse(url: url))
+        }, defaults: prefs)
+        var draft = FirecrawlConnectionDraft(defaults: prefs, environment: [:]) { nil }
+        draft.edits.localURL = "http://first.invalid"
+        try draft.save(defaults: prefs)
+        await store.checkFirecrawlHealth(baseURL: FirecrawlKeyStore.loadLocalURL(defaults: prefs, environment: [:])).value
+        try expectEqual(store.localFirecrawlOnline, true)
+        draft.edits.localURL = "http://second.invalid"
+        try draft.save(defaults: prefs)
+        let replacement = store.checkFirecrawlHealth(baseURL: FirecrawlKeyStore.loadLocalURL(defaults: prefs, environment: [:]))
+        await gate.waitUntilStarted()
+        let pending = store.localFirecrawlOnline
+        await gate.releaseAll()
+        await replacement.value
+        try expectEqual(pending, nil)
+        try expectEqual(store.localFirecrawlOnline, false)
+        try expectEqual(await calls.snapshot(), ["http://first.invalid", "http://second.invalid"])
+    }
+
+    @MainActor static func testFirecrawlActionFallback() async throws {
+        let target = "https://www.tiktok.com/@fixture"
+        let service = "http://localhost:4000"
+        for (status, error, retry) in [(401, "Access denied", false), (429, "Rate limited", false),
+                                       (400, "Invalid page URL", false), (422, "Unsupported actions", true),
+                                       (500, "Action execution failed", false), (500, "Actions not supported", true)] {
+            let actions = RecordingBox<Bool>()
+            do {
+                let page = try await FirecrawlLocalScraper.scrapePage(url: target, localBaseURL: service, scrollPasses: 1, environment: [:]) { request in
+                    let body = try require(try JSONSerialization.jsonObject(with: require(request.httpBody)) as? [String: Any])
+                    let hasActions = body["actions"] != nil
+                    await actions.append(hasActions)
+                    let data = hasActions ? try JSONSerialization.data(withJSONObject: ["error": error]) : Data(#"{"data":{"markdown":"fallback"}}"#.utf8)
+                    return (data, makeHTTPResponse(url: try require(request.url), status: hasActions ? status : 200))
+                }
+                try expect(retry && page.markdown == "fallback", "Unexpected fallback success for HTTP \(status)")
+            } catch FirecrawlError.apiError(let message) {
+                try expect(!retry && message == error, "Lost the original failure for HTTP \(status)")
+            }
+            try expectEqual(await actions.snapshot(), retry ? [true, false] : [true])
+        }
+
+        let attempts = RecordingBox<Bool>()
+        let recovered = try await FirecrawlLocalScraper.scrapePage(url: target, localBaseURL: service, scrollPasses: 1, environment: [:]) { request in
+            let body = try require(try JSONSerialization.jsonObject(with: require(request.httpBody)) as? [String: Any])
+            let hasActions = body["actions"] != nil
+            await attempts.append(hasActions)
+            let payload = hasActions ? #"{"error":"Invalid request","details":[{"path":["actions",0]}]}"# : #"{"data":{"markdown":"plain"}}"#
+            return (Data(payload.utf8), makeHTTPResponse(url: try require(request.url), status: hasActions ? 400 : 200))
+        }
+        try expectEqual(recovered.markdown, "plain")
+        try expectEqual(await attempts.snapshot(), [true, false])
+
+        let calls = RecordingBox<URLRequest>()
+        let cancelled = Task {
+            try await FirecrawlLocalScraper.scrapePage(url: target, localBaseURL: service, scrollPasses: 1, environment: [:]) { request in
+                await calls.append(request)
+                withUnsafeCurrentTask { $0?.cancel() }
+                return (Data(#"{"error":"Unsupported actions"}"#.utf8), makeHTTPResponse(url: try require(request.url), status: 400))
+            }
+        }
+        do {
+            _ = try await cancelled.value
+            throw TestFailure(description: "Cancelled response completed as a success")
+        } catch is CancellationError {}
+        try expectEqual(await calls.snapshot().count, 1)
+        let beforeSend = Task { @MainActor in
+            try await FirecrawlLocalScraper.scrapePage(url: target, localBaseURL: service, environment: [:]) { request in
+                await calls.append(request)
+                throw TestFailure(description: "Cancelled scrape issued a request")
+            }
+        }
+        beforeSend.cancel()
+        do {
+            _ = try await beforeSend.value
+            throw TestFailure(description: "Pre-cancelled scrape completed")
+        } catch is CancellationError {}
+        try expectEqual(await calls.snapshot().count, 1)
     }
 }

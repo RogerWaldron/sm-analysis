@@ -276,18 +276,14 @@ enum FirecrawlHealthChecker {
         baseURL: String,
         httpLoader: HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async -> Bool {
-        let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: trimmed) else { return false }
+        guard let url = try? FirecrawlService.baseURL(baseURL) else { return false }
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.timeoutInterval = 2.5
         do {
             let (_, resp) = try await httpLoader(req)
-            if let http = resp as? HTTPURLResponse {
-                return (200...499).contains(http.statusCode)
-            }
-            return true
+            guard let http = resp as? HTTPURLResponse else { return false }
+            return (200...499).contains(http.statusCode)
         } catch {
             return false
         }

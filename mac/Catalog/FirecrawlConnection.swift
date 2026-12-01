@@ -4,7 +4,7 @@ import SwiftUI
 
 enum FirecrawlKeyStore {
     private static let backendDefaultsKey = "SMAnalysis.firecrawlBackend"
-    private static let localURLDefaultsKey = "SMAnalysis.firecrawlLocalURL"
+    static let localURLDefaultsKey = "SMAnalysis.firecrawlLocalURL"
     static let defaultLocalURL = "http://localhost:3002"
 
     static func loadBackend(
@@ -27,17 +27,16 @@ enum FirecrawlKeyStore {
         defaults: UserDefaults = .standard,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> String {
-        if let env = environment["FIRECRAWL_API_URL"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !env.isEmpty {
-            return env
-        }
-        if let saved = defaults.string(forKey: localURLDefaultsKey)?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !saved.isEmpty {
-            return saved
-        }
-        return defaultLocalURL
+        resolveLocalURL(saved: defaults.string(forKey: localURLDefaultsKey), environment: environment)
+    }
+
+    static func resolveLocalURL(saved: String?, environment: [String: String] = ProcessInfo.processInfo.environment) -> String {
+        nonblank(environment["FIRECRAWL_API_URL"]) ?? nonblank(saved) ?? defaultLocalURL
+    }
+
+    static func nonblank(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        return trimmed
     }
 
     static func saveLocalURL(_ url: String, defaults: UserDefaults = .standard) {
@@ -51,27 +50,12 @@ enum FirecrawlKeyStore {
     }
 
     static func load(environment: [String: String] = ProcessInfo.processInfo.environment) -> String? {
-        if let env = environment["FIRECRAWL_API_KEY"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !env.isEmpty {
-            return env
-        }
-        guard let raw = try? String(contentsOf: keyFileURL, encoding: .utf8) else { return nil }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+        if let env = nonblank(environment["FIRECRAWL_API_KEY"]) { return env }
+        return nonblank(try? String(contentsOf: keyFileURL, encoding: .utf8))
     }
 
     static func hasEnvironmentAPIKey(environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
-        if let env = environment["FIRECRAWL_API_KEY"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !env.isEmpty {
-            return true
-        }
-        return false
-    }
-
-    static var isFromEnvironment: Bool {
-        hasEnvironmentAPIKey()
+        nonblank(environment["FIRECRAWL_API_KEY"]) != nil
     }
 
     static func save(_ key: String, to url: URL = keyFileURL) throws {
@@ -93,53 +77,115 @@ enum FirecrawlKeyStore {
     }
 }
 
-struct FirecrawlConnectionDraft {
-    var backend: FirecrawlBackend
-    var localURL: String
-    var key: String
-
-    func save(defaults: UserDefaults = .standard, environment: [String: String] = ProcessInfo.processInfo.environment,
-              writeKey: (String) throws -> Void = { try FirecrawlKeyStore.save($0) }) throws {
-        if backend == .cloud && !FirecrawlKeyStore.hasEnvironmentAPIKey(environment: environment) {
-            try writeKey(key)
+enum FirecrawlService {
+    static func baseURL(_ raw: String) throws -> URL {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard var parts = URLComponents(string: trimmed),
+              let scheme = parts.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = parts.host, !host.isEmpty, parts.query == nil, parts.fragment == nil else {
+            throw FirecrawlError.apiError("Enter an absolute HTTP or HTTPS Firecrawl URL without a query or fragment.")
         }
-        FirecrawlKeyStore.saveBackend(backend, defaults: defaults)
-        FirecrawlKeyStore.saveLocalURL(localURL, defaults: defaults)
+        if let range = parts.rangeOfPort, let spelling = parts.string {
+            guard let port = UInt16(spelling[range]), port > 0 else {
+                throw FirecrawlError.apiError("Enter a Firecrawl port between 1 and 65535.")
+            }
+        }
+        var path = parts.percentEncodedPath
+        while path.last == "/" { path.removeLast() }
+        parts.percentEncodedPath = path
+        guard let url = parts.url else { throw FirecrawlError.apiError("Invalid Firecrawl service URL.") }
+        return url
+    }
+
+    static func localToken(environment: [String: String]) -> String? {
+        FirecrawlKeyStore.nonblank(environment["FIRECRAWL_LOCAL_TOKEN"])
+    }
+}
+
+struct FirecrawlConnectionDraft {
+    struct Settings {
+        var backend: FirecrawlBackend
+        var localURL: String
+        var key: String
+    }
+
+    private var original: Settings
+    var edits: Settings
+    let usesEnvironmentURL: Bool
+    let usesEnvironmentKey: Bool
+
+    init(defaults: UserDefaults = .standard, environment: [String: String] = ProcessInfo.processInfo.environment,
+         readStoredKey: () -> String? = { FirecrawlKeyStore.load(environment: [:]) }) {
+        usesEnvironmentURL = FirecrawlKeyStore.nonblank(environment["FIRECRAWL_API_URL"]) != nil
+        usesEnvironmentKey = FirecrawlKeyStore.hasEnvironmentAPIKey(environment: environment)
+        original = Settings(backend: FirecrawlKeyStore.loadBackend(defaults: defaults, environment: environment),
+                            localURL: FirecrawlKeyStore.loadLocalURL(defaults: defaults, environment: environment),
+                            key: usesEnvironmentKey ? "" : readStoredKey() ?? "")
+        edits = original
+    }
+
+    var canClearKey: Bool { edits.backend == .cloud && !usesEnvironmentKey && !original.key.isEmpty }
+
+    mutating func clearKey(writeKey: (String) throws -> Void = { try FirecrawlKeyStore.save($0) }) throws {
+        guard canClearKey else { return }
+        try writeKey("")
+        original.key = ""
+        edits.key = ""
+    }
+
+    func save(defaults: UserDefaults = .standard, writeKey: (String) throws -> Void = { try FirecrawlKeyStore.save($0) }) throws {
+        let changedURL = !usesEnvironmentURL && edits.localURL != original.localURL
+        let activatingLocal = edits.backend == .local && original.backend != .local
+        if changedURL || activatingLocal {
+            _ = try FirecrawlService.baseURL(FirecrawlKeyStore.nonblank(edits.localURL) ?? FirecrawlKeyStore.defaultLocalURL)
+        }
+        if edits.backend == .cloud && !usesEnvironmentKey && edits.key != original.key {
+            try writeKey(edits.key)
+        }
+        if edits.backend != original.backend {
+            FirecrawlKeyStore.saveBackend(edits.backend, defaults: defaults)
+        }
+        if changedURL {
+            FirecrawlKeyStore.saveLocalURL(edits.localURL, defaults: defaults)
+        }
     }
 }
 
 struct FirecrawlConnectionSheet: View {
     let didSave: () -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var draft = FirecrawlConnectionDraft(backend: FirecrawlKeyStore.loadBackend(),
-        localURL: FirecrawlKeyStore.loadLocalURL(), key: FirecrawlKeyStore.isFromEnvironment ? "" : FirecrawlKeyStore.load() ?? "")
-    @State private var hasStoredKey = FirecrawlKeyStore.load() != nil
+    @State private var draft = FirecrawlConnectionDraft()
     @State private var errorMessage: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Firecrawl Connection").font(.title2.bold())
-            Picker("Backend", selection: $draft.backend) {
+            Picker("Backend", selection: $draft.edits.backend) {
                 ForEach(FirecrawlBackend.allCases) { Text($0.rawValue).tag($0) }
             }
             .pickerStyle(.segmented)
 
-            if draft.backend == .local {
+            if draft.edits.backend == .local {
                 Text("Connects to `firecrawl-local serve` on localhost (no API key needed here; Alexandria queries use your `firecrawl-local login` session).")
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                TextField("Local URL", text: $draft.localURL, prompt: Text(FirecrawlKeyStore.defaultLocalURL))
+                TextField("Local URL", text: $draft.edits.localURL, prompt: Text(FirecrawlKeyStore.defaultLocalURL))
                     .textFieldStyle(.roundedBorder)
+                    .disabled(draft.usesEnvironmentURL)
+                if draft.usesEnvironmentURL {
+                    Text("The local URL comes from FIRECRAWL_API_URL in your environment.")
+                        .font(.caption)
+                }
             } else {
                 Text("Connects directly to `https://api.firecrawl.dev/v2/scrape`. Stored locally with 0600 permissions in Application Support/SMAnalysis/firecrawl.key. You can also set FIRECRAWL_API_KEY in your environment.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                if FirecrawlKeyStore.isFromEnvironment {
+                if draft.usesEnvironmentKey {
                     Text("Currently using FIRECRAWL_API_KEY from your shell environment.")
                         .font(.caption)
                         .foregroundStyle(.blue)
                 } else {
-                    SecureField("fc-...", text: $draft.key)
+                    SecureField("fc-...", text: $draft.edits.key)
                         .textFieldStyle(.roundedBorder)
                 }
             }
@@ -148,12 +194,10 @@ struct FirecrawlConnectionSheet: View {
                 Text(errorMessage).foregroundStyle(SwissColor.accent)
             }
             HStack {
-                if draft.backend == .cloud && hasStoredKey && !FirecrawlKeyStore.isFromEnvironment {
+                if draft.canClearKey {
                     Button("Clear key", role: .destructive) {
                         do {
-                            try FirecrawlKeyStore.save("")
-                            draft.key = ""
-                            hasStoredKey = false
+                            try draft.clearKey()
                             errorMessage = nil
                             didSave()
                         } catch {

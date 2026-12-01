@@ -192,6 +192,12 @@ struct CatalogTests {
             ("Scrape summary includes committed metadata", testExplorerScrapeSummary),
             ("Explorer writes retain full captions", testExplorerCaptionPersistence),
             ("Stat sync retains counts and post-save issues", testStatSyncCommittedCounts),
+            ("Connection saves preserve environment overrides and defaults", testFirecrawlOverrideEdits),
+            ("Untouched connection keys survive rotation and clear", testFirecrawlCredentialEdits),
+            ("Firecrawl URL admission agrees across all connection paths", testFirecrawlEndpointValidation),
+            ("Service authentication stays independent of page sessions", testFirecrawlRequestCredentials),
+            ("Health follows the changed local service URL", testFirecrawlEndpointHealth),
+            ("Only rejected scrape actions trigger a fallback", testFirecrawlActionFallback),
             ("Connection edits commit after key operations succeed", testExplorerConnectionCommit),
             ("Rank inspector selects one matching history", testRankInspectorSelection),
             ("Rank history availability and membership status", testRankInspectorStatus),
@@ -1579,7 +1585,7 @@ struct CatalogTests {
         FirecrawlKeyStore.saveBackend(.cloud, defaults: defaults)
         FirecrawlKeyStore.saveLocalURL("http://localhost:4040", defaults: defaults)
         try expectEqual(FirecrawlKeyStore.loadBackend(defaults: defaults), .cloud)
-        try expectEqual(FirecrawlKeyStore.loadLocalURL(defaults: defaults), "http://localhost:4040")
+        try expectEqual(FirecrawlKeyStore.loadLocalURL(defaults: defaults, environment: [:]), "http://localhost:4040")
     }
 
     @MainActor
