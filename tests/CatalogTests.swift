@@ -138,6 +138,12 @@ actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Research export save, cancellation and failure", testResearchSaveOutcomes),
+            ("Exact scorecard medians and measured ad shares", testResearchScorecardCSV),
+            ("Research Markdown preserves rows and literal text", testResearchMarkdownStructure),
+            ("Research comment accounting", testIgnoredResearchComments),
+            ("Topic membership and custom opportunity rules", testResearchTopicSignals),
+            ("Dashboard export uses one recency cutoff", testDashboardExportCohort),
             ("Publication ages and lookback endpoints", testDashboardRecency),
             ("Daily rate and signed momentum rankings", testDashboardRanks),
             ("Follower ratios with zero and missing measurements", testZeroRatios),

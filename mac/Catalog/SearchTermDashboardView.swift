@@ -63,6 +63,109 @@ enum DashboardVideoSort: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+struct DashboardVideoSelection {
+    let term: String
+    let window: RankingWindow?
+    let sort: DashboardVideoSort
+    let recency: DashboardRecencyFilter
+    let favoritesOnly: Bool
+
+    func videos(in split: WindowPartition, now: Date) -> [Video] {
+        let baseVideos: [Video] = if favoritesOnly {
+            (split.visibleTop50 + split.droppedFavorites).filter(\.favorite).uniqued(by: \.postKey)
+        } else {
+            split.visibleTop50
+        }
+        return baseVideos.filter {
+            AnalyticsCore.isWithinRecency($0.publishedAt, maxAgeSeconds: recency.maxAgeSeconds, now: now)
+        }
+    }
+
+    func topVideos(in videos: [Video], outliers map: [PostKey: PostOutlierSummary], library: Library, now: Date) -> [Video] {
+        let sorted: [Video]
+        switch sort {
+        case .windowRank:
+            sorted = videos.sorted { lhs, rhs in
+                let lw = window ?? lhs.rankingWindow
+                let rw = window ?? rhs.rankingWindow
+                let lRank = lhs.membership(forTerm: term, window: lw)?.currentRank
+                let rRank = rhs.membership(forTerm: term, window: rw)?.currentRank
+                switch (lRank, rRank) {
+                case let (l?, r?): if l != r { return l < r }
+                case (.some, .none): return true
+                case (.none, .some): return false
+                case (.none, .none): break
+                }
+                return (lhs.views ?? -1) > (rhs.views ?? -1)
+            }
+        case .outlier:
+            sorted = videos.sorted { lhs, rhs in
+                let lMult = map[lhs.id]?.maxMultiplier ?? 0
+                let rMult = map[rhs.id]?.maxMultiplier ?? 0
+                if lMult != rMult { return lMult > rMult }
+                return (lhs.views ?? -1) > (rhs.views ?? -1)
+            }
+        case .rising:
+            sorted = AnalyticsCore.rankedByMomentum(videos)
+        case .viewsPerDay:
+            sorted = AnalyticsCore.rankedByVelocity(videos, now: now)
+        case .punchAboveWeight:
+            sorted = videos.sorted { lhs, rhs in
+                let lRatio = library.punchAboveWeight(views: lhs.views, platform: lhs.platform, handle: lhs.handle)?.ratio ?? -1
+                let rRatio = library.punchAboveWeight(views: rhs.views, platform: rhs.platform, handle: rhs.handle)?.ratio ?? -1
+                if lRatio != rRatio { return lRatio > rRatio }
+                return (lhs.views ?? -1) > (rhs.views ?? -1)
+            }
+        case .newest:
+            sorted = videos.sorted { lhs, rhs in
+                let lDate = lhs.publishedAt ?? 0
+                let rDate = rhs.publishedAt ?? 0
+                if lDate != rDate { return lDate > rDate }
+                if lhs.checkedAt != rhs.checkedAt { return lhs.checkedAt > rhs.checkedAt }
+                return (lhs.views ?? -1) > (rhs.views ?? -1)
+            }
+        case .totalViews:
+            sorted = videos.sorted { ($0.views ?? -1) > ($1.views ?? -1) }
+        }
+        return Array(sorted.prefix(RankingWindow.visibleLimit))
+    }
+
+    static func outliers(in videos: [Video]) -> [PostKey: PostOutlierSummary] {
+        CohortOutlierDetector.detect(in: videos.map {
+            OutlierMetricItem(id: $0.postKey, video: $0)
+        })
+    }
+
+    func organicHashtags(in videos: [Video]) -> [(tag: String, count: Int)] {
+        let compactQuery = AnalyticsCore.normalizedTerm(term)
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .joined()
+        var counts: [String: Int] = [:]
+        for video in videos where !video.isLikelyAd {
+            for tag in Set(video.hashtags) {
+                if NichePost.adHashtags.contains(tag) || NichePost.genericHashtags.contains(tag) { continue }
+                if !compactQuery.isEmpty && tag == compactQuery { continue }
+                counts[tag, default: 0] += 1
+            }
+        }
+        return counts
+            .sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
+            .prefix(12)
+            .map { (tag: $0.key, count: $0.value) }
+    }
+
+    func researchReport(in split: WindowPartition, library: Library, platform: Platform, sliceLabel: String, now: Date) -> String {
+        let videos = videos(in: split, now: now)
+        let outliers = Self.outliers(in: videos)
+        let ranked = topVideos(in: videos, outliers: outliers, library: library, now: now)
+        return ResearchExporter.nicheReportMarkdown(
+            term: term, platform: platform, sliceLabel: sliceLabel, scopedVideos: videos,
+            topVideos: ranked, outliers: outliers, hashtags: organicHashtags(in: videos),
+            comments: ResearchExporter.customerQuotes(from: ranked)
+        )
+    }
+}
+
 struct SearchTermDashboardView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let term: String
@@ -112,10 +215,6 @@ struct SearchTermDashboardView: View {
     @State private var statusMessage: String?
     @State private var errorMessage: String?
     @State private var dataScope: SessionDataScope = .anonymous
-
-    private var normalizedTerm: String {
-        AnalyticsCore.normalizedTerm(term)
-    }
 
     private var rawTermVideos: [Video] {
         library.videos.filter { video in
@@ -171,17 +270,12 @@ struct SearchTermDashboardView: View {
         return shorts.combined(with: long)
     }
 
+    private var videoSelection: DashboardVideoSelection {
+        DashboardVideoSelection(term: term, window: activeRankingWindow, sort: videoSort, recency: recencyFilter, favoritesOnly: favoritesOnly)
+    }
+
     private var scopedVideos: [Video] {
-        let now = Date()
-        let split = windowSplit
-        let baseVideos: [Video] = if favoritesOnly {
-            (split.visibleTop50 + split.droppedFavorites).filter(\.favorite).uniqued(by: \.postKey)
-        } else {
-            split.visibleTop50
-        }
-        return baseVideos.filter {
-            AnalyticsCore.isWithinRecency($0.publishedAt, maxAgeSeconds: recencyFilter.maxAgeSeconds, now: now)
-        }
+        videoSelection.videos(in: windowSplit, now: Date())
     }
 
     private var activeSliceLabel: String {
@@ -202,9 +296,7 @@ struct SearchTermDashboardView: View {
     }
 
     private var outliers: [PostKey: PostOutlierSummary] {
-        CohortOutlierDetector.detect(in: scopedVideos.map {
-            OutlierMetricItem(id: $0.postKey, video: $0)
-        })
+        DashboardVideoSelection.outliers(in: scopedVideos)
     }
 
     private func effectiveViewsPerDay(for video: Video, now: Date = Date()) -> Double? {
@@ -246,54 +338,10 @@ struct SearchTermDashboardView: View {
     }
 
     private var topBreakoutVideos: [Video] {
-        let map = outliers
-        let sorted: [Video]
-        switch videoSort {
-        case .windowRank:
-            let targetWin = activeRankingWindow
-            sorted = scopedVideos.sorted { lhs, rhs in
-                let lw = targetWin ?? lhs.rankingWindow
-                let rw = targetWin ?? rhs.rankingWindow
-                let lRank = lhs.membership(forTerm: term, window: lw)?.currentRank
-                let rRank = rhs.membership(forTerm: term, window: rw)?.currentRank
-                switch (lRank, rRank) {
-                case let (l?, r?): if l != r { return l < r }
-                case (.some, .none): return true
-                case (.none, .some): return false
-                case (.none, .none): break
-                }
-                return (lhs.views ?? -1) > (rhs.views ?? -1)
-            }
-        case .outlier:
-            sorted = scopedVideos.sorted { lhs, rhs in
-                let lMult = map[lhs.id]?.maxMultiplier ?? 0
-                let rMult = map[rhs.id]?.maxMultiplier ?? 0
-                if lMult != rMult { return lMult > rMult }
-                return (lhs.views ?? -1) > (rhs.views ?? -1)
-            }
-        case .rising:
-            sorted = AnalyticsCore.rankedByMomentum(scopedVideos)
-        case .viewsPerDay:
-            sorted = AnalyticsCore.rankedByVelocity(scopedVideos, now: Date())
-        case .punchAboveWeight:
-            sorted = scopedVideos.sorted { lhs, rhs in
-                let lRatio = library.punchAboveWeight(views: lhs.views, platform: lhs.platform, handle: lhs.handle)?.ratio ?? -1
-                let rRatio = library.punchAboveWeight(views: rhs.views, platform: rhs.platform, handle: rhs.handle)?.ratio ?? -1
-                if lRatio != rRatio { return lRatio > rRatio }
-                return (lhs.views ?? -1) > (rhs.views ?? -1)
-            }
-        case .newest:
-            sorted = scopedVideos.sorted { lhs, rhs in
-                let lDate = lhs.publishedAt ?? 0
-                let rDate = rhs.publishedAt ?? 0
-                if lDate != rDate { return lDate > rDate }
-                if lhs.checkedAt != rhs.checkedAt { return lhs.checkedAt > rhs.checkedAt }
-                return (lhs.views ?? -1) > (rhs.views ?? -1)
-            }
-        case .totalViews:
-            sorted = scopedVideos.sorted { ($0.views ?? -1) > ($1.views ?? -1) }
-        }
-        return Array(sorted.prefix(RankingWindow.visibleLimit))
+        let now = Date()
+        let selection = videoSelection
+        let videos = selection.videos(in: windowSplit, now: now)
+        return selection.topVideos(in: videos, outliers: DashboardVideoSelection.outliers(in: videos), library: library, now: now)
     }
 
     private var topWinningCreators: [DerivedTopicCreator] {
@@ -323,21 +371,7 @@ struct SearchTermDashboardView: View {
     }
 
     private var organicHashtags: [(tag: String, count: Int)] {
-        let compactQuery = normalizedTerm
-            .components(separatedBy: CharacterSet.alphanumerics.inverted)
-            .joined()
-        var counts: [String: Int] = [:]
-        for video in organicVideos {
-            for tag in Set(video.hashtags) {
-                if NichePost.adHashtags.contains(tag) || NichePost.genericHashtags.contains(tag) { continue }
-                if !compactQuery.isEmpty && tag == compactQuery { continue }
-                counts[tag, default: 0] += 1
-            }
-        }
-        return counts
-            .sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
-            .prefix(12)
-            .map { (tag: $0.key, count: $0.value) }
+        videoSelection.organicHashtags(in: scopedVideos)
     }
 
     private var savedSuggestions: [String] {
@@ -357,7 +391,8 @@ struct SearchTermDashboardView: View {
     private var opportunityReport: OpportunityAnalysisReport {
         CommentOpportunityAnalyzer.analyze(
             videos: topBreakoutVideos,
-            customKeywords: customKeywordsForTerm
+            customKeywords: customKeywordsForTerm,
+            selectedTopic: term
         )
     }
 
@@ -609,15 +644,9 @@ struct SearchTermDashboardView: View {
                             onOpenAdExplorer(term, platformFilter)
                         }
                         Button("Export Report (.md)…") {
-                            let md = ResearchExporter.nicheReportMarkdown(
-                                term: term,
-                                platform: platformFilter,
-                                sliceLabel: activeSliceLabel,
-                                scopedVideos: scopedVideos,
-                                topVideos: topBreakoutVideos,
-                                outliers: outliers,
-                                hashtags: organicHashtags,
-                                comments: ResearchExporter.customerQuotes(from: topBreakoutVideos)
+                            let md = videoSelection.researchReport(
+                                in: windowSplit, library: library, platform: platformFilter,
+                                sliceLabel: activeSliceLabel, now: Date()
                             )
                             let slug = term.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }.joined(separator: "-")
                             if let name = ResearchExporter.saveText(md, defaultFilename: "\(slug.isEmpty ? "niche" : slug)-report.md", fileType: .plainText) {
@@ -1356,7 +1385,6 @@ struct SearchTermDashboardView: View {
 
     private var vocSection: some View {
         let report = opportunityReport
-        let ignoredTotal = report.ignoredTooShortCount + report.ignoredEmojiOnlyCount
         let customKWs = customKeywordsForTerm
         let tabMatches = report.matches(for: selectedOpportunityTab)
         let activeMatches: [OpportunityCommentMatch] = selectedMentionEntity.map { entityID in
@@ -1463,11 +1491,11 @@ struct SearchTermDashboardView: View {
             }
 
             if report.totalRawComments == 0 {
-                Text("No comments collected yet for the \(topBreakoutVideos.count) Breakout & Top Video(s) above. Click Scrape Top Comments to extract frustration, request, and mention opportunities (ignoring <5 chars and emoji-only comments).")
+                Text("No comments collected yet for the \(topBreakoutVideos.count) Breakout & Top Video(s) above. Click Scrape Top Comments to extract frustration, request, and mention opportunities (ignoring short comments, emoji-only comments and internal keys).")
                     .font(SwissFont.micro)
                     .foregroundStyle(SwissColor.inkSecondary)
             } else {
-                Text("\(report.processedCommentCount) comments processed · \(ignoredTotal) ignored (<5 chars or emoji-only) · \(report.totalSignals) opportunity signal(s)")
+                Text("\(report.processedCommentCount) comments processed · \(report.ignoredCommentCount) ignored (short, emoji-only or internal keys) · \(report.totalSignals) opportunity signal(s)")
                     .font(SwissFont.microTabular)
                     .foregroundStyle(SwissColor.inkSecondary)
 

@@ -298,3 +298,17 @@ Check rank provenance and creator agreement before writing a TikTok window. Veri
 | FP-356 | Describe the detector minimum and absence of a qualifying breakout separately. Compare the copy with actual detector outcomes for three posts, four with a breakout and a larger uniform cohort. |
 | FP-357 | Accept zero views over a positive audience. Check zero, positive and absent views with positive, absent and zero follower counts. |
 | FP-358 | Use the supplied viewing instant as the inclusive upper bound of bounded recency. Render an unavailable age for a future publication. Test immediately before, at and after both lookback endpoints, with missing dates and All Time. |
+
+## Research export repairs for the review of 7dfab1d
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-359 | Report write errors at the save boundary and preserve silent cancellation and successful filename feedback. Exercise the production write with a temporary file, cancellation and a directory destination. |
+| FP-360 | Format channel medians as ungrouped POSIX decimals retaining the half view. Check fractional, whole, zero and absent medians in exported columns. |
+| FP-361 | Represent an unmeasured ad share as absent. Carry that value into the CSV, scorecard table and ordering while preserving score calculation. Exercise empty, organic and sponsored cohorts. |
+| FP-362 | Encode external Markdown text for its inline context and fold physical line breaks. Check the headings, table column boundaries, quote records and trigger text of both reports with punctuation and multiline input. |
+| FP-363 | Derive the total ignored count from the raw and processed populations. Verify a mixture of all three rejection reasons and an accepted comment through analysis and export. |
+| FP-364 | Apply term-owned keywords by the selected research topic or each video’s recorded terms in an all-topic analysis. Verify cross-topic exclusion, multi-topic inclusion, and built-in matching. |
+| FP-365 | Share catalog term identity, picker choices and selection across the Hook Bank and discovered-copy entry points. Check a retained membership, normalized spelling and nearby distinct terms through research outputs. |
+| FP-366 | Capture one clock and one video cohort for a dashboard export. Derive the ranking, outliers, hashtags and quote sources from it. Exercise the report at the inclusive recency endpoint and immediately after it. |
+| FP-367 | Compute a single opportunity report per body evaluation and pass it to the tab count, detail controls and export actions. Inspect those consumers, verify filtered and full-topic report behavior, and compile the app. |

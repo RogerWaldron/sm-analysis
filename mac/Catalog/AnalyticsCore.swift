@@ -42,13 +42,19 @@ struct FormatSliceMetrics: Equatable, Sendable {
     let videoCount: Int
     let outlierCount: Int
     let adCount: Int
-    let adPercent: Double
+    let adPercent: Double?
     let topCreatorHandle: String?
     let topCreatorShare: Double?
     let uniqueCreators: Int
     let medianViews: Double?
     let maxViews: Int?
     let opportunityScore: Int
+
+    func hasHigherAdShare(than other: Self) -> Bool {
+        let lhs = adPercent ?? -1
+        let rhs = other.adPercent ?? -1
+        return lhs != rhs ? lhs > rhs : adCount > other.adCount
+    }
 }
 
 struct NicheScorecardRow: Identifiable, Sendable {
@@ -196,7 +202,7 @@ enum AnalyticsCore {
         medianOverride: Double? = nil
     ) -> FormatSliceMetrics {
         let adCount = videos.filter(\.isLikelyAd).count
-        let adPercent = videos.isEmpty ? 0.0 : Double(adCount) / Double(videos.count)
+        let adPercent = videos.isEmpty ? nil : Double(adCount) / Double(videos.count)
 
         let withViews = videos.filter { ($0.views ?? 0) > 0 }
         let byCreator = Dictionary(grouping: withViews, by: \.creatorId)
@@ -217,7 +223,7 @@ enum AnalyticsCore {
         let opennessScore = topShare.map { (1.0 - min(1.0, max(0.0, $0))) * 25.0 } ?? 10.0
         let breakoutRate = videos.isEmpty ? 0.0 : Double(outlierCount) / Double(videos.count)
         let breakoutScore = min(15.0, breakoutRate * 60.0)
-        let commercialScore = min(15.0, adPercent * 75.0)
+        let commercialScore = min(15.0, (adPercent ?? 0) * 75.0)
         let score = videos.isEmpty ? 0 : Int((reachScore + opennessScore + breakoutScore + commercialScore).rounded())
 
         return FormatSliceMetrics(

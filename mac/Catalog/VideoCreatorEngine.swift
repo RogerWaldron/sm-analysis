@@ -251,13 +251,7 @@ struct DiscoveredCopySnippet: Identifiable, Equatable, Sendable {
 
 enum DiscoveredCopyCollector {
     static func topics(in library: Library) -> [String] {
-        Array(
-            Set(
-                library.videos.compactMap(\.topic)
-                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    .filter { !$0.isEmpty }
-            )
-        ).sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        library.videos.searchTermChoices
     }
 
     static func visibleSnippets(in library: Library, topic: String?, kind: DiscoveredCopyKind, search: String) -> [DiscoveredCopySnippet] {
@@ -272,10 +266,8 @@ enum DiscoveredCopyCollector {
 
     static func collect(from library: Library, topic: String? = nil,
                         kinds: [DiscoveredCopyKind] = DiscoveredCopyKind.allCases) -> [DiscoveredCopySnippet] {
-        let scopedVideos = library.videos.filter { video in
-            guard let topic, !topic.isEmpty else { return true }
-            return video.topic?.caseInsensitiveCompare(topic) == .orderedSame
-        }
+        let selectedTopic = topic.flatMap { AnalyticsCore.normalizedTerm($0).isEmpty ? nil : $0 }
+        let scopedVideos = library.researchVideos(for: selectedTopic)
 
         var snippets: [DiscoveredCopySnippet] = []
 
@@ -309,7 +301,7 @@ enum DiscoveredCopyCollector {
                             title: hookType,
                             body: body,
                             sourceLabel: "@\(video.handle)",
-                            topic: video.topic,
+                            topic: selectedTopic ?? video.topic,
                             metricBadge: video.views.map { "\(SwissNumber.compact($0)) views" }
                         )
                     )
@@ -317,7 +309,8 @@ enum DiscoveredCopyCollector {
             case .opportunity:
                 let report = CommentOpportunityAnalyzer.analyze(
                     videos: scopedVideos,
-                    customKeywords: library.customKeywords(forTerm: topic)
+                    customKeywords: library.opportunityKeywords,
+                    selectedTopic: selectedTopic
                 )
                 for match in report.allMatches.prefix(30) {
                     snippets.append(
@@ -344,7 +337,7 @@ enum DiscoveredCopyCollector {
                             title: "Verbatim Comment",
                             body: entry.comment.text,
                             sourceLabel: "@\(entry.video.handle)",
-                            topic: entry.video.topic,
+                            topic: selectedTopic ?? entry.video.topic,
                             metricBadge: entry.comment.likes.flatMap { $0 > 0 ? "\(SwissNumber.compact($0)) likes" : nil }
                         )
                     )
@@ -363,7 +356,7 @@ enum DiscoveredCopyCollector {
                             title: video.isLikelyAd ? "Ad Copy" : "Viral Caption",
                             body: cleanTitle,
                             sourceLabel: "@\(video.handle)",
-                            topic: video.topic,
+                            topic: selectedTopic ?? video.topic,
                             metricBadge: video.views.map { "\(SwissNumber.compact($0)) views" }
                         )
                     )

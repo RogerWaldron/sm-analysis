@@ -98,6 +98,11 @@ struct Library: Decodable, Sendable {
         return opportunityKeywords.filter { AnalyticsCore.normalizedTerm($0.term) == normalized }
     }
 
+    func researchVideos(for topic: String?) -> [Video] {
+        guard let topic, !AnalyticsCore.normalizedTerm(topic).isEmpty else { return videos }
+        return videos.filter { $0.hasSearchTerm(topic) }
+    }
+
     private static func buildIndices(
         creators: [Creator],
         nicheCreators: [SavedNicheCreator]
@@ -841,6 +846,14 @@ enum DownloadFilter: String, CaseIterable {
     case all = "All videos", saved = "Downloaded", missing = "Not downloaded"
 }
 
+extension Collection where Element == Video {
+    var searchTermChoices: [String] {
+        flatMap(\.searchTerms)
+            .uniqued(by: AnalyticsCore.normalizedTerm)
+            .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+}
+
 struct GalleryFilter {
     var playlistID: String?
     var creatorID: String?
@@ -867,10 +880,7 @@ struct GalleryFilter {
     }
 
     func searchTerms(in library: Library) -> [String] {
-        scope(library)
-            .flatMap(\.searchTerms)
-            .uniqued(by: AnalyticsCore.normalizedTerm)
-            .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        scope(library).searchTermChoices
     }
 
     func apply(to library: Library) -> [Video] {

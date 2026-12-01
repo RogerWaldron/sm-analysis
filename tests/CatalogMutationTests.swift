@@ -1,4 +1,5 @@
 import Foundation
+import UniformTypeIdentifiers
 
 private func withDirectory(_ body: (URL) throws -> Void) throws {
     let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
@@ -1127,6 +1128,156 @@ extension CatalogTests {
             try expectEqual(leader.bestOutlierSignal?.metric, lift < 10 ? "Views" : "Likes")
             try expectEqual(leader.bestOutlierSignal?.multiplier, max(lift, 10))
             try expectEqual(leader.bestOutlierMultiplier, max(lift, 10))
+        }
+    }
+}
+
+extension CatalogTests {
+    @MainActor static func testResearchSaveOutcomes() throws {
+        try withDirectory { root in
+            let destination = root.appending(path: "Research.md")
+            var failures: [any Error] = []
+            @MainActor func save(_ text: String, to url: URL?) -> String? {
+                ResearchExporter.saveText(text, defaultFilename: "Research.md", fileType: .plainText,
+                    chooseDestination: { _, _ in url }, reportError: { failures.append($0) })
+            }
+            try expectEqual(save("Coffee ☕", to: destination), "Research.md")
+            try expectEqual(save("Cancelled", to: nil), nil)
+            try expectEqual(failures.count, 0)
+            try expectEqual(try String(contentsOf: destination, encoding: .utf8), "Coffee ☕")
+            try expectEqual(save("Failed", to: root), nil)
+            try expectEqual(failures.count, 1)
+            try expectEqual(try String(contentsOf: destination, encoding: .utf8), "Coffee ☕")
+            try expectEqual(save("Revised", to: destination), "Research.md")
+            try expectEqual(try String(contentsOf: destination, encoding: .utf8), "Revised")
+        }
+    }
+
+    static func testResearchScorecardCSV() throws {
+        let videos = [
+            try decodeVideo(platform: "tiktok", postId: "a", handle: "one", views: 1001),
+            try decodeVideo(platform: "tiktok", postId: "b", handle: "one", views: 1002),
+            try decodeVideo(platform: "youtube", postId: "c", handle: "two", title: "ASL #ad", views: 0),
+        ]
+        let row = AnalyticsCore.buildScorecardRow(for: "asl", library: Library(videos: videos), savedNiches: [])
+        func cells(_ format: ScorecardFormatFilter) -> [String] {
+            ResearchExporter.scorecardCSV(rows: [row], format: format)
+                .components(separatedBy: "\n")[1].components(separatedBy: ",")
+        }
+        try expectEqual(Array(cells(.all)[6...8]), ["1001.5", "", "0"])
+        try expectEqual(cells(.tiktok)[10], "0.0")
+        try expectEqual(cells(.ytLong)[10], "100.0")
+        try expectEqual(cells(.ytShorts)[10], "")
+        try expectEqual(cells(.all)[10], "33.3")
+        try expect(row.ytLongSlice.hasHigherAdShare(than: row.tiktokSlice), "Sponsored ranks above organic")
+        try expect(row.tiktokSlice.hasHigherAdShare(than: row.ytShortsSlice), "A measured zero ranks above an empty slice")
+
+        let more = [
+            try decodeVideo(platform: "tiktok", postId: "whole", handle: "one", views: 1003),
+            try decodeVideo(platform: "youtube", postId: "long", handle: "two", views: 5),
+            try decodeVideo(platform: "youtube", postId: "short1", handle: "youtube_shorts", views: 5),
+            try decodeVideo(platform: "youtube", postId: "short2", handle: "youtube_shorts", views: 8),
+        ]
+        let mixed = AnalyticsCore.buildScorecardRow(for: "asl", library: Library(videos: videos + more), savedNiches: [])
+        let csv = ResearchExporter.scorecardCSV(rows: [mixed], format: .all)
+        try expectEqual(Array(csv.components(separatedBy: "\n")[1].components(separatedBy: ",")[6...8]), ["1002", "6.5", "2.5"])
+    }
+
+    private static func researchVideo(id: String, topic: String, membership: String? = nil,
+                                      comments: [String], publishedAt: Double = 1_700_000_000) throws -> Video {
+        var raw: [String: Any] = [
+            "platform": "tiktok", "postId": id, "creatorId": id, "handle": id, "title": "Research \(id)",
+            "checkedAt": publishedAt, "publishedAt": publishedAt, "topic": topic, "hashtags": ["tasting"], "views": 50,
+            "savedComments": comments.enumerated().map { ["commentId": "\($0.offset)", "text": $0.element, "scrapedAt": publishedAt] },
+        ]
+        if let membership {
+            raw["windowMemberships"] = [["term": membership, "window": "tiktok", "status": "top50",
+                                         "currentRank": 1, "firstSeenAt": publishedAt, "lastSeenAt": publishedAt, "daysSeen": 1]]
+        }
+        return try JSONDecoder().decode(Video.self, from: JSONSerialization.data(withJSONObject: raw))
+    }
+
+    static func testResearchMarkdownStructure() throws {
+        let punctuation = #"A \| B & <C> *D* [E] _F_ `G`"#
+        func rendered(_ source: String) throws -> String {
+            String(try AttributedString(markdown: source, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)).characters)
+        }
+        for separator in ["\n", "\r", "\r\n", "\u{2028}"] {
+            let caption = punctuation + separator + "## Encore"
+            let video = try decodeVideo(platform: "tiktok", postId: "one", handle: "a|b", title: caption)
+            let niche = ResearchExporter.nicheReportMarkdown(
+                term: "Tea" + separator + "Times", platform: .tiktok, sliceLabel: "All", scopedVideos: [video],
+                topVideos: [video], outliers: [:], hashtags: [("tea`cup", 1)], comments: [("A*B", caption, nil)]
+            )
+            let lines = niche.components(separatedBy: "\n")
+            try expectEqual(lines.first, "# Tea Times — All Research Report")
+            try expectEqual(lines.filter { $0.hasPrefix("## ") }.count, 3)
+            let cells = (lines.first { $0.hasPrefix("| 1 |") } ?? "").components(separatedBy: "|")
+            try expectEqual(cells.count, 8)
+            try expectEqual(try rendered(cells[2].trimmingCharacters(in: .whitespaces)), "@a|b")
+            try expectEqual(try rendered(cells[3].trimmingCharacters(in: .whitespaces)), punctuation + " ## Encore")
+            let quote = lines.first { $0.hasPrefix("- \"") } ?? ""
+            try expectEqual(try rendered(quote), "- \"" + punctuation + " ## Encore\" — A*B")
+            let tagLine = lines.first { $0.contains("(1)") } ?? ""
+            try expectEqual(try rendered(tagLine), "#tea`cup (1)")
+
+            let source = try researchVideo(id: "author", topic: "Tea", comments: ["taste`test " + caption])
+            let keyword = CustomOpportunityKeyword(term: "Tea", category: .request, phrase: "taste`test")
+            let report = CommentOpportunityAnalyzer.analyze(videos: [source], customKeywords: [keyword])
+            let md = ResearchExporter.opportunityReportMarkdown(report, scopeLabel: "Tea" + separator + "Times")
+            let opportunityLines = md.components(separatedBy: "\n")
+            try expectEqual(opportunityLines.first, "# Opportunity Signals — Tea Times")
+            try expectEqual(opportunityLines.filter { $0.hasPrefix("## ") }.count, 1)
+            let match = opportunityLines.first { $0.contains("Encore") } ?? ""
+            try expectEqual(try rendered(match), "- taste`test \"taste`test " + punctuation + " ## Encore\" — @author [Tea]")
+        }
+    }
+
+    static func testIgnoredResearchComments() throws {
+        let video = try researchVideo(id: "one", topic: "Coffee", comments: ["ok", "🔥🔥🔥🔥🔥", "pc_web_topics", "Lovely coffee"])
+        let report = CommentOpportunityAnalyzer.analyze(videos: [video])
+        try expectEqual(report.totalRawComments, 4)
+        try expectEqual(report.processedCommentCount, 1)
+        try expectEqual(report.ignoredCommentCount, 3)
+        try expect(ResearchExporter.opportunityReportMarkdown(report, scopeLabel: "Coffee").contains("1 (3 ignored)"),
+                   "Export must account for every rejected comment")
+    }
+
+    static func testResearchTopicSignals() throws {
+        let shared = try researchVideo(id: "shared", topic: "Tea", membership: "Maße", comments: ["Smooth finish", "Please add tasting notes"])
+        let other = try researchVideo(id: "other", topic: "Masse", comments: ["Smooth finish", "Please add tasting notes"])
+        let keyword = CustomOpportunityKeyword(term: "maße", category: .frustration, phrase: "smooth finish")
+        let library = Library(videos: [other, shared], opportunityKeywords: [keyword])
+        try expectEqual(Set(DiscoveredCopyCollector.topics(in: library)), ["Tea", "Maße", "Masse"])
+        try expectEqual(library.researchVideos(for: "  maße ").map(\.postId), ["shared"])
+        try expectEqual(library.researchVideos(for: "MASSE").map(\.postId), ["other"])
+        let report = CommentOpportunityAnalyzer.analyze(videos: library.researchVideos(for: nil), customKeywords: library.opportunityKeywords)
+        try expectEqual(report.frustrations.map(\.videoPostKey), [shared.postKey])
+        try expectEqual(Set(report.requests.map(\.videoPostKey)), [other.postKey, shared.postKey])
+        let matches = report.filteredMatches(category: .request, entity: nil, search: "OTHER")
+        try expectEqual(matches.map(\.videoPostKey), [other.postKey])
+        try expectEqual(ResearchExporter.opportunityReportCSV(report).components(separatedBy: "\n").count, 4)
+        let scoped = DiscoveredCopyCollector.collect(from: library, topic: "Maße", kinds: [.opportunity])
+        try expectEqual(scoped.map(\.topic), ["Maße", "Maße"])
+        try expectEqual(scoped.map(\.sourceLabel), ["@shared", "@shared"])
+        let tea = DiscoveredCopyCollector.collect(from: library, topic: "Tea", kinds: [.opportunity])
+        try expectEqual(tea.map(\.body), ["Please add tasting notes"])
+    }
+
+    static func testDashboardExportCohort() throws {
+        let published = 1_700_000_000.0
+        let video = try researchVideo(id: "boundary", topic: "Coffee", comments: ["Bright flavor"], publishedAt: published)
+        let split = WindowPartition(visibleTop50: [video], hiddenTop100Count: 0, droppedFavorites: [])
+        let selection = DashboardVideoSelection(term: "Coffee", window: .tiktok, sort: .viewsPerDay, recency: .last30Days, favoritesOnly: false)
+        func report(at offset: Double) -> String {
+            selection.researchReport(in: split, library: Library(videos: [video]), platform: .tiktok, sliceLabel: "TikTok",
+                                     now: Date(timeIntervalSince1970: published + 30 * 86_400 + offset))
+        }
+        let included = report(at: 0)
+        let expired = report(at: 1)
+        try expect(included.contains("**Videos Analyzed**: 1") && expired.contains("**Videos Analyzed**: 0"), "Inclusive report cutoff")
+        for evidence in ["Research boundary", "Bright flavor", "#tasting", "50 / 50"] {
+            try expect(included.contains(evidence) && !expired.contains(evidence), "Report section disagrees at cutoff for \(evidence)")
         }
     }
 }

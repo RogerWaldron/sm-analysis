@@ -73,7 +73,7 @@ struct NicheScorecardView: View {
             return built.sorted {
                 let l = $0.metrics(for: activeFormat)
                 let r = $1.metrics(for: activeFormat)
-                return l.adPercent != r.adPercent ? l.adPercent > r.adPercent : l.adCount > r.adCount
+                return l.hasHigherAdShare(than: r)
             }
         case .leastSaturated:
             return built.sorted {
@@ -214,7 +214,7 @@ struct NicheScorecardView: View {
         let mostOpen = rows.filter { $0.metrics(for: active).topCreatorShare != nil }.min {
             ($0.metrics(for: active).topCreatorShare ?? 1) < ($1.metrics(for: active).topCreatorShare ?? 1)
         }
-        let highestCommercial = rows.max { $0.metrics(for: active).adPercent < $1.metrics(for: active).adPercent }
+        let highestCommercial = rows.max { $1.metrics(for: active).hasHigherAdShare(than: $0.metrics(for: active)) }
         let topAdMetrics = highestCommercial?.metrics(for: active)
 
         return SwissKPIStrip(items: [
@@ -341,7 +341,7 @@ struct NicheScorecardView: View {
                         .foregroundStyle(slice.outlierCount > 0 ? SwissColor.accent : SwissColor.inkTertiary)
                         .frame(width: breakoutW, alignment: .trailing)
 
-                    Text(slice.adCount > 0 ? "\((slice.adPercent * 100).formatted(.number.precision(.fractionLength(0))))%" : "0%")
+                    Text(slice.adPercent.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(0))))%" } ?? "—")
                         .font(SwissFont.tabular)
                         .foregroundStyle(slice.adCount > 0 ? SwissColor.caution : SwissColor.inkTertiary)
                         .frame(width: adsW, alignment: .trailing)

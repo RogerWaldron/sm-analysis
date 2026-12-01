@@ -32,7 +32,7 @@ struct HookBankView: View {
     }
 
     private var allTopics: [String] {
-        Array(Set(library.videos.compactMap(\.topic).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })).sorted()
+        library.videos.searchTermChoices
     }
 
     private var allHookTypes: [String] {
@@ -45,7 +45,7 @@ struct HookBankView: View {
     private var filteredHookVideos: [Video] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return hookVideos.filter { v in
-            if let selectedTopic, v.topic?.caseInsensitiveCompare(selectedTopic) != .orderedSame { return false }
+            if let selectedTopic, !v.hasSearchTerm(selectedTopic) { return false }
             let hType = v.hookType ?? v.parsedDeconstruction?.hookType
             if let selectedHookType, hType?.caseInsensitiveCompare(selectedHookType) != .orderedSame { return false }
             if q.isEmpty { return true }
@@ -63,8 +63,7 @@ struct HookBankView: View {
     private var filteredComments: [(video: Video, comment: SavedComment)] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         var results: [(video: Video, comment: SavedComment)] = []
-        for video in library.videos {
-            if let selectedTopic, video.topic?.caseInsensitiveCompare(selectedTopic) != .orderedSame { continue }
+        for video in library.researchVideos(for: selectedTopic) {
             for comment in video.usableComments {
                 if !q.isEmpty && !comment.text.lowercased().contains(q) && !video.handle.canonical.contains(q) {
                     continue
@@ -75,37 +74,14 @@ struct HookBankView: View {
         return results.sorted { ($0.comment.likes ?? -1) > ($1.comment.likes ?? -1) }
     }
 
-    private var globalOpportunityReport: OpportunityAnalysisReport {
-        let scoped = library.videos.filter { video in
-            guard let selectedTopic else { return true }
-            return video.topic?.caseInsensitiveCompare(selectedTopic) == .orderedSame
-        }
-        return CommentOpportunityAnalyzer.analyze(
-            videos: scoped,
-            customKeywords: library.customKeywords(forTerm: selectedTopic)
-        )
-    }
-
-    private var filteredOpportunities: [OpportunityCommentMatch] {
-        let report = globalOpportunityReport
-        let base: [OpportunityCommentMatch] = selectedOpportunityCategory.map { report.matches(for: $0) } ?? report.allMatches
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return base.filter { match in
-            if let selectedEntityFilter,
-               !match.mentionedEntities.contains(where: { $0.lowercased() == selectedEntityFilter }) {
-                return false
-            }
-            if q.isEmpty { return true }
-            return match.commentText.lowercased().contains(q)
-                || match.matchedTrigger.lowercased().contains(q)
-                || match.videoHandle.canonical.contains(q)
-                || (match.videoTopic?.lowercased().contains(q) == true)
-                || match.mentionedEntities.contains { $0.lowercased().contains(q) }
-        }
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let report = CommentOpportunityAnalyzer.analyze(
+            videos: library.researchVideos(for: selectedTopic),
+            customKeywords: library.opportunityKeywords,
+            selectedTopic: selectedTopic
+        )
+        let matches = report.filteredMatches(category: selectedOpportunityCategory, entity: selectedEntityFilter, search: searchText)
+        return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(alignment: .bottom, spacing: 12) {
                     VStack(alignment: .leading, spacing: 4) {
@@ -116,19 +92,19 @@ struct HookBankView: View {
                             .foregroundStyle(SwissColor.ink)
                     }
                     Spacer()
-                    if activeTab == .opportunities && globalOpportunityReport.totalSignals > 0 {
+                    if activeTab == .opportunities && report.totalSignals > 0 {
                         HStack(spacing: 6) {
-                            Button("Export CSV") {
-                                let csv = ResearchExporter.opportunityReportCSV(globalOpportunityReport)
+                            Button("Export topic CSV") {
+                                let csv = ResearchExporter.opportunityReportCSV(report)
                                 if let name = ResearchExporter.saveText(csv, defaultFilename: "opportunities.csv", fileType: .commaSeparatedText) {
                                     flashExportStatus("Exported \(name).")
                                 }
                             }
                             .buttonStyle(SwissOutlineButtonStyle(compact: true))
 
-                            Button("Export .md") {
+                            Button("Export topic Markdown") {
                                 let md = ResearchExporter.opportunityReportMarkdown(
-                                    globalOpportunityReport,
+                                    report,
                                     scopeLabel: selectedTopic ?? "All Niches"
                                 )
                                 if let name = ResearchExporter.saveText(md, defaultFilename: "opportunities.md", fileType: .plainText) {
@@ -151,7 +127,7 @@ struct HookBankView: View {
                     SwissUnderlineTabs(
                         items: [
                             SwissUnderlineTabItem(HookBankTab.hooks, label: "Deconstructed Hooks", count: filteredHookVideos.count),
-                            SwissUnderlineTabItem(HookBankTab.opportunities, label: "Opportunities", count: filteredOpportunities.count),
+                            SwissUnderlineTabItem(HookBankTab.opportunities, label: "Opportunities", count: matches.count),
                             SwissUnderlineTabItem(HookBankTab.voc, label: "Voice of Customer", count: filteredComments.count),
                         ],
                         selection: $activeTab
@@ -296,7 +272,7 @@ struct HookBankView: View {
                     }
                 }
             } else if activeTab == .opportunities {
-                opportunitiesTabBody
+                opportunitiesTabBody(report: report, matches: matches)
             } else {
                 if filteredComments.isEmpty {
                     emptyState(
@@ -396,10 +372,7 @@ struct HookBankView: View {
         }
     }
 
-    private var opportunitiesTabBody: some View {
-        let report = globalOpportunityReport
-        let matches = filteredOpportunities
-
+    private func opportunitiesTabBody(report: OpportunityAnalysisReport, matches: [OpportunityCommentMatch]) -> some View {
         return Group {
             if report.totalSignals == 0 {
                 emptyState(

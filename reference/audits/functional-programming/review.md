@@ -1210,3 +1210,39 @@ The review traced display, sort and export consumers of these values. The scoped
 | FP-358 | The fixed-clock regression includes both ends of the seven-day interval, excludes timestamps one second outside either end, and confirms that All Time retains undated and future-dated records. The age label is absent before publication and becomes 0d at publication. [Recency](../../../mac/Catalog/AnalyticsCore.swift#L409) · [Test](../../../tests/CatalogMutationTests.swift#L1041) |
 
 All nine findings were repaired in the working tree based on b06a745. The playlist probe and 122 Rust integration tests passed. The final Swift executable passed all 121 test groups. The macOS application built and passed strict code-signature verification. The checks used local fixtures and exercised the values consumed by SwiftUI. No interactive window or live platform service was exercised.
+
+## Research export review of 7dfab1d
+
+This pass starts from a clean local main and follows research export commands through value selection, text generation and saving.
+
+The review followed the dashboard’s niche Markdown action, the scorecard CSV action and the Hook Bank’s full-topic CSV and Markdown actions. The opportunity analyzer also feeds discovered copy in Video Creator. The app uses Swift 6 language mode on macOS 26. These findings describe the source at the revision above.
+
+| ID | Source and observable consequence | Specialist |
+| --- | --- | --- |
+| FP-359 | ResearchExporter.saveText returns nil both when the panel is cancelled and when an atomic write fails. Choosing an unwritable destination silently dismisses all four export actions. | Function composition |
+| FP-360 | ResearchExporter.scorecardCSV rounds each channel median to an integer. Two measured counts of 1 and 2 produce a CSV median of 2. | Function composition |
+| FP-361 | AnalyticsCore.computeFormatSlice assigns an ad share of zero when there are no videos. The scorecard and CSV therefore give an empty format and a measured, entirely organic format the same percentage. | Functional core |
+| FP-362 | The two Markdown renderers interpolate catalog text into headings, rows, emphasis and code spans. A two-line title splits a video row, an existing backslash before a pipe defeats the title escape, and a line starting with a heading inside a customer quote adds a section. | Function composition |
+| FP-363 | CommentOpportunityAnalyzer counts an internal interface key as raw and skips it before processing. The dashboard and Markdown sum only the short and emoji counters, so a single internal key reports zero processed and zero ignored. | Functional core |
+| FP-364 | The all-topic Hook Bank and discovered-copy paths pass every niche’s custom keywords to the analyzer, which drops the owning term before scanning. The same ordinary phrase in a coffee and tea comment can wrongly classify both against a coffee-only rule. | Functional core |
+| FP-365 | Hook Bank and discovered-copy topic pickers and selectors use only the latest topic field and a different comparison from catalog search-term identity. A video retained under two terms disappears from the first term’s research signals, despite its recorded membership. | Function composition |
+| FP-366 | SearchTermDashboardView’s niche export reads the recency clock and rebuilds the ranked cohort independently for the summary, table, outliers, tags and quotes. A post at the lookback boundary can contribute to the summary and disappear from the same report’s table. | Functional core |
+| FP-367 | HookBankView’s populated opportunities tab reruns full comment analysis for the export controls, tab count, leaderboard and visible matches, then again on export. Each pass scans and classifies the same saved comments. | Lazy evaluation |
+
+The Hook Bank exports a topic-wide summary and offers separate controls for drilling into individual signals. Preserve that scope and make it clear in the export controls. The bounded top-video and quote lists are intentional. No change is warranted to their limits or to local array mutation while building output.
+
+### Repair evidence
+
+| ID | Observed result |
+| --- | --- |
+| FP-359 | The shared save action wrote and replaced UTF-8 text in a temporary file. Cancelling preserved the file and produced no error. Choosing its parent directory produced one error and preserved the file. The four commands use the same native error presenter. [Save action](../../../mac/Catalog/ResearchExporter.swift#L7) · [Test](../../../tests/CatalogMutationTests.swift#L1136) |
+| FP-360 | CSV retained 1001.5 for TikTok, 6.5 for Shorts and 2.5 for long-form. Whole numbers and zero retained their integer spelling, and a missing median produced an empty field. [CSV](../../../mac/Catalog/ResearchExporter.swift#L127) · [Test](../../../tests/CatalogMutationTests.swift#L1156) |
+| FP-361 | The empty format produced an empty ad-share field, an organic format produced 0.0 and the sponsored format produced 100.0. The tested ranking puts measured zero ahead of missing. The scorecard table renders the same optional value. [Metric](../../../mac/Catalog/AnalyticsCore.swift#L205) · [Test](../../../tests/CatalogMutationTests.swift#L1156) |
+| FP-362 | Across LF, CR, CRLF and Unicode line separator, the video row retained six columns. Foundation’s Markdown parser recovered the original punctuation from the caption, quote, author, hashtag and opportunity trigger. Embedded heading text stayed within its record. [Renderer](../../../mac/Catalog/ResearchExporter.swift#L45) · [Test](../../../tests/CatalogMutationTests.swift#L1200) |
+| FP-363 | Four raw comments containing a short response, emoji, an interface key and an accepted comment yielded one processed and three ignored. Markdown and the dashboard read the same count. [Count](../../../mac/Catalog/CommentMiner.swift#L76) · [Test](../../../tests/CatalogMutationTests.swift#L1236) |
+| FP-364 | The all-topic analyzer applied a custom rule only to the video associated with its owner. A built-in request matched both videos. Selecting a second topic on the shared video returned only that topic’s signals. [Keyword selection](../../../mac/Catalog/CommentMiner.swift#L317) · [Test](../../../tests/CatalogMutationTests.swift#L1246) |
+| FP-365 | Hook Bank and discovered copy use the recorded search terms. The regression found a retained membership despite a different latest topic, kept Maße and Masse distinct and checked the selected topic and creator on the exported signal source. [Selection](../../../mac/Catalog/Library.swift#L101) · [Test](../../../tests/CatalogMutationTests.swift#L1246) |
+| FP-366 | At the inclusive 30-day endpoint, the report included the video in its summary, ranking, hashtags and quotes. One second later all four sections agreed on its exclusion. Export now captures one instant and evaluates the cohort once. [Report construction](../../../mac/Catalog/SearchTermDashboardView.swift#L157) · [Test](../../../tests/CatalogMutationTests.swift#L1267) |
+| FP-367 | The Hook Bank has one analyzer invocation per body evaluation. The tab count, list and both export actions consume that result. Searching one creator in the request category yielded one visible row while the topic CSV retained all three signals. [View bindings](../../../mac/Catalog/HookBankView.swift#L78) · [Test](../../../tests/CatalogMutationTests.swift#L1246) |
+
+All nine findings are closed in the working tree. The playlist probe, 122 Rust integration tests and 127 Swift catalog test groups passed. The macOS app built and passed strict code-signature verification. Tests used real temporary files and an injected destination picker and error recorder. Visual presentation of the native dialogs was outside the automated checks. Reuse of the Hook Bank report was verified in the view bindings without a rendering benchmark.

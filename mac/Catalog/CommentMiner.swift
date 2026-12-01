@@ -73,6 +73,8 @@ struct OpportunityAnalysisReport: Equatable, Sendable {
     let mentions: [OpportunityCommentMatch]
     let mentionRollup: [MentionEntityRollup]
 
+    var ignoredCommentCount: Int { totalRawComments - processedCommentCount }
+
     var totalSignals: Int {
         frustrations.count + requests.count + mentions.count
     }
@@ -86,6 +88,20 @@ struct OpportunityAnalysisReport: Equatable, Sendable {
         case .frustration: frustrations
         case .request: requests
         case .mention: mentions
+        }
+    }
+
+    func filteredMatches(category: OpportunityCategory?, entity: String?, search: String) -> [OpportunityCommentMatch] {
+        let base = category.map(matches(for:)) ?? allMatches
+        let q = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return base.filter { match in
+            if let entity, !match.mentionedEntities.contains(where: { $0.lowercased() == entity }) { return false }
+            if q.isEmpty { return true }
+            return match.commentText.lowercased().contains(q)
+                || match.matchedTrigger.lowercased().contains(q)
+                || match.videoHandle.canonical.contains(q)
+                || (match.videoTopic?.lowercased().contains(q) == true)
+                || match.mentionedEntities.contains { $0.lowercased().contains(q) }
         }
     }
 }
@@ -295,11 +311,16 @@ enum CommentOpportunityAnalyzer {
 
     static func analyze(
         videos: [Video],
-        customKeywords: [CustomOpportunityKeyword] = []
+        customKeywords: [CustomOpportunityKeyword] = [],
+        selectedTopic: String? = nil
     ) -> OpportunityAnalysisReport {
-        let customFrustration = customKeywords.filter { $0.category == .frustration }.map(\.phrase)
-        let customRequest = customKeywords.filter { $0.category == .request }.map(\.phrase)
-        let customMention = customKeywords.filter { $0.category == .mention }.map(\.phrase)
+        let byTerm = Dictionary(grouping: customKeywords) { AnalyticsCore.normalizedTerm($0.term) }
+        func phrases(for terms: [String]) -> [OpportunityCategory: [String]] {
+            guard !byTerm.isEmpty else { return [:] }
+            let keywords = terms.map(AnalyticsCore.normalizedTerm).uniqued().flatMap { byTerm[$0] ?? [] }
+            return Dictionary(grouping: keywords, by: \.category).mapValues { $0.map(\.phrase) }
+        }
+        let selectedPhrases = selectedTopic.map { phrases(for: [$0]) }
 
         var totalRaw = 0
         var ignoredShort = 0
@@ -319,7 +340,9 @@ enum CommentOpportunityAnalyzer {
         var entityMap: [String: EntityAccumulator] = [:]
 
         for video in videos {
-            for comment in video.savedComments ?? [] {
+            guard let comments = video.savedComments, !comments.isEmpty else { continue }
+            let custom = selectedPhrases ?? phrases(for: video.searchTerms)
+            for comment in comments {
                 totalRaw += 1
                 let clean: String
                 switch evaluateFilter(comment.text) {
@@ -337,9 +360,9 @@ enum CommentOpportunityAnalyzer {
                 processed += 1
 
                 let entities = extractMentionedEntities(from: clean)
-                let frust = frustrationTrigger(in: clean, customPhrases: customFrustration)
-                let req = requestTrigger(in: clean, customPhrases: customRequest)
-                let ment = mentionTrigger(in: clean, customPhrases: customMention)
+                let frust = frustrationTrigger(in: clean, customPhrases: custom[.frustration] ?? [])
+                let req = requestTrigger(in: clean, customPhrases: custom[.request] ?? [])
+                let ment = mentionTrigger(in: clean, customPhrases: custom[.mention] ?? [])
 
                 var firstMatchForEntity: OpportunityCommentMatch?
 
@@ -354,7 +377,7 @@ enum CommentOpportunityAnalyzer {
                         videoPostKey: video.postKey,
                         videoHandle: video.handle,
                         videoTitle: video.name,
-                        videoTopic: video.topic,
+                        videoTopic: selectedTopic ?? video.topic,
                         mentionedEntities: entities
                     )
                     frustrations.append(match)
@@ -371,7 +394,7 @@ enum CommentOpportunityAnalyzer {
                         videoPostKey: video.postKey,
                         videoHandle: video.handle,
                         videoTitle: video.name,
-                        videoTopic: video.topic,
+                        videoTopic: selectedTopic ?? video.topic,
                         mentionedEntities: entities
                     )
                     requests.append(match)
@@ -388,7 +411,7 @@ enum CommentOpportunityAnalyzer {
                         videoPostKey: video.postKey,
                         videoHandle: video.handle,
                         videoTitle: video.name,
-                        videoTopic: video.topic,
+                        videoTopic: selectedTopic ?? video.topic,
                         mentionedEntities: entities
                     )
                     mentions.append(match)

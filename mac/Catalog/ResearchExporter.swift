@@ -7,18 +7,26 @@ enum ResearchExporter {
     static func saveText(
         _ content: String,
         defaultFilename: String,
-        fileType: UTType
+        fileType: UTType,
+        chooseDestination: @MainActor (String, UTType) -> URL? = saveDestination,
+        reportError: @MainActor (any Error) -> Void = { NSAlert(error: $0).runModal() }
     ) -> String? {
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [fileType]
-        panel.nameFieldStringValue = defaultFilename
-        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        guard let url = chooseDestination(defaultFilename, fileType) else { return nil }
         do {
             try content.write(to: url, atomically: true, encoding: .utf8)
             return url.lastPathComponent
         } catch {
+            reportError(error)
             return nil
         }
+    }
+
+    @MainActor
+    private static func saveDestination(filename: String, fileType: UTType) -> URL? {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [fileType]
+        panel.nameFieldStringValue = filename
+        return panel.runModal() == .OK ? panel.url : nil
     }
 
     static func csvEscape(_ raw: String) -> String {
@@ -34,6 +42,29 @@ enum ResearchExporter {
             .map { ($0.author, $0.text, $0.likes) }
     }
 
+    private static func inlineText(_ raw: String) -> String {
+        var result = ""
+        for scalar in raw.replacing(/\R/, with: " ").unicodeScalars {
+            switch scalar {
+            case "&": result += "&amp;"
+            case "<": result += "&lt;"
+            case ">": result += "&gt;"
+            case "|": result += "&#124;"
+            case "\\": result += "&#92;"
+            case "*", "_", "[", "]", "#", "~", "`": result += "\\\(scalar)"
+            default: result.unicodeScalars.append(scalar)
+            }
+        }
+        return result
+    }
+
+    private static func codeSpan(_ raw: String) -> String {
+        let text = raw.replacing(/\R/, with: " ")
+        guard let longest = text.matches(of: /`+/).map({ $0.output.count }).max() else { return "`\(text)`" }
+        let fence = String(repeating: "`", count: longest + 1)
+        return "\(fence) \(text) \(fence)"
+    }
+
     static func nicheReportMarkdown(
         term: String,
         platform: Platform,
@@ -44,14 +75,14 @@ enum ResearchExporter {
         hashtags: [(tag: String, count: Int)],
         comments: [(author: String?, text: String, likes: Int?)]
     ) -> String {
-        let views = scopedVideos.compactMap(\.views).sorted()
+        let views = scopedVideos.compactMap(\.views)
         let medViews = AnalyticsCore.median(views).map(SwissNumber.compact) ?? "—"
-        let topViews = views.last.map { SwissNumber.compact($0) } ?? "—"
+        let topViews = views.max().map { SwissNumber.compact($0) } ?? "—"
         let adCount = scopedVideos.filter(\.isLikelyAd).count
         let orgCount = scopedVideos.count - adCount
 
         var lines: [String] = []
-        lines.append("# \(term) — \(sliceLabel) Research Report")
+        lines.append("# \(inlineText(term)) — \(inlineText(sliceLabel)) Research Report")
         lines.append("")
         lines.append("- **Platform**: \(platform.displayName)")
         lines.append("- **Videos Analyzed**: \(scopedVideos.count) (\(orgCount) organic, \(adCount) ads)")
@@ -68,8 +99,7 @@ enum ResearchExporter {
                 let vStr = v.views.map { SwissNumber.compact($0) } ?? "—"
                 let outStr = outliers[v.id]?.best?.badgeText ?? "—"
                 let likeStr = v.likeRate.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))%" } ?? "—"
-                let safeTitle = v.name.replacingOccurrences(of: "|", with: "\\|")
-                lines.append("| \(idx + 1) | @\(v.handle) | \(safeTitle) | \(vStr) | \(outStr) | \(likeStr) |")
+                lines.append("| \(idx + 1) | @\(inlineText(v.handle.rawValue)) | \(inlineText(v.name)) | \(vStr) | \(outStr) | \(likeStr) |")
             }
             lines.append("")
         }
@@ -77,7 +107,7 @@ enum ResearchExporter {
         if !hashtags.isEmpty {
             lines.append("## Top Organic Hashtags")
             lines.append("")
-            lines.append(hashtags.map { "`#\($0.tag)` (\($0.count))" }.joined(separator: " · "))
+            lines.append(hashtags.map { "\(codeSpan("#" + $0.tag)) (\($0.count))" }.joined(separator: " · "))
             lines.append("")
         }
 
@@ -85,8 +115,8 @@ enum ResearchExporter {
             lines.append("## Voice of Customer Highlights")
             lines.append("")
             for c in comments.prefix(8) {
-                let signature = c.author.map { " — *\($0)*" } ?? ""
-                lines.append("- \"\(c.text)\"\(signature)")
+                let signature = c.author.map { " — *\(inlineText($0))*" } ?? ""
+                lines.append("- \"\(inlineText(c.text))\"\(signature)")
             }
             lines.append("")
         }
@@ -95,7 +125,7 @@ enum ResearchExporter {
     }
 
     static func scorecardCSV(rows: [NicheScorecardRow], format active: ScorecardFormatFilter) -> String {
-        func decimal(_ value: Double, digits: Int) -> String {
+        func decimal(_ value: Double, digits: ClosedRange<Int>) -> String {
             value.formatted(.number.locale(Locale(identifier: "en_US_POSIX")).grouping(.never).precision(.fractionLength(digits)))
         }
         var lines = [
@@ -110,12 +140,12 @@ enum ResearchExporter {
                 "\(s.opportunityScore)",
                 "\(s.videoCount)",
                 "\(s.uniqueCreators)",
-                row.tiktokSlice.medianViews.map { decimal($0.rounded(), digits: 0) } ?? "",
-                row.ytShortsSlice.medianViews.map { decimal($0.rounded(), digits: 0) } ?? "",
-                row.ytLongSlice.medianViews.map { decimal($0.rounded(), digits: 0) } ?? "",
+                row.tiktokSlice.medianViews.map { decimal($0, digits: 0...1) } ?? "",
+                row.ytShortsSlice.medianViews.map { decimal($0, digits: 0...1) } ?? "",
+                row.ytLongSlice.medianViews.map { decimal($0, digits: 0...1) } ?? "",
                 "\(s.outlierCount)",
-                decimal(s.adPercent * 100, digits: 1),
-                s.topCreatorShare.map { decimal($0 * 100, digits: 1) } ?? "",
+                s.adPercent.map { decimal($0 * 100, digits: 1...1) } ?? "",
+                s.topCreatorShare.map { decimal($0 * 100, digits: 1...1) } ?? "",
             ]
             lines.append(cols.joined(separator: ","))
         }
@@ -142,10 +172,10 @@ enum ResearchExporter {
 
     static func opportunityReportMarkdown(_ report: OpportunityAnalysisReport, scopeLabel: String) -> String {
         var lines: [String] = []
-        lines.append("# Opportunity Signals — \(scopeLabel)")
+        lines.append("# Opportunity Signals — \(inlineText(scopeLabel))")
         lines.append("")
         lines.append("- **Source Videos**: \(report.sourceVideoCount)")
-        lines.append("- **Processed Comments**: \(report.processedCommentCount) (\(report.ignoredTooShortCount + report.ignoredEmojiOnlyCount) ignored)")
+        lines.append("- **Processed Comments**: \(report.processedCommentCount) (\(report.ignoredCommentCount) ignored)")
         lines.append("- **Signals**: \(report.frustrations.count) frustrations · \(report.requests.count) requests · \(report.mentions.count) mentions")
         lines.append("")
 
@@ -155,7 +185,7 @@ enum ResearchExporter {
             lines.append("| Product / Handle | Mentions | Frustrations | Requests |")
             lines.append("|---|---:|---:|---:|")
             for item in report.mentionRollup.prefix(15) {
-                lines.append("| \(item.displayName) | \(item.mentionCount) | \(item.frustrationCount) | \(item.requestCount) |")
+                lines.append("| \(inlineText(item.displayName)) | \(item.mentionCount) | \(item.frustrationCount) | \(item.requestCount) |")
             }
             lines.append("")
         }
@@ -166,8 +196,8 @@ enum ResearchExporter {
             lines.append("## \(category.rawValue) (\(items.count))")
             lines.append("")
             for m in items.prefix(30) {
-                let topicTag = m.videoTopic.map { " [\($0)]" } ?? ""
-                lines.append("- `\(m.matchedTrigger)` \"\(m.commentText)\" — *@\(m.videoHandle)*\(topicTag)")
+                let topicTag = m.videoTopic.map { " [\(inlineText($0))]" } ?? ""
+                lines.append("- \(codeSpan(m.matchedTrigger)) \"\(inlineText(m.commentText))\" — *@\(inlineText(m.videoHandle.rawValue))*\(topicTag)")
             }
             lines.append("")
         }
