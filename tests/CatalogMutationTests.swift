@@ -3677,3 +3677,91 @@ extension CatalogTests {
         try expectEqual(report.mentionRollup.map(\.mentionCount), [3, 3])
     }
 }
+
+extension CatalogTests {
+    static func testDiscoveredCopyCutoffs() throws {
+        let missing = try (0..<25).map { try metricVideo("missing\($0)", ["hookType": "Demo", "views": 1000]) }
+        let short = try (0..<25).map { try metricVideo("short\($0)", ["title": "Clip", "views": 1000]) }
+        let rows = try (0...30).map { index in
+            let name = index == 30 ? "Needle" : "Clip \(index)"
+            return try metricVideo("clip\(index)", ["title": "\(name) walkthrough", "hookType": "POV", "views": 100 - index,
+                "savedComments": [["commentId": "one", "text": "Please add \(name) tomorrow", "likes": 100 - index, "scrapedAt": 1]]])
+        }
+        let library = Library(videos: missing + short + rows)
+        for kind in DiscoveredCopyKind.allCases {
+            let capped = DiscoveredCopyCollector.visibleSnippets(in: library, topic: nil, kind: kind, search: "")
+            try expectEqual(capped.count, [.caption, .hook].contains(kind) ? 25 : 30)
+            try expectEqual(capped.first?.sourceLabel, "@clip0")
+            let found = DiscoveredCopyCollector.visibleSnippets(in: library, topic: nil, kind: kind, search: " NEEDLE ")
+            try expectEqual(found.map(\.sourceLabel), ["@clip30"])
+        }
+    }
+
+    static func testDiscoveredCopyTieOrder() throws {
+        func library(reversed: Bool) throws -> Library {
+            let rows = try (0..<31).map { index in
+                let id = String(format: "%02d", index)
+                let comments = (reversed ? ["b", "a"] : ["a", "b"]).map {
+                    ["commentId": $0, "text": "Sample from \(id) \($0)", "likes": 0, "scrapedAt": 1] as [String: Any]
+                }
+                return try metricVideo(id, ["title": "Opening line \(id)", "hookType": "POV", "savedComments": comments])
+            }
+            return Library(videos: reversed ? Array(rows.reversed()) : rows)
+        }
+        let forward = try library(reversed: false)
+        let backward = try library(reversed: true)
+        for kind: DiscoveredCopyKind in [.hook, .caption, .voc] {
+            let original = DiscoveredCopyCollector.collect(from: forward, kinds: [kind])
+            try expectEqual(original, DiscoveredCopyCollector.collect(from: backward, kinds: [kind]))
+            try expectEqual(original.first?.body, kind == .voc ? "Sample from 00 a" : "Opening line 00")
+        }
+        try expectEqual(DiscoveredCopyCollector.autoDraftScript(from: forward, topic: nil),
+                        DiscoveredCopyCollector.autoDraftScript(from: backward, topic: nil))
+    }
+
+    static func testDistinctDraftPoints() throws {
+        let quote = "Please add a grinder because this is frustrating."
+        let hook = try metricVideo("hook", ["hookType": "Demo", "title": "Start with fresh beans",
+            "savedComments": [["commentId": "shared", "text": quote, "scrapedAt": 1]]])
+        let caption = try metricVideo("caption", ["views": 500, "title": "Weigh the beans before grinding"])
+        let draft = DiscoveredCopyCollector.autoDraftScript(from: Library(videos: [caption, hook]), topic: nil)
+        try expectEqual(draft.components(separatedBy: quote).count, 2)
+        try expect(draft.contains("2. Weigh the beans before grinding"), "The unused top caption should supply the second point")
+        try expect(draft.contains("3. Close with a single"), "Missing fallback point")
+    }
+
+    static func testDraftHookEvidence() throws {
+        func video(ocr: [String], manualCTA: String) throws -> Video {
+            let deconstruction = CreativeDeconstruction(hookType: "Demo", hookSummary: CreativeDeconstruction.metadataOnlySummary,
+                creativeFormat: "Tutorial", marketingAngle: "Tea", appRevealTiming: "start", cta: "Subscribe",
+                onScreenHookText: ocr, transcriptExcerpt: "", generatedByModel: false)
+            return try metricVideo("clip", ["hookType": "  ", "ctaText": manualCTA, "title": "Brew tea without guessing",
+                "deconstructionJson": String(decoding: try JSONEncoder().encode(deconstruction), as: UTF8.self)])
+        }
+        let ctaOnly = try metricVideo("cta", ["views": 500, "ctaText": "Sign up"])
+        for hasOCR in [false, true] {
+            let rows = try [ctaOnly, video(ocr: hasOCR ? ["  ", "Stop boiling the leaves"] : [], manualCTA: hasOCR ? " " : " None detected ")]
+            let library = Library(videos: rows)
+            let hooks = DiscoveredCopyCollector.collect(from: library, kinds: [.hook])
+            try expectEqual(hooks.map(\.title), ["Hook", "Demo"])
+            try expectEqual(hooks.first?.body, "CTA: Sign up")
+            let title = "Brew tea without guessing"
+            try expectEqual(hooks.last?.body, hasOCR ? "Stop boiling the leaves\n\(title)\nCTA: Subscribe" : title)
+            let draft = DiscoveredCopyCollector.autoDraftScript(from: library, topic: nil)
+            try expectEqual(draft.components(separatedBy: "\n").first, hasOCR ? "Stop boiling the leaves" : title)
+        }
+    }
+
+    static func testDraftTopicAttribution() throws {
+        let tea = try metricVideo("tea", ["title": "Steep green tea slowly", "topic": "Tea"])
+        let coffee = try metricVideo("coffee", ["title": "Grind your coffee beans", "topic": "Coffee"])
+        let unknown = try metricVideo("unknown", ["title": "Start with fresh water"])
+        for (rows, selected, label): ([Video], String?, String) in [
+            ([tea], nil, "Tea"), ([tea, coffee], nil, "your niche"), ([tea, unknown], nil, "your niche"),
+            ([], nil, "your niche"), ([tea, coffee], "  Tea  ", "Tea")
+        ] {
+            let draft = DiscoveredCopyCollector.autoDraftScript(from: Library(videos: rows), topic: selected)
+            try expect(draft.contains("move the needle in \(label):"), "Wrong topic in \(draft)")
+        }
+    }
+}

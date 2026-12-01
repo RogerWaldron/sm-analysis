@@ -552,3 +552,15 @@ Run the Swift catalog suite, build the macOS app and verify its code signature.
 | FP-485 | Recognize handles at token boundaries and exclude terminal sentence periods from extracted names. Exercise email addresses, a bare at-sign, dotted names and punctuation variants through the report. |
 
 Run the Swift catalog suite, build the app and verify its code signature.
+
+## Video Creator evidence selection at 81f87aa
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-486 | Limit the ranked eligible matches per source after applying the drawer query. Test ineligible high-ranked rows and matching results beyond each source limit. |
+| FP-487 | Order equal-view posts by catalog identity and equal-like quotes by post and comment identity. Reverse inputs at the cutoff and compare both visible selections and the generated draft. |
+| FP-488 | Select distinct first sentences across the opener, numbered points and fallback copy. Exercise a comment with multiple classifications and a leading caption available after a hook opener. |
+| FP-489 | Normalize hook annotations and status markers at the catalog boundary. Use the first usable hook line for the draft and preserve real CTA detail in the drawer. Test blank overrides, the fallback analyzer and OCR. |
+| FP-490 | Use the trimmed selected niche when supplied. With All niches, use a common evidence topic when available and the generic label for mixed or missing evidence. Exercise mixed, single and explicitly selected topics. |
+
+Run the Swift catalog suite, build the macOS app and verify its code signature.

@@ -5,6 +5,13 @@ import Speech
 import Vision
 
 struct CreativeDeconstruction: Codable, Equatable, Sendable {
+    static let metadataOnlySummary = "Analyzed from caption and metadata (no on-screen text or transcript detected)."
+
+    static func nonblank(_ raw: String?) -> String? {
+        guard let text = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+        return text
+    }
+
     let hookType: String
     let hookSummary: String
     let creativeFormat: String
@@ -14,6 +21,17 @@ struct CreativeDeconstruction: Codable, Equatable, Sendable {
     let onScreenHookText: [String]
     let transcriptExcerpt: String
     let generatedByModel: Bool
+}
+
+extension Video {
+    var resolvedHookType: String? {
+        CreativeDeconstruction.nonblank(hookType) ?? CreativeDeconstruction.nonblank(parsedDeconstruction?.hookType)
+    }
+
+    var resolvedCTA: String? {
+        let text = CreativeDeconstruction.nonblank(ctaText) ?? CreativeDeconstruction.nonblank(parsedDeconstruction?.cta)
+        return text?.lowercased() == "none detected" ? nil : text
+    }
 }
 
 @Generable
@@ -229,7 +247,7 @@ enum CreativeDeconstructor {
 
         let hookSummary = !ocrLines.isEmpty
             ? "Opening on-screen text (0–3s): \"\(ocrLines.prefix(3).joined(separator: " · "))\"."
-            : (!transcript.isEmpty ? "Opening spoken line: \"\(String(transcript.prefix(140)))\"" : "Analyzed from caption and metadata (no on-screen text or transcript detected).")
+            : (!transcript.isEmpty ? "Opening spoken line: \"\(String(transcript.prefix(140)))\"" : CreativeDeconstruction.metadataOnlySummary)
 
         return CreativeDeconstruction(
             hookType: hookType,

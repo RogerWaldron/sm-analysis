@@ -255,160 +255,133 @@ enum DiscoveredCopyCollector {
     }
 
     static func visibleSnippets(in library: Library, topic: String?, kind: DiscoveredCopyKind, search: String) -> [DiscoveredCopySnippet] {
-        let query = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let snippets = collect(from: library, topic: topic, kinds: [kind])
-        guard !query.isEmpty else { return snippets }
-        return snippets.filter { snippet in
-            snippet.title.lowercased().contains(query) || snippet.body.lowercased().contains(query)
-                || snippet.sourceLabel.lowercased().contains(query)
-        }
+        collect(from: library, topic: topic, kinds: [kind], search: search)
     }
 
     static func collect(from library: Library, topic: String? = nil,
-                        kinds: [DiscoveredCopyKind] = DiscoveredCopyKind.allCases) -> [DiscoveredCopySnippet] {
-        let selectedTopic = topic.flatMap { AnalyticsCore.normalizedTerm($0).isEmpty ? nil : $0 }
+                        kinds: [DiscoveredCopyKind] = DiscoveredCopyKind.allCases, search: String = "",
+                        includeHookCTA: Bool = true) -> [DiscoveredCopySnippet] {
+        let selectedTopic = CreativeDeconstruction.nonblank(topic)
         let scopedVideos = library.researchVideos(for: selectedTopic)
-
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         var snippets: [DiscoveredCopySnippet] = []
+
+        func appendMatches<Row>(from rows: [Row], limit: Int, snippet: (Row) -> DiscoveredCopySnippet?) {
+            var added = 0
+            for row in rows {
+                guard let item = snippet(row) else { continue }
+                guard query.isEmpty || item.title.lowercased().contains(query) || item.body.lowercased().contains(query)
+                    || item.sourceLabel.lowercased().contains(query) else { continue }
+                snippets.append(item)
+                added += 1
+                if added == limit { break }
+            }
+        }
 
         for kind in kinds {
             switch kind {
             case .hook:
-                let hookVideos = scopedVideos
-                    .filter { $0.parsedDeconstruction != nil || $0.hookType != nil || $0.ctaText != nil }
-                    .sorted { ($0.views ?? -1) > ($1.views ?? -1) }
-                for video in hookVideos.prefix(25) {
-                    let decon = video.parsedDeconstruction
-                    let hookType = video.hookType ?? decon?.hookType ?? "Hook"
-                    var lines: [String] = []
-                    if let ocr = decon?.onScreenHookText, !ocr.isEmpty {
-                        lines.append(ocr.prefix(3).joined(separator: " "))
-                    }
-                    if let summary = decon?.hookSummary, !summary.isEmpty {
-                        lines.append(summary)
-                    } else if let title = video.title, !title.isEmpty {
-                        lines.append(title)
-                    }
-                    if let cta = video.ctaText ?? decon?.cta, !cta.isEmpty, cta.lowercased() != "none detected" {
-                        lines.append("CTA: \(cta)")
-                    }
-                    let body = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !body.isEmpty else { continue }
-                    snippets.append(
-                        DiscoveredCopySnippet(
-                            id: "hook:\(video.postKey)",
-                            kind: .hook,
-                            title: hookType,
-                            body: body,
-                            sourceLabel: "@\(video.handle)",
-                            topic: selectedTopic ?? video.topic,
-                            metricBadge: video.views.map { "\(SwissNumber.compact($0)) views" }
-                        )
-                    )
+                let hookVideos = scopedVideos.filter { $0.parsedDeconstruction != nil || $0.resolvedHookType != nil || $0.resolvedCTA != nil }
+                appendMatches(from: hookVideos.sorted(by: Video.byViewsThenKey), limit: 25) { video in
+                    let analysis = video.parsedDeconstruction
+                    let ocr = (analysis?.onScreenHookText ?? []).lazy.compactMap(CreativeDeconstruction.nonblank).prefix(3).joined(separator: " ")
+                    let summary = CreativeDeconstruction.nonblank(analysis?.hookSummary)
+                    let description = summary == CreativeDeconstruction.metadataOnlySummary ? nil : summary
+                    var lines = [CreativeDeconstruction.nonblank(ocr), description ?? CreativeDeconstruction.nonblank(video.title)].compactMap { $0 }
+                    if includeHookCTA, let cta = video.resolvedCTA { lines.append("CTA: \(cta)") }
+                    guard !lines.isEmpty else { return nil }
+                    return DiscoveredCopySnippet(id: "hook:\(video.postKey)", kind: .hook, title: video.resolvedHookType ?? "Hook",
+                        body: lines.joined(separator: "\n"), sourceLabel: "@\(video.handle)", topic: selectedTopic ?? video.topic,
+                        metricBadge: video.views.map { "\(SwissNumber.compact($0)) views" })
                 }
             case .opportunity:
-                let report = CommentOpportunityAnalyzer.analyze(
-                    videos: scopedVideos,
-                    customKeywords: library.opportunityKeywords,
-                    selectedTopic: selectedTopic
-                )
-                for match in report.allMatches.prefix(30) {
-                    snippets.append(
-                        DiscoveredCopySnippet(
-                            id: "opp:\(match.id)",
-                            kind: .opportunity,
-                            title: "\(match.category.rawValue) · \(match.matchedTrigger)",
-                            body: match.commentText,
-                            sourceLabel: "@\(match.videoHandle)",
-                            topic: match.videoTopic,
-                            metricBadge: match.likes.flatMap { $0 > 0 ? "\(SwissNumber.compact($0)) likes" : nil }
-                        )
-                    )
+                let report = CommentOpportunityAnalyzer.analyze(videos: scopedVideos, customKeywords: library.opportunityKeywords,
+                                                               selectedTopic: selectedTopic)
+                appendMatches(from: report.allMatches, limit: 30) { match in
+                    DiscoveredCopySnippet(id: "opp:\(match.id)", kind: .opportunity,
+                        title: "\(match.category.rawValue) · \(match.matchedTrigger)", body: match.commentText,
+                        sourceLabel: "@\(match.videoHandle)", topic: match.videoTopic,
+                        metricBadge: match.likes.flatMap { $0 > 0 ? "\(SwissNumber.compact($0)) likes" : nil })
                 }
             case .voc:
-                let vocEntries: [(video: Video, comment: SavedComment)] = scopedVideos
-                    .flatMap { video in video.usableComments.map { (video: video, comment: $0) } }
-                    .sorted { ($0.comment.likes ?? -1) > ($1.comment.likes ?? -1) }
-                for entry in vocEntries.prefix(30) {
-                    snippets.append(
-                        DiscoveredCopySnippet(
-                            id: "voc:\(entry.video.postKey):\(entry.comment.id)",
-                            kind: .voc,
-                            title: "Verbatim Comment",
-                            body: entry.comment.text,
-                            sourceLabel: "@\(entry.video.handle)",
-                            topic: selectedTopic ?? entry.video.topic,
-                            metricBadge: entry.comment.likes.flatMap { $0 > 0 ? "\(SwissNumber.compact($0)) likes" : nil }
-                        )
-                    )
+                let entries = scopedVideos.flatMap { video in video.usableComments.map { (video: video, comment: $0) } }
+                let ranked = entries.sorted { lhs, rhs in
+                    let leftLikes = lhs.comment.likes ?? -1
+                    let rightLikes = rhs.comment.likes ?? -1
+                    if leftLikes != rightLikes { return leftLikes > rightLikes }
+                    return (lhs.video.platform.rawValue, lhs.video.postId, lhs.comment.id)
+                        < (rhs.video.platform.rawValue, rhs.video.postId, rhs.comment.id)
+                }
+                appendMatches(from: ranked, limit: 30) { entry in
+                    DiscoveredCopySnippet(id: "voc:\(entry.video.postKey):\(entry.comment.id)", kind: .voc,
+                        title: "Verbatim Comment", body: entry.comment.text, sourceLabel: "@\(entry.video.handle)",
+                        topic: selectedTopic ?? entry.video.topic,
+                        metricBadge: entry.comment.likes.flatMap { $0 > 0 ? "\(SwissNumber.compact($0)) likes" : nil })
                 }
             case .caption:
-                let topCaptions = scopedVideos
-                    .filter { !($0.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
-                    .sorted { ($0.views ?? -1) > ($1.views ?? -1) }
-                for video in topCaptions.prefix(25) {
-                    let cleanTitle = (video.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard cleanTitle.count >= 10 else { continue }
-                    snippets.append(
-                        DiscoveredCopySnippet(
-                            id: "cap:\(video.postKey)",
-                            kind: .caption,
-                            title: video.isLikelyAd ? "Ad Copy" : "Viral Caption",
-                            body: cleanTitle,
-                            sourceLabel: "@\(video.handle)",
-                            topic: selectedTopic ?? video.topic,
-                            metricBadge: video.views.map { "\(SwissNumber.compact($0)) views" }
-                        )
-                    )
+                appendMatches(from: scopedVideos.sorted(by: Video.byViewsThenKey), limit: 25) { video in
+                    guard let title = CreativeDeconstruction.nonblank(video.title), title.count >= 10 else { return nil }
+                    return DiscoveredCopySnippet(id: "cap:\(video.postKey)", kind: .caption,
+                        title: video.isLikelyAd ? "Ad Copy" : "Viral Caption", body: title, sourceLabel: "@\(video.handle)",
+                        topic: selectedTopic ?? video.topic, metricBadge: video.views.map { "\(SwissNumber.compact($0)) views" })
                 }
             }
         }
-
         return snippets
     }
 
     /// Auto-builds a crisp 30-second numbered-point teaser script directly from discovered catalog signals.
     static func autoDraftScript(from library: Library, topic: String?) -> String {
-        let snippets = collect(from: library, topic: topic)
-        let label = topic?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-            ? topic!
-            : (snippets.first?.topic ?? "your niche")
+        let snippets = collect(from: library, topic: topic, includeHookCTA: false)
+        let label: String
+        if let selected = CreativeDeconstruction.nonblank(topic) {
+            label = selected
+        } else if let first = CreativeDeconstruction.nonblank(snippets.first?.topic),
+                  snippets.allSatisfy({ AnalyticsCore.normalizedTerm($0.topic ?? "") == AnalyticsCore.normalizedTerm(first) }) {
+            label = first
+        } else {
+            label = "your niche"
+        }
 
         let hooks = snippets.filter { $0.kind == .hook }
         let opps = snippets.filter { $0.kind == .opportunity }
         let vocs = snippets.filter { $0.kind == .voc }
         let captions = snippets.filter { $0.kind == .caption }
 
-        let openerLine: String
-        if let firstHook = hooks.first {
-            openerLine = firstSentence(of: firstHook.body)
-        } else if let firstCap = captions.first {
-            openerLine = firstSentence(of: firstCap.body)
-        } else {
-            openerLine = "Most people struggle with \(label) because they start with the wrong system."
+        func scriptLine(_ snippet: DiscoveredCopySnippet) -> String {
+            if snippet.kind == .hook, let firstLine = snippet.body.split(whereSeparator: \.isNewline).first {
+                return firstSentence(of: String(firstLine))
+            }
+            return firstSentence(of: snippet.body)
         }
 
+        let openerLine = (hooks.first ?? captions.first).map(scriptLine)
+            ?? "Most people struggle with \(label) because they start with the wrong system."
+        var used = Set([openerLine.lowercased()])
         var points: [String] = []
-        for opp in opps.prefix(2) {
-            points.append(firstSentence(of: opp.body))
+        func addPoints(from candidates: [DiscoveredCopySnippet], limit: Int) {
+            let target = min(3, points.count + limit)
+            for candidate in candidates {
+                guard points.count < target else { break }
+                let line = scriptLine(candidate)
+                if used.insert(line.lowercased()).inserted { points.append(line) }
+            }
         }
-        for hook in hooks.dropFirst().prefix(2) where points.count < 3 {
-            points.append(firstSentence(of: hook.body))
-        }
-        for voc in vocs.prefix(2) where points.count < 3 {
-            points.append(firstSentence(of: voc.body))
-        }
-        for cap in captions.dropFirst().prefix(3) where points.count < 3 {
-            points.append(firstSentence(of: cap.body))
-        }
+
+        addPoints(from: opps, limit: 2)
+        addPoints(from: hooks, limit: 2)
+        addPoints(from: vocs, limit: 2)
+        addPoints(from: captions, limit: 3)
 
         let fallbackPoints = [
             "Lead with the sharpest pain point your audience already voices in comments.",
             "Show one concrete visual proof moment before pitching any feature.",
             "Close with a single low-friction action they can try in under sixty seconds.",
+            "Demonstrate the first step using one example your audience can follow.",
         ]
-        while points.count < 3 {
-            points.append(fallbackPoints[points.count])
+        for line in fallbackPoints.dropFirst(points.count) + fallbackPoints.prefix(points.count) {
+            guard points.count < 3 else { break }
+            if used.insert(line.lowercased()).inserted { points.append(line) }
         }
 
         return """

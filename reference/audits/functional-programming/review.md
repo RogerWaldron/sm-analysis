@@ -1821,3 +1821,29 @@ The scoped review is complete. The dashboard reads saved comment rows from the c
 All 227 Swift catalog tests passed. Verification used saved comment fixtures, entity filters and the deterministic brief generator. It did not exercise interactive dashboard controls or live comment scraping.
 
 The macOS app built and passed strict code-signature verification. FP-483 through FP-485 are closed in the working tree.
+
+## Video Creator evidence selection at 81f87aa
+
+Trace the Video Creator evidence list from the catalog and opportunity analyzer to suggestions and the draft that receives the selected evidence. Check ranking, eligibility, identity and provenance.
+
+FP-486 is open. The copy drawer applies its search after truncating each source to 25 or 30 rows. Hooks and captions also apply eligibility checks after truncation. A matching quote at position 31 cannot be found, and 25 short captions or empty hook records can hide the first usable script opener. Apply eligibility and search before the existing limits.
+
+FP-487 is open. Equal view counts on hooks and captions, or equal like counts on quotes, preserve whichever catalog row arrived first. Reversing the same evidence can replace the opener or the visible sample. Complete these orderings with the existing post identity and the saved comment identity.
+
+FP-488 is open. Auto-Draft can use one comment as two opportunity categories and again as a verbatim quote, filling three numbered points with the same sentence. It also always skips the leading caption even when a hook supplied the opener. Select distinct rendered sentences and consume the first caption only if its text was used.
+
+FP-489 is open. The hook collector treats whitespace and deconstructor status text as script evidence. A blank manual annotation masks a saved hook or CTA. A padded “None detected” becomes a CTA, and the deconstructor's metadata-only sentence can replace the real caption. The draft can also flatten OCR, analysis and the CTA label into one opening line. Resolve meaningful hook text before building the drawer body and use the first hook line for the draft.
+
+FP-490 is open. With All niches selected, Auto-Draft uses the first snippet's topic to label the entire script, including points from unrelated niches. Preserve explicit topic scope and infer a specific label only when the source evidence agrees.
+
+Scoped inspection is complete. The drawer uses visibleSnippets for search and passes a chosen body to Use or Append. Auto-Draft and the initial empty draft call autoDraftScript. Catalog topic membership and comment classification already run before evidence selection. Collection ordering applies to FP-487. Function composition applies to filtering, annotation fallback, point selection and topic labeling. This review ends at the generated script.
+
+| ID | Verified outcome |
+| --- | --- |
+| FP-486 | Empty hook bodies and short captions no longer consume the 25 available places. Each of the four source searches returned a matching post ranked 31st. Unfiltered counts retained their 25- or 30-item limits. [Collector](../../../mac/Catalog/VideoCreatorEngine.swift#L269) · [Regression](../../../tests/CatalogMutationTests.swift#L3682) |
+| FP-487 | Reversing 31 tied posts and reversing their tied comments returned identical hook, caption and quote lists at the cutoffs. Both orders produced the same script. [Regression](../../../tests/CatalogMutationTests.swift#L3700) |
+| FP-488 | A comment qualifying as a frustration, a request and a verbatim quote supplied one point. The highest-view caption supplied the next point after a different post supplied the opener. [Point selection](../../../mac/Catalog/VideoCreatorEngine.swift#L362) · [Regression](../../../tests/CatalogMutationTests.swift#L3722) |
+| FP-489 | A blank manual hook used its saved classification. OCR or the real caption supplied the opener. A blank CTA inherited the saved CTA while the padded missing marker supplied none. A CTA-only row remained usable in the drawer and was skipped when choosing an opener. [Regression](../../../tests/CatalogMutationTests.swift#L3733) |
+| FP-490 | An explicit topic was trimmed and retained. All niches used a specific label for a common known topic and the generic label for mixed topics, an unknown source topic or an empty catalog. [Draft generation](../../../mac/Catalog/VideoCreatorEngine.swift#L334) · [Regression](../../../tests/CatalogMutationTests.swift#L3755) |
+
+All 232 Swift catalog tests passed, including five new regressions. The macOS app built and passed strict code-signature verification. Tests exercised the collector and script used by the drawer and Auto-Draft. Interactive editing and video rendering were outside this run. FP-486 through FP-490 are closed in the working tree.

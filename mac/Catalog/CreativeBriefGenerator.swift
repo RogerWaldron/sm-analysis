@@ -42,17 +42,11 @@ extension BriefReferenceItem {
 
     private init(key: PostKey, handle: CreatorHandle, title: String, url: String, views: Int?, likes: Int?,
                  window: RankingWindow, catalog: Video?, outlierNote: String?) {
-        func text(_ value: String?) -> String? {
-            guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
-            return value
-        }
-        let analysis = catalog?.parsedDeconstruction
-        let cta = text(catalog?.ctaText) ?? text(analysis?.cta)
         self.init(id: key.description, platformLabel: key.platform.displayName, handle: handle.rawValue,
                   title: title, url: url, views: views, likes: likes,
-                  hookType: text(catalog?.hookType) ?? text(analysis?.hookType), rankingWindow: window,
-                  creativeFormat: text(catalog?.marketingFormat) ?? text(analysis?.creativeFormat),
-                  cta: cta?.lowercased() == "none detected" ? nil : cta,
+                  hookType: catalog?.resolvedHookType, rankingWindow: window,
+                  creativeFormat: CreativeDeconstruction.nonblank(catalog?.marketingFormat) ?? CreativeDeconstruction.nonblank(catalog?.parsedDeconstruction?.creativeFormat),
+                  cta: catalog?.resolvedCTA,
                   outlierNote: outlierNote, sampleComments: catalog?.usableComments.map(\.text) ?? [])
     }
 }
