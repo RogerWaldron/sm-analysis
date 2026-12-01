@@ -700,7 +700,8 @@ struct Video: Decodable, Identifiable, Sendable {
     }
 
     var allObservedSessions: [SessionContext] {
-        (observedSessions + [session] + windowMemberships.map(\.session)).uniqued()
+        let seriesSessions = scopedMetrics.compactMap { $0.allAccounts ? nil : $0.session }
+        return (observedSessions + [session] + seriesSessions + windowMemberships.map(\.session)).uniqued()
     }
 
     func observedIn(_ scope: SessionDataScope) -> Bool {
@@ -716,16 +717,21 @@ struct Video: Decodable, Identifiable, Sendable {
     }
 
     func projected(in scope: SessionDataScope) -> Video? {
-        guard observedIn(scope) else { return nil }
-        if allObservedSessions.allSatisfy(scope.matches) { return self }
+        let sessions = allObservedSessions
+        guard sessions.contains(where: scope.matches) else { return nil }
         var result = self
         result.scopedMetrics = scopedMetrics.filter { scope.matches($0.session) && (!$0.allAccounts || scope == .allAccounts) }
         result.observedSessions = observedSessions.filter(scope.matches)
         result.windowMemberships = windowMemberships.filter { scope.matches($0.session) }
         result.rankHistory = rankHistory.filter { scope.matches($0.session) }
+        result.windowRemovals = windowRemovals.filter { scope.matches($0.session) }
 
-        let series = scopedMetrics.first {
+        var series = scopedMetrics.first {
             $0.allAccounts == (scope == .allAccounts) && scope.matches($0.session)
+        }
+        if series == nil && scope == .allAccounts,
+           Set(sessions.filter(scope.matches).map(SessionDataScope.init(session:))).count == 1 {
+            series = scopedMetrics.first { !$0.allAccounts && scope.matches($0.session) }
         }
         if let series, let latest = series.snapshots.last {
             result.session = series.session
@@ -747,9 +753,12 @@ struct Video: Decodable, Identifiable, Sendable {
             result.momentum = ViewMomentum(previousViews: series.previousViews, previousViewsAt: series.previousViewsAt,
                                            viewsDelta: change?.views, viewsDeltaPercent: change?.fraction)
             result.snapshots = series.snapshots
-        } else {
+        } else if !sessions.allSatisfy(scope.matches) {
             // Older CLI payloads identify the latest observation but do not label its history.
             guard scope.matches(session) else { return nil }
+            result.latestTotals = nil
+            result.lastObservedAt = checkedAt
+            result.adDisclosedAt = nil
             result.momentum = nil
             result.viewsPerDay = nil
             result.snapshots = nil

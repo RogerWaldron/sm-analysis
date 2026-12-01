@@ -149,7 +149,9 @@ struct NicheScorecardView: View {
         .navigationTitle("Compare Niches")
         .onAppear {
             scope = savedNiches.count >= 2 ? .keptNiches : .allTopics
-            dataScope = SessionDataScope.preferredScope(videos: library.videos, allowAllAccounts: true)
+            let choices = SessionDataScope.availableScopes(in: library.videos, includeAllAccountsOption: true)
+            let preferred = SessionDataScope.preferredScope(videos: library.videos, allowAllAccounts: true)
+            dataScope = SessionDataScope.preferredAvailableScope(choices.map(\.scope), retaining: preferred)
         }
     }
 

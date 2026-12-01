@@ -143,6 +143,12 @@ struct NicheSearchResponse: Sendable {
     let totalIndexed: Int?
     let fetchedAt: Date
 
+    func forPlatform(_ platform: Platform, source: NicheSourceMode, indexed: Int?) -> Self {
+        let selected = posts.filter { $0.platform == platform }
+        let rows = source == .ownDB ? selected : selected.enumerated().map { $0.element.withRank($0.offset + 1) }
+        return Self(query: query, posts: rows, totalIndexed: indexed, fetchedAt: fetchedAt)
+    }
+
     var organicPosts: [NichePost] {
         posts.filter { !$0.isLikelyAd }
     }
@@ -837,6 +843,22 @@ enum NicheSourceMode: String, CaseIterable, Identifiable {
     case alexandria = "Alexandria"
 
     var id: String { rawValue }
+
+    func resultLibrary(_ library: Library, scope: SessionDataScope) -> Library {
+        self == .ownDB ? library.scoped(to: scope) : library
+    }
+}
+
+extension Library {
+    func nicheStatsTargets(for visible: Set<PostKey>) -> (videos: [Video], incompleteCount: Int) {
+        let candidates = videos.filter { visible.contains($0.postKey) }
+        let incomplete = candidates.filter { video in
+            video.handle.isPlaceholder || video.views == nil || video.likes == nil ||
+            video.publishedAt == nil || video.title == nil || video.title?.hasPrefix("Post ") == true
+        }
+        let targets = incomplete.isEmpty ? candidates : incomplete
+        return (Array(targets.prefix(40)), incomplete.count)
+    }
 }
 
 struct ScrapedNicheUser: Identifiable, Sendable {
@@ -903,9 +925,21 @@ enum AnalysisState: Sendable {
 final class NicheExplorerCoordinator {
     var status: ExplorerStatus = .idle
     var analysisState: AnalysisState = .idle
+    var activeCreatorFilter: CreatorHandle?
+    var activeHashtag: String?
+    var selectedIDs = Set<PostKey>()
+    var inspectingVideo: Video?
 
     @ObservationIgnored private var operationTask: Task<Void, Never>?
     @ObservationIgnored private var analysisTask: Task<Void, Never>?
+
+    func resetResults() {
+        resetAnalysis()
+        activeCreatorFilter = nil
+        activeHashtag = nil
+        selectedIDs.removeAll()
+        inspectingVideo = nil
+    }
 
     func resetAnalysis() {
         analysisTask?.cancel()
@@ -971,8 +1005,22 @@ final class NicheExplorerCoordinator {
     }
 }
 
+struct NicheExplorerWorkspace: View {
+    let library: Library
+    let content: (Library, Binding<NicheSourceMode>, Binding<SessionDataScope>) -> NicheExplorerView
+    @State private var sourceMode: NicheSourceMode = .ownDB
+    @State private var dataScope: SessionDataScope = .anonymous
+
+    var body: some View {
+        content(sourceMode.resultLibrary(library, scope: dataScope), $sourceMode, $dataScope)
+    }
+}
+
 struct NicheExplorerView: View {
     let library: Library
+    let sourceLibrary: Library
+    @Binding var sourceMode: NicheSourceMode
+    @Binding var dataScope: SessionDataScope
     @Binding var query: String
     @Binding var platformFilter: Platform
     let onImport: ([NichePost], String, String, SessionContext) async throws -> Int
@@ -982,26 +1030,20 @@ struct NicheExplorerView: View {
     let onSetTracking: (CreatorHandle, Platform, Bool, Bool) async throws -> Void
     var onSyncStats: (([Video], String) async throws -> (videosUpdated: Int, followersUpdated: Int))? = nil
 
-    @State private var sourceMode: NicheSourceMode = .ownDB
     @State private var selectedWindow: RankingWindow = .tiktok
     @State private var apiSort: NicheSort = .views
     @State private var sessionProfiles: [ResearchSessionProfile] = ResearchSessionStore.loadProfiles()
     @State private var activeSessionID: String? = ResearchSessionStore.activeProfileID(for: .tiktok)
-    @State private var dataScope: SessionDataScope = .anonymous
     @State private var showSessionSheet = false
     @State private var contentFilter: NicheContentFilter = .all
     @State private var topCreatorsMode: TopCreatorsMode = .fromWinningVideos
-    @State private var activeCreatorFilter: CreatorHandle?
     @State private var outliersOnly = false
     @State private var favoritesOnly = false
-    @State private var activeHashtag: String?
     @State private var localSort: NicheLocalSort = .apiOrder
     @State private var resultLimit = 20
     @State private var response: NicheSearchResponse?
     @State private var coordinator = NicheExplorerCoordinator()
-    @State private var selectedIDs = Set<PostKey>()
     @State private var generatedBrief: CreativeBrief?
-    @State private var inspectingVideo: Video?
     @State private var showKeySheet = false
 
     private var status: ExplorerStatus { coordinator.status }
@@ -1018,9 +1060,9 @@ struct NicheExplorerView: View {
     private var normalizedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
 
     private var savedQueries: [String] {
-        let s = library.nicheSuggestions.map(\.query)
-        let u = library.nicheCreators.map(\.query)
-        let t = library.videos.compactMap(\.topic).map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
+        let s = sourceLibrary.nicheSuggestions.map(\.query)
+        let u = sourceLibrary.nicheCreators.map(\.query)
+        let t = sourceLibrary.videos.flatMap(\.searchTerms).map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
         return Array(Set(s + u + t)).sorted()
     }
 
@@ -1065,16 +1107,21 @@ struct NicheExplorerView: View {
         }
     }
 
-    private var rawQueryVideos: [Video] {
-        let q = normalizedQuery
-        guard !q.isEmpty else { return [] }
-        return library.videos.filter { video in
-            video.matchesInAnySession { AnalyticsCore.video($0, matchesTerm: q, includeHandle: true) }
-        }
+    private var sourceCandidates: [Video] {
+        sourceLibrary.videos.filter { $0.platform == platformFilter }
+    }
+
+    private func matchesQuery(_ video: Video, in scope: SessionDataScope) -> Bool {
+        video.matchesTerm(normalizedQuery, in: scope, includeHandle: true)
+    }
+
+    private var ownDBQueryVideos: [Video] {
+        guard !normalizedQuery.isEmpty else { return [] }
+        return library.videos.filter { matchesQuery($0, in: dataScope) }
     }
 
     private var ownDBWindowSplit: WindowPartition {
-        library.windowPartition(forTerm: normalizedQuery, window: selectedWindow, scope: dataScope)
+        library.windowPartition(forTerm: normalizedQuery, window: selectedWindow, videos: ownDBQueryVideos, scope: dataScope)
     }
 
     private var ownDBResponse: NicheSearchResponse? {
@@ -1123,20 +1170,10 @@ struct NicheExplorerView: View {
 
     private var activeResponse: NicheSearchResponse? {
         guard let base = baseResponse else { return nil }
-        let filtered = base.posts.filter { post in
-            post.platform == platformFilter
-        }.enumerated().map { idx, post in
-            post.withRank(idx + 1)
-        }
         let indexed: Int? = sourceMode == .ownDB
             ? library.videos.filter { $0.platform == platformFilter }.count
             : (platformFilter == .tiktok ? base.totalIndexed : Optional(0))
-        return NicheSearchResponse(
-            query: base.query,
-            posts: filtered,
-            totalIndexed: indexed,
-            fetchedAt: base.fetchedAt
-        )
+        return base.forPlatform(platformFilter, source: sourceMode, indexed: indexed)
     }
 
     private var cohortPosts: [NichePost] {
@@ -1174,10 +1211,10 @@ struct NicheExplorerView: View {
     }
 
     private var visiblePosts: [NichePost] {
-        let byCreator = activeCreatorFilter.map { handle in
+        let byCreator = coordinator.activeCreatorFilter.map { handle in
             cohortPosts.filter { $0.handle == handle }
         } ?? cohortPosts
-        let byTag = activeHashtag.map { tag in
+        let byTag = coordinator.activeHashtag.map { tag in
             byCreator.filter { $0.hashtags.contains(tag) }
         } ?? byCreator
         let filtered = outliersOnly ? byTag.filter { cohortOutliers[$0.id] != nil } : byTag
@@ -1231,8 +1268,8 @@ struct NicheExplorerView: View {
                 let assignedNames = [ResearchSessionStore.resolveProfile(forPlatform: platformFilter, term: query, fallbackToActive: true).profile?.name].compactMap { $0 }
                 DataSourceBanner(
                     scope: $dataScope,
-                    videos: rawQueryVideos.filter { $0.platform == platformFilter },
-                    assignedAccountNames: assignedNames
+                    videos: sourceCandidates,
+                    assignedAccountNames: assignedNames, matching: matchesQuery
                 )
                 SwissHairline()
             }
@@ -1241,13 +1278,13 @@ struct NicheExplorerView: View {
             contentArea
         }
         .onAppear {
-            dataScope = SessionDataScope.preferredScope(forPlatform: platformFilter, term: query, videos: rawQueryVideos)
+            dataScope = SessionDataScope.preferredScope(forPlatform: platformFilter, term: query, videos: sourceCandidates, matching: matchesQuery)
         }
         .onChange(of: query) { _, newQuery in
-            dataScope = SessionDataScope.preferredScope(forPlatform: platformFilter, term: newQuery, videos: rawQueryVideos)
+            dataScope = SessionDataScope.preferredScope(forPlatform: platformFilter, term: newQuery, videos: sourceCandidates, matching: matchesQuery)
         }
         .onChange(of: platformFilter) { _, newPlatform in
-            dataScope = SessionDataScope.preferredScope(forPlatform: newPlatform, term: query, videos: rawQueryVideos)
+            dataScope = SessionDataScope.preferredScope(forPlatform: newPlatform, term: query, videos: sourceCandidates, matching: matchesQuery)
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         .background(SwissColor.canvas)
@@ -1264,80 +1301,45 @@ struct NicheExplorerView: View {
         .onReceive(NotificationCenter.default.publisher(for: ResearchSessionStore.didChangeNotification)) { _ in
             sessionProfiles = ResearchSessionStore.loadProfiles()
             activeSessionID = ResearchSessionStore.activeProfileID(for: platformFilter)
-            dataScope = SessionDataScope.preferredScope(forPlatform: platformFilter, term: query, videos: rawQueryVideos.filter { $0.platform == platformFilter })
+            dataScope = SessionDataScope.preferredScope(forPlatform: platformFilter, term: query, videos: sourceCandidates, matching: matchesQuery)
         }
         .sheet(item: $generatedBrief) { brief in
             CreativeBriefSheet(brief: brief)
         }
-        .sheet(item: $inspectingVideo) { initialVideo in
-            let video = library.videos.first(where: { $0.postKey == initialVideo.postKey }) ?? initialVideo
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack(alignment: .top) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            SwissKicker("\(video.platformLabel) · @\(video.handle)")
-                            Text(video.name)
-                                .font(.system(size: 16, weight: .bold))
-                                .foregroundStyle(SwissColor.ink)
-                        }
-                        Spacer()
-                        if let onToggleFavorite {
-                            Button {
-                                toggleFavoriteWithFeedback(video, nextFavorite: !video.favorite, action: onToggleFavorite)
-                            } label: {
-                                Label(video.favorite ? "Favorited" : "Favorite", systemImage: video.favorite ? "star.fill" : "star")
-                            }
-                            .buttonStyle(SwissOutlineButtonStyle(active: video.favorite, compact: true))
-                        }
-                        Button("Close") { inspectingVideo = nil }
-                            .buttonStyle(SwissOutlineButtonStyle(compact: true))
-                    }
-                    SwissHairline(strong: true)
-                    SwissKPIStrip(items: [
-                        SwissKPIItem(label: "Views", value: video.views.map { SwissNumber.compact($0) } ?? "—", detail: video.viewsDelta.flatMap { $0 > 0 ? "+\(SwissNumber.compact($0)) delta" : nil } ?? "Total"),
-                        SwissKPIItem(label: "Likes", value: video.likes.map { SwissNumber.compact($0) } ?? "—", detail: video.likeRate.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))% rate" } ?? "—"),
-                        SwissKPIItem(label: "Comments", value: video.comments.map { SwissNumber.compact($0) } ?? "—", detail: "\(video.usableComments.count) mined"),
-                        SwissKPIItem(label: "Shares", value: video.shares.map { SwissNumber.compact($0) } ?? "—", detail: video.isLikelyAd ? "Ad / Sponsored" : "Organic"),
-                        SwissKPIItem(
-                            label: "Weighted Eng.",
-                            value: video.metrics.weightedEngagementRate.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))%" } ?? "—",
-                            detail: video.metrics.engagementRate.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))% std" } ?? "1×L 3×C 5×S"
-                        ),
-                    ])
-                    VideoRankHistoryCard(video: video, term: query, window: selectedWindow)
-                    SwissHairline()
-                    VideoSnapshotTimelineCard(video: video)
+        .sheet(item: $coordinator.inspectingVideo) { selection in
+            if let video = library.videos.first(where: { $0.postKey == selection.postKey }) {
+                inspector(for: video)
+            } else {
+                VStack {
+                    ContentUnavailableView("Video unavailable in this source", systemImage: "film")
+                    Button("Close") { coordinator.inspectingVideo = nil }
                 }
-                .padding(22)
+                .padding()
             }
-            .frame(minWidth: 500, idealWidth: 580, minHeight: 420, idealHeight: 560)
-            .background(SwissColor.surface)
         }
         .onAppear {
             if selectedWindow.platform != platformFilter {
                 selectedWindow = platformFilter == .tiktok ? .tiktok : .youtubeLong
             }
         }
-        .onChange(of: selectedWindow) { _, newWindow in
+        .onChange(of: selectedWindow) { oldWindow, newWindow in
             if platformFilter != newWindow.platform {
                 platformFilter = newWindow.platform
             }
-            activeHashtag = nil
-            activeCreatorFilter = nil
-            selectedIDs.removeAll()
+            if sourceMode == .ownDB && oldWindow.platform == newWindow.platform { coordinator.resetResults() }
+        }
+        .onChange(of: dataScope) { _, _ in
+            guard sourceMode == .ownDB else { return }
+            coordinator.resetResults()
         }
         .onChange(of: platformFilter) { _, newPlatform in
             if selectedWindow.platform != newPlatform {
                 selectedWindow = (newPlatform == .tiktok) ? .tiktok : .youtubeLong
             }
             activeSessionID = ResearchSessionStore.activeProfileID(for: newPlatform)
-            activeHashtag = nil
-            activeCreatorFilter = nil
-            selectedIDs.removeAll()
+            coordinator.resetResults()
             if let current = activeResponse, !current.posts.isEmpty {
                 runAnalysis(current, scope: contentFilter)
-            } else {
-                coordinator.resetAnalysis()
             }
         }
         .onChange(of: contentFilter) { _, newScope in
@@ -1348,10 +1350,7 @@ struct NicheExplorerView: View {
         .onChange(of: query) { _, _ in
             if coordinator.status.isSearching { coordinator.cancelAll() }
             response = nil
-            activeHashtag = nil
-            activeCreatorFilter = nil
-            selectedIDs.removeAll()
-            coordinator.resetAnalysis()
+            coordinator.resetResults()
             if sourceMode == .ownDB, !normalizedQuery.isEmpty, let base = ownDBResponse {
                 let currentCount = base.posts.filter { $0.platform == platformFilter }.count
                 if currentCount == 0 {
@@ -1367,14 +1366,55 @@ struct NicheExplorerView: View {
         }
         .onChange(of: sourceMode) { _, _ in
             if coordinator.status.isSearching { coordinator.cancelAll() }
-            activeHashtag = nil
-            activeCreatorFilter = nil
-            selectedIDs.removeAll()
-            coordinator.resetAnalysis()
+            coordinator.resetResults()
         }
         .onDisappear {
             coordinator.cancelAll()
         }
+    }
+
+    private func inspector(for video: Video) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        SwissKicker("\(video.platformLabel) · @\(video.handle)")
+                        Text(video.name)
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundStyle(SwissColor.ink)
+                    }
+                    Spacer()
+                    if let onToggleFavorite {
+                        Button {
+                            toggleFavoriteWithFeedback(video, nextFavorite: !video.favorite, action: onToggleFavorite)
+                        } label: {
+                            Label(video.favorite ? "Favorited" : "Favorite", systemImage: video.favorite ? "star.fill" : "star")
+                        }
+                        .buttonStyle(SwissOutlineButtonStyle(active: video.favorite, compact: true))
+                    }
+                    Button("Close") { coordinator.inspectingVideo = nil }
+                        .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                }
+                SwissHairline(strong: true)
+                SwissKPIStrip(items: [
+                    SwissKPIItem(label: "Views", value: video.views.map { SwissNumber.compact($0) } ?? "—", detail: video.viewsDelta.flatMap { $0 > 0 ? "+\(SwissNumber.compact($0)) delta" : nil } ?? "Total"),
+                    SwissKPIItem(label: "Likes", value: video.likes.map { SwissNumber.compact($0) } ?? "—", detail: video.likeRate.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))% rate" } ?? "—"),
+                    SwissKPIItem(label: "Comments", value: video.comments.map { SwissNumber.compact($0) } ?? "—", detail: "\(video.usableComments.count) mined"),
+                    SwissKPIItem(label: "Shares", value: video.shares.map { SwissNumber.compact($0) } ?? "—", detail: video.isLikelyAd ? "Ad / Sponsored" : "Organic"),
+                    SwissKPIItem(
+                        label: "Weighted Eng.",
+                        value: video.metrics.weightedEngagementRate.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))%" } ?? "—",
+                        detail: video.metrics.engagementRate.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))% std" } ?? "1×L 3×C 5×S"
+                    ),
+                ])
+                VideoRankHistoryCard(video: video, term: query, window: selectedWindow)
+                SwissHairline()
+                VideoSnapshotTimelineCard(video: video)
+            }
+            .padding(22)
+        }
+        .frame(minWidth: 500, idealWidth: 580, minHeight: 420, idealHeight: 560)
+        .background(SwissColor.surface)
     }
 
     private var searchHeader: some View {
@@ -1504,9 +1544,10 @@ struct NicheExplorerView: View {
                 HStack(alignment: .bottom, spacing: 16) {
                     if sourceMode == .ownDB {
                         let q = normalizedQuery
+                        let candidates = ownDBQueryVideos
                         SwissUnderlineTabs(
                             items: RankingWindow.allCases.map { win in
-                                let cnt = q.isEmpty ? nil : library.windowPartition(forTerm: q, window: win, scope: dataScope).visibleTop50.count
+                                let cnt = q.isEmpty ? nil : library.windowPartition(forTerm: q, window: win, videos: candidates, scope: dataScope).visibleTop50.count
                                 return SwissUnderlineTabItem(win, label: "\(win.shortLabel) Top 50", count: cnt)
                             },
                             selection: $selectedWindow
@@ -1568,18 +1609,18 @@ struct NicheExplorerView: View {
                     .controlSize(.small)
                     .frame(width: 140)
 
-                    if let tag = activeHashtag {
-                        Button("× #\(tag)") { activeHashtag = nil }
+                    if let tag = coordinator.activeHashtag {
+                        Button("× #\(tag)") { coordinator.activeHashtag = nil }
                             .buttonStyle(SwissOutlineButtonStyle(active: true, compact: true))
                     }
 
-                    if let creatorHandle = activeCreatorFilter {
-                        Button("× @\(creatorHandle)") { activeCreatorFilter = nil }
+                    if let creatorHandle = coordinator.activeCreatorFilter {
+                        Button("× @\(creatorHandle)") { coordinator.activeCreatorFilter = nil }
                             .buttonStyle(SwissOutlineButtonStyle(active: true, compact: true))
                     }
 
-                    if sourceMode == .alexandria && !selectedIDs.isEmpty {
-                        Button(status.isImporting ? "Importing…" : "Import (\(selectedIDs.count))") {
+                    if sourceMode == .alexandria && !coordinator.selectedIDs.isEmpty {
+                        Button(status.isImporting ? "Importing…" : "Import (\(coordinator.selectedIDs.count))") {
                             importSelected()
                         }
                         .buttonStyle(SwissPrimaryButtonStyle(compact: true))
@@ -1587,7 +1628,7 @@ struct NicheExplorerView: View {
                     }
 
                     if !current.posts.isEmpty {
-                        if platformFilter == .youtube && selectedIDs.isEmpty {
+                        if platformFilter == .youtube && coordinator.selectedIDs.isEmpty {
                             let longCount = visiblePosts.filter { !$0.isYouTubeShort }.count
                             let shortCount = visiblePosts.filter(\.isYouTubeShort).count
                             Menu {
@@ -1793,7 +1834,7 @@ struct NicheExplorerView: View {
                 VStack(spacing: 0) {
                     ForEach(Array(derivedCreators.enumerated()), id: \.element.id) { idx, creator in
                         let tracking = library.trackingState(platform: creator.platform, handle: creator.handle)
-                        let isSelected = activeCreatorFilter == creator.handle
+                        let isSelected = coordinator.activeCreatorFilter == creator.handle
                         HStack(spacing: 12) {
                             Text(String(format: "%02d", idx + 1))
                                 .font(SwissFont.microTabular)
@@ -1801,7 +1842,7 @@ struct NicheExplorerView: View {
                                 .frame(width: 22, alignment: .leading)
 
                             Button {
-                                activeCreatorFilter = isSelected ? nil : creator.handle
+                                coordinator.activeCreatorFilter = isSelected ? nil : creator.handle
                             } label: {
                                 Text("@\(creator.handle)")
                                     .font(SwissFont.bodyStrong)
@@ -1864,7 +1905,7 @@ struct NicheExplorerView: View {
                     ForEach(Array(platformUsers.prefix(10).enumerated()), id: \.element.id) { idx, user in
                         let tracking = library.trackingState(platform: user.platform, handle: user.handle)
                         let matched = derivedByHandle[user.handle]
-                        let isSelected = activeCreatorFilter == user.handle
+                        let isSelected = coordinator.activeCreatorFilter == user.handle
                         HStack(spacing: 12) {
                             Text(String(format: "%02d", idx + 1))
                                 .font(SwissFont.microTabular)
@@ -1875,7 +1916,7 @@ struct NicheExplorerView: View {
                                 HStack(spacing: 8) {
                                     Button {
                                         if matched != nil {
-                                            activeCreatorFilter = isSelected ? nil : user.handle
+                                            coordinator.activeCreatorFilter = isSelected ? nil : user.handle
                                         }
                                     } label: {
                                         Text("@\(user.handle)")
@@ -2001,13 +2042,13 @@ struct NicheExplorerView: View {
                 if !organicTags.isEmpty {
                     SwissFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
                         ForEach(organicTags, id: \.tag) { item in
-                            let isSelected = activeHashtag == item.tag
+                            let isSelected = coordinator.activeHashtag == item.tag
                             HStack(spacing: 5) {
                                 Button {
                                     if isSelected {
-                                        activeHashtag = nil
+                                        coordinator.activeHashtag = nil
                                     } else {
-                                        activeHashtag = item.tag
+                                        coordinator.activeHashtag = item.tag
                                         if contentFilter == .sponsored {
                                             contentFilter = .organic
                                         }
@@ -2058,20 +2099,6 @@ struct NicheExplorerView: View {
     }
 
     private var resultsList: some View {
-        let visibleKeys = Set(visiblePosts.map(\.postKey))
-        let incompleteVideos: [Video] = sourceMode == .ownDB
-            ? library.videos.filter { video in
-                visibleKeys.contains(video.postKey) && (
-                    video.handle.isPlaceholder
-                    || video.views == nil
-                    || video.likes == nil
-                    || video.publishedAt == nil
-                    || video.title == nil
-                    || video.title?.hasPrefix("Post ") == true
-                )
-            }
-            : []
-
         let hiddenCount = sourceMode == .ownDB ? ownDBWindowSplit.hiddenTop100Count : 0
         let resultsSubtitle: String = {
             if sourceMode == .ownDB {
@@ -2091,11 +2118,9 @@ struct NicheExplorerView: View {
                 subtitle: resultsSubtitle
             ) {
                 if sourceMode == .ownDB, onSyncStats != nil, !visiblePosts.isEmpty {
-                    let targetVideos = incompleteVideos.isEmpty
-                        ? library.videos.filter { visibleKeys.contains($0.postKey) }
-                        : incompleteVideos
-                    Button(incompleteVideos.isEmpty ? "Sync Stats" : "Sync Stats (\(incompleteVideos.count))") {
-                        syncExplorerStats(Array(targetVideos.prefix(40)))
+                    let refresh = library.nicheStatsTargets(for: Set(visiblePosts.map(\.postKey)))
+                    Button(refresh.incompleteCount == 0 ? "Sync Stats" : "Sync Stats (\(refresh.incompleteCount))") {
+                        syncExplorerStats(refresh.videos)
                     }
                     .buttonStyle(SwissOutlineButtonStyle(compact: true))
                     .disabled(status.isBusy)
@@ -2127,9 +2152,9 @@ struct NicheExplorerView: View {
 
                 HStack(alignment: .top, spacing: 12) {
                     Toggle(isOn: Binding(
-                        get: { selectedIDs.contains(post.id) },
+                        get: { coordinator.selectedIDs.contains(post.id) },
                         set: { checked in
-                            if checked { selectedIDs.insert(post.id) } else { selectedIDs.remove(post.id) }
+                            if checked { coordinator.selectedIDs.insert(post.id) } else { coordinator.selectedIDs.remove(post.id) }
                         }
                     )) {
                         Text("Select \(post.postId)")
@@ -2155,7 +2180,7 @@ struct NicheExplorerView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         if let catalogVideo {
                             Button {
-                                inspectingVideo = catalogVideo
+                                coordinator.inspectingVideo = catalogVideo
                             } label: {
                                 Text(post.displayTitle)
                                     .font(SwissFont.bodyStrong)
@@ -2201,11 +2226,11 @@ struct NicheExplorerView: View {
                             HStack(spacing: 6) {
                                 ForEach(post.hashtags.prefix(6), id: \.self) { tag in
                                     Button("#\(tag)") {
-                                        activeHashtag = (activeHashtag == tag) ? nil : tag
+                                        coordinator.activeHashtag = (coordinator.activeHashtag == tag) ? nil : tag
                                     }
                                     .buttonStyle(.plain)
                                     .font(SwissFont.micro)
-                                    .foregroundStyle(activeHashtag == tag ? SwissColor.accent : SwissColor.inkTertiary)
+                                    .foregroundStyle(coordinator.activeHashtag == tag ? SwissColor.accent : SwissColor.inkTertiary)
                                 }
                             }
                         }
@@ -2380,7 +2405,7 @@ struct NicheExplorerView: View {
     private func exploreRelatedNiche(_ niche: String) {
         query = niche
         contentFilter = .organic
-        activeHashtag = nil
+        coordinator.activeHashtag = nil
         if sourceMode == .ownDB {
             scrapeVideosOnly()
         } else {
@@ -2391,8 +2416,8 @@ struct NicheExplorerView: View {
     private func generateBriefForSelection(format requestedFormat: BriefFormat?) {
         let chosen: [NichePost]
         let effectiveFormat: BriefFormat
-        if !selectedIDs.isEmpty {
-            chosen = visiblePosts.filter { selectedIDs.contains($0.id) }
+        if !coordinator.selectedIDs.isEmpty {
+            chosen = visiblePosts.filter { coordinator.selectedIDs.contains($0.id) }
             if platformFilter == .youtube {
                 let hasLong = chosen.contains { !$0.isYouTubeShort }
                 let hasShort = chosen.contains(where: \.isYouTubeShort)
@@ -2539,7 +2564,7 @@ struct NicheExplorerView: View {
         baseURL: String,
         resolved: ResolvedResearchSession
     ) async throws -> String {
-        let frozenIDs = library.frozenFavoritePostIDs(forTerm: topic, window: window, scope: SessionDataScope(session: resolved.context))
+        let frozenIDs = sourceLibrary.frozenFavoritePostIDs(forTerm: topic, window: window, scope: SessionDataScope(session: resolved.context))
         let scrape: RankingWindowScrape
         switch window {
         case .tiktok:
@@ -2746,8 +2771,8 @@ struct NicheExplorerView: View {
             return
         }
         guard !coordinator.status.isBusy else { return }
-        activeHashtag = nil
-        selectedIDs.removeAll()
+        coordinator.activeHashtag = nil
+        coordinator.selectedIDs.removeAll()
         coordinator.resetAnalysis()
         let currentQuery = query
         let currentSort = apiSort
@@ -2785,12 +2810,12 @@ struct NicheExplorerView: View {
 
     private func importSelected() {
         guard let response else { return }
-        let chosen = response.posts.filter { selectedIDs.contains($0.id) }
+        let chosen = response.posts.filter { coordinator.selectedIDs.contains($0.id) }
         guard !chosen.isEmpty else { return }
         coordinator.runOperation(initialStatus: .importing) {
             do {
                 let imported = try await onImport(chosen, response.query, "Firecrawl Alexandria (Oriane)", .anonymous)
-                selectedIDs.removeAll()
+                coordinator.selectedIDs.removeAll()
                 return .succeeded("Imported \(imported) post(s) into the local catalog.")
             } catch {
                 return .failed(message: error.localizedDescription)

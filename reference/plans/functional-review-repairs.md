@@ -398,3 +398,15 @@ Check rank provenance and creator agreement before writing a TikTok window. Veri
 | FP-416 | Count distinct measured instants, show the measurement's own date for a single point and describe an empty history explicitly. Verify a likes-only latest check, an empty history and a legacy payload with a measured current row. |
 | FP-417 | Construct batch gains only from measured, nonnegative endpoints with a positive increase. Make relative gain optional at zero. Check real report text for zero and positive baselines and exercise invalid, unchanged and decreasing counts. |
 | FP-418 | Sort equal gains by platform and post ID before taking the visible prefix. Compare the first five rows across reversed inputs, including posts with the same ID on different platforms. |
+
+## Session projection repairs for the review of 0012971
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-419 | Keep the latest row's paired counts and timestamp in the legacy fallback. Clear unattributable history and dated totals. Compare anonymous and named projections, including measured zero. |
+| FP-420 | Discover named series directly, prefer an explicit matching series, and filter ancillary history even for otherwise single-source videos. Check absent session indexes, aggregate and individual series, repeated projection and foreign rank/removal evidence. |
+| FP-421 | Compute counts from displayable projections using the screen predicate and apply the same options to default selection. Test a post that matches different topics and ad status by source, and filter the explorer candidates by platform. |
+| FP-422 | Resolve defaults against the available choices and reconcile a disappearing choice while keeping a valid manual selection. Exercise absent assigned profiles and a change of available sources. |
+| FP-423 | Supply Own DB consumers with a library projected for the selected source, keeping a full library for source discovery and live catalog lookups. Verify rank, history, inspector counts, disappearance on reload, follower evidence and refresh candidates. |
+| FP-424 | Invalidate analysis and local selection/filter state when the source or window changes. Test cancellation with a suspended generator followed by a fresh analysis. |
+| FP-425 | Preserve stored ranks through the Own DB response and retain per-platform numbering for external search. Send non-contiguous ranks through both paths. |

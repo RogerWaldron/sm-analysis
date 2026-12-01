@@ -1476,3 +1476,37 @@ The [repair plan](../../plans/functional-review-repairs.md#catalog-metric-displa
 | FP-418 | With a larger gain and six tied gains, both input orders produced the same ordered post IDs and top five, including the cross-platform ID collision. The existing runner integration also returned the expected 1,500-view gain. [Tie regression](../../../tests/CatalogMutationTests.swift#L2105) · [Runner integration](../../../tests/CatalogTests.swift#L1241) |
 
 All six findings are verified in the working tree based on `0a03d8c`. The playlist probe, 122 Rust integration tests and all 160 Swift catalog test groups passed. The macOS app built and passed strict signature verification. Regression tests exercised the values and text consumed by the views. Interactive chart rendering was outside this verification.
+
+## Session projection review of 0012971
+
+The starting tree was clean. This review follows session selection through library projection, topic matching and display of observation evidence, including the compatibility path for older payloads.
+
+The read path starts in DataSourceBanner and SessionDataScope, follows Video.projected and the topic predicate, and ends in Niche Explorer's Own DB list, detail sheet and analysis. The topic dashboard and Ad Explorer also use the source banner. The CLI groups measurements by normalized account before bounding chart history. Refresh authentication and post-wide edits have separate owners.
+
+| ID | Finding at the reviewed revision | Specialist |
+| --- | --- | --- |
+| FP-419 | A mixed-session video without a per-session series keeps its global latestTotals, lastObservedAt and adDisclosedAt when projected to the latest row's account. An older anonymous measurement of 900 can override a Work row's measured 20. | Function composition |
+| FP-420 | Video.allObservedSessions omits named series when the optional observedSessions index is absent. Its early return can bypass an available series, including the All Accounts series when all observations are authenticated. It also skips filtering rank history and removal records belonging to other sources. | Functional core |
+| FP-421 | The term and ad banners count every source that observed a candidate post. A Work coffee post that Anonymous saw only under tea counts for Anonymous on the coffee screen. The preferred source can use the same inflated counts. Own DB also uses videos from both platforms to initialize a single-platform picker. | Function composition |
+| FP-422 | Preferred source selection can choose an active profile absent from the buttons, particularly on the topic dashboard and scorecard. A reload or platform switch can also leave a formerly valid selection outside the current options. | State transitions |
+| FP-423 | Own DB reconstructs row ranks and days seen, the inspection sheet, indexed total, audience estimates and Sync Stats targets from the global library after selecting scoped posts. For a post ranked 2 in Work and 12 anonymously, the anonymous row can show 2 and open Work's metrics. The sheet also retains the old video if a reload removes it. | Functional core |
+| FP-424 | Switching accounts in Own DB retains the old analysis, selected posts and creator/tag filters. A delayed analysis from Work can publish after Anonymous is selected. Changing ranking window also leaves old insights visible. | Effect ownership |
+| FP-425 | Own DB assigns the stored rank when constructing NichePost, then activeResponse replaces it with the array position. A saved favorite at rank 8 can reach analysis as rank 1. | Function composition |
+
+All seven findings were open when the report was saved. The scope covers choosing and displaying an observation source. SQLite writes and live scraping are outside this read-path audit.
+
+### Repair evidence
+
+The [repair plan](../../plans/functional-review-repairs.md#session-projection-repairs-for-the-review-of-0012971) was saved before implementation. The Swift consumer uses the session recorded on each metric series. The CLI groups observations before trimming the chart history and records the latest measured row's account on the aggregate series. [CLI producer](../../../cli/src/tiktok/library.rs#L145) · [Catalog projection](../../../mac/Catalog/Library.swift#L719)
+
+| ID | Working-tree repair and regression evidence |
+| --- | --- |
+| FP-419 | The Work projection of a legacy post retained its measured zero and its check time. Its unrelated 900 views, 50 likes and disclosure date cleared. A single-source payload retained its dated totals. [Legacy projection](../../../mac/Catalog/Library.swift#L757) · [Regression](../../../tests/CatalogMutationTests.swift#L2147) |
+| FP-420 | With the session index omitted, Home returned 10 views, Work returned 20 and All Accounts returned 70. Projecting the aggregate again preserved both named results. A foreign rank and removal disappeared from the anonymous history. [Source discovery](../../../mac/Catalog/Library.swift#L702) · [Regression](../../../tests/CatalogMutationTests.swift#L2168) |
+| FP-421 | A post with anonymous tea and a Work coffee ad counted once under Work for both the coffee and ad predicates. A YouTube coffee observation had no effect on the TikTok default. [Source counts](../../../mac/Catalog/ResearchSession.swift#L72) · [Regression](../../../tests/CatalogMutationTests.swift#L2194) |
+| FP-422 | A still-available Work choice survived reconciliation even when All Accounts was available. Removing Work on reload selected Anonymous. A named assignment with zero results remained selectable. [Selection rule](../../../mac/Catalog/ResearchSession.swift#L146) · [Banner binding](../../../mac/Catalog/ResearchSession.swift#L236) · [Regression](../../../tests/CatalogMutationTests.swift#L2213) |
+| FP-423 | The same post yielded rank 12 and two days seen anonymously, rank 2 and five days seen in Work. Inspector views, audience estimates, indexed counts and missing-stat targets followed each source. Removing the post removed the inspector lookup and refresh target. [Explorer input](../../../mac/Catalog/CatalogApp.swift#L580) · [Inspector](../../../mac/Catalog/NicheExplorer.swift#L1309) · [Regression](../../../tests/CatalogMutationTests.swift#L2225) |
+| FP-424 | Resetting the result context cleared the published insights, selected post IDs, creator and hashtag filters, and inspector. A suspended analyzer that returned after cancellation could not publish. A fresh analysis then succeeded. [Result transition](../../../mac/Catalog/NicheExplorer.swift#L936) · [Scope binding](../../../mac/Catalog/NicheExplorer.swift#L1331) · [Regression](../../../tests/CatalogMutationTests.swift#L2258) |
+| FP-425 | Own DB retained stored ranks 8 and 24 after filtering out a YouTube result. The Alexandria response numbered the same two rows 1 and 2. The analyzer reads each post's resulting rank. [Platform response](../../../mac/Catalog/NicheExplorer.swift#L146) · [Analyzer](../../../mac/Catalog/NicheExplorer.swift#L692) · [Regression](../../../tests/CatalogMutationTests.swift#L2287) |
+
+All seven findings are closed in the working tree based on `0012971`. The final `make check app` run passed the playlist probe, 122 Rust integration tests and 167 Swift catalog test groups. The app built and passed strict signature verification. The tests exercised the values passed to SwiftUI and the coordinator's cancellation path. Interactive picker and sheet behavior was checked by source inspection only.

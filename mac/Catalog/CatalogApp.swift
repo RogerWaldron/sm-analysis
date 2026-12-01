@@ -268,8 +268,7 @@ struct CatalogView: View {
         .onChange(of: availableScopes, initial: true) { _, available in
             guard !library.videos.isEmpty, risingScope.map(available.contains) != true else { return }
             let preferred = SessionDataScope.preferredScope(videos: library.videos, allowAllAccounts: true)
-            risingScope = available.contains(preferred) ? preferred :
-                SessionDataScope.preferredScope(assignedAccountNames: [], videos: library.videos, allowAllAccounts: true)
+            risingScope = SessionDataScope.preferredAvailableScope(available, retaining: preferred)
         }
         .task {
             if !loadState.isLoaded { run() }
@@ -578,29 +577,31 @@ struct CatalogView: View {
                 }
             )
         case .nicheExplorer:
-            NicheExplorerView(
-                library: library,
-                query: $nicheQuery,
-                platformFilter: $nichePlatform,
-                onImport: { posts, topic, source, session in
-                    try await importNichePosts(posts, topic: topic, source: source, session: session)
-                },
-                onSyncWindow: { posts, topic, window, source, session in
-                    try await store.syncWindowPosts(posts, topic: topic, window: window, source: source, session: session)
-                },
-                onToggleFavorite: { video, favorite in
-                    try await store.setFavorite(video, favorite: favorite)
-                },
-                onSaveNiche: { query, platform, session, suggestions, users in
-                    try await saveNicheMetadata(query: query, platform: platform, session: session, suggestions: suggestions, users: users)
-                },
-                onSetTracking: { handle, platform, content, ads in
-                    try await setTrackingAsync(handle: handle, platform: platform, content: content, ads: ads)
-                },
-                onSyncStats: { videos, topic in
-                    try await store.enrichVideoStats(videos: videos, topic: topic)
-                }
-            )
+            NicheExplorerWorkspace(library: library) { results, mode, scope in
+                NicheExplorerView(
+                    library: results, sourceLibrary: library, sourceMode: mode, dataScope: scope,
+                    query: $nicheQuery,
+                    platformFilter: $nichePlatform,
+                    onImport: { posts, topic, source, session in
+                        try await importNichePosts(posts, topic: topic, source: source, session: session)
+                    },
+                    onSyncWindow: { posts, topic, window, source, session in
+                        try await store.syncWindowPosts(posts, topic: topic, window: window, source: source, session: session)
+                    },
+                    onToggleFavorite: { video, favorite in
+                        try await store.setFavorite(video, favorite: favorite)
+                    },
+                    onSaveNiche: { query, platform, session, suggestions, users in
+                        try await saveNicheMetadata(query: query, platform: platform, session: session, suggestions: suggestions, users: users)
+                    },
+                    onSetTracking: { handle, platform, content, ads in
+                        try await setTrackingAsync(handle: handle, platform: platform, content: content, ads: ads)
+                    },
+                    onSyncStats: { videos, topic in
+                        try await store.enrichVideoStats(videos: videos, topic: topic)
+                    }
+                )
+            }
         case .adExplorer:
             AdExplorerView(
                 library: library,

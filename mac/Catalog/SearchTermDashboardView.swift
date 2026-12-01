@@ -216,10 +216,8 @@ struct SearchTermDashboardView: View {
     @State private var errorMessage: String?
     @State private var dataScope: SessionDataScope = .anonymous
 
-    private var rawTermVideos: [Video] {
-        library.videos.filter { video in
-            video.matchesInAnySession { AnalyticsCore.video($0, matchesTerm: term) }
-        }
+    private func matchesTopic(_ video: Video, in scope: SessionDataScope) -> Bool {
+        video.matchesTerm(term, in: scope)
     }
 
     private var allTermVideos: [Video] {
@@ -406,14 +404,14 @@ struct SearchTermDashboardView: View {
 
     var body: some View {
         let assignedNames = Platform.allCases.compactMap {
-            ResearchSessionStore.resolveProfile(forPlatform: $0, term: term, fallbackToActive: false).profile?.name
+            ResearchSessionStore.resolveProfile(forPlatform: $0, term: term, fallbackToActive: true).profile?.name
         }
         VStack(alignment: .leading, spacing: 0) {
             DataSourceBanner(
                 scope: $dataScope,
-                videos: rawTermVideos,
+                videos: library.videos,
                 assignedAccountNames: assignedNames,
-                includeAllAccountsOption: true
+                includeAllAccountsOption: true, matching: matchesTopic
             )
             SwissHairline()
             headerBar
@@ -483,13 +481,13 @@ struct SearchTermDashboardView: View {
             .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
             .background(SwissColor.canvas)
             .onAppear {
-                dataScope = SessionDataScope.preferredScope(term: term, videos: rawTermVideos, allowAllAccounts: true)
+                dataScope = SessionDataScope.preferredScope(term: term, videos: library.videos, allowAllAccounts: true, matching: matchesTopic)
             }
             .onChange(of: term) { _, newTerm in
-                dataScope = SessionDataScope.preferredScope(term: newTerm, videos: rawTermVideos, allowAllAccounts: true)
+                dataScope = SessionDataScope.preferredScope(term: newTerm, videos: library.videos, allowAllAccounts: true, matching: matchesTopic)
             }
             .onReceive(NotificationCenter.default.publisher(for: ResearchSessionStore.didChangeNotification)) { _ in
-                dataScope = SessionDataScope.preferredScope(term: term, videos: rawTermVideos, allowAllAccounts: true)
+                dataScope = SessionDataScope.preferredScope(term: term, videos: library.videos, allowAllAccounts: true, matching: matchesTopic)
             }
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)

@@ -147,8 +147,8 @@ struct AdExplorerView: View {
         library.videos.filter { $0.matchesInAnySession(\.isLikelyAd) }
     }
 
-    private var platformAdsUnscoped: [Video] {
-        allAds.filter { $0.platform == platformFilter }
+    private var platformCandidates: [Video] {
+        library.videos.filter { $0.platform == platformFilter }
     }
 
     private var platformAds: [Video] {
@@ -252,8 +252,8 @@ struct AdExplorerView: View {
         VStack(alignment: .leading, spacing: 0) {
             DataSourceBanner(
                 scope: $dataScope,
-                videos: platformAdsUnscoped,
-                assignedAccountNames: assignedNames
+                videos: platformCandidates,
+                assignedAccountNames: assignedNames, matching: { video, _ in video.isLikelyAd }
             )
             SwissHairline()
             headerBar
@@ -261,7 +261,7 @@ struct AdExplorerView: View {
             gridArea
         }
         .onAppear {
-            dataScope = SessionDataScope.preferredScope(forPlatform: platformFilter, term: selectedTopic, videos: platformAdsUnscoped)
+            dataScope = SessionDataScope.preferredScope(forPlatform: platformFilter, term: selectedTopic, videos: platformCandidates, matching: { video, _ in video.isLikelyAd })
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         .background(SwissColor.canvas)

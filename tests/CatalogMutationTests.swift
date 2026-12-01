@@ -2130,3 +2130,174 @@ extension CatalogTests {
         }
     }
 }
+
+extension CatalogTests {
+    private static func sessionSeries(_ account: String?, topic: String, views: Int, isAd: Bool = false,
+                                      likes: Int? = nil, aggregate: Bool = false) -> [String: Any] {
+        var row = ["checkedAt": 900, "views": views]
+        row["likes"] = likes
+        var series: [String: Any] = ["sessionMode": account == nil ? "anonymous" : "authenticated",
+                                    "allAccounts": aggregate, "title": topic, "topic": topic,
+                                    "firstObservedAt": 800, "publishedAt": 700, "observationCount": 2,
+                                    "hashtags": isAd ? ["ad"] : [], "snapshots": [row]]
+        series["sessionLabel"] = account
+        return series
+    }
+
+    static func testLegacySessionTotals() throws {
+        let global = ["views": ["value": 900, "checkedAt": 950], "likes": ["value": 50, "checkedAt": 950]]
+        let fields: [String: Any] = ["views": 0, "sessionMode": "authenticated", "sessionLabel": "Work",
+                                     "latestTotals": global, "lastObservedAt": 1200, "adDisclosedAt": 500,
+                                     "snapshots": [["checkedAt": 950, "views": 900]], "observationCount": 6]
+        let mixed = try metricVideo("shared", fields.merging(["observedSessions": [["sessionMode": "anonymous"]]]) { _, new in new })
+        for scope: SessionDataScope in [.account("WORK"), .allAccounts] {
+            let post = try require(mixed.projected(in: scope))
+            try expectEqual(post.views, 0)
+            try expectEqual(post.likes, nil)
+            try expectEqual(post.lastObservedAt, post.checkedAt)
+            try expectEqual(post.adDisclosedAt, nil)
+            try expect(post.snapshots == nil && post.latestTotals == nil && post.observationCount == nil, "Mixed history survived projection")
+        }
+        try expect(mixed.projected(in: .anonymous) == nil, "No anonymous row can be reconstructed")
+        try expectEqual(mixed.views, 900)
+        let single = try require(metricVideo("work", fields).projected(in: .account("Work")))
+        try expectEqual(single.likes, 50)
+        try expectEqual(single.lastObservedAt, 1200)
+    }
+
+    static func testSessionSeriesWithoutIndex() throws {
+        let work = sessionSeries("Work", topic: "coffee", views: 20)
+        let home = sessionSeries("Home", topic: "tea", views: 10)
+        let combined = sessionSeries("Home", topic: "tea", views: 70, aggregate: true)
+        let post = try metricVideo("catalog", ["sessionMode": "authenticated", "sessionLabel": "Home", "views": 999,
+                                               "scopedMetrics": [home, combined, work]])
+        let scopes = Set(post.allObservedSessions.map(SessionDataScope.init(session:)))
+        try expectEqual(scopes, [.account("Home"), .account("Work")])
+        let all = try require(post.projected(in: .allAccounts))
+        try expectEqual(all.views, 70)
+        try expectEqual(all.projected(in: .allAccounts)?.views, 70)
+        for (name, expected) in [("Work", 20), ("Home", 10)] {
+            try expectEqual(post.projected(in: .account(name))?.views, expected)
+            try expectEqual(all.projected(in: .account(name))?.views, expected)
+        }
+        let singleAccount = try metricVideo("split", ["views": 15, "scopedMetrics": [work]])
+        try expectEqual(singleAccount.projected(in: .allAccounts)?.views, 20)
+        let foreign: [String: Any] = ["sessionMode": "authenticated", "sessionLabel": "Work", "term": "coffee", "window": "tiktok"]
+        let local: [String: Any] = ["term": "coffee", "window": "tiktok", "rank": 12, "scrapedAt": 1]
+        let rows = [local, foreign.merging(["rank": 2, "scrapedAt": 3]) { _, new in new }]
+        let ranks = try metricVideo("ranked", ["rankHistory": rows, "windowRemovals": [foreign]])
+        let retained = try require(ranks.projected(in: .anonymous))
+        try expectEqual(retained.rankHistory(forTerm: "coffee", window: .tiktok).map(\.rank), [12])
+        try expect(!retained.wasRemoved(forTerm: "coffee", window: .tiktok, scope: nil), "Foreign removal reached the anonymous row")
+    }
+
+    static func testPickerCountsByObservation() throws {
+        let shared = try metricVideo("shared", ["title": "coffee", "scopedMetrics": [
+            sessionSeries(nil, topic: "tea", views: 10), sessionSeries("Work", topic: "coffee", views: 20, isAd: true)]])
+        let youtube = try metricVideo("foreign", ["platform": "youtube", "topic": "coffee"])
+        let topic: (Video, SessionDataScope) -> Bool = { $0.matchesTerm("coffee", in: $1) }
+        let ad: (Video, SessionDataScope) -> Bool = { video, _ in video.isLikelyAd }
+        for predicate in [topic, ad] {
+            let options = SessionDataScope.availableScopes(in: [shared], matching: predicate)
+            try expectEqual(options.map(\.scope), [.account("Work")])
+            try expectEqual(options.map(\.count), [1])
+            try expectEqual(SessionDataScope.preferredScope(assignedAccountNames: [], videos: [shared], matching: predicate), .account("Work"))
+        }
+        let defaults = try require(UserDefaults(suiteName: UUID().uuidString))
+        try expectEqual(SessionDataScope.preferredScope(forPlatform: .tiktok, term: "coffee",
+                        videos: [youtube, shared], matching: topic, defaults: defaults), .account("Work"))
+        try expectEqual(SessionDataScope.preferredScope(forPlatform: .youtube, term: "coffee",
+                        videos: [shared, youtube], matching: topic, defaults: defaults), .anonymous)
+    }
+
+    static func testPickerSelectionAfterReload() throws {
+        let assigned = SessionDataScope.availableScopes(in: [], assignedAccountNames: ["Work"])
+        try expectEqual(assigned.map(\.count), [0])
+        try expectEqual(SessionDataScope.preferredAvailableScope(assigned.map(\.scope), retaining: .account("Home")), .account("Work"))
+        let video = try metricVideo("public", ["views": 12])
+        let both = SessionDataScope.availableScopes(in: [video], assignedAccountNames: ["Work"]).map(\.scope)
+        try expectEqual(SessionDataScope.preferredAvailableScope(both, retaining: .account("WORK")), .account("Work"))
+        let reloaded = SessionDataScope.availableScopes(in: [video]).map(\.scope)
+        try expectEqual(SessionDataScope.preferredAvailableScope(reloaded, retaining: .account("Work")), .anonymous)
+        try expectEqual(SessionDataScope.preferredAvailableScope([.allAccounts, .account("Work")], retaining: .account("Work")), .account("Work"))
+    }
+
+    static func testOwnDBResultLibrary() throws {
+        let anon: [String: Any] = ["term": "coffee", "window": "tiktok", "status": "top50", "currentRank": 12,
+                                    "firstSeenAt": 50, "lastSeenAt": 80, "daysSeen": 2]
+        let work = anon.merging(["sessionMode": "authenticated", "sessionLabel": "Work", "currentRank": 2, "daysSeen": 5]) { _, new in new }
+        let shared = try metricVideo("owner", ["views": 900, "likes": 90, "title": "Coffee", "publishedAt": 700,
+                                                "windowMemberships": [anon, work], "scopedMetrics": [
+                                                    sessionSeries(nil, topic: "coffee", views: 10),
+                                                    sessionSeries("Work", topic: "coffee", views: 20, likes: 3)]])
+        let other = try metricVideo("private", ["sessionMode": "authenticated", "sessionLabel": "Work", "views": 80])
+        let publicEstimate: [String: Any] = ["platform": "tiktok", "handle": "owner", "query": "coffee",
+                                            "position": 1, "scrapedAt": 100, "followers": "10"]
+        let workEstimate = publicEstimate.merging(["sessionMode": "authenticated", "sessionLabel": "Work",
+                                                    "scrapedAt": 200, "followers": "50"]) { _, new in new }
+        let estimates = try JSONDecoder().decode([SavedNicheCreator].self, from: JSONSerialization.data(withJSONObject: [publicEstimate, workEstimate]))
+        let full = Library(videos: [shared, other], nicheCreators: estimates)
+        for (scope, rank, days, views, followers, incomplete, indexed): (SessionDataScope, Int, Int, Int, Int, Int, Int) in [
+            (.anonymous, 12, 2, 10, 10, 1, 1), (.account("Work"), 2, 5, 20, 50, 0, 2)] {
+            let results = NicheSourceMode.ownDB.resultLibrary(full, scope: scope)
+            let inspected = try require(results.videos.first { $0.postKey == shared.postKey })
+            try expectEqual(results.videos.count, indexed)
+            try expectEqual(inspected.membership(forTerm: "coffee", window: .tiktok)?.currentRank, rank)
+            try expectEqual(inspected.daysSeen(forTerm: "coffee", window: .tiktok), days)
+            try expectEqual(inspected.views, views)
+            try expectEqual(results.followerCount(platform: .tiktok, handle: inspected.handle), followers)
+            let refresh = results.nicheStatsTargets(for: [shared.postKey])
+            try expectEqual(refresh.incompleteCount, incomplete)
+            try expectEqual(refresh.videos.map(\.views), [views])
+        }
+        let deleted = NicheSourceMode.ownDB.resultLibrary(Library(videos: [other]), scope: .anonymous)
+        try expect(deleted.videos.isEmpty && deleted.nicheStatsTargets(for: [shared.postKey]).videos.isEmpty, "Removed post remained visible")
+        try expectEqual(NicheSourceMode.alexandria.resultLibrary(full, scope: .anonymous).videos.map(\.postKey), full.videos.map(\.postKey))
+    }
+
+    @MainActor static func testOwnDBAnalysisReset() async throws {
+        let coordinator = NicheExplorerCoordinator()
+        let video = try metricVideo("owner", ["views": 10])
+        let response = NicheSearchResponse(query: "same topic", posts: [], totalIndexed: 1, fetchedAt: Date(timeIntervalSince1970: 1000))
+        let analyze: @Sendable (NicheSearchResponse, NicheContentFilter) async -> NicheInsights = { result, scope in
+            NicheInsights(scope: scope, overview: result.query, commonPatterns: [], whatToPostNext: "", relatedNiches: [], dataGaps: "", generatedByModel: false)
+        }
+        await coordinator.runAnalysis(response, scope: .all, analyzer: analyze).value
+        let gate = AsyncGate()
+        let pending = coordinator.runAnalysis(response, scope: .all) { result, scope in
+            _ = try? await gate.signalStartedAndWait()
+            return await analyze(result, scope)
+        }
+        await gate.waitUntilStarted()
+        coordinator.selectedIDs.insert(video.postKey)
+        coordinator.activeCreatorFilter = video.handle
+        coordinator.activeHashtag = "coffee"
+        coordinator.inspectingVideo = video
+        try expectEqual(coordinator.analysisState.insights?.overview, "same topic")
+        coordinator.resetResults()
+        await pending.value
+        try expect(coordinator.analysisState.insights == nil && !coordinator.analysisState.isAnalyzing, "Old analysis survived a source or window change")
+        try expect(coordinator.selectedIDs.isEmpty && coordinator.activeHashtag == nil &&
+                   coordinator.activeCreatorFilter == nil && coordinator.inspectingVideo == nil, "Old result selection survived")
+        let fresh = NicheSearchResponse(query: "fresh", posts: [], totalIndexed: 0, fetchedAt: response.fetchedAt)
+        await coordinator.runAnalysis(fresh, scope: .all, analyzer: analyze).value
+        try expectEqual(coordinator.analysisState.insights?.overview, "fresh")
+    }
+
+    static func testNichePlatformRanks() throws {
+        let posts = [(8, Platform.tiktok), (17, .youtube), (24, .tiktok)].map { rank, platform in
+            NichePost(rank: rank, platform: platform, postId: String(rank), handle: CreatorHandle("owner"), session: .anonymous,
+                      caption: "", postUrl: "", thumbnailUrl: nil, publishedAt: nil, hashtags: [],
+                      views: nil, likes: nil, comments: nil, shares: nil)
+        }
+        let base = NicheSearchResponse(query: "coffee", posts: posts, totalIndexed: 1000, fetchedAt: Date(timeIntervalSince1970: 100))
+        let local = base.forPlatform(.tiktok, source: .ownDB, indexed: 2)
+        try expectEqual(local.posts.map(\.rank), [8, 24])
+        try expectEqual(local.posts.map(\.postId), ["8", "24"])
+        try expectEqual(local.totalIndexed, 2)
+        let external = base.forPlatform(.tiktok, source: .alexandria, indexed: 1000)
+        try expectEqual(external.posts.map(\.rank), [1, 2])
+        try expectEqual(external.posts.map(\.postId), local.posts.map(\.postId))
+        try expectEqual(base.posts.map(\.rank), [8, 17, 24])
+    }
+}

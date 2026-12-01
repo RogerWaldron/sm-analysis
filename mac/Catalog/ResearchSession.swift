@@ -72,19 +72,29 @@ enum SessionDataScope: Hashable, Sendable {
     static func availableScopes(
         in videos: [Video],
         assignedAccountNames: [String] = [],
-        includeAllAccountsOption: Bool = false
+        includeAllAccountsOption: Bool = false,
+        matching: ((Video, SessionDataScope) -> Bool)? = nil
     ) -> [(scope: SessionDataScope, count: Int)] {
-        let anonCount = videos.filter { $0.observedIn(.anonymous) }.count
+        var anonCount = 0
+        var authCount = 0
         var accountCounts: [String: (display: String, count: Int)] = [:]
-        for v in videos {
-            var seenForVideo = Set<String>()
-            for s in v.allObservedSessions where s.isAuthenticated {
-                let trimmed = s.label?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let display = trimmed.flatMap { $0.isEmpty ? nil : $0 } ?? "Logged in"
-                let key = accountKey(display)
-                guard seenForVideo.insert(key).inserted else { continue }
-                let prev = accountCounts[key]?.count ?? 0
-                accountCounts[key] = (accountCounts[key]?.display ?? display, prev + 1)
+        for video in videos {
+            let sources = video.allObservedSessions.map(SessionDataScope.init(session:)).uniqued()
+            func included(in scope: SessionDataScope) -> Bool {
+                if matching == nil && sources.count == 1 { return true }
+                guard let projected = video.projected(in: scope) else { return false }
+                return matching?(projected, scope) ?? true
+            }
+            if includeAllAccountsOption && sources.contains(where: \.isAccount) && included(in: .allAccounts) {
+                authCount += 1
+            }
+            for source in sources where included(in: source) {
+                if case .account(let name) = source {
+                    let key = accountKey(name)
+                    accountCounts[key, default: (name, 0)].count += 1
+                } else {
+                    anonCount += 1
+                }
             }
         }
         for rawName in assignedAccountNames {
@@ -101,7 +111,6 @@ enum SessionDataScope: Hashable, Sendable {
             return lhs.display.localizedCaseInsensitiveCompare(rhs.display) == .orderedAscending
         }
         if includeAllAccountsOption && sortedAccounts.count >= 2 {
-            let authCount = videos.filter { $0.observedIn(.allAccounts) }.count
             result.append((.allAccounts, authCount))
         }
         for entry in sortedAccounts {
@@ -117,7 +126,8 @@ enum SessionDataScope: Hashable, Sendable {
     static func preferredScope(
         assignedAccountNames: [String],
         videos: [Video],
-        allowAllAccounts: Bool = false
+        allowAllAccounts: Bool = false,
+        matching: ((Video, SessionDataScope) -> Bool)? = nil
     ) -> SessionDataScope {
         let cleanAssigned = assignedAccountNames
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -129,20 +139,15 @@ enum SessionDataScope: Hashable, Sendable {
         if let firstAssigned = cleanAssigned.first {
             return .account(firstAssigned)
         }
-        let anonCount = videos.filter { $0.observedIn(.anonymous) }.count
-        let authCount = videos.filter { $0.observedIn(.allAccounts) }.count
-        if authCount > 0 {
-            let distinctAccounts = availableScopes(in: videos, includeAllAccountsOption: false)
-                .filter { $0.scope.isAccount && $0.count > 0 }
-            if allowAllAccounts && distinctAccounts.count >= 2 {
-                return .allAccounts
-            }
-            if anonCount == 0, let topAccount = distinctAccounts.first {
-                return topAccount.scope
-            }
-        }
-        if anonCount > 0 { return .anonymous }
-        return .anonymous
+        let available = availableScopes(in: videos, includeAllAccountsOption: allowAllAccounts, matching: matching)
+        return preferredAvailableScope(available.map(\.scope))
+    }
+
+    static func preferredAvailableScope(_ choices: [SessionDataScope], retaining selection: Self? = nil) -> Self {
+        if let selection, choices.contains(selection) { return selection }
+        if choices.contains(.allAccounts) { return .allAccounts }
+        if choices.contains(.anonymous) { return .anonymous }
+        return choices.first ?? .anonymous
     }
 
     /// Shell convenience resolving assigned account names without reading cookie files off disk.
@@ -151,6 +156,7 @@ enum SessionDataScope: Hashable, Sendable {
         term: String? = nil,
         videos: [Video] = [],
         allowAllAccounts: Bool = false,
+        matching: ((Video, SessionDataScope) -> Bool)? = nil,
         defaults: UserDefaults = .standard
     ) -> SessionDataScope {
         let platforms: [Platform] = platform.map { [$0] } ?? (allowAllAccounts ? Platform.allCases : [])
@@ -164,7 +170,8 @@ enum SessionDataScope: Hashable, Sendable {
             guard let profile = match.profile, profile.isFileReadable() else { return nil }
             return profile.name
         }
-        return preferredScope(assignedAccountNames: assignedNames, videos: videos, allowAllAccounts: allowAllAccounts)
+        let candidates = platform.map { p in videos.filter { $0.platform == p } } ?? videos
+        return preferredScope(assignedAccountNames: assignedNames, videos: candidates, allowAllAccounts: allowAllAccounts, matching: matching)
     }
 }
 
@@ -175,16 +182,14 @@ struct DataSourceBanner: View {
     var assignedAccountNames: [String] = []
     var includeAllAccountsOption: Bool = false
 
+    var matching: ((Video, SessionDataScope) -> Bool)? = nil
+
     private var options: [(scope: SessionDataScope, count: Int)] {
         SessionDataScope.availableScopes(
             in: videos,
             assignedAccountNames: assignedAccountNames,
-            includeAllAccountsOption: includeAllAccountsOption
+            includeAllAccountsOption: includeAllAccountsOption, matching: matching
         )
-    }
-
-    private var activeCount: Int {
-        videos.filter { $0.observedIn(scope) }.count
     }
 
     private var sourceDescription: String {
@@ -196,6 +201,10 @@ struct DataSourceBanner: View {
     }
 
     var body: some View {
+        let options = self.options
+        let choices = options.map(\.scope)
+        let activeCount = options.first { $0.scope == scope }?.count ?? 0
+        let selection = SessionDataScope.preferredAvailableScope(choices, retaining: scope)
         let isAccount = scope.isAccount
         HStack(spacing: 10) {
             HStack(spacing: 6) {
@@ -223,6 +232,9 @@ struct DataSourceBanner: View {
                     .buttonStyle(SwissOutlineButtonStyle(active: scope == item.scope, compact: true))
                 }
             }
+        }
+        .onChange(of: scope != selection, initial: true) { _, needsSelection in
+            if needsSelection && !choices.contains(scope) { scope = selection }
         }
         .padding(.horizontal, 28)
         .padding(.vertical, 8)
