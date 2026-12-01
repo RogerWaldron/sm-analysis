@@ -99,6 +99,7 @@ struct CatalogSaveIssues: LocalizedError {
     enum Unit: String {
         case videos = "video snapshot(s)"
         case creators = "creator count(s)"
+        case metadata = "metadata list(s)"
     }
 
     let saved: Int
@@ -213,7 +214,7 @@ enum CatalogClient {
             let video = VideoCheckPayload(
                 postId: post.postId,
                 publishedAt: pubTs,
-                title: post.hasObservedCaption ? post.displayTitle : nil,
+                title: post.hasObservedCaption ? post.caption : nil,
                 topic: topic,
                 creativeFormat: format,
                 formatConfirmed: post.platform == .youtube && post.knownYouTubeShort != nil ? true : nil,
@@ -426,7 +427,7 @@ enum CatalogClient {
                 let videoPayload = VideoCheckPayload(
                     postId: post.postId,
                     publishedAt: pubTs,
-                    title: post.hasObservedCaption ? post.displayTitle : nil,
+                    title: post.hasObservedCaption ? post.caption : nil,
                     topic: term,
                     creativeFormat: formatDefault,
                     thumbnailUrl: thumb,

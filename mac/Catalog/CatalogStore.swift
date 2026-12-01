@@ -1,5 +1,14 @@
 import Foundation
 
+struct StatSyncIssues: LocalizedError {
+    let videos: Int
+    let followers: Int
+    let issues: [String]
+
+    var summary: String { "Updated \(videos) video(s) and \(followers) creator follower count(s)." }
+    var errorDescription: String? { summary + " " + issues.joined(separator: " · ") }
+}
+
 enum CatalogLoadState: Equatable, Sendable {
     case uninitialized
     case initialLoading
@@ -521,41 +530,59 @@ final class CatalogStore {
         }
         let measuredIDs = Set(checks.filter { $0.platform == "youtube" }.compactMap { $0.videos.first?.postId })
         let ownersOnly = resolvedOwners.filter { !measuredIDs.contains($0.key) }
-        let ownerCount = try await saveYouTubeOwners(ownersOnly)
-        let report = try await CatalogClient.recordChecks(checks, skipDroppedFavorites: true, runner: cliRunner)
-        let videosUpdated = ownerCount + report.saved
-        if report.saved > 0 { try await reload() }
-        if !report.issues.isEmpty { throw CatalogSaveIssues(saved: videosUpdated, errors: report.issues) }
-
+        var videosUpdated = 0
         var followersUpdated = 0
-        let platforms = Set(eligible.map(\.platform))
-        for platform in platforms {
-            let handles = (eligible.filter { $0.platform == platform }.map(\.handle)
-                + (platform == .youtube ? Array(resolvedOwners.values) : []))
-                .filter { !$0.isPlaceholder }
-                .uniqued()
-                .filter { library.followerCount(platform: platform, handle: $0) == nil }
-            if !handles.isEmpty {
-                let auth = platform == .tiktok ? ttResolved.authHeader : nil
-                let counts = await YouTubeLocalScraper.fetchCreatorFollowers(
-                    platform: platform,
-                    handles: handles,
-                    localBaseURL: FirecrawlKeyStore.loadLocalURL(defaults: defaults),
-                    authHeader: auth,
-                    httpLoader: httpLoader
-                )
-                followersUpdated += try await CatalogClient.setFollowersBatch(
-                    platform: platform,
-                    counts: counts,
-                    runner: cliRunner
-                )
+        do {
+            try Task.checkCancellation()
+            videosUpdated = try await saveYouTubeOwners(ownersOnly)
+            try Task.checkCancellation()
+            let report = try await CatalogClient.recordChecks(checks, skipDroppedFavorites: true, runner: cliRunner)
+            if report.saved > 0 {
+                try await reloadAfterSave(report.saved, unit: .videos, issues: report.issues)
+            } else if !report.issues.isEmpty {
+                throw CatalogSaveIssues(saved: 0, errors: report.issues)
             }
-        }
+            videosUpdated += report.saved
 
-        if followersUpdated > 0 {
-            try await reload()
+            let platforms = Set(eligible.map(\.platform))
+
+            for platform in Platform.allCases where platforms.contains(platform) {
+                try Task.checkCancellation()
+                let handles = (eligible.filter { $0.platform == platform }.map(\.handle)
+                    + (platform == .youtube ? Array(resolvedOwners.values) : []))
+                    .filter { !$0.isPlaceholder }
+                    .uniqued()
+                    .filter { library.followerCount(platform: platform, handle: $0) == nil }
+                if !handles.isEmpty {
+                    let auth = platform == .tiktok ? ttResolved.authHeader : nil
+                    let counts = await YouTubeLocalScraper.fetchCreatorFollowers(
+                        platform: platform,
+                        handles: handles,
+                        localBaseURL: FirecrawlKeyStore.loadLocalURL(defaults: defaults),
+                        authHeader: auth,
+                        httpLoader: httpLoader
+                    )
+                    try Task.checkCancellation()
+                    followersUpdated += try await CatalogClient.setFollowersBatch(
+                        platform: platform,
+                        counts: counts,
+                        runner: cliRunner
+                    )
+                }
+            }
+
+            if followersUpdated > 0 {
+                try await reloadAfterSave(followersUpdated, unit: .creators)
+            }
+            return (videosUpdated, followersUpdated)
+        } catch let issues as CatalogSaveIssues {
+            // Video counts enter the running total after their reload. Follower writes are already counted.
+            let videos = videosUpdated + (issues.unit == .videos ? issues.saved : 0)
+            throw StatSyncIssues(videos: videos, followers: followersUpdated, issues: issues.errors)
+        } catch {
+            guard videosUpdated > 0 || followersUpdated > 0 else { throw error }
+            throw StatSyncIssues(videos: videosUpdated, followers: followersUpdated, issues: [error.localizedDescription])
         }
-        return (videosUpdated, followersUpdated)
     }
 
     func resolveYouTubeCreators(_ videos: [Video], topic: String) async throws -> Int {
@@ -568,14 +595,19 @@ final class CatalogStore {
         var saved = 0
         var errors: [String] = []
         for (id, handle) in owners.sorted(by: { $0.key < $1.key }) {
+            if Task.isCancelled {
+                if saved == 0 { throw CancellationError() }
+                errors.append(CancellationError().localizedDescription)
+                break
+            }
             do {
                 let data = try await cliRunner(["resolve-youtube-owner", id, handle.rawValue])
                 saved += 1
                 if let warning = try CatalogClient.publicationWarning(data) { errors.append(warning) }
             } catch { errors.append(error.localizedDescription) }
         }
-        if saved > 0 { try await reload() }
-        if !errors.isEmpty { throw CatalogSaveIssues(saved: saved, errors: errors) }
+        if saved > 0 { try await reloadAfterSave(saved, unit: .videos, issues: errors) }
+        else if !errors.isEmpty { throw CatalogSaveIssues(saved: 0, errors: errors) }
         return saved
     }
 
@@ -648,16 +680,10 @@ final class CatalogStore {
         suggestions: [String]?,
         users: [ScrapedNicheUser]?
     ) async throws {
-        try await mutateAndReload {
-            try await CatalogClient.saveNicheMetadata(
-                query: query,
-                platform: platform,
-                session: session,
-                suggestions: suggestions,
-                users: users,
-                runner: cliRunner
-            )
-        }
+        try await CatalogClient.saveNicheMetadata(query: query, platform: platform, session: session,
+                                                  suggestions: suggestions, users: users, runner: cliRunner)
+        let lists = (suggestions == nil ? 0 : 1) + (users == nil ? 0 : 1)
+        try await reloadAfterSave(lists, unit: .metadata)
     }
 
     func markCreatorContacted(_ id: String, subject: String) async throws {

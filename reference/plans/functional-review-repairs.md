@@ -444,3 +444,18 @@ For FP-435, retain the catalog's confirmed ad evidence beside the selected windo
 | FP-438 | On query change consider eligible ranking windows in the preferred source for each platform. Retain the current window when possible. Check Shorts-only, both-platform, and empty results. |
 | FP-439 | Derive outliers once for a result-list evaluation and share them across filtering, sorting and row signals. Check cohort-wide evaluation count and membership with a restrictive filter. |
 | FP-440 | Derive the title from the source and its effective favorites filter. Test both sources with the stored favorites toggle on and off. |
+
+## Explorer operation repairs for 066bf12
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-441 | Check cancellation before invoking queued work and before applying fetched window evidence. Cancel on the same actor turn and assert zero dependency calls. |
+| FP-442 | Represent tracking as busy and keep independent feedback separate from the active operation. Suspend the write, deliver a secondary error and verify another ordinary operation is rejected until completion. |
+| FP-443 | Consume a related-query intent after the query reset and local window choice. Preserve immediate navigation for the current query. Check a matching, replaced and repeated intent. |
+| FP-444 | Classify the acknowledged count and warnings together. Clear continuously selected submitted rows only when the whole batch is acknowledged. Check partial, zero, complete-with-warning and success cases. |
+| FP-445 | Carry acknowledged metadata writes and warnings into the existing multi-step summary. Use a neutral summary prefix. Test a metadata-only success with failed windows, an empty result, a rejected write and a complete success. |
+| FP-446 | Pass the observed caption to both persistence paths and keep the shortened title for display. Verify long multiline text and classification through reloaded records. |
+
+For FP-445, preserve metadata acknowledgements across a failed reload. For FP-447, report the acknowledged video and follower counts with the failing stage, including owner-only writes. Exercise a committed measurement with an injected reload failure. Preserve the dashboard's existing use of localized errors.
+
+For FP-448, keep connection edits in a sheet-owned draft. Publish settings after a successful key write, report clear and save failures in the sheet, and create the replacement credential with private permissions before publishing it. Test failure ordering with isolated preferences, plus replacement, permissions, repeated clear and a failed clear in a temporary directory.

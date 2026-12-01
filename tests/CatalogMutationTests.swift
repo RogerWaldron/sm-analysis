@@ -115,7 +115,7 @@ extension CatalogTests {
             return .idle
         })
         await gate.waitUntilStarted()
-        let tracking = try require(coordinator.runOperation(initialStatus: .idle, allowWhileBusy: true) { .succeeded("Tracked") })
+        let tracking = try require(coordinator.runOperation(initialStatus: .tracking) { .succeeded("Tracked") })
         await tracking.value
         await old.value
         try expect(!advanced && coordinator.status == .succeeded("Tracked"), "Cancelled scrape replaced tracking")
@@ -140,12 +140,12 @@ extension CatalogTests {
                 }
                 try await save(["coffee tea"], [user])
                 let partial = await NicheExplorerView.refreshMetadata(platform: platform, suggestions: { [] }, creators: { throw URLError(.timedOut) }, save: save)
-                try expectEqual(partial.count, 1)
+                try expectEqual(partial.failures.count, 1)
                 let lib = try await CatalogClient.fetchLibrary(runner: runner)
                 try expectEqual(lib.nicheSuggestions.count, 0)
                 try expectEqual(lib.nicheCreators.count, 1)
                 let complete = await NicheExplorerView.refreshMetadata(platform: platform, suggestions: { [] }, creators: { [] }, save: save)
-                try expectEqual(complete, [])
+                try expectEqual(complete.failures, [])
                 try expectEqual(try await CatalogClient.fetchLibrary(runner: runner).nicheCreators.count, 0)
             }
         }
@@ -2621,5 +2621,219 @@ extension CatalogTests {
         for stored in [false, true] {
             try expectEqual(NicheSourceMode.alexandria.resultTitle(favoritesOnly: stored), "Search Results")
         }
+    }
+}
+
+extension CatalogTests {
+    @MainActor static func testExplorerPrestartCancellation() async throws {
+        let coordinator = NicheExplorerCoordinator()
+        let response = NicheSearchResponse(query: "coffee", posts: [], totalIndexed: 0, fetchedAt: Date(timeIntervalSince1970: 1000))
+        var operations = 0
+        let analyses = RecordingBox<String>()
+        let search = try require(coordinator.runOperation(initialStatus: .searching) {
+            operations += 1
+            return .succeeded("search")
+        })
+        let analysis = coordinator.runAnalysis(response, scope: .all) { result, scope in
+            await analyses.append(result.query)
+            return NicheAnalyzer.deterministicFallback(result, scope: scope)
+        }
+        coordinator.cancelAll()
+        await search.value
+        await analysis.value
+        try expectEqual(operations, 0)
+        try expectEqual(await analyses.snapshot(), [])
+        let gate = AsyncGate()
+        let handoff = Task {
+            try? await gate.signalStartedAndWait()
+            let result = FirecrawlLocalScraper.TikTokScrapeOutcome(posts: [], sessionHealth: .expired, observedAt: response.fetchedAt,
+                                                                    collectionSucceeded: true, primaryRankCount: 0)
+            _ = try result.windowForExplorer { _ in operations += 1 }
+            operations += 1
+        }
+        await gate.waitUntilStarted()
+        handoff.cancel()
+        do { try await handoff.value; throw TestFailure(description: "Cancelled scrape reached persistence") }
+        catch is CancellationError {}
+        try expectEqual(operations, 0)
+    }
+
+    @MainActor static func testExplorerTrackingAdmission() async throws {
+        let coordinator = NicheExplorerCoordinator(), gate = AsyncGate()
+        let task = try require(coordinator.runOperation(initialStatus: .tracking) {
+            try? await gate.signalStartedAndWait()
+            return .succeeded("tracked")
+        })
+        await gate.waitUntilStarted()
+        coordinator.feedbackError = "Favorite could not be saved"
+        try expect(coordinator.status.isBusy, "Feedback interrupted tracking")
+        try expect(coordinator.runOperation(initialStatus: .searching) { .idle } == nil, "Search cancelled tracking")
+        await gate.releaseAll()
+        await task.value
+        try expectEqual(coordinator.status, .succeeded("tracked"))
+        let search = try require(coordinator.runOperation(initialStatus: .searching) { .idle })
+        await search.value
+    }
+
+    @MainActor static func testRelatedQueryHandoff() async throws {
+        let coordinator = NicheExplorerCoordinator()
+        var query = "coffee", events: [String] = []
+        var search: Task<Void, Never>?
+        func start() {
+            events.append(query)
+            search = coordinator.runOperation(initialStatus: .searching) { .succeeded(query) }
+        }
+        coordinator.exploreRelated("tea", current: query, source: .alexandria, changeQuery: { query = $0 }, start: start)
+        try expectEqual(events, [])
+        coordinator.queryChanged(to: query, source: .alexandria, prepare: { events.append("prepared") }, start: start)
+        await search?.value
+        try expectEqual(events, ["prepared", "tea"])
+        try expectEqual(coordinator.status, .succeeded("tea"))
+        coordinator.exploreRelated("tea", current: query, source: .alexandria, changeQuery: { query = $0 }, start: start)
+        await search?.value
+        coordinator.exploreRelated("chai", current: query, source: .ownDB, changeQuery: { query = $0 }, start: start)
+        coordinator.queryChanged(to: "other", source: .ownDB, prepare: {}, start: start)
+        try expectEqual(events, ["prepared", "tea", "tea"])
+    }
+
+    @MainActor static func testExplorerImportAcknowledgements() async throws {
+        let coordinator = NicheExplorerCoordinator()
+        let posts = try ["a", "b"].map { id in
+            NichePost.catalogResult(try metricVideo(id, [:]), term: "coffee", window: .tiktok, scope: .anonymous)
+        }
+        let selected = Set(posts.map(\.id))
+        for count in [0, 1, 2] {
+            for warning in [false, true] {
+                coordinator.selectedIDs = selected
+                let status = await coordinator.importSelection(posts) {
+                    if warning { throw CatalogSaveIssues(saved: count, errors: ["reload failed"]) }
+                    return count
+                }
+                try expectEqual(coordinator.selectedIDs, count == 2 ? [] : selected)
+                switch (count, warning, status) {
+                case (0, _, .failed), (1, _, .partial), (2, true, .partial), (2, false, .succeeded): break
+                default: throw TestFailure(description: "Incorrect acknowledgement for \(count): \(status)")
+                }
+            }
+        }
+    }
+
+    @MainActor static func testExplorerScrapeSummary() async throws {
+        let metadata = await NicheExplorerView.refreshMetadata(platform: .youtube, suggestions: { [] },
+            creators: { throw URLError(.timedOut) }, save: { _, _ in })
+        let prefix = "Saved for \"coffee\" — "
+        try expectEqual(metadata.notes, ["YouTube: 0 suggestions"])
+        let failures = ["window failed"] + metadata.failures
+        try expectEqual(NicheExplorerView.multiStepScrapeStatus(topic: "coffee", notes: metadata.notes, failures: failures),
+                        .partial(message: prefix + "YouTube: 0 suggestions.", warning: failures.joined(separator: " · ")))
+        let rejected = await NicheExplorerView.refreshMetadata(platform: .tiktok, suggestions: { [] }, creators: { [] },
+                                                               save: { _, _ in throw URLError(.cannotWriteToFile) })
+        try expectEqual(rejected.notes, [])
+        try expectEqual(rejected.failures.count, 1)
+        let store = CatalogStore(cliRunner: { args in
+            if args.first == "niche-save" { return Data() }
+            throw URLError(.cannotDecodeContentData)
+        })
+        let reloaded = await NicheExplorerView.refreshMetadata(platform: .tiktok, suggestions: { [] }, creators: { [] }) { terms, users in
+            try await store.saveNicheMetadata(query: "coffee", platform: .tiktok, session: .anonymous, suggestions: terms, users: users)
+        }
+        try expectEqual(reloaded.notes, ["TikTok: 2 metadata list(s)"])
+        try expectEqual(reloaded.failures.count, 1)
+        try expectEqual(NicheExplorerView.multiStepScrapeStatus(topic: "coffee", notes: ["3 windows"], failures: []),
+                        .succeeded(prefix + "3 windows."))
+    }
+
+    @MainActor static func testExplorerCaptionPersistence() async throws {
+        let caption = String(repeating: "coffee ", count: 20) + "\nSponsored by our roaster."
+        let posts = try ["7180000000000000001", "7180000000000000002"].map { id in
+            NichePost.catalogResult(try metricVideo(id, ["title": caption]), term: "coffee", window: .tiktok, scope: .anonymous).withRank(1)
+        }
+        try expect(posts.allSatisfy { !$0.displayTitle.contains("Sponsored") }, "Fixture disclosure is already in the row title")
+        try await withCatalog { _, runner in
+            let now = Date(timeIntervalSince1970: 1_700_000_000)
+            _ = try await CatalogClient.recordChecks(posts: [posts[0]], topic: "coffee", source: "external", session: .anonymous, now: now, runner: runner)
+            _ = try await CatalogClient.syncWindow(term: "coffee", window: .tiktok, posts: [posts[1]], source: "local", session: .anonymous, now: now, runner: runner)
+            let videos = try await CatalogClient.fetchLibrary(runner: runner).videos
+            try expectEqual(videos.count, 2)
+            try expect(videos.allSatisfy { $0.title == caption && $0.isConfirmedAd }, "Catalog lost caption evidence")
+        }
+    }
+
+    @MainActor static func testStatSyncCommittedCounts() async throws {
+        let suite = UUID().uuidString
+        let prefs = try require(UserDefaults(suiteName: suite))
+        defer { prefs.removePersistentDomain(forName: suite) }
+        let video = try metricVideo("abcdefghijk", ["platform": "youtube", "handle": "author"])
+        for failAtFollowers in [false, true] {
+            let calls = RecordingBox<String>()
+            let store = CatalogStore(cliRunner: { args in
+                await calls.append(args[0])
+                switch args[0] {
+                case "record-checks":
+                    let json = failAtFollowers ? #"{"saved":1,"errors":[]}"# : #"{"saved":1,"errors":["export warning"]}"#
+                    return Data(json.utf8)
+                case "set-followers-batch":
+                    return Data("1".utf8)
+                case "library" where failAtFollowers:
+                    if !(await calls.snapshot()).contains("set-followers-batch") { return Data("{}".utf8) }
+                    fallthrough
+                default:
+                    throw URLError(.cannotDecodeContentData)
+                }
+            }, httpLoader: { request in
+                let url = try require(request.url)
+                let body = url.path.contains("@author") ? #"{"subscriberCountText":{"simpleText":"125 subscribers"}}"# : #"{"viewCount":"120"}"#
+                return (Data(body.utf8), makeHTTPResponse(url: url))
+            }, defaults: prefs)
+            do {
+                _ = try await store.enrichVideoStats(videos: [video], topic: "coffee")
+                throw TestFailure(description: "Expected reload failure")
+            } catch let issues as StatSyncIssues {
+                try expectEqual(issues.videos, 1)
+                try expectEqual(issues.followers, failAtFollowers ? 1 : 0)
+                try expect(issues.issues.contains { $0.contains("Library reload") }, "Lost reload warning")
+                try expectEqual(issues.issues.contains("export warning"), !failAtFollowers)
+            }
+            let expected = ["record-checks", "library"] + (failAtFollowers ? ["set-followers-batch", "library"] : [])
+            try expectEqual(await calls.snapshot(), expected)
+        }
+    }
+}
+
+extension CatalogTests {
+    static func testExplorerConnectionCommit() throws {
+        let suite = UUID().uuidString
+        let prefs = try require(UserDefaults(suiteName: suite))
+        defer { prefs.removePersistentDomain(forName: suite) }
+        let original = FirecrawlConnectionDraft(backend: .local, localURL: "http://localhost:3002", key: "")
+        var draft = original
+        draft.backend = .cloud
+        draft.localURL = "http://localhost:4000"
+        draft.key = "fixture"
+        try expectEqual(original.backend, .local)
+        do {
+            try draft.save(defaults: prefs, environment: [:]) { _ in throw URLError(.cannotWriteToFile) }
+            throw TestFailure(description: "Failed key write committed preferences")
+        } catch is URLError {}
+        try expectEqual(FirecrawlKeyStore.loadBackend(defaults: prefs, environment: [:]), original.backend)
+        try expectEqual(FirecrawlKeyStore.loadLocalURL(defaults: prefs, environment: [:]), original.localURL)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let file = directory.appendingPathComponent("fixture.key")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try draft.save(defaults: prefs, environment: [:]) { try FirecrawlKeyStore.save($0, to: file) }
+        try expectEqual(FirecrawlKeyStore.loadBackend(defaults: prefs, environment: [:]), .cloud)
+        try expectEqual(FirecrawlKeyStore.loadLocalURL(defaults: prefs, environment: [:]), draft.localURL)
+        try FirecrawlKeyStore.save("replacement", to: file)
+        try expectEqual(try String(contentsOf: file, encoding: .utf8), "replacement")
+        let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
+        try expectEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        try FirecrawlKeyStore.save("", to: file)
+        try FirecrawlKeyStore.save("", to: file)
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+        do {
+            try FirecrawlKeyStore.save("", to: file)
+            throw TestFailure(description: "Unexpected directory cleared as a key")
+        } catch is POSIXError {}
+        try expect(FileManager.default.fileExists(atPath: file.path), "Clear removed a directory")
     }
 }

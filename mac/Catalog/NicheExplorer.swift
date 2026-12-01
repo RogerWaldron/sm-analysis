@@ -321,91 +321,6 @@ enum FirecrawlError: LocalizedError {
     }
 }
 
-enum FirecrawlKeyStore {
-    private static let backendDefaultsKey = "SMAnalysis.firecrawlBackend"
-    private static let localURLDefaultsKey = "SMAnalysis.firecrawlLocalURL"
-    static let defaultLocalURL = "http://localhost:3002"
-
-    static func loadBackend(
-        defaults: UserDefaults = .standard,
-        environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> FirecrawlBackend {
-        if let raw = defaults.string(forKey: backendDefaultsKey),
-           let backend = FirecrawlBackend(rawValue: raw) {
-            return backend
-        }
-        if hasEnvironmentAPIKey(environment: environment) { return .cloud }
-        return .local
-    }
-
-    static func saveBackend(_ backend: FirecrawlBackend, defaults: UserDefaults = .standard) {
-        defaults.set(backend.rawValue, forKey: backendDefaultsKey)
-    }
-
-    static func loadLocalURL(
-        defaults: UserDefaults = .standard,
-        environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> String {
-        if let env = environment["FIRECRAWL_API_URL"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !env.isEmpty {
-            return env
-        }
-        if let saved = defaults.string(forKey: localURLDefaultsKey)?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !saved.isEmpty {
-            return saved
-        }
-        return defaultLocalURL
-    }
-
-    static func saveLocalURL(_ url: String, defaults: UserDefaults = .standard) {
-        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        defaults.set(trimmed.isEmpty ? defaultLocalURL : trimmed, forKey: localURLDefaultsKey)
-    }
-    private static var keyFileURL: URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Application Support")
-        return base.appending(path: "SMAnalysis/firecrawl.key")
-    }
-
-    static func load(environment: [String: String] = ProcessInfo.processInfo.environment) -> String? {
-        if let env = environment["FIRECRAWL_API_KEY"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !env.isEmpty {
-            return env
-        }
-        guard let raw = try? String(contentsOf: keyFileURL, encoding: .utf8) else { return nil }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
-    }
-
-    static func hasEnvironmentAPIKey(environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
-        if let env = environment["FIRECRAWL_API_KEY"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !env.isEmpty {
-            return true
-        }
-        return false
-    }
-
-    static var isFromEnvironment: Bool {
-        hasEnvironmentAPIKey()
-    }
-
-    static func save(_ key: String) throws {
-        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        let dir = keyFileURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        if trimmed.isEmpty {
-            try? FileManager.default.removeItem(at: keyFileURL)
-            return
-        }
-        try Data(trimmed.utf8).write(to: keyFileURL, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyFileURL.path)
-    }
-}
-
 enum FirecrawlAlexandriaClient {
     static func searchTikTokNiche(
         query: String,
@@ -1032,6 +947,7 @@ enum TopCreatorsMode: String, CaseIterable, Identifiable {
 enum ExplorerStatus: Equatable, Sendable {
     case idle
     case searching
+    case tracking
     case scraping(String)
     case importing
     case succeeded(String)
@@ -1050,7 +966,7 @@ enum ExplorerStatus: Equatable, Sendable {
         if case .importing = self { true } else { false }
     }
 
-    var isBusy: Bool { isSearching || isScraping || isImporting }
+    var isBusy: Bool { isSearching || isScraping || isImporting || self == .tracking }
 }
 
 enum AnalysisState: Sendable {
@@ -1076,7 +992,9 @@ enum AnalysisState: Sendable {
 @MainActor
 @Observable
 final class NicheExplorerCoordinator {
-    var status: ExplorerStatus = .idle
+    private(set) var status: ExplorerStatus = .idle
+    var feedbackError: String?
+    private var relatedQuery: (query: String, source: NicheSourceMode)?
     private(set) var analysisState: AnalysisState = .idle
     private var analysisInput: NicheAnalysisInput?
     var activeCreatorFilter: CreatorHandle?
@@ -1093,19 +1011,51 @@ final class NicheExplorerCoordinator {
     func importSelection(_ posts: [NichePost], save: () async throws -> Int) async -> ExplorerStatus {
         guard !Task.isCancelled else { return .idle }
         pendingImportIDs = selectedIDs.intersection(posts.map(\.id))
+        let count: Int
+        let warnings: [String]
         do {
-            let count = try await save()
-            guard !Task.isCancelled else { return .idle }
-            selectedIDs.subtract(pendingImportIDs)
-            return .succeeded("Imported \(count) post(s) into the local catalog.")
+            count = try await save()
+            warnings = []
+        } catch let issues as CatalogSaveIssues {
+            count = issues.saved
+            warnings = issues.errors
         } catch {
             guard !Task.isCancelled else { return .idle }
             pendingImportIDs.removeAll()
             return .failed(message: error.localizedDescription)
         }
+        guard !Task.isCancelled else { return .idle }
+        if count == posts.count { selectedIDs.subtract(pendingImportIDs) }
+        pendingImportIDs.removeAll()
+        let message = "Imported \(count) of \(posts.count) selected post(s)."
+        let warning = warnings.isEmpty ? "The catalog did not confirm the whole selection." : warnings.joined(separator: " · ")
+        if count == 0 && !posts.isEmpty { return .failed(message: message + " " + warning) }
+        return warnings.isEmpty && count == posts.count ? .succeeded(message) : .partial(message: message, warning: warning)
+    }
+
+    func exploreRelated(_ target: String, current: String, source: NicheSourceMode,
+                        changeQuery: (String) -> Void, start: () -> Void) {
+        guard !status.isBusy else { return }
+        if target == current {
+            start()
+        } else {
+            relatedQuery = (target, source)
+            changeQuery(target)
+        }
+    }
+
+    func queryChanged(to query: String, source: NicheSourceMode, prepare: () -> Void, start: () -> Void) {
+        let requested = relatedQuery
+        relatedQuery = nil
+        if status.isSearching { cancelAll() }
+        resetResults()
+        prepare()
+        if requested?.query == query && requested?.source == source { start() }
     }
 
     func resetResults() {
+        relatedQuery = nil
+        feedbackError = nil
         resetAnalysis()
         activeCreatorFilter = nil
         activeHashtag = nil
@@ -1141,6 +1091,7 @@ final class NicheExplorerCoordinator {
         analysisState = .analyzing(previous: analysisInput == input ? analysisState.insights : nil)
         analysisInput = input
         let task = Task { [weak self] in
+            guard !Task.isCancelled else { return }
             let computed = await analyzer(result, scope)
             guard !Task.isCancelled, let self else { return }
             self.analysisState = .ready(computed)
@@ -1157,13 +1108,14 @@ final class NicheExplorerCoordinator {
     @discardableResult
     func runOperation(
         initialStatus: ExplorerStatus,
-        allowWhileBusy: Bool = false,
         work: @escaping @MainActor () async -> ExplorerStatus
     ) -> Task<Void, Never>? {
-        if !allowWhileBusy && status.isBusy { return nil }
+        if status == .tracking || (status.isBusy && initialStatus != .tracking) { return nil }
+        feedbackError = nil
         operationTask?.cancel()
         status = initialStatus
         let task = Task { [weak self] in
+            guard !Task.isCancelled else { return }
             let finalStatus = await work()
             guard !Task.isCancelled, let self else { return }
             self.status = finalStatus
@@ -1179,6 +1131,7 @@ final class NicheExplorerCoordinator {
     }
 
     func cancelAll() {
+        relatedQuery = nil
         status = .idle
         resetAnalysis()
         operationTask?.cancel()
@@ -1230,7 +1183,6 @@ struct NicheExplorerView: View {
     private var status: ExplorerStatus { coordinator.status }
     @State private var backend: FirecrawlBackend = FirecrawlKeyStore.loadBackend()
     @State private var localURLInput = FirecrawlKeyStore.loadLocalURL()
-    @State private var apiKeyInput = FirecrawlKeyStore.load() ?? ""
     @State private var hasStoredKey = FirecrawlKeyStore.load() != nil
 
     private var existingPostIDs: Set<PostKey> { Set(library.videos.map(\.postKey)) }
@@ -1383,7 +1335,13 @@ struct NicheExplorerView: View {
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         .background(SwissColor.canvas)
         .navigationTitle("Niche Explorer")
-        .sheet(isPresented: $showKeySheet) { apiKeySheet }
+        .sheet(isPresented: $showKeySheet) {
+            FirecrawlConnectionSheet {
+                backend = FirecrawlKeyStore.loadBackend()
+                localURLInput = FirecrawlKeyStore.loadLocalURL()
+                hasStoredKey = FirecrawlKeyStore.load() != nil
+            }
+        }
         .sheet(isPresented: $showSessionSheet) {
             ResearchSessionManagerSheet(
                 platform: platformFilter,
@@ -1444,15 +1402,15 @@ struct NicheExplorerView: View {
                 runAnalysis(current, scope: newScope)
             }
         }
-        .onChange(of: query) { _, _ in
-            if coordinator.status.isSearching { coordinator.cancelAll() }
-            response = nil
-            coordinator.resetResults()
-            if sourceMode == .ownDB, !normalizedQuery.isEmpty {
-                selectedWindow = sourceLibrary.preferredNicheWindow(term: normalizedQuery, current: selectedWindow, favoritesOnly: favoritesOnly) { platform in
-                    SessionDataScope.preferredScope(forPlatform: platform, term: query, videos: sourceLibrary.videos, matching: matchesQuery)
+        .onChange(of: query) { _, newQuery in
+            coordinator.queryChanged(to: newQuery, source: sourceMode) {
+                response = nil
+                if sourceMode == .ownDB, !normalizedQuery.isEmpty {
+                    selectedWindow = sourceLibrary.preferredNicheWindow(term: normalizedQuery, current: selectedWindow, favoritesOnly: favoritesOnly) { platform in
+                        SessionDataScope.preferredScope(forPlatform: platform, term: newQuery, videos: sourceLibrary.videos, matching: matchesQuery)
+                    }
                 }
-            }
+            } start: { startRelatedSearch() }
         }
         .onChange(of: sourceMode) { _, _ in
             if coordinator.status.isSearching { coordinator.cancelAll() }
@@ -1529,8 +1487,6 @@ struct NicheExplorerView: View {
                             .buttonStyle(SwissOutlineButtonStyle(active: sourceMode == mode, compact: true))
                     }
                     Button(backend == .local ? "Local" : "Cloud") {
-                        localURLInput = FirecrawlKeyStore.loadLocalURL()
-                        apiKeyInput = FirecrawlKeyStore.load() ?? ""
                         showKeySheet = true
                     }
                     .buttonStyle(SwissOutlineButtonStyle(compact: true))
@@ -1753,9 +1709,14 @@ struct NicheExplorerView: View {
                 }
             }
 
+            if let error = coordinator.feedbackError {
+                Text(error).font(SwissFont.micro).foregroundStyle(SwissColor.accent)
+            }
             switch status {
             case .idle, .searching, .importing:
                 EmptyView()
+            case .tracking:
+                Text("Saving creator tracking…").font(SwissFont.micro)
             case .scraping(let label):
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.mini)
@@ -1981,6 +1942,7 @@ struct NicheExplorerView: View {
                             ) { content, ads in
                                 updateCreatorTracking(handle: creator.handle, platform: creator.platform, content: content, ads: ads)
                             }
+                            .disabled(status == .tracking)
 
                             if let url = creator.platform.profileURL(handle: creator.handle) {
                                 Link("↗", destination: url)
@@ -2047,6 +2009,7 @@ struct NicheExplorerView: View {
                             ) { content, ads in
                                 updateCreatorTracking(handle: user.handle, platform: user.platform, content: content, ads: ads)
                             }
+                            .disabled(status == .tracking)
 
                             if let url = user.platform.profileURL(handle: user.handle) {
                                 Link("↗", destination: url)
@@ -2162,6 +2125,7 @@ struct NicheExplorerView: View {
                                         .foregroundStyle(isSelected ? SwissColor.surface : SwissColor.inkTertiary)
                                 }
                                 .buttonStyle(.plain)
+                                .disabled(status.isBusy)
                                 .help("Search \"\(item.tag)\" as a new niche")
                             }
                             .padding(.horizontal, 8)
@@ -2182,6 +2146,7 @@ struct NicheExplorerView: View {
                                 Button("\(niche) ↗") {
                                     exploreRelatedNiche(niche)
                                 }
+                                .disabled(status.isBusy)
                                 .buttonStyle(SwissOutlineButtonStyle(compact: true))
                             }
                         }
@@ -2387,6 +2352,7 @@ struct NicheExplorerView: View {
                         ) { content, ads in
                             updateCreatorTracking(handle: post.handle, platform: post.platform, content: content, ads: ads)
                         }
+                        .disabled(status == .tracking)
                         if let url = URL(string: post.postUrl) {
                             Link("↗", destination: url)
                                 .font(.system(size: 12, weight: .semibold))
@@ -2418,65 +2384,8 @@ struct NicheExplorerView: View {
             .help("\(name): \(count.map { $0.formatted() } ?? "Unavailable")")
     }
 
-    private var apiKeySheet: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Firecrawl Connection").font(.title2.bold())
-            Picker("Backend", selection: $backend) {
-                ForEach(FirecrawlBackend.allCases) { Text($0.rawValue).tag($0) }
-            }
-            .pickerStyle(.segmented)
-
-            if backend == .local {
-                Text("Connects to `firecrawl-local serve` on localhost (no API key needed here; Alexandria queries use your `firecrawl-local login` session).")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                TextField("Local URL", text: $localURLInput, prompt: Text(FirecrawlKeyStore.defaultLocalURL))
-                    .textFieldStyle(.roundedBorder)
-            } else {
-                Text("Connects directly to `https://api.firecrawl.dev/v2/scrape`. Stored locally with 0600 permissions in Application Support/SMAnalysis/firecrawl.key. You can also set FIRECRAWL_API_KEY in your environment.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                if FirecrawlKeyStore.isFromEnvironment {
-                    Text("Currently using FIRECRAWL_API_KEY from your shell environment.")
-                        .font(.caption)
-                        .foregroundStyle(.blue)
-                }
-                SecureField("fc-...", text: $apiKeyInput)
-                    .textFieldStyle(.roundedBorder)
-            }
-
-            HStack {
-                if backend == .cloud && hasStoredKey && !FirecrawlKeyStore.isFromEnvironment {
-                    Button("Clear key", role: .destructive) {
-                        try? FirecrawlKeyStore.save("")
-                        apiKeyInput = ""
-                        hasStoredKey = FirecrawlKeyStore.load() != nil
-                    }
-                }
-                Spacer()
-                Button("Cancel", role: .cancel) { showKeySheet = false }
-                Button("Save") {
-                    do {
-                        FirecrawlKeyStore.saveBackend(backend)
-                        FirecrawlKeyStore.saveLocalURL(localURLInput)
-                        if backend == .cloud && !FirecrawlKeyStore.isFromEnvironment {
-                            try FirecrawlKeyStore.save(apiKeyInput)
-                            hasStoredKey = FirecrawlKeyStore.load() != nil
-                        }
-                        showKeySheet = false
-                    } catch {
-                        coordinator.status = .failed(message: error.localizedDescription)
-                    }
-                }
-                .keyboardShortcut(.defaultAction)
-            }
-        }
-        .padding(22)
-        .frame(width: 470)
-    }
-
     private func updateCreatorTracking(handle: CreatorHandle, platform: Platform, content: Bool, ads: Bool) {
-        coordinator.runOperation(initialStatus: .idle, allowWhileBusy: true) {
+        coordinator.runOperation(initialStatus: .tracking) {
             do {
                 try await onSetTracking(handle, platform, content, ads)
                 let label: String = switch (content, ads) {
@@ -2497,7 +2406,10 @@ struct NicheExplorerView: View {
     }
 
     private func exploreRelatedNiche(_ niche: String) {
-        query = niche
+        coordinator.exploreRelated(niche, current: query, source: sourceMode) { query = $0 } start: { startRelatedSearch() }
+    }
+
+    private func startRelatedSearch() {
         contentFilter = .organic
         coordinator.activeHashtag = nil
         if sourceMode == .ownDB {
@@ -2538,10 +2450,10 @@ struct NicheExplorerView: View {
             effectiveFormat = .shortForm
         }
         guard !chosen.isEmpty else {
-            coordinator.status = .failed(message: "No matching videos to include in a brief.")
+            coordinator.feedbackError = "No matching videos to include in a brief."
             return
         }
-        if case .failed = coordinator.status { coordinator.status = .idle }
+        coordinator.feedbackError = nil
         let outliers = list.outliers
         let items = chosen.map { post in
             let matchingVideo = library.videos.first { $0.postKey == post.postKey }
@@ -2588,6 +2500,8 @@ struct NicheExplorerView: View {
                     return .succeeded("Synced: \(parts.joined(separator: ", ")).")
                 }
                 return .failed(message: "Could not extract additional stats right now.")
+            } catch let issue as StatSyncIssues where issue.videos > 0 || issue.followers > 0 {
+                return .partial(message: issue.summary, warning: issue.issues.joined(separator: " · "))
             } catch {
                 return .failed(message: error.localizedDescription)
             }
@@ -2610,6 +2524,8 @@ struct NicheExplorerView: View {
                 try Task.checkCancellation()
                 try await onSaveNiche(q, platform, session, suggestions, nil)
                 return .succeeded("Saved \(suggestions.count) \(platform.displayName) suggested search(es) (\(resolved.matchedReason)) for \"\(q)\" into SQLite.")
+            } catch let issues as CatalogSaveIssues where issues.saved > 0 {
+                return .partial(message: "Saved \(issues.saved) \(issues.unit.rawValue).", warning: issues.errors.joined(separator: " · "))
             } catch {
                 return .failed(message: error.localizedDescription)
             }
@@ -2632,6 +2548,8 @@ struct NicheExplorerView: View {
                 try Task.checkCancellation()
                 try await onSaveNiche(q, platform, session, nil, users)
                 return .succeeded("Saved \(users.count) top \(platform.displayName) creator(s) (\(resolved.matchedReason)) for \"\(q)\" into SQLite.")
+            } catch let issues as CatalogSaveIssues where issues.saved > 0 {
+                return .partial(message: "Saved \(issues.saved) \(issues.unit.rawValue).", warning: issues.errors.joined(separator: " · "))
             } catch {
                 return .failed(message: error.localizedDescription)
             }
@@ -2647,7 +2565,7 @@ struct NicheExplorerView: View {
             do {
                 try await action(video, nextFavorite)
             } catch {
-                coordinator.status = .failed(message: "Could not update favorite: \(error.localizedDescription)")
+                coordinator.feedbackError = "Could not update favorite: \(error.localizedDescription)"
             }
         }
     }
@@ -2670,10 +2588,9 @@ struct NicheExplorerView: View {
                 authHeader: resolved.authHeader,
                 skipEnrichmentIDs: frozenIDs
             )
-            if let profile = resolved.profile {
-                outcome.sessionHealth.apply(to: profile)
+            scrape = try outcome.windowForExplorer { health in
+                if let profile = resolved.profile { health.apply(to: profile) }
             }
-            scrape = try outcome.windowScrape
         case .youtubeShorts, .youtubeLong:
             scrape = try await YouTubeLocalScraper.scrapeWindowVideos(
                 topic: topic,
@@ -2684,6 +2601,7 @@ struct NicheExplorerView: View {
                 skipEnrichmentIDs: frozenIDs
             )
         }
+        try Task.checkCancellation()
         if let onSyncWindow {
             let report = try await onSyncWindow(scrape, topic, window, "Firecrawl Local \(window.displayName) search", resolved.context)
             if !report.issues.isEmpty { throw CatalogSaveIssues(saved: report.saved, errors: report.issues) }
@@ -2717,7 +2635,9 @@ struct NicheExplorerView: View {
         }
     }
 
-    private func multiStepScrapeStatus(successPrefix: String, notes: [String], failures: [String]) -> ExplorerStatus {
+    static func multiStepScrapeStatus(topic: String, context: String? = nil, notes: [String], failures: [String]) -> ExplorerStatus {
+        let detail = context.map { " (\($0))" } ?? ""
+        let successPrefix = "Saved for \"\(topic)\"\(detail) — "
         let warning = failures.joined(separator: " · ")
         switch (notes.isEmpty, failures.isEmpty) {
         case (false, true):
@@ -2750,6 +2670,9 @@ struct NicheExplorerView: View {
                 try Task.checkCancellation()
                 try await onSaveNiche(q, platform, session, suggestions, nil)
                 notes.append("\(suggestions.count) suggestions")
+            } catch let issues as CatalogSaveIssues where issues.saved > 0 {
+                notes.append("\(issues.saved) \(issues.unit.rawValue)")
+                failures += issues.errors
             } catch { failures.append("Suggestions: \(error.localizedDescription)") }
 
             guard coordinator.advance(to: .scraping("2/3 Scraping top 10 \(platform.displayName) creators…")) else { return .idle }
@@ -2760,6 +2683,9 @@ struct NicheExplorerView: View {
                 try Task.checkCancellation()
                 try await onSaveNiche(q, platform, session, nil, users)
                 notes.append("\(users.count) creators")
+            } catch let issues as CatalogSaveIssues where issues.saved > 0 {
+                notes.append("\(issues.saved) \(issues.unit.rawValue)")
+                failures += issues.errors
             } catch { failures.append("Creators: \(error.localizedDescription)") }
 
             guard coordinator.advance(to: .scraping("3/3 Scraping \(window.shortLabel) Top 100 window…")) else { return .idle }
@@ -2776,8 +2702,8 @@ struct NicheExplorerView: View {
                 failures += rejection.errors
             } catch { failures.append("Videos: \(error.localizedDescription)") }
 
-            return multiStepScrapeStatus(
-                successPrefix: "Saved to SQLite (\(window.shortLabel) · \(resolved.matchedReason)) for \"\(q)\": ",
+            return Self.multiStepScrapeStatus(
+                topic: q, context: "\(window.shortLabel) · \(resolved.matchedReason)",
                 notes: notes,
                 failures: failures
             )
@@ -2787,7 +2713,8 @@ struct NicheExplorerView: View {
     @MainActor static func refreshMetadata(platform: Platform,
         suggestions: () async throws -> [String], creators: () async throws -> [ScrapedNicheUser],
         save: ([String]?, [ScrapedNicheUser]?) async throws -> Void
-    ) async -> [String] {
+    ) async -> (notes: [String], failures: [String]) {
+        var notes: [String] = []
         var failures: [String] = []
         var terms: [String]?
         var users: [ScrapedNicheUser]?
@@ -2796,10 +2723,16 @@ struct NicheExplorerView: View {
         do { try Task.checkCancellation(); users = try await creators() }
         catch { failures.append("\(platform.displayName) creators: \(error.localizedDescription)") }
         if (terms != nil || users != nil) && !Task.isCancelled {
-            do { try await save(terms, users) }
-            catch { failures.append("\(platform.displayName) metadata: \(error.localizedDescription)") }
+            do {
+                try await save(terms, users)
+                if let terms { notes.append("\(platform.displayName): \(terms.count) suggestions") }
+                if let users { notes.append("\(platform.displayName): \(users.count) creators") }
+            } catch let issues as CatalogSaveIssues where issues.saved > 0 {
+                notes.append("\(platform.displayName): \(issues.saved) \(issues.unit.rawValue)")
+                failures += issues.errors
+            } catch { failures.append("\(platform.displayName) metadata: \(error.localizedDescription)") }
         }
-        return failures
+        return (notes, failures)
     }
 
     private func scrapeBothPlatforms() {
@@ -2837,7 +2770,7 @@ struct NicheExplorerView: View {
             guard coordinator.advance(to: .scraping("Updating suggestions & top creators for \"\(q)\"…")) else { return .idle }
             for platform in [Platform.tiktok, .youtube] {
                 let resolved = platform == .tiktok ? ttResolved : ytResolved
-                failures += await Self.refreshMetadata(platform: platform, suggestions: {
+                let metadata = await Self.refreshMetadata(platform: platform, suggestions: {
                     platform == .tiktok
                         ? try await FirecrawlLocalScraper.scrapeSuggestedSearches(keyword: q, localBaseURL: base, authHeader: resolved.authHeader)
                         : try await YouTubeLocalScraper.scrapeSuggestedSearches(keyword: q, localBaseURL: base, authHeader: resolved.authHeader)
@@ -2846,10 +2779,12 @@ struct NicheExplorerView: View {
                         ? try await FirecrawlLocalScraper.scrapeTopUsers(topic: q, localBaseURL: base, authHeader: resolved.authHeader)
                         : try await YouTubeLocalScraper.scrapeTopCreators(topic: q, localBaseURL: base, authHeader: resolved.authHeader)
                 }, save: { try await onSaveNiche(q, platform, resolved.context, $0, $1) })
+                notes += metadata.notes
+                failures += metadata.failures
             }
 
-            return multiStepScrapeStatus(
-                successPrefix: "All 3 windows synced for \"\(q)\" — ",
+            return Self.multiStepScrapeStatus(
+                topic: q,
                 notes: notes,
                 failures: failures
             )
@@ -3331,6 +3266,12 @@ enum FirecrawlLocalScraper {
         let observedAt: Date
         let collectionSucceeded: Bool
         let primaryRankCount: Int
+
+        func windowForExplorer(recordHealth: (TikTokSessionHealth) -> Void) throws -> RankingWindowScrape {
+            try Task.checkCancellation()
+            recordHealth(sessionHealth)
+            return try windowScrape
+        }
 
         var windowScrape: RankingWindowScrape {
             get throws {
