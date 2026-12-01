@@ -132,7 +132,7 @@ enum AnalyticsCore {
     }
 
     /// Parses compact metric strings such as `"42.5K"`, `"1.2M"`, `"12,400"`, or `"2B"`.
-    static func parseCompactCount(_ raw: String) -> Int? {
+    static func parseCompactCount(_ raw: String, includingZero: Bool = false) -> Int? {
         let cleaned = raw
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
@@ -146,10 +146,10 @@ enum AnalyticsCore {
         default: 1
         }
         if mult == 1, !match.1.contains(".") {
-            return Int(match.1).flatMap { $0 > 0 ? $0 : nil }
+            return Int(match.1).flatMap { includingZero || $0 > 0 ? $0 : nil }
         }
         guard let total = Int(exactly: (base * mult).rounded()) else { return nil }
-        return total > 0 ? total : nil
+        return includingZero || total > 0 ? total : nil
     }
 
     static func computeFormatSlice(
@@ -211,13 +211,13 @@ enum AnalyticsCore {
         let ytLong = videos.filter { $0.platform == .youtube && !$0.isYouTubeShort }
 
         let ttOutliers = CohortOutlierDetector.detect(in: tiktok.map {
-            OutlierMetricItem(id: $0.postKey, metrics: $0.metrics)
+            OutlierMetricItem(id: $0.postKey, video: $0)
         }).count
         let ytShortOutliers = CohortOutlierDetector.detect(in: ytShorts.map {
-            OutlierMetricItem(id: $0.postKey, metrics: $0.metrics)
+            OutlierMetricItem(id: $0.postKey, video: $0)
         }).count
         let ytLongOutliers = CohortOutlierDetector.detect(in: ytLong.map {
-            OutlierMetricItem(id: $0.postKey, metrics: $0.metrics)
+            OutlierMetricItem(id: $0.postKey, video: $0)
         }).count
 
         let ttSlice = computeFormatSlice(videos: tiktok, outlierCount: ttOutliers)

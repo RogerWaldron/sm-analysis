@@ -25,7 +25,7 @@ private enum TrafficFormatScope: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-private struct TrafficSeriesSummary: Identifiable {
+struct TrafficSeriesSummary: Identifiable {
     let id: String
     let label: String
     let platform: Platform
@@ -103,7 +103,7 @@ struct PlatformTrafficChartCard: View {
     private var matchedSampleLimit: Int? {
         guard matchTopN else { return nil }
         let nonEmptyViewCounts = activeSeriesBuckets.map { bucket in
-            bucket.videos.filter { ($0.views ?? 0) > 0 }.count
+            bucket.videos.filter { $0.views != nil }.count
         }.filter { $0 > 0 }
         guard nonEmptyViewCounts.count >= 2, let minCount = nonEmptyViewCounts.min() else {
             return nil
@@ -117,16 +117,16 @@ struct PlatformTrafficChartCard: View {
         return Array(sorted.prefix(limit))
     }
 
-    private var seriesSummaries: [TrafficSeriesSummary] {
+    var seriesSummaries: [TrafficSeriesSummary] {
         let limit = matchedSampleLimit
         return activeSeriesBuckets.map { bucket in
             let slice = sampledVideos(from: bucket.videos, limit: limit)
-            let views = slice.compactMap(\.views).filter { $0 > 0 }
-            let organicViews = slice.filter { !$0.isLikelyAd }.compactMap(\.views).filter { $0 > 0 }.reduce(0.0) { $0 + Double($1) }
-            let sponsoredViews = slice.filter(\.isLikelyAd).compactMap(\.views).filter { $0 > 0 }.reduce(0.0) { $0 + Double($1) }
+            let views = slice.compactMap(\.views)
+            let organicViews = slice.filter { !$0.isLikelyAd }.compactMap(\.views).reduce(0.0) { $0 + Double($1) }
+            let sponsoredViews = slice.filter(\.isLikelyAd).compactMap(\.views).reduce(0.0) { $0 + Double($1) }
             let velocities = slice.compactMap(\.viewsPerDay)
             let outliers = CohortOutlierDetector.detect(in: slice.map {
-                OutlierMetricItem(id: $0.id, views: $0.views, likes: $0.likes, comments: $0.comments, shares: $0.shares)
+                OutlierMetricItem(id: $0.id, video: $0)
             })
             return TrafficSeriesSummary(
                 id: bucket.label,
@@ -135,7 +135,7 @@ struct PlatformTrafficChartCard: View {
                 tint: bucket.tint,
                 totalCount: bucket.videos.count,
                 sampledCount: views.count,
-                medianViews: AnalyticsCore.median(views) ?? 0,
+                medianViews: AnalyticsCore.median(views.map(Double.init), includingZero: true) ?? 0,
                 totalViews: organicViews + sponsoredViews,
                 organicViews: organicViews,
                 sponsoredViews: sponsoredViews,
@@ -177,10 +177,10 @@ struct PlatformTrafficChartCard: View {
         for bucket in activeSeriesBuckets {
             let slice = sampledVideos(from: bucket.videos, limit: limit)
             let outliers = CohortOutlierDetector.detect(in: slice.map {
-                OutlierMetricItem(id: $0.id, views: $0.views, likes: $0.likes, comments: $0.comments, shares: $0.shares)
+                OutlierMetricItem(id: $0.id, video: $0)
             })
             for video in slice {
-                guard let views = video.views, views > 0 else { continue }
+                guard let views = video.views else { continue }
                 let kind: String
                 if outliers[video.id] != nil {
                     kind = "Outlier"
@@ -195,7 +195,7 @@ struct PlatformTrafficChartCard: View {
                     handle: video.handle,
                     title: video.name,
                     views: views,
-                    logViews: log10(Double(views)),
+                    logViews: log10(1 + Double(views)),
                     kind: kind
                 ))
             }
@@ -208,7 +208,7 @@ struct PlatformTrafficChartCard: View {
         let activePairs: [(series: String, video: Video)] = activeSeriesBuckets.flatMap { bucket in
             sampledVideos(from: bucket.videos, limit: limit).map { (bucket.label, $0) }
         }
-        let withPublish = activePairs.filter { $0.video.publishedAt != nil && ($0.video.views ?? 0) > 0 }
+        let withPublish = activePairs.filter { $0.video.publishedAt != nil && $0.video.views != nil }
         let usePublish = withPublish.count >= 3
         let cal = Calendar.current
         var buckets: [String: (series: String, date: Date, views: Double, count: Int)] = [:]
@@ -490,10 +490,10 @@ struct PlatformTrafficChartCard: View {
                 .foregroundStyle(SwissColor.inkSecondary)
                 .padding(.vertical, 14)
         } else {
-            let minLog = max(1.0, floor((points.map(\.logViews).min() ?? 2.0)))
+            let minLog = max(0.0, floor((points.map(\.logViews).min() ?? 2.0)))
             let maxLog = max(minLog + 1.0, ceil((points.map(\.logViews).max() ?? 6.0)))
             let medianMarks: [(series: String, logMed: Double)] = summaries.compactMap { s in
-                s.medianViews > 0 ? (s.label, log10(s.medianViews)) : nil
+                s.sampledCount > 0 ? (s.label, log10(1 + s.medianViews)) : nil
             }
 
             Chart {
@@ -537,12 +537,12 @@ struct PlatformTrafficChartCard: View {
             }
             .chartXScale(domain: minLog...maxLog)
             .chartXAxis {
-                AxisMarks(values: Array(stride(from: minLog, through: maxLog, by: 1.0))) { value in
+                AxisMarks(values: ([0.0] + stride(from: minLog, through: maxLog, by: 1.0).map { log10(1 + pow(10, $0)) }).filter { (minLog...maxLog).contains($0) }) { value in
                     AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
                         .foregroundStyle(SwissColor.hairline)
                     AxisValueLabel {
                         if let exp = value.as(Double.self) {
-                            Text(SwissNumber.compact(pow(10.0, exp)))
+                            Text(SwissNumber.compact((pow(10.0, exp) - 1).rounded()))
                                 .font(SwissFont.kicker.monospacedDigit())
                                 .foregroundStyle(SwissColor.inkSecondary)
                         }

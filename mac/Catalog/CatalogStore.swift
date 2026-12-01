@@ -347,13 +347,14 @@ final class CatalogStore {
     }
 
     func importNichePosts(_ posts: [NichePost], topic: String, source: String, session: SessionContext) async throws -> Int {
-        // Carry forward already-known stats when a newer search-card scrape omits them
-        // so re-scraping never blanks out previously synced likes, views, or publish dates.
-        let mergedPosts = mergeWithExistingStats(posts, session: session)
-
+        let owners = Dictionary(library.videos.map { ($0.postKey, $0.handle) }, uniquingKeysWith: { _, latest in latest })
+        let attributedPosts = posts.map { post in
+            guard post.handle.isPlaceholder, let owner = owners[post.postKey], !owner.isPlaceholder else { return post }
+            return post.updating(handle: owner)
+        }
         let report = try await mutateAndReload {
             try await CatalogClient.recordChecks(
-                posts: mergedPosts,
+                posts: attributedPosts,
                 topic: topic,
                 source: source,
                 session: session,
@@ -365,7 +366,7 @@ final class CatalogStore {
 
         // Automatically backfill missing follower/subscriber counts for newly scraped creators
         // so Views ÷ Followers (V÷FOL) populates immediately without requiring a separate manual click.
-        await backfillMissingFollowers(for: mergedPosts)
+        await backfillMissingFollowers(for: attributedPosts)
         return report.saved
     }
 
@@ -410,34 +411,6 @@ final class CatalogStore {
     func setFavorite(_ video: Video, favorite: Bool) async throws {
         try await mutateAndReload {
             try await CatalogClient.setFavorite(video: video, favorite: favorite, runner: cliRunner)
-        }
-    }
-
-    private func mergeWithExistingStats(_ posts: [NichePost], session: SessionContext) -> [NichePost] {
-        let scope = SessionDataScope(session: session)
-        let existingByKey = Dictionary(library.videos.map { ($0.postKey, $0) }, uniquingKeysWith: { _, latest in latest })
-        return posts.map { post in
-            guard let existing = existingByKey[post.postKey] else { return post }
-            let previous = existing.projected(in: scope)
-            let resolvedHandle = post.handle.isPlaceholder && !existing.handle.isPlaceholder ? existing.handle : post.handle
-            return NichePost(
-                rank: post.rank,
-                platform: post.platform,
-                postId: post.postId,
-                handle: resolvedHandle,
-                session: post.session,
-                caption: post.hasObservedCaption ? post.caption : (previous?.title ?? post.caption),
-                postUrl: post.postUrl,
-                thumbnailUrl: post.thumbnailUrl ?? existing.thumbnailUrl,
-                publishedAt: post.publishedAt ?? previous?.publishedAt.map { Date(timeIntervalSince1970: $0) },
-                hashtags: post.observedHashtags ?? previous?.hashtags ?? [],
-                views: post.views ?? previous?.views,
-                likes: post.likes ?? previous?.likes,
-                comments: post.comments ?? previous?.comments,
-                shares: post.shares ?? previous?.shares,
-                adOverride: post.adOverride ?? existing.adOverride,
-                knownYouTubeShort: post.knownYouTubeShort
-            )
         }
     }
 

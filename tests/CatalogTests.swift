@@ -134,6 +134,19 @@ private actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("TikTok primary search rank and pruning", testTikTokPrimaryPruning),
+            ("Ranked reel duration conflicts", testRankedReelDuration),
+            ("TikTok detail identity", testTikTokDetailIdentity),
+            ("Conflicting ranked creators", testRankedCreatorConflict),
+            ("Independent totals and observation times", testIndependentTotals),
+            ("Discovery keeps sparse history", testSparseDiscoveryHistory),
+            ("Rendered title replay", testRenderedTitleReplay),
+            ("Markdown captions and disclosure", testMarkdownCaptions),
+            ("Markdown and raw destination validation", testMarkdownDestinations),
+            ("Whole view count tokens", testWholeViewCount),
+            ("Measured zero traffic", testZeroTraffic),
+            ("Exact TikTok integer counts", testTikTokCountTypes),
+            ("Adjacent TikTok Markdown cards", testAdjacentTikTokMarkdown),
             ("Watch document identity and pruning", testWatchDocumentIdentity),
             ("Discovery card ownership", testDiscoveryCardOwnership),
             ("Equivalent player title replay", testEquivalentPlayerTitleReplay),
@@ -513,7 +526,10 @@ struct CatalogTests {
                 let count = original ? originalCount : 100
                 let start = original ? 100_000 : 200_000
                 let links = (0..<count).map { "https://www.tiktok.com/@coffee/video/\(start + $0)" }
-                let body: [String: Any] = ["links": links, "markdown": count == 0 ? "No results found" : ""]
+                let rows = (0..<count).map { ["id": String(start + $0), "author": ["uniqueId": "coffee"], "video": [:]] as [String: Any] }
+                let json = try JSONSerialization.data(withJSONObject: ["itemList": rows])
+                let html = "<script type=\"application/json\">" + String(decoding: json, as: UTF8.self) + "</script>"
+                let body: [String: Any] = ["html": html, "links": links, "markdown": count == 0 ? "No results found" : ""]
                 return (try JSONSerialization.data(withJSONObject: ["success": true, "data": body]), makeHTTPResponse(url: url))
             }
             try expectEqual(outcome.posts.count, 100)

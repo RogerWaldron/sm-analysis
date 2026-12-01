@@ -56,6 +56,40 @@ impl VideoSnapshot {
     }
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DatedCount {
+    checked_at: i64,
+    value: i64,
+}
+
+#[derive(Default, Serialize)]
+struct LatestTotals {
+    views: Option<DatedCount>,
+    likes: Option<DatedCount>,
+    comments: Option<DatedCount>,
+    shares: Option<DatedCount>,
+}
+
+fn latest_totals<'a>(
+    rows: impl DoubleEndedIterator<Item = &'a SessionObservation> + Clone,
+) -> LatestTotals {
+    let last = |field: fn(&VideoSnapshot) -> Option<i64>| {
+        rows.clone().rev().find_map(|row| {
+            field(&row.snapshot).map(|value| DatedCount {
+                value,
+                checked_at: row.snapshot.checked_at,
+            })
+        })
+    };
+    LatestTotals {
+        views: last(|s| s.views),
+        likes: last(|s| s.likes),
+        comments: last(|s| s.comments),
+        shares: last(|s| s.shares),
+    }
+}
+
 struct SessionObservation {
     snapshot: VideoSnapshot,
     mode: String,
@@ -69,6 +103,7 @@ struct SessionObservation {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ScopedMetrics {
+    latest_totals: LatestTotals,
     all_accounts: bool,
     session_mode: String,
     session_label: Option<String>,
@@ -132,13 +167,16 @@ fn metrics_by_scope(history: &[SessionObservation], now: i64) -> Vec<ScopedMetri
                 .iter()
                 .map(|row| &row.snapshot)
                 .find(|s| s.views.is_some());
-            let previous = rows[..latest_index]
+            let view_index = rows.iter().rposition(|row| row.snapshot.views.is_some());
+            let latest_view = view_index.map(|i| &rows[i].snapshot);
+            let previous = rows[..view_index.unwrap_or(0)]
                 .iter()
                 .rev()
                 .map(|row| &row.snapshot)
                 .find(|s| s.views.is_some());
             let published = rows.iter().rev().find_map(|row| row.published);
             Some(ScopedMetrics {
+                latest_totals: latest_totals(rows.iter().copied()),
                 all_accounts: mode == "allAccounts",
                 session_mode: latest.mode.clone(),
                 session_label: latest.label.clone(),
@@ -149,11 +187,11 @@ fn metrics_by_scope(history: &[SessionObservation], now: i64) -> Vec<ScopedMetri
                 previous_views: previous.and_then(|s| s.views),
                 previous_views_at: previous.map(|s| s.checked_at),
                 views_per_day: compute_views_per_day(
-                    latest.snapshot.views,
+                    latest_view.and_then(|s| s.views),
                     published,
                     first_views.and_then(|s| s.views),
                     first_views.map(|s| s.checked_at),
-                    latest.snapshot.checked_at,
+                    latest_view.map_or(last, |s| s.checked_at),
                     now,
                 ),
                 published_at: published,
@@ -237,6 +275,7 @@ pub(super) struct WindowMembership {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Video {
+    latest_totals: LatestTotals,
     platform: Platform,
     post_id: String,
     creator_id: String,
@@ -530,6 +569,7 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
                 )
             })?;
             Ok(Video {
+                latest_totals: LatestTotals::default(),
                 platform: parse_platform_col(r, 0)?,
                 post_id: r.get(1)?,
                 creator_id: r.get(2)?,
@@ -729,6 +769,19 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
                 v.days_active = (v.last_observed_at - v.first_observed_at) / 86_400;
             }
             v.ad_disclosed_at = ad_disclosed_at(history.iter());
+            v.latest_totals = latest_totals(history.iter());
+            if let Some(latest) = &v.latest_totals.views && v.views.is_none() {
+                let mut views = history.iter().map(|r| &r.snapshot).filter(|s| s.views.is_some());
+                let first = views.clone().next();
+                let previous = views.nth_back(1);
+                v.previous_views = previous.and_then(|s| s.views);
+                v.previous_views_at = previous.map(|s| s.checked_at);
+                v.views_delta = v.previous_views.map(|val| latest.value - val);
+                v.views_delta_percent = v.previous_views.filter(|&val| val > 0)
+                    .and_then(|val| v.views_delta.map(|delta| delta as f64 / val as f64));
+                v.views_per_day = compute_views_per_day(Some(latest.value), v.published_at,
+                    first.and_then(|s| s.views), first.map(|s| s.checked_at), latest.checked_at, now_ts);
+            }
             v.scoped_metrics = metrics_by_scope(&history, now_ts);
             v.snapshots = chart_snapshots(history.iter());
         }

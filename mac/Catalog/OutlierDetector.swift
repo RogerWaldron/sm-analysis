@@ -47,6 +47,13 @@ struct OutlierMetricItem<ID: Hashable & Sendable>: Sendable {
     let comments: Int128?
     let shares: Int128?
 
+    private(set) var likeRate: Double?
+
+    init(id: ID, video: Video) {
+        self.init(id: id, views: video.views, likes: video.likes, comments: video.comments, shares: video.shares)
+        likeRate = video.likeRate
+    }
+
     init(id: ID, metrics: EngagementMetrics) {
         self.init(id: id, views: metrics.views, likes: metrics.likes, comments: metrics.comments, shares: metrics.shares)
     }
@@ -62,11 +69,7 @@ struct OutlierMetricItem<ID: Hashable & Sendable>: Sendable {
         self.likes = likes
         self.comments = comments
         self.shares = shares
-    }
-
-    var likeRate: Double? {
-        guard let views, views > 0, let likes else { return nil }
-        return Double(likes) / Double(views)
+        if let totalViews, totalViews > 0, let likes { likeRate = Double(likes) / Double(totalViews) }
     }
 }
 

@@ -1,6 +1,26 @@
+import CoreFoundation
 import Foundation
 import FoundationModels
 import SwiftUI
+
+/// Keep each label attached to its destination. A plain-text title may precede the first bare URL.
+func markdownDestinations(_ line: String) -> [(label: String?, url: String)] {
+    var first = true
+    return line.matches(of: /!?\[([^\]]*)\]\(([^()\s]+)\)|(?:^|\s)((?:https?:\/\/|\/)[^\s)]+)/).compactMap { match in
+        defer { first = false }
+        guard !match.0.hasPrefix("!") else { return nil }
+        if let destination = match.2 { return (match.1.map(String.init), String(destination)) }
+        let prefix = line[..<match.range.lowerBound].trimmingCharacters(in: .whitespaces)
+        return match.3.map { (first && !prefix.isEmpty ? prefix : nil, String($0)) }
+    }
+}
+
+private func exactCount(_ value: Any?) -> Int? {
+    if let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
+       let count = Int(exactly: n), count >= 0 { return count }
+    if let s = value as? String, let count = Int(s.trimmingCharacters(in: .whitespacesAndNewlines)), count >= 0 { return count }
+    return nil
+}
 
 struct NichePost: Identifiable, Sendable {
     let rank: Int
@@ -19,12 +39,13 @@ struct NichePost: Identifiable, Sendable {
     let shares: Int?
     var adOverride: Bool? = nil
     var knownYouTubeShort: Bool? = nil
+    var observedMetrics: EngagementMetrics? = nil
 
     var postKey: PostKey { PostKey(platform: platform, postId: postId) }
     var accountKey: AccountKey { AccountKey(platform: platform, handle: handle) }
     var id: PostKey { postKey }
     var platformLabel: String { platform.displayName }
-    var metrics: EngagementMetrics { EngagementMetrics(views: views, likes: likes, comments: comments, shares: shares) }
+    var metrics: EngagementMetrics { observedMetrics ?? EngagementMetrics(views: views, likes: likes, comments: comments, shares: shares) }
 
     var isYouTubeShort: Bool {
         knownYouTubeShort ?? ContentClassifier.isYouTubeShort(
@@ -85,6 +106,7 @@ struct NichePost: Identifiable, Sendable {
 
     func updating(
         rank: Int? = nil,
+        handle: CreatorHandle? = nil,
         caption: String? = nil,
         publishedAt: Date? = nil,
         hashtags: [String]? = nil,
@@ -97,7 +119,7 @@ struct NichePost: Identifiable, Sendable {
             rank: rank ?? self.rank,
             platform: platform,
             postId: postId,
-            handle: handle,
+            handle: handle ?? self.handle,
             session: session,
             caption: caption ?? self.caption,
             postUrl: postUrl,
@@ -109,7 +131,8 @@ struct NichePost: Identifiable, Sendable {
             comments: comments ?? self.comments,
             shares: shares ?? self.shares,
             adOverride: adOverride,
-            knownYouTubeShort: knownYouTubeShort
+            knownYouTubeShort: knownYouTubeShort,
+            observedMetrics: observedMetrics
         )
     }
 }
@@ -429,7 +452,7 @@ enum FirecrawlAlexandriaClient {
 
         let metadata = (providerPayload?["metadata"] as? [String: Any])
             ?? (nestedData?["metadata"] as? [String: Any])
-        let totalIndexed = intValue((metadata?["pagination"] as? [String: Any])?["totalCount"])
+        let totalIndexed = exactCount((metadata?["pagination"] as? [String: Any])?["totalCount"])
 
         var posts: [NichePost] = []
         var seen = Set<String>()
@@ -515,26 +538,26 @@ enum FirecrawlAlexandriaClient {
             ?? stringValue(raw["cover"])
             ?? stringValue(raw["imageUrl"])
 
-        let views = intValue(raw["viewsCount"])
-            ?? intValue(raw["playCount"])
-            ?? intValue(raw["views"])
-            ?? intValue(stats?["playCount"])
-            ?? intValue(stats?["viewsCount"])
-        let likes = intValue(raw["likesCount"])
-            ?? intValue(raw["diggCount"])
-            ?? intValue(raw["likes"])
-            ?? intValue(stats?["diggCount"])
-            ?? intValue(stats?["likesCount"])
-        let comments = intValue(raw["commentsCount"])
-            ?? intValue(raw["commentCount"])
-            ?? intValue(raw["comments"])
-            ?? intValue(stats?["commentCount"])
-            ?? intValue(stats?["commentsCount"])
-        let shares = intValue(raw["sharesCount"])
-            ?? intValue(raw["shareCount"])
-            ?? intValue(raw["shares"])
-            ?? intValue(stats?["shareCount"])
-            ?? intValue(stats?["sharesCount"])
+        let views = exactCount(raw["viewsCount"])
+            ?? exactCount(raw["playCount"])
+            ?? exactCount(raw["views"])
+            ?? exactCount(stats?["playCount"])
+            ?? exactCount(stats?["viewsCount"])
+        let likes = exactCount(raw["likesCount"])
+            ?? exactCount(raw["diggCount"])
+            ?? exactCount(raw["likes"])
+            ?? exactCount(stats?["diggCount"])
+            ?? exactCount(stats?["likesCount"])
+        let comments = exactCount(raw["commentsCount"])
+            ?? exactCount(raw["commentCount"])
+            ?? exactCount(raw["comments"])
+            ?? exactCount(stats?["commentCount"])
+            ?? exactCount(stats?["commentsCount"])
+        let shares = exactCount(raw["sharesCount"])
+            ?? exactCount(raw["shareCount"])
+            ?? exactCount(raw["shares"])
+            ?? exactCount(stats?["shareCount"])
+            ?? exactCount(stats?["sharesCount"])
 
         let publishedAt = dateValue(raw["publishedAt"])
             ?? dateValue(raw["createdAt"])
@@ -564,13 +587,6 @@ enum FirecrawlAlexandriaClient {
     private static func stringValue(_ value: Any?) -> String? {
         if let str = value as? String { return str }
         if let num = value as? NSNumber { return num.stringValue }
-        return nil
-    }
-
-    private static func intValue(_ value: Any?) -> Int? {
-        if let int = value as? Int { return int }
-        if let num = value as? NSNumber { return num.intValue }
-        if let str = value as? String { return Int(str.trimmingCharacters(in: .whitespacesAndNewlines)) }
         return nil
     }
 
@@ -1076,7 +1092,8 @@ struct NicheExplorerView: View {
                 comments: v.comments,
                 shares: v.shares,
                 adOverride: v.adOverride,
-                knownYouTubeShort: v.platform == .youtube ? v.isYouTubeShort : nil
+                knownYouTubeShort: v.platform == .youtube ? v.isYouTubeShort : nil,
+                observedMetrics: v.metrics
             )
         }
         return NicheSearchResponse(
@@ -3268,7 +3285,8 @@ enum FirecrawlLocalScraper {
                     scrollPasses: candidate.scrollPasses,
                     httpLoader: httpLoader
                 )
-                let parsed = parseTopicVideos(from: page)
+                let ranked = parseTopicVideos(from: page, primaryOnly: true)
+                let parsed = includeRelated ? parseTopicVideos(from: page) : ranked
                 if parsed.isEmpty && (page.showsNoResults || page.hasEmptyList(keys: ["itemList", "item_list"])) {
                     confirmedEmptyPrimaryPages += 1
                 }
@@ -3278,9 +3296,9 @@ enum FirecrawlLocalScraper {
                 }
                 let isOriginalQuery = URLComponents(string: candidate.url)?.queryItems?.first { $0.name == "q" }?.value == trimmed
                 let startsRanking = collected.isEmpty && isOriginalQuery
-                let added = merge(parsed)
-                if startsRanking { primaryRankCount = added }
-                if !includeRelated && added > 0 { break }
+                if startsRanking { primaryRankCount = merge(ranked) }
+                let added = collected.count < targetCount ? merge(parsed) : 0
+                if !includeRelated && (primaryRankCount > 0 || added > 0) { break }
             } catch let fcError as FirecrawlError {
                 if case .localServerUnavailable = fcError { throw fcError }
                 lastError = fcError
@@ -3362,7 +3380,7 @@ enum FirecrawlLocalScraper {
         return TikTokScrapeOutcome(posts: enriched, sessionHealth: sessionHealth, observedAt: observedAt, collectionSucceeded: lastError == nil && !missedDiscoverPage && !sawLoginWallWhileAuthenticated, primaryRankCount: primaryRankCount)
     }
 
-    private static func parseTopicVideos(from page: PageResult) -> [NichePost] {
+    static func parseTopicVideos(from page: PageResult, primaryOnly: Bool = false) -> [NichePost] {
         var posts: [NichePost] = []
         var seen = Set<String>()
 
@@ -3418,11 +3436,25 @@ enum FirecrawlLocalScraper {
             guard let data = jsonBlob.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: data) else { continue }
             var foundItems: [[String: Any]] = []
-            collectVideoItems(in: obj, into: &foundItems)
+            if primaryOnly {
+                guard let rows = primaryVideoRows(obj) else { continue }
+                for row in rows {
+                    guard let entry = row as? [String: Any] else { break }
+                    foundItems.append((entry["item"] as? [String: Any]) ?? entry)
+                }
+            } else {
+                collectVideoItems(in: obj, into: &foundItems)
+            }
             for item in foundItems {
                 guard let id = anyString(item["id"]),
                       let author = item["author"] as? [String: Any],
-                      let handle = anyString(author["uniqueId"]) else { continue }
+                      let handle = anyString(author["uniqueId"]) else {
+                    if primaryOnly { return posts }
+                    continue
+                }
+                if primaryOnly && (id.count < 6 || !(item["video"] is [String: Any])) { return posts }
+                let duplicate = seen.contains(id)
+                let before = posts.count
                 let desc = anyString(item["desc"]) ?? ""
                 let stats = (item["statsV2"] as? [String: Any]) ?? (item["stats"] as? [String: Any])
                 let video = item["video"] as? [String: Any]
@@ -3433,22 +3465,25 @@ enum FirecrawlLocalScraper {
                 if let challenges = item["challenges"] as? [[String: Any]] {
                     extraTags.append(contentsOf: challenges.compactMap { $0["title"] as? String })
                 }
-                let created = anyInt(item["createTime"]).map { Date(timeIntervalSince1970: Double($0)) }
+                let created = exactCount(item["createTime"]).map { Date(timeIntervalSince1970: Double($0)) }
                 let cover = anyString(video?["cover"])
                 appendPost(
                     postId: id,
                     handle: handle,
                     caption: desc,
                     extraTags: extraTags,
-                    views: anyInt(stats?["playCount"]),
-                    likes: anyInt(stats?["diggCount"]),
-                    comments: anyInt(stats?["commentCount"]),
-                    shares: anyInt(stats?["shareCount"]),
+                    views: exactCount(stats?["playCount"]),
+                    likes: exactCount(stats?["diggCount"]),
+                    comments: exactCount(stats?["commentCount"]),
+                    shares: exactCount(stats?["shareCount"]),
                     publishedAt: created,
                     thumbnailUrl: cover?.hasPrefix("https://") == true ? cover : nil
                 )
+                if primaryOnly && !duplicate && before == posts.count { return posts }
             }
+            if primaryOnly { return posts }
         }
+        if primaryOnly { return posts }
 
         // Rendered DOM fallback (Playwright-rendered TikTok search cards in rawHtml / html).
         for match in page.html.matches(of: /\/@([A-Za-z0-9._]{2,40})\/video\/(\d{6,25})/) {
@@ -3514,33 +3549,27 @@ enum FirecrawlLocalScraper {
             }
         }
 
+        func destination(_ raw: String) -> (String, String)? {
+            guard let url = URLComponents(string: raw),
+                  url.scheme.map({ ["http", "https"].contains($0.lowercased()) }) ?? true,
+                  url.host.map({ ["tiktok.com", "www.tiktok.com", "m.tiktok.com"].contains($0.lowercased()) }) ?? true,
+                  let match = url.path.wholeMatch(of: /\/@([A-Za-z0-9._]{2,40})\/video\/(\d{6,25})\/?/) else { return nil }
+            return (String(match.1), String(match.2))
+        }
         let lines = page.markdown.components(separatedBy: .newlines)
-        for (idx, line) in lines.enumerated() {
-            for match in line.matches(of: /(?:https?:\/\/(?:www\.|m\.)?tiktok\.com)?\/@([A-Za-z0-9._]{2,40})\/video\/(\d{6,25})/) {
-                let handle = String(match.1)
-                let postId = String(match.2)
-                let start = max(0, idx - 2)
-                let end = min(lines.count, idx + 4)
-                let rawWindow = lines[start..<end].joined(separator: " ")
-                let views = parseCompactMetric(in: rawWindow)
-                let context = rawWindow
-                    .replacing(/!\[[^\]]*\]\([^)]*\)/, with: "")
-                    .replacing(/\[\*\*([0-9]+(?:\.[0-9]+)?[KMBkmb]?)\*\*\]\([^)]*\)/, with: "")
-                    .replacing(/\[\*\*([0-9]+(?:\.[0-9]+)?[KMBkmb]?)\*\*\]/, with: "")
-                    .replacing(/\[([^\]]+)\]\([^)]*\)/, with: "$1")
-                    .replacing(/https?:\/\/\S+/, with: "")
-                    .replacing(/\*\*/, with: "")
-                    .replacing(/\s+/, with: " ")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                let publishedAt = parseTikTokDate(rawWindow)
-                appendPost(postId: postId, handle: handle, caption: String(context.prefix(280)), views: views, publishedAt: publishedAt)
+        let cards = lines.map { line in
+            markdownDestinations(line).compactMap { link in destination(link.url).map { (link.label, $0) } }
+        }
+        for (index, entries) in cards.enumerated() where !entries.isEmpty {
+            let following = lines.indices.dropFirst(index + 1).prefix(3).prefix { !lines[$0].isEmpty && cards[$0].isEmpty }
+            let context = entries.count == 1 ? lines[index...(following.last ?? index)].joined(separator: " ") : ""
+            for (label, video) in entries {
+                appendPost(postId: video.1, handle: video.0, caption: String((label ?? "").prefix(280)),
+                           views: parseCompactMetric(in: context), publishedAt: parseTikTokDate(context))
             }
         }
-
         for link in page.links {
-            if let match = link.firstMatch(of: /https?:\/\/(?:www\.|m\.)?tiktok\.com\/@([A-Za-z0-9._]+)\/video\/(\d{6,25})/) {
-                appendPost(postId: String(match.2), handle: String(match.1), caption: "")
-            }
+            if let video = destination(link) { appendPost(postId: video.1, handle: video.0, caption: "") }
         }
         return posts
     }
@@ -3564,6 +3593,8 @@ enum FirecrawlLocalScraper {
     }
 
     private static func extractEmbeddedJSONBlobs(from html: String) -> [String] {
+        let trimmed = html.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") { return [trimmed] }
         var blobs: [String] = []
         let marker = "type=\"application/json\""
         var searchStart = html.startIndex
@@ -3581,22 +3612,39 @@ enum FirecrawlLocalScraper {
         return blobs
     }
 
-    private static func collectVideoItems(in value: Any, into results: inout [[String: Any]]) {
+    private static func primaryVideoRows(_ root: Any) -> [Any]? {
+        guard let object = root as? [String: Any] else { return nil }
+        func list(_ container: [String: Any]) -> [Any]? {
+            (container["itemList"] ?? container["item_list"]) as? [Any]
+        }
+        if let rows = list(object) { return rows }
+        if let data = object["data"] as? [String: Any], let rows = list(data) { return rows }
+        if let scope = object["__DEFAULT_SCOPE__"] as? [String: Any] {
+            for key in ["webapp.search-video", "webapp.search-detail"] {
+                guard let search = scope[key] as? [String: Any] else { continue }
+                if let rows = list(search) ?? search["data"] as? [Any] { return rows }
+                if let data = search["data"] as? [String: Any], let rows = list(data) { return rows }
+            }
+        }
+        return nil
+    }
+
+    private static func collectVideoItems(in value: Any, detail: Bool = false, into results: inout [[String: Any]]) {
         if let dict = value as? [String: Any] {
             if let id = anyString(dict["id"]),
                id.utf8.allSatisfy({ (48...57).contains($0) }),
                id.count >= 10,
-               dict["author"] is [String: Any],
-               dict["video"] is [String: Any] {
+               (dict["author"] is [String: Any] && dict["video"] is [String: Any]) ||
+                (detail && (dict["stats"] != nil || dict["statsV2"] != nil || dict["desc"] != nil)) {
                 results.append(dict)
                 return
             }
             for child in dict.values {
-                collectVideoItems(in: child, into: &results)
+                collectVideoItems(in: child, detail: detail, into: &results)
             }
         } else if let array = value as? [Any] {
             for element in array {
-                collectVideoItems(in: element, into: &results)
+                collectVideoItems(in: element, detail: detail, into: &results)
             }
         }
     }
@@ -3604,13 +3652,6 @@ enum FirecrawlLocalScraper {
     private static func anyString(_ value: Any?) -> String? {
         if let s = value as? String { return s }
         if let n = value as? NSNumber { return n.stringValue }
-        return nil
-    }
-
-    private static func anyInt(_ value: Any?) -> Int? {
-        if let i = value as? Int { return i }
-        if let n = value as? NSNumber { return n.intValue }
-        if let s = value as? String { return Int(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
         return nil
     }
 
@@ -3650,15 +3691,17 @@ enum FirecrawlLocalScraper {
     }
 
     /// Pure parser for embedded stats JSON in a public TikTok video HTML response.
-    static func parseTikTokVideoStats(html: String) -> TikTokVideoStats {
+    static func parseTikTokVideoStats(html: String, expectedID: String? = nil) -> TikTokVideoStats {
+        var identified = false
         for blob in extractEmbeddedJSONBlobs(from: html) {
             guard let data = blob.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: data) else { continue }
             var found: [[String: Any]] = []
-            collectVideoItems(in: obj, into: &found)
-            if let item = found.first {
+            collectVideoItems(in: obj, detail: true, into: &found)
+            identified = identified || !found.isEmpty
+            for item in found where expectedID == nil || anyString(item["id"]) == expectedID {
                 let stats = (item["statsV2"] as? [String: Any]) ?? (item["stats"] as? [String: Any])
-                let created = anyInt(item["createTime"]).flatMap { $0 > 0 ? Date(timeIntervalSince1970: Double($0)) : nil }
+                let created = exactCount(item["createTime"]).flatMap { $0 > 0 ? Date(timeIntervalSince1970: Double($0)) : nil }
                 let desc = anyString(item["desc"])?.trimmingCharacters(in: .whitespacesAndNewlines)
                 var tags: [String] = []
                 if let textExtra = item["textExtra"] as? [[String: Any]] {
@@ -3677,19 +3720,22 @@ enum FirecrawlLocalScraper {
                 let parsed = TikTokVideoStats(
                     caption: (desc?.isEmpty == false) ? desc : nil,
                     hashtags: normalizedTags,
-                    views: anyInt(stats?["playCount"]),
-                    likes: anyInt(stats?["diggCount"]),
-                    comments: anyInt(stats?["commentCount"]),
-                    shares: anyInt(stats?["shareCount"]),
+                    views: exactCount(stats?["playCount"]),
+                    likes: exactCount(stats?["diggCount"]),
+                    comments: exactCount(stats?["commentCount"]),
+                    shares: exactCount(stats?["shareCount"]),
                     publishedAt: created
                 )
                 if parsed.hasAnyValue { return parsed }
             }
         }
-        let views = html.firstMatch(of: /"playCount"\s*:\s*"?(\d+)"?/).flatMap { Int($0.1) }
-        let likes = html.firstMatch(of: /"diggCount"\s*:\s*"?(\d+)"?/).flatMap { Int($0.1) }
-        let comments = html.firstMatch(of: /"commentCount"\s*:\s*"?(\d+)"?/).flatMap { Int($0.1) }
-        let shares = html.firstMatch(of: /"shareCount"\s*:\s*"?(\d+)"?/).flatMap { Int($0.1) }
+        if identified || (expectedID != nil && html.firstMatch(of: /"id"\s*:\s*"?[0-9]+/) != nil) {
+            return TikTokVideoStats(caption: nil, hashtags: [], views: nil, likes: nil, comments: nil, shares: nil, publishedAt: nil)
+        }
+        let views = html.firstMatch(of: /"playCount"\s*:\s*"?(\d+)"?(?=\s*[,}\s<]|$)/).flatMap { Int($0.1) }
+        let likes = html.firstMatch(of: /"diggCount"\s*:\s*"?(\d+)"?(?=\s*[,}\s<]|$)/).flatMap { Int($0.1) }
+        let comments = html.firstMatch(of: /"commentCount"\s*:\s*"?(\d+)"?(?=\s*[,}\s<]|$)/).flatMap { Int($0.1) }
+        let shares = html.firstMatch(of: /"shareCount"\s*:\s*"?(\d+)"?(?=\s*[,}\s<]|$)/).flatMap { Int($0.1) }
         let created = html.firstMatch(of: /"createTime"\s*:\s*"?(\d{9,11})"?/).flatMap { Double($0.1) }.map { Date(timeIntervalSince1970: $0) }
         let caption: String? = html.firstMatch(of: /"desc"\s*:\s*"([^"\\]{3,280})"/).map {
             String($0.1).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3725,7 +3771,7 @@ enum FirecrawlLocalScraper {
         ) { postId in
             guard let post = needsEnrichment.first(where: { $0.postId == postId }),
                   let url = URL(string: post.postUrl) else { return nil }
-            return await fetchTikTokVideoStats(url: url, authHeader: authHeader, httpLoader: httpLoader)
+            return await fetchTikTokVideoStats(url: url, expectedID: postId, authHeader: authHeader, httpLoader: httpLoader)
         }
         guard !statsById.isEmpty else { return posts }
         return posts.map { post in
@@ -3749,6 +3795,7 @@ enum FirecrawlLocalScraper {
 
     private static func fetchTikTokVideoStats(
         url: URL,
+        expectedID: String,
         authHeader: String? = nil,
         httpLoader: HTTPDataLoader
     ) async -> TikTokVideoStats? {
@@ -3769,7 +3816,7 @@ enum FirecrawlLocalScraper {
             return nil
         }
         let html = String(decoding: data, as: UTF8.self)
-        let stats = parseTikTokVideoStats(html: html)
+        let stats = parseTikTokVideoStats(html: html, expectedID: expectedID)
         return stats.hasAnyValue ? stats : nil
     }
 
@@ -3782,7 +3829,7 @@ enum FirecrawlLocalScraper {
         return await concurrentCompactMapValues(targets.map(\.postKey), maxConcurrency: 5) { key in
             guard let video = targets.first(where: { $0.postKey == key }),
                   let url = AnalyticsCore.postURL(for: video) else { return nil }
-            return await fetchTikTokVideoStats(url: url, authHeader: authHeader, httpLoader: httpLoader)
+            return await fetchTikTokVideoStats(url: url, expectedID: video.postId, authHeader: authHeader, httpLoader: httpLoader)
         }
     }
 

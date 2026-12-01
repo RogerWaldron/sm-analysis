@@ -174,7 +174,7 @@ struct AdExplorerView: View {
 
     private var adOutliers: [PostKey: PostOutlierSummary] {
         CohortOutlierDetector.detect(in: topicScopedAds.map {
-            OutlierMetricItem(id: $0.postKey, metrics: $0.metrics)
+            OutlierMetricItem(id: $0.postKey, video: $0)
         })
     }
 

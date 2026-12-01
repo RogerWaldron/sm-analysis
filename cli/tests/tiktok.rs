@@ -1492,7 +1492,7 @@ fn upgrading_v11_preserves_scope_and_recovers_chronological_rank() {
     assert_eq!(db.json(&["library"])["nicheCreators"].as_array().unwrap().len(), 2);
     let conn = rusqlite::Connection::open(path).unwrap();
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 29);
+    assert_eq!(version, 30);
 }
 
 #[test]
@@ -4513,4 +4513,82 @@ fn external_reacquisition_after_a_folder_switch_requires_movie_evidence() {
     db.ok(&["delete-topic","coffee"]);
     db.ok(&["media-folder", a.to_str().unwrap()]);
     assert_eq!(fs::read(movie).unwrap(), b"new footage");
+}
+
+#[test]
+fn sparse_retry_of_pre_upgrade_window_requires_the_original_digest() {
+    let db = Catalog::new();
+    let options = json!({"term":"coffee","source":"review","complete":false});
+    let entry = |title: &str, views: Option<i64>| {
+        json!({"creator":"author","rank":1,"video":{
+            "postId":"first000001","title":title,"hashtags":[],"views":views
+        }})
+    };
+    let run = |at, title, views| db.sync(at, vec![entry(title, views)], options.clone());
+    assert_eq!(run(1000, "Opening", Some(100))["saved"], 1);
+    assert_eq!(run(2000, "Corrected caption", Some(100))["saved"], 1);
+    assert_eq!(run(3000, "New measurement", Some(900))["saved"], 1);
+    {
+        let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+        // These digests were captured from a SQLite catalog written by 1ffd081.
+        let digests: Vec<String> = conn
+            .prepare("SELECT digest FROM account_check ORDER BY checked")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            digests,
+            [
+                "a8977129649633b71dfb776dfe3a7952fe850c61d0fb4756269f220ec9e86b85",
+                "f273bd5661ba2618014d60075126683ed2d06a618340d0d4a3cf676b730b47c2",
+                "be8fb95dd666ce1533a1f8623825e85b5922ad6b5286466b67859c487d35efe5",
+            ]
+        );
+        conn.execute_batch("DROP TABLE legacy_window_input; PRAGMA user_version=29;")
+            .unwrap();
+    }
+    assert_eq!(run(2000, "Corrected caption", None)["saved"], 1);
+    assert_eq!(run(2000, "Corrected caption", Some(101))["saved"], 0);
+    assert_eq!(run(2000, "Different caption", None)["saved"], 0);
+    assert_eq!(run(3000, "New measurement", None)["saved"], 0);
+    assert_eq!(run(4000, "Fresh", Some(900))["saved"], 1);
+    assert_eq!(run(4000, "Fresh", None)["saved"], 0);
+    assert_eq!(db.json(&["library"])["videos"][0]["observationCount"], 4);
+}
+
+#[test]
+fn known_video_owner_receives_placeholder_checks_without_changing_raw_replay_identity() {
+    let db = Catalog::new();
+    let submit = |at, creator| {
+        db.sync(
+            at,
+            vec![json!({"creator":creator, "rank":1,
+        "video":{"postId":"video1","views":at}})],
+            json!({"complete":false}),
+        )
+    };
+    assert_eq!(submit(1000, "author")["saved"], 1);
+    assert_eq!(submit(2000, "youtube_creator")["saved"], 1);
+    assert_eq!(submit(2000, "youtube_creator")["saved"], 1);
+    assert_eq!(submit(2000, "author")["saved"], 0);
+    let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM creator", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT handle FROM account_check ORDER BY checked DESC LIMIT 1",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "author"
+    );
+    let lib = db.json(&["library"]);
+    assert_eq!(lib["videos"][0]["handle"], "author");
+    assert_eq!(lib["creators"][0]["accounts"][0]["lastAttempt"], 2000);
 }

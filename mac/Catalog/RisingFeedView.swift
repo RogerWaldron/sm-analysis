@@ -76,7 +76,7 @@ enum RisingFeedBuilder {
         }
         for (_, cohort) in grouped {
             let detected = CohortOutlierDetector.detect(in: cohort.map {
-                OutlierMetricItem(id: $0.postKey, metrics: $0.metrics)
+                OutlierMetricItem(id: $0.postKey, video: $0)
             })
             for (key, summary) in detected {
                 outlierMap[key] = summary

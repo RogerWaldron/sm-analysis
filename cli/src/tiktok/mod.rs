@@ -1877,7 +1877,7 @@ fn validate_recovery(
     let mut candidate = check.clone();
     let mut spellings = replay_topics(db, &check.videos[0].topic)?;
     for (owner, label, digest, bound_topic) in records {
-        if owner != check.creator {
+        if owner != check.creator && !placeholder_owner(&check.creator) {
             continue;
         }
         let original: Option<(i64, Option<String>)> = db.query_row(
@@ -1925,14 +1925,8 @@ fn register_video_owner(tx: &Connection, platform_str: &str, post: &str, creator
         |r| r.get(0),
     )?;
     if owner != creator {
-        let is_placeholder = matches!(
-            owner.as_str(),
-            "youtube_creator" | "youtube_shorts" | "unknown"
-        );
-        let new_is_placeholder = matches!(
-            creator,
-            "youtube_creator" | "youtube_shorts" | "unknown"
-        );
+        let is_placeholder = placeholder_owner(&owner);
+        let new_is_placeholder = placeholder_owner(creator);
         // A schema 19 deletion could leave only an archived observation holding the old owner.
         let retired_only = tx.prepare("SELECT 1 FROM observation WHERE platform=?1 AND post=?2
             AND check_id IN (SELECT check_id FROM superseded_window_check)
@@ -1954,6 +1948,111 @@ fn register_video_owner(tx: &Connection, platform_str: &str, post: &str, creator
         }
     }
     Ok(())
+}
+
+fn placeholder_owner(owner: &str) -> bool {
+    matches!(owner, "youtube_creator" | "youtube_shorts" | "unknown")
+}
+
+// Older clients filled absent fields before hashing. Only try that encoding for migrated
+// checks, using evidence that existed before the original write in this session.
+fn matches_legacy_window_input(
+    db: &Connection,
+    id: i64,
+    raw: &Check,
+    session: &str,
+    original: &str,
+) -> Result<bool> {
+    let bound: Option<Option<String>> = db
+        .query_row(
+            "SELECT input_digest FROM legacy_window_input WHERE check_id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(bound) = bound else {
+        return Ok(false);
+    };
+    let raw_digest = check_digest(raw)?;
+    if let Some(bound) = bound {
+        return Ok(bound == raw_digest);
+    }
+    let mut candidate = raw.clone();
+    let v = &mut candidate.videos[0];
+    let key = params![
+        raw.platform.as_str(),
+        v.post_id,
+        session,
+        raw.checked_at,
+        id
+    ];
+    let history = " FROM observed_video o JOIN account_check c ON c.id=o.check_id
+        WHERE o.platform=?1 AND o.post=?2 AND c.session_key=?3 AND c.checked<=?4 AND c.id<?5";
+    let prior = format!("SELECT o.views,o.likes,o.comments,o.shares {history}
+        ORDER BY (o.views IS NOT NULL OR o.likes IS NOT NULL OR o.comments IS NOT NULL OR o.shares IS NOT NULL) DESC,
+        c.checked DESC,c.id DESC LIMIT 1");
+    if let Some((views, likes, comments, shares)) = db
+        .query_row(&prior, key, |r| {
+            Ok((
+                r.get::<_, Option<i64>>(0)?,
+                r.get::<_, Option<i64>>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+            ))
+        })
+        .optional()?
+    {
+        v.views = v.views.or(views);
+        v.likes = v.likes.or(likes);
+        v.comments = v.comments.or(comments);
+        v.shares = v.shares.or(shares);
+    }
+    let last = |field: &str| {
+        format!(
+            "SELECT o.{field} {history} AND o.{field} IS NOT NULL ORDER BY c.checked DESC,c.id DESC LIMIT 1"
+        )
+    };
+    if v.title.is_none() {
+        v.title = db
+            .query_row(&last("title"), key, |r| r.get(0))
+            .optional()?
+            .or_else(|| Some(format!("Post {}", v.post_id)));
+    }
+    if v.published_at.is_none() {
+        v.published_at = db
+            .query_row(&last("published"), key, |r| r.get(0))
+            .optional()?;
+    }
+    if v.thumbnail_url.is_none() {
+        v.thumbnail_url = db.query_row("SELECT o.cover_url FROM observed_video o WHERE o.platform=?1 AND o.post=?2
+            AND o.check_id<?3 AND o.cover_url IS NOT NULL ORDER BY o.checked DESC,o.check_id DESC LIMIT 1",
+            params![raw.platform.as_str(),v.post_id,id], |r| r.get(0)).optional()?;
+    }
+    if v.hashtags.as_ref().is_none_or(Vec::is_empty) {
+        let q = format!("SELECT tag FROM hashtag WHERE check_id=(SELECT c.id {history} AND o.tags_known
+                         ORDER BY c.checked DESC,c.id DESC LIMIT 1) AND platform=?1 AND post=?2 ORDER BY tag");
+        v.hashtags = Some(
+            db.prepare(&q)?
+                .query_map(key, |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?,
+        );
+    }
+    if placeholder_owner(&candidate.creator) {
+        let prior_owner = db.query_row("SELECT c.handle FROM observation o JOIN account_check c ON c.id=o.check_id
+            WHERE o.platform=?1 AND o.post=?2 AND c.id<?3 AND c.handle NOT IN ('youtube_creator','youtube_shorts','unknown')
+            ORDER BY c.id DESC LIMIT 1", params![raw.platform.as_str(),v.post_id,id], |r| r.get(0)).optional()?;
+        if let Some(owner) = prior_owner {
+            candidate.creator = owner;
+        }
+    }
+    if check_digest(&candidate)? != original {
+        return Ok(false);
+    }
+    db.execute(
+        "UPDATE legacy_window_input SET input_digest=?1 WHERE check_id=?2",
+        params![raw_digest, id],
+    )?;
+    Ok(true)
 }
 
 fn store_normalized_check(tx: &Connection, normalized: NormalizedCheck, window: Option<(&str, &str)>) -> Result<(i64, bool)> {
@@ -1993,11 +2092,11 @@ fn store_normalized_check(tx: &Connection, normalized: NormalizedCheck, window: 
                 }
                 for topic in spellings {
                     check.videos[0].topic = topic;
-                    if check_digest(&check)? == old {
+                    if check_digest(&check)? == old || matches_legacy_window_input(tx, id, &check, &session_key, &old)? {
                         if let Some(raw) = &check.videos[0].topic {
                             tx.execute("INSERT OR IGNORE INTO window_digest_topic VALUES (?1,?2)", params![id,raw])?;
                         }
-                        break;
+                        return Ok((id, false));
                     }
                 }
             }
@@ -2040,7 +2139,15 @@ fn store_normalized_check(tx: &Connection, normalized: NormalizedCheck, window: 
             }
         }
     }
-    ensure_creator_account(tx, platform, &check.creator, None, None, !check.single_post)?;
+    let mut owner = check.creator.clone();
+    if window.is_some() && placeholder_owner(&owner) {
+        let post = &check.videos[0].post_id;
+        if platform == Platform::Youtube { legacy_prune::seed_archived_owner(tx, post)?; }
+        let known = tx.query_row("SELECT handle FROM video WHERE platform=?1 AND post=?2",
+            params![platform_str,post], |r| r.get::<_,String>(0)).optional()?;
+        if let Some(known) = known && !placeholder_owner(&known) { owner = known; }
+    }
+    ensure_creator_account(tx, platform, &owner, None, None, !check.single_post)?;
     let session_label = check
         .session_label
         .as_deref()
@@ -2055,7 +2162,7 @@ fn store_normalized_check(tx: &Connection, normalized: NormalizedCheck, window: 
         "INSERT INTO account_check(platform,handle,checked,scope,status,reason,source,digest,session_mode,session_label,session_key) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
         params![
             platform_str,
-            &check.creator,
+            &owner,
             check.checked_at,
             &scope,
             check.status.text(),
@@ -2081,7 +2188,7 @@ fn store_normalized_check(tx: &Connection, normalized: NormalizedCheck, window: 
         if platform == Platform::Youtube {
             legacy_prune::seed_archived_owner(tx, &v.post_id)?;
         }
-        register_video_owner(tx, platform_str, &v.post_id, &check.creator)?;
+        register_video_owner(tx, platform_str, &v.post_id, &owner)?;
         if let Some(format) = v.creative_format.as_deref().map(str::trim).filter(|s| !s.is_empty())
             && (platform != Platform::Youtube || window.is_none() || !matches!(format, "YouTube Short" | "YouTube Long-Form")) {
             observe_format(tx, platform_str, &v.post_id, format, check.checked_at, v.format_confirmed)?;
@@ -2274,7 +2381,7 @@ fn connect(path: &Path) -> Result<Connection> {
         )?;
         ensure!(empty, "selected database already contains other tables");
         tx.execute_batch(include_str!("schema.sql"))?;
-    } else if app == CREATOR_DB_APP_ID && (1..=29).contains(&version) {
+    } else if app == CREATOR_DB_APP_ID && (1..=30).contains(&version) {
         if version < 2 {
             tx.execute_batch(
                 "ALTER TABLE account_check ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated'));
@@ -2527,7 +2634,7 @@ fn connect(path: &Path) -> Result<Connection> {
     }
     tx.commit()?;
     db.pragma_update(None, "foreign_keys", true)?;
-    if version < 29 {
+    if version < 30 {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prior: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if prior < 20 {
@@ -2591,6 +2698,12 @@ fn connect(path: &Path) -> Result<Connection> {
         }
         if prior < 29 {
             tx.execute_batch(include_str!("migrate_v29.sql"))?;
+        }
+        if prior < 30 {
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS legacy_window_input (
+                check_id INTEGER PRIMARY KEY REFERENCES account_check(id) ON DELETE CASCADE, input_digest TEXT);
+                INSERT OR IGNORE INTO legacy_window_input(check_id) SELECT id FROM account_check WHERE scope LIKE 'post:%:window:%';
+                PRAGMA user_version=30;")?;
         }
         tx.commit()?;
     }

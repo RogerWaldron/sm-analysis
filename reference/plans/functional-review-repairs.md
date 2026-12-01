@@ -224,3 +224,7 @@ For FP-235, continue scanning player assignments until one matches the requested
 | FP-247 | Encode observed empty tags separately from omitted tags. Check ad classification after a caption edit and after a sparse refresh. |
 | FP-248 | Derive daily traffic from the last measured snapshot per video and day. Check repeated measurements, multiple days and publish-month mode. |
 | FP-249 | Include measured zeros in peer cohorts. Exercise a zero, an absent count and a zero peer median. |
+
+## FP-250 through FP-264
+
+Exercise each reported input through the existing scraper and catalog harness. For FP-250–253, bind ranked and detail evidence to its result list, format and identity before authorizing a complete window. For FP-254–257, verify the writer transition, per-field observation times, sparse imports and persistent ownership against SQLite. For FP-258–264, compare reordered title links and adjacent cards, validate destinations and whole count tokens, and distinguish missing, invalid and zero counts.

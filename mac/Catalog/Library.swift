@@ -457,6 +457,15 @@ struct Creator: Decodable, Identifiable, Sendable {
     }
 }
 
+struct DatedCount: Decodable, Sendable {
+    let value: Int
+    let checkedAt: Double
+}
+
+struct LatestTotals: Decodable, Sendable {
+    let views, likes, comments, shares: DatedCount?
+}
+
 struct Video: Decodable, Identifiable, Sendable {
     let platform: Platform
     let postId, creatorId: String
@@ -479,6 +488,7 @@ struct Video: Decodable, Identifiable, Sendable {
     let favorite: Bool
     private(set) var publishedAt: Double?
     private(set) var hashtags: [String]
+    private(set) var latestTotals: LatestTotals?
     private(set) var metrics: EngagementMetrics
     let savedComments: [SavedComment]?
     private(set) var snapshots: [VideoSnapshot]?
@@ -497,6 +507,7 @@ struct Video: Decodable, Identifiable, Sendable {
     private var windowRemovals: [WindowRemoval]
 
     private struct ScopedMetrics: Decodable, Sendable {
+        let latestTotals: LatestTotals?
         let allAccounts: Bool
         let sessionMode: String
         let sessionLabel: String?
@@ -540,7 +551,7 @@ struct Video: Decodable, Identifiable, Sendable {
         case checkedAt, adDisclosedAt, lastObservedAt, firstObservedAt, daysActive, observationCount, viewsPerDay
         case previousViews, previousViewsAt, viewsDelta, viewsDeltaPercent
         case adOverride, favorite, publishedAt, hashtags
-        case likes, comments, shares, views
+        case likes, comments, shares, views, latestTotals
         case savedComments, snapshots, observedSessions, windowMemberships, windowRemovals, rankHistory, scopedMetrics
     }
 
@@ -594,6 +605,7 @@ struct Video: Decodable, Identifiable, Sendable {
         favorite = try c.decodeIfPresent(Bool.self, forKey: .favorite) ?? false
         publishedAt = try c.decodeIfPresent(Double.self, forKey: .publishedAt)
         hashtags = try c.decodeIfPresent([String].self, forKey: .hashtags) ?? []
+        latestTotals = try c.decodeIfPresent(LatestTotals.self, forKey: .latestTotals)
         metrics = EngagementMetrics(
             views: try c.decodeIfPresent(Int.self, forKey: .views),
             likes: try c.decodeIfPresent(Int.self, forKey: .likes),
@@ -617,10 +629,10 @@ struct Video: Decodable, Identifiable, Sendable {
     var name: String { title ?? topic ?? "Post \(postId)" }
     var sessionBadgeLabel: String { session.badgeLabel }
 
-    var views: Int? { metrics.views }
-    var likes: Int? { metrics.likes }
-    var comments: Int? { metrics.comments }
-    var shares: Int? { metrics.shares }
+    var views: Int? { latestTotals?.views?.value ?? metrics.views }
+    var likes: Int? { latestTotals?.likes?.value ?? metrics.likes }
+    var comments: Int? { latestTotals?.comments?.value ?? metrics.comments }
+    var shares: Int? { latestTotals?.shares?.value ?? metrics.shares }
     var likeRate: Double? { metrics.likeRate }
 
     var downloaded: Bool { localMedia.isDownloaded }
@@ -702,8 +714,9 @@ struct Video: Decodable, Identifiable, Sendable {
             result.daysActive = Int((result.lastObservedAt - series.firstObservedAt) / 86_400)
             result.observationCount = series.observationCount
             result.viewsPerDay = series.viewsPerDay
+            result.latestTotals = series.latestTotals
             result.metrics = EngagementMetrics(views: latest.views, likes: latest.likes, comments: latest.comments, shares: latest.shares)
-            let delta = latest.views.flatMap { views in series.previousViews.map { views - $0 } }
+            let delta = result.views.flatMap { views in series.previousViews.map { views - $0 } }
             let percent = series.previousViews.flatMap { previous in
                 previous > 0 ? delta.map { Double($0) / Double(previous) } : nil
             }

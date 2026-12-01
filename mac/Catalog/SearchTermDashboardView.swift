@@ -201,7 +201,7 @@ struct SearchTermDashboardView: View {
 
     private var outliers: [PostKey: PostOutlierSummary] {
         CohortOutlierDetector.detect(in: scopedVideos.map {
-            OutlierMetricItem(id: $0.postKey, metrics: $0.metrics)
+            OutlierMetricItem(id: $0.postKey, video: $0)
         })
     }
 
