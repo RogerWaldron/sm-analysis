@@ -3071,3 +3071,143 @@ extension CatalogTests {
         try expectEqual(await calls.snapshot().count, 1)
     }
 }
+
+extension CatalogTests {
+    /// Feed the real search client one provider reply at a fixed observation time.
+    private static func alexandriaReply(_ body: [String: Any], status: Int = 200) async throws -> NicheSearchResponse {
+        let bytes = try JSONSerialization.data(withJSONObject: body)
+        return try await FirecrawlAlexandriaClient.searchTikTokNiche(
+            query: " tea ", sort: .views, limit: 20, backend: .local,
+            localBaseURL: "http://localhost:3002", apiKey: nil, environment: [:],
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }
+        ) { request in
+            (bytes, makeHTTPResponse(url: try require(request.url), status: status))
+        }
+    }
+
+    static func testAlexandriaEnvelopeFailures() async throws {
+        let hit = ["results": [["postId": "42"]]]
+        let errors: [([String: Any], Int, String)] = [
+            (["success": false, "message": "Search failed", "data": ["alexandria": [hit]]], 200, "Search failed"),
+            (["data": ["error": ["message": "Service failed"], "alexandria": [hit]]], 200, "Service failed"),
+            (["alexandria": [["error": ["code": "ProviderError"], "results": []]]], 200, "ProviderError"),
+            (["alexandria": [["data": ["data": ["error": "Nested failure", "results": []]]]]], 200, "Nested failure"),
+            (["error": ["message": "Rate limited"]], 429, "Rate limited"),
+        ]
+        for (body, status, expected) in errors {
+            do {
+                _ = try await alexandriaReply(body, status: status)
+                throw TestFailure(description: "Failed provider search published results")
+            } catch FirecrawlError.apiError(let message) { try expectEqual(message, expected) }
+        }
+        let terms: [String: Any] = ["code": "THIRD_PARTY_DATA_TERMS_REQUIRED", "requiresAction": ["url": "https://firecrawl.dev/terms"]]
+        do {
+            _ = try await alexandriaReply(["alexandria": [["data": ["error": terms]]]])
+            throw TestFailure(description: "Lost nested terms requirement")
+        } catch FirecrawlError.termsRequired(let url, _) { try expectEqual(url?.absoluteString, "https://firecrawl.dev/terms") }
+    }
+
+    static func testAlexandriaResultLists() async throws {
+        let unusable: [[String: Any]] = [[:], ["results": NSNull()], ["results": "none"], ["results": [[:], 12]]]
+        for item in unusable {
+            do {
+                _ = try await alexandriaReply(["alexandria": [item]])
+                throw TestFailure(description: "Malformed results published an empty search")
+            } catch FirecrawlError.invalidResponse {}
+        }
+        let rows: [Any] = [["postId": "4", "caption": "first"], 17, ["postId": "4", "caption": "duplicate"], ["postId": "3"]]
+        let populated = try await alexandriaReply(["data": ["alexandria": [["data": ["data": ["results": rows]]]]]])
+        try expectEqual(populated.query, "tea")
+        try expectEqual(populated.posts.map(\.postId), ["4", "3"])
+        try expectEqual(populated.posts.map(\.rank), [1, 2])
+        try expectEqual(populated.posts.first?.caption, "first")
+        let clearError = try await alexandriaReply(["error": false, "alexandria": [["results": []]]])
+        try expectEqual(clearError.posts.count, 0)
+        let empty: [String: Any] = ["results": [], "success": true, "error": NSNull()]
+        for item in [empty, ["data": empty], ["data": ["data": empty]]] {
+            try expectEqual(try await alexandriaReply(["alexandria": [item]]).posts.count, 0)
+        }
+    }
+
+    static func testAlexandriaPostIDs() async throws {
+        let rows: [[String: Any]] = [
+            ["platformId": true, "caption": "invalid"],
+            ["platformId": true, "postId": "002"],
+            ["platformId": " ", "videoId": 3],
+            ["platformId": "unknown", "awemeId": "4"],
+            ["id": 1, "caption": "real"]
+        ]
+        let result = try await alexandriaReply(["alexandria": [["results": rows]]])
+        try expectEqual(result.posts.map(\.postId), ["002", "3", "4", "1"])
+        try expectEqual(result.posts.last?.caption, "real")
+    }
+
+    static func testAlexandriaPublicationDates() async throws {
+        let fields: [[String: Any]] = [
+            ["publishedAt": true], ["publishedAt": "Infinity"], ["createdAt": "1e200"],
+            ["publishedAt": "2024-01-01T00:00:00Z", "postedAt": 1_600_000_000],
+            ["publishedAt": 1_600_000_000_125], ["createTime": "2020-09-13T12:26:40Z"],
+            ["publishedAt": 1_700_000_000], ["publishedAt": 1_700_000_001]
+        ]
+        let rows = fields.enumerated().map { index, field in field.merging(["id": index + 1]) { old, _ in old } }
+        let result = try await alexandriaReply(["alexandria": [["results": rows]]])
+        try expectEqual(result.fetchedAt.timeIntervalSince1970, 1_700_000_000)
+        try expectEqual(result.posts.map { $0.publishedAt?.timeIntervalSince1970 },
+                        [nil, nil, nil, 1_600_000_000, 1_600_000_000.125, 1_600_000_000, 1_700_000_000, nil])
+    }
+
+    static func testAlexandriaPostDestinations() async throws {
+        let foreign = "https://www.tiktok.com/@other/video/77"
+        let matching = "https://www.tiktok.com/@alice/video/42?lang=en"
+        let share = "https://vm.tiktok.com/fixture/"
+        let rows: [[String: Any]] = [
+            ["postId": "42", "postUrl": foreign, "url": matching],
+            ["postId": "43", "postUrl": foreign],
+            ["url": "https://www.tiktok.com/@artist/photo/44"],
+            ["postId": "45", "shareUrl": share],
+            ["url": "https://example.org/@other/video/99"]
+        ]
+        let posts = try await alexandriaReply(["alexandria": [["results": rows]]]).posts
+        try expectEqual(posts.map(\.postId), ["42", "43", "44", "45"])
+        try expectEqual(posts.map { $0.handle.rawValue }, ["alice", "unknown", "artist", "unknown"])
+        try expectEqual(posts.map(\.postUrl), [matching, "https://www.tiktok.com/@unknown/video/43", "https://www.tiktok.com/@artist/photo/44", share])
+    }
+
+    static func testAlexandriaResultPlatform() async throws {
+        let response = try await alexandriaReply(["alexandria": [["results": [["postId": "42"]]]]])
+        for catalog in Platform.allCases {
+            let external = NicheSourceMode.alexandria.resultPlatform(catalogPlatform: catalog)
+            try expectEqual(external, .tiktok)
+            try expectEqual(response.forPlatform(external, source: .alexandria, indexed: nil).posts.map(\.postId), ["42"])
+            try expectEqual(NicheSourceMode.ownDB.resultPlatform(catalogPlatform: catalog), catalog)
+        }
+    }
+
+    static func testAlexandriaIndexTotals() async throws {
+        let direct: [String: Any] = ["results": [], "metadata": ["pagination": ["totalCount": 91]]]
+        let outer = ["pagination": ["totalCount": 12]]
+        let fixtures: [([String: Any], Int?)] = [
+            (direct, 91), (["data": ["data": direct, "metadata": outer]], 91),
+            (["data": ["results": []], "metadata": outer], 12), (["results": []], nil)
+        ]
+        for (item, expected) in fixtures {
+            try expectEqual(try await alexandriaReply(["alexandria": [item]]).totalIndexed, expected)
+        }
+    }
+}
+
+extension CatalogTests {
+    static func testAlexandriaTextEvidence() async throws {
+        let disclosure = "Coffee tools\nPaid partnership #ad"
+        let rows: [[String: Any]] = [
+            ["id": "42", "handle": "@", "author": [:], "profile": ["uniqueId": "Alice"],
+             "caption": "  ", "desc": disclosure, "thumbnailUrl": "", "coverUrl": "https://example.org/42.jpg"],
+            ["id": "43", "handle": "@Bob", "author": ["handle": "Alice"], "caption": "Primary", "desc": disclosure]
+        ]
+        let posts = try await alexandriaReply(["alexandria": [["results": rows]]]).posts
+        try expectEqual(posts.map { $0.handle.rawValue }, ["alice", "bob"])
+        try expectEqual(posts.map(\.caption), [disclosure, "Primary"])
+        try expectEqual(posts.map(\.isConfirmedAd), [true, false])
+        try expectEqual(posts.first?.thumbnailUrl, "https://example.org/42.jpg")
+    }
+}

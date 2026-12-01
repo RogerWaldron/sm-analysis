@@ -330,6 +330,7 @@ enum FirecrawlAlexandriaClient {
         localBaseURL: String,
         apiKey: String?,
         environment: [String: String] = ProcessInfo.processInfo.environment,
+        now: @Sendable () -> Date = { Date() },
         httpLoader: HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async throws -> NicheSearchResponse {
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -386,62 +387,63 @@ enum FirecrawlAlexandriaClient {
         guard let http = response as? HTTPURLResponse else {
             throw FirecrawlError.invalidResponse("Unexpected network response from Firecrawl.")
         }
-        let rootObject = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        return try decodeSearch(data, status: http.statusCode, query: trimmedQuery, fetchedAt: now())
+    }
 
-        if let termsError = extractTermsError(from: rootObject) {
-            throw termsError
+    private static func decodeSearch(_ data: Data, status: Int, query: String, fetchedAt: Date) throws -> NicheSearchResponse {
+        let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        let serviceData = root?["data"] as? [String: Any]
+        let items = (serviceData?["alexandria"] ?? root?["alexandria"]) as? [Any]
+        let item = items?.first as? [String: Any]
+        let provider = item?["data"] as? [String: Any]
+        let nested = provider?["data"] as? [String: Any]
+        let envelopes = [root, serviceData, item, provider, nested].compactMap { $0 }
+        for envelope in envelopes {
+            if let terms = extractTermsError(from: envelope) { throw terms }
         }
-        guard (200...299).contains(http.statusCode) else {
-            let message = (rootObject?["error"] as? String)
-                ?? (rootObject?["message"] as? String)
-                ?? "Firecrawl returned HTTP \(http.statusCode)."
-            throw FirecrawlError.apiError(message)
+        for envelope in envelopes {
+            let error = envelope["error"]
+            let hasError: Bool = switch error {
+            case nil, is NSNull: false
+            case let message as String: !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            case let flag as Bool: flag
+            default: true
+            }
+            if envelope["success"] as? Bool == false || hasError {
+                let details = error as? [String: Any]
+                let messages = [error as? String, details?["message"] as? String, envelope["message"] as? String, details?["code"] as? String]
+                let message = messages.compactMap { $0 }.first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                    ?? "Firecrawl reported a failed Alexandria search."
+                throw FirecrawlError.apiError(message)
+            }
         }
-        guard let rootObject else {
-            throw FirecrawlError.invalidResponse("Firecrawl returned non-JSON data.")
+        guard (200...299).contains(status) else {
+            throw FirecrawlError.apiError(root?["message"] as? String ?? "Firecrawl returned HTTP \(status).")
         }
+        guard item != nil else { throw FirecrawlError.invalidResponse("Firecrawl response did not include an Alexandria result.") }
 
-        let alexandriaItems = ((rootObject["data"] as? [String: Any])?["alexandria"] as? [[String: Any]])
-            ?? (rootObject["alexandria"] as? [[String: Any]])
-        guard let first = alexandriaItems?.first else {
-            throw FirecrawlError.invalidResponse("Firecrawl response did not include an Alexandria result.")
+        let wrappers = [nested, provider, item].compactMap { $0 }
+        let owners = wrappers.drop(while: { $0["results"] == nil })
+        guard let rows = owners.first?["results"] as? [Any] else {
+            throw FirecrawlError.invalidResponse("Alexandria did not return a list of search results.")
         }
-        if let itemError = extractTermsError(from: first) {
-            throw itemError
-        }
-        if let errObj = first["error"] as? [String: Any] {
-            let msg = (errObj["message"] as? String) ?? (errObj["code"] as? String) ?? "Oriane returned an error."
-            throw FirecrawlError.apiError(msg)
-        }
-        if let errStr = first["error"] as? String, !errStr.isEmpty {
-            throw FirecrawlError.apiError(errStr)
-        }
-
-        let providerPayload = first["data"] as? [String: Any]
-        let nestedData = providerPayload?["data"] as? [String: Any]
-        let rawResults = (nestedData?["results"] as? [[String: Any]])
-            ?? (providerPayload?["results"] as? [[String: Any]])
-            ?? (first["results"] as? [[String: Any]])
-            ?? []
-
-        let metadata = (providerPayload?["metadata"] as? [String: Any])
-            ?? (nestedData?["metadata"] as? [String: Any])
-        let totalIndexed = exactCount((metadata?["pagination"] as? [String: Any])?["totalCount"])
+        let metadataSources = Array(owners) + wrappers.prefix(owners.startIndex)
+        let totalIndexed = metadataSources.lazy.compactMap { owner -> Int? in
+            let metadata = owner["metadata"] as? [String: Any]
+            return exactCount((metadata?["pagination"] as? [String: Any])?["totalCount"])
+        }.first
 
         var posts: [NichePost] = []
         var seen = Set<String>()
-        for raw in rawResults {
-            guard let post = parsePost(raw, rank: posts.count + 1) else { continue }
-            if seen.insert(post.postId).inserted {
+        for case let row as [String: Any] in rows {
+            if let post = parsePost(row, rank: posts.count + 1, fetchedAt: fetchedAt), seen.insert(post.postId).inserted {
                 posts.append(post)
             }
         }
-        return NicheSearchResponse(
-            query: trimmedQuery,
-            posts: posts,
-            totalIndexed: totalIndexed,
-            fetchedAt: Date()
-        )
+        guard rows.isEmpty || !posts.isEmpty else {
+            throw FirecrawlError.invalidResponse("Alexandria returned results without a usable TikTok post ID.")
+        }
+        return NicheSearchResponse(query: query, posts: posts, totalIndexed: totalIndexed, fetchedAt: fetchedAt)
     }
 
     private static func extractTermsError(from object: [String: Any]?) -> FirecrawlError? {
@@ -466,39 +468,26 @@ enum FirecrawlAlexandriaClient {
         return nil
     }
 
-    private static func parsePost(_ raw: [String: Any], rank: Int) -> NichePost? {
-        let author = (raw["author"] as? [String: Any]) ?? (raw["profile"] as? [String: Any])
+    private static func parsePost(_ raw: [String: Any], rank: Int, fetchedAt: Date) -> NichePost? {
+        let author = raw["author"] as? [String: Any]
+        let profile = raw["profile"] as? [String: Any]
         let stats = (raw["stats"] as? [String: Any]) ?? (raw["metrics"] as? [String: Any])
-        let urlCandidate = stringValue(raw["postUrl"])
-            ?? stringValue(raw["url"])
-            ?? stringValue(raw["videoUrl"])
-            ?? stringValue(raw["shareUrl"])
-
-        let rawID = stringValue(raw["platformId"])
-            ?? stringValue(raw["postId"])
-            ?? stringValue(raw["videoId"])
-            ?? stringValue(raw["awemeId"])
-            ?? extractPostID(from: urlCandidate)
-            ?? stringValue(raw["id"])
-        guard let postId = rawID?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !postId.isEmpty,
-              postId.utf8.allSatisfy({ (48...57).contains($0) }) else {
-            return nil
+        let urls = ["postUrl", "url", "videoUrl", "shareUrl"].compactMap { key -> URL? in
+            guard let text = raw[key] as? String, let url = URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme), url.host != nil else { return nil }
+            return url
         }
+        let permalinks = urls.compactMap(tikTokPermalink)
+        let explicitID = ["platformId", "postId", "videoId", "awemeId"].lazy.compactMap { postID(raw[$0]) }.first
+        guard let postId = explicitID ?? permalinks.first?.id ?? postID(raw["id"]) else { return nil }
+        let matchingLink = permalinks.first { $0.id == postId }
+        let urlCandidate = matchingLink?.url ?? urls.first { tikTokPermalink($0) == nil }
 
-        let rawHandle = stringValue(raw["handle"])
-            ?? stringValue(raw["authorHandle"])
-            ?? stringValue(raw["username"])
-            ?? stringValue(author?["handle"])
-            ?? stringValue(author?["uniqueId"])
-            ?? stringValue(author?["username"])
-            ?? extractHandle(from: urlCandidate)
-            ?? "unknown"
-        let handle = rawHandle
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "@"))
-            .lowercased()
-        let safeHandle = handle.isEmpty ? "unknown" : handle
+        let handles = [raw["handle"], raw["authorHandle"], raw["username"],
+                       author?["handle"], author?["uniqueId"], author?["username"],
+                       profile?["handle"], profile?["uniqueId"], profile?["username"]]
+        let safeHandle = handles.lazy.compactMap(stringValue).map { CreatorHandle($0).canonical }
+            .first { !$0.isEmpty } ?? matchingLink?.handle?.lowercased() ?? "unknown"
 
         let caption = stringValue(raw["caption"])
             ?? stringValue(raw["description"])
@@ -506,7 +495,7 @@ enum FirecrawlAlexandriaClient {
             ?? stringValue(raw["title"])
             ?? ""
 
-        let postUrl = urlCandidate ?? "https://www.tiktok.com/@\(safeHandle)/video/\(postId)"
+        let postUrl = urlCandidate?.absoluteString ?? "https://www.tiktok.com/@\(safeHandle)/video/\(postId)"
         let thumbnailUrl = stringValue(raw["thumbnailUrl"])
             ?? stringValue(raw["coverUrl"])
             ?? stringValue(raw["cover"])
@@ -533,10 +522,11 @@ enum FirecrawlAlexandriaClient {
             ?? exactCount(stats?["shareCount"])
             ?? exactCount(stats?["sharesCount"])
 
-        let publishedAt = dateValue(raw["publishedAt"])
-            ?? dateValue(raw["createdAt"])
-            ?? dateValue(raw["createTime"])
-            ?? dateValue(raw["postedAt"])
+        let publishedAt = ["publishedAt", "createdAt", "createTime", "postedAt"].lazy.compactMap { key -> Date? in
+            guard let date = dateValue(raw[key]), date <= fetchedAt,
+                  ObservationTime.unixSeconds(date.timeIntervalSince1970) != nil else { return nil }
+            return date
+        }.first
 
         let tags = parseHashtags(raw["hashtags"], fallbackCaption: caption)
 
@@ -559,13 +549,13 @@ enum FirecrawlAlexandriaClient {
     }
 
     private static func stringValue(_ value: Any?) -> String? {
-        if let str = value as? String { return str }
-        if let num = value as? NSNumber { return num.stringValue }
+        if let str = value as? String { return str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : str }
+        if let num = value as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() { return num.stringValue }
         return nil
     }
 
     private static func dateValue(_ value: Any?) -> Date? {
-        if let num = value as? NSNumber {
+        if let num = value as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() {
             let raw = num.doubleValue
             if raw <= 0 { return nil }
             let seconds = raw > 10_000_000_000 ? raw / 1000.0 : raw
@@ -587,18 +577,19 @@ enum FirecrawlAlexandriaClient {
         return nil
     }
 
-    private static func extractPostID(from urlString: String?) -> String? {
-        guard let urlString, let url = URL(string: urlString) else { return nil }
-        let parts = url.pathComponents.filter { $0 != "/" }
-        if let idx = parts.firstIndex(of: "video"), parts.indices.contains(idx + 1) {
-            return parts[idx + 1]
-        }
-        return nil
+    private static func postID(_ value: Any?) -> String? {
+        guard let id = stringValue(value)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !id.isEmpty, id.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+        return id
     }
 
-    private static func extractHandle(from urlString: String?) -> String? {
-        guard let urlString, let url = URL(string: urlString) else { return nil }
-        return url.pathComponents.first(where: { $0.hasPrefix("@") }).map { String($0.dropFirst()) }
+    private static func tikTokPermalink(_ url: URL) -> (url: URL, id: String, handle: String?)? {
+        guard let host = url.host?.lowercased(), host == "tiktok.com" || host.hasSuffix(".tiktok.com") else { return nil }
+        let parts = url.pathComponents
+        guard let last = parts.last, let id = postID(last),
+              let kind = parts.dropLast().last, kind == "video" || kind == "photo" else { return nil }
+        let account = parts.dropLast(2).last
+        return (url, id, account.flatMap { $0.hasPrefix("@") ? String($0.dropFirst()) : nil })
     }
 
     private static func parseHashtags(_ raw: Any?, fallbackCaption: String) -> [String] {
@@ -887,6 +878,10 @@ enum NicheSourceMode: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
+    func resultPlatform(catalogPlatform: Platform) -> Platform {
+        self == .alexandria ? .tiktok : catalogPlatform
+    }
+
     func resultTitle(favoritesOnly: Bool) -> String {
         switch self {
         case .ownDB: favoritesOnly ? "Favorites" : "Top 50 Results"
@@ -1151,7 +1146,8 @@ struct NicheExplorerView: View {
     @Binding var sourceMode: NicheSourceMode
     @Binding var dataScope: SessionDataScope
     @Binding var query: String
-    @Binding var platformFilter: Platform
+    @Binding var catalogPlatform: Platform
+    private var platformFilter: Platform { sourceMode.resultPlatform(catalogPlatform: catalogPlatform) }
     let onImport: ([NichePost], String, String, SessionContext) async throws -> Int
     var onSyncWindow: ((RankingWindowScrape, String, RankingWindow, String, SessionContext) async throws -> SyncWindowReport)? = nil
     var onToggleFavorite: ((Video, Bool) async throws -> Void)? = nil
@@ -1238,6 +1234,11 @@ struct NicheExplorerView: View {
         sourceLibrary.videos.filter { $0.platform == platformFilter }
     }
 
+    private func preferredCatalogScope(for term: String) -> SessionDataScope {
+        SessionDataScope.preferredScope(forPlatform: catalogPlatform, term: term,
+                                        videos: sourceLibrary.videos, matching: matchesQuery)
+    }
+
     private func matchesQuery(_ video: Video, in scope: SessionDataScope) -> Bool {
         video.matchesTerm(normalizedQuery, in: scope, includeHandle: true)
     }
@@ -1273,7 +1274,7 @@ struct NicheExplorerView: View {
         guard let base = baseResponse else { return nil }
         let indexed: Int? = sourceMode == .ownDB
             ? library.videos.filter { $0.platform == platformFilter }.count
-            : (platformFilter == .tiktok ? base.totalIndexed : Optional(0))
+            : base.totalIndexed
         return base.forPlatform(platformFilter, source: sourceMode, indexed: indexed)
     }
 
@@ -1319,13 +1320,13 @@ struct NicheExplorerView: View {
             contentArea(list, analysisState: analysis)
         }
         .onAppear {
-            dataScope = SessionDataScope.preferredScope(forPlatform: platformFilter, term: query, videos: sourceCandidates, matching: matchesQuery)
+            dataScope = preferredCatalogScope(for: query)
         }
         .onChange(of: query) { _, newQuery in
-            dataScope = SessionDataScope.preferredScope(forPlatform: platformFilter, term: newQuery, videos: sourceCandidates, matching: matchesQuery)
+            dataScope = preferredCatalogScope(for: newQuery)
         }
-        .onChange(of: platformFilter) { _, newPlatform in
-            dataScope = SessionDataScope.preferredScope(forPlatform: newPlatform, term: query, videos: sourceCandidates, matching: matchesQuery)
+        .onChange(of: catalogPlatform) { _, _ in
+            dataScope = preferredCatalogScope(for: query)
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         .background(SwissColor.canvas)
@@ -1348,7 +1349,7 @@ struct NicheExplorerView: View {
         .onReceive(NotificationCenter.default.publisher(for: ResearchSessionStore.didChangeNotification)) { _ in
             sessionProfiles = ResearchSessionStore.loadProfiles()
             activeSessionID = ResearchSessionStore.activeProfileID(for: platformFilter)
-            dataScope = SessionDataScope.preferredScope(forPlatform: platformFilter, term: query, videos: sourceCandidates, matching: matchesQuery)
+            dataScope = preferredCatalogScope(for: query)
         }
         .sheet(item: $generatedBrief) { brief in
             CreativeBriefSheet(brief: brief)
@@ -1365,7 +1366,7 @@ struct NicheExplorerView: View {
             }
         }
         .onAppear {
-            if selectedWindow.platform != platformFilter {
+            if sourceMode == .ownDB && selectedWindow.platform != platformFilter {
                 selectedWindow = platformFilter == .tiktok ? .tiktok : .youtubeLong
             }
         }
@@ -1373,8 +1374,8 @@ struct NicheExplorerView: View {
             coordinator.invalidateAnalysis(unless: current)
         }
         .onChange(of: selectedWindow) { oldWindow, newWindow in
-            if platformFilter != newWindow.platform {
-                platformFilter = newWindow.platform
+            if sourceMode == .ownDB && catalogPlatform != newWindow.platform {
+                catalogPlatform = newWindow.platform
             }
             if sourceMode == .ownDB && oldWindow.platform == newWindow.platform { coordinator.resetResults() }
         }
@@ -1383,7 +1384,7 @@ struct NicheExplorerView: View {
             coordinator.resetResults()
         }
         .onChange(of: platformFilter) { _, newPlatform in
-            if selectedWindow.platform != newPlatform {
+            if sourceMode == .ownDB && selectedWindow.platform != newPlatform {
                 selectedWindow = (newPlatform == .tiktok) ? .tiktok : .youtubeLong
             }
             activeSessionID = ResearchSessionStore.activeProfileID(for: newPlatform)
@@ -1461,9 +1462,6 @@ struct NicheExplorerView: View {
     }
 
     private func searchHeader(_ list: NicheResultList?, analysisState: AnalysisState) -> some View {
-        let tiktokCount = baseResponse?.posts.filter { $0.platform == .tiktok }.count ?? 0
-        let youtubeCount = baseResponse?.posts.filter { $0.platform == .youtube }.count ?? 0
-
         return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .bottom, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -1594,13 +1592,8 @@ struct NicheExplorerView: View {
                             selection: $selectedWindow
                         )
                     } else {
-                        SwissUnderlineTabs(
-                            items: [
-                                SwissUnderlineTabItem(Platform.tiktok, label: "TikTok", count: baseResponse == nil ? nil : tiktokCount),
-                                SwissUnderlineTabItem(Platform.youtube, label: "YouTube", count: baseResponse == nil ? nil : youtubeCount),
-                            ],
-                            selection: $platformFilter
-                        )
+                        Text("TikTok (\(baseResponse?.posts.count ?? 0))")
+                            .font(SwissFont.microStrong)
                     }
 
                     Spacer()

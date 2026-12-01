@@ -181,7 +181,7 @@ struct HelpView: View {
                     icon: "arrow.triangle.branch",
                     tint: .blue
                 ) {
-                    bullet("Discover", "Search a keyword in Niche Explorer on TikTok or YouTube using Firecrawl Local (Own DB) or Alexandria. Saved terms appear under Search terms in the sidebar.")
+                    bullet("Discover", "Use Own DB in Niche Explorer for TikTok and YouTube searches. Alexandria searches the Oriane TikTok index. Saved terms appear under Search terms in the sidebar.")
                     bullet("Evaluate & Compare Niches", "Click any Search term to open its Research Dashboard (3-way Traffic chart, YouTube Short-Form vs. Long-Form tabs, Recency & Views/Day, Hook & Title Pattern Breakdown, Breakout Videos, and Top Creators). Click Keep as Niche to promote winners, Archive to tuck old terms away, or open Niche → Compare Niches to score all topics side-by-side across TikTok, YT Shorts, and YT Long-Form.")
                     bullet("Spot Breakouts & Small-Creator Wins", "Toggle Outliers, sort by Views / Day with 30d/90d Recency, or click Fetch followers and sort by Views ÷ Followers (⚡️ Punching Above Weight) to find hooks that work even without a huge audience.")
                     bullet("Track Momentum Over Time", "Click Refresh All in the toolbar or Compare Niches to record fresh snapshots across your saved niches and tracked creators—revealing Accelerating Videos (+views / +%) and powering Trend & Ad Velocity charts.")

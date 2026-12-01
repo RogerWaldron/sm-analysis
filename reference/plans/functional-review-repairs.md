@@ -472,3 +472,20 @@ For FP-448, keep connection edits in a sheet-owned draft. Publish settings after
 | FP-454 | Classify action rejection before issuing a fallback and check cancellation before sending either request. Verify an unsupported-action response falls back once, ordinary service errors preserve their status and cancellation admits no second request. |
 
 Run the catalog regressions, playlist probe, Rust integration suite, macOS app build and strict signature check.
+
+## Alexandria search responses at a0c877d
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-455 | Reject explicit failures at the service, Alexandria item and nested provider levels. Keep terms errors actionable. Exercise HTTP and provider errors alongside plausible results and check the reported reason. |
+| FP-456 | Require an actual results list. Skip unusable rows within a mixed list, retain the first valid post per ID, and reject wholly unusable nonempty lists. Exercise the three supported wrappers and explicit empty arrays. |
+| FP-457 | Validate each ID alias before choosing it. Exclude JSON booleans and preserve digit strings and numeric IDs. Test a Boolean next to the real post 1, a malformed preferred field and leading zeroes. |
+| FP-458 | Sample the observation clock once for the response and use it to validate publication evidence. Test seconds, milliseconds, ISO text, invalid numbers, future dates and fallback fields. |
+| FP-459 | Only derive identity and authorship from a compatible TikTok permalink. Honor a usable alternative link or construct the canonical post link when the provider's link conflicts. Test explicit ID conflicts, URL-only identity and share URLs. |
+| FP-460 | Use TikTok for Alexandria results and controls. Keep the local platform binding and selected catalog window available on return. Check the platform decision across both source modes and both local platforms, then build the app to check view wiring. |
+
+Run the registered catalog regressions and build the macOS app.
+
+For FP-461, resolve the total from the selected result wrapper, then its enclosing provider wrappers. Verify a direct count, conflicting inner and outer counts, an enclosing-only count and an absent count.
+
+For FP-462, skip empty text aliases during post conversion and use the first usable creator across the post, author, profile and matching permalink. Preserve a nonblank caption verbatim. Test a multiline paid disclosure, empty preferred fields, and normal precedence when both representations are usable.

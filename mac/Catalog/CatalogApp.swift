@@ -585,7 +585,7 @@ struct CatalogView: View {
                 NicheExplorerView(
                     library: results, sourceLibrary: library, sourceMode: mode, dataScope: scope,
                     query: $nicheQuery,
-                    platformFilter: $nichePlatform,
+                    catalogPlatform: $nichePlatform,
                     onImport: { posts, topic, source, session in
                         try await importNichePosts(posts, topic: topic, source: source, session: session)
                     },
