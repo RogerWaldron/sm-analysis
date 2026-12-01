@@ -61,7 +61,7 @@ struct TimedWord: Identifiable, Codable, Equatable, Sendable {
         self.id = id ?? "\(Int((start * 1000).rounded()))-\(word)"
         self.word = word
         self.start = max(0, start)
-        self.duration = max(0.08, duration)
+        self.duration = max(0, duration)
     }
 }
 
@@ -260,7 +260,18 @@ enum DiscoveredCopyCollector {
         ).sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
     }
 
-    static func collect(from library: Library, topic: String? = nil) -> [DiscoveredCopySnippet] {
+    static func visibleSnippets(in library: Library, topic: String?, kind: DiscoveredCopyKind, search: String) -> [DiscoveredCopySnippet] {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let snippets = collect(from: library, topic: topic, kinds: [kind])
+        guard !query.isEmpty else { return snippets }
+        return snippets.filter { snippet in
+            snippet.title.lowercased().contains(query) || snippet.body.lowercased().contains(query)
+                || snippet.sourceLabel.lowercased().contains(query)
+        }
+    }
+
+    static func collect(from library: Library, topic: String? = nil,
+                        kinds: [DiscoveredCopyKind] = DiscoveredCopyKind.allCases) -> [DiscoveredCopySnippet] {
         let scopedVideos = library.videos.filter { video in
             guard let topic, !topic.isEmpty else { return true }
             return video.topic?.caseInsensitiveCompare(topic) == .orderedSame
@@ -268,95 +279,96 @@ enum DiscoveredCopyCollector {
 
         var snippets: [DiscoveredCopySnippet] = []
 
-        // 1. Deconstructed Hooks & CTAs
-        let hookVideos = scopedVideos
-            .filter { $0.parsedDeconstruction != nil || $0.hookType != nil || $0.ctaText != nil }
-            .sorted { ($0.views ?? -1) > ($1.views ?? -1) }
-        for video in hookVideos.prefix(25) {
-            let decon = video.parsedDeconstruction
-            let hookType = video.hookType ?? decon?.hookType ?? "Hook"
-            var lines: [String] = []
-            if let ocr = decon?.onScreenHookText, !ocr.isEmpty {
-                lines.append(ocr.prefix(3).joined(separator: " "))
+        for kind in kinds {
+            switch kind {
+            case .hook:
+                let hookVideos = scopedVideos
+                    .filter { $0.parsedDeconstruction != nil || $0.hookType != nil || $0.ctaText != nil }
+                    .sorted { ($0.views ?? -1) > ($1.views ?? -1) }
+                for video in hookVideos.prefix(25) {
+                    let decon = video.parsedDeconstruction
+                    let hookType = video.hookType ?? decon?.hookType ?? "Hook"
+                    var lines: [String] = []
+                    if let ocr = decon?.onScreenHookText, !ocr.isEmpty {
+                        lines.append(ocr.prefix(3).joined(separator: " "))
+                    }
+                    if let summary = decon?.hookSummary, !summary.isEmpty {
+                        lines.append(summary)
+                    } else if let title = video.title, !title.isEmpty {
+                        lines.append(title)
+                    }
+                    if let cta = video.ctaText ?? decon?.cta, !cta.isEmpty, cta.lowercased() != "none detected" {
+                        lines.append("CTA: \(cta)")
+                    }
+                    let body = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !body.isEmpty else { continue }
+                    snippets.append(
+                        DiscoveredCopySnippet(
+                            id: "hook:\(video.postKey)",
+                            kind: .hook,
+                            title: hookType,
+                            body: body,
+                            sourceLabel: "@\(video.handle)",
+                            topic: video.topic,
+                            metricBadge: video.views.map { "\(SwissNumber.compact($0)) views" }
+                        )
+                    )
+                }
+            case .opportunity:
+                let report = CommentOpportunityAnalyzer.analyze(
+                    videos: scopedVideos,
+                    customKeywords: library.customKeywords(forTerm: topic)
+                )
+                for match in report.allMatches.prefix(30) {
+                    snippets.append(
+                        DiscoveredCopySnippet(
+                            id: "opp:\(match.id)",
+                            kind: .opportunity,
+                            title: "\(match.category.rawValue) · \(match.matchedTrigger)",
+                            body: match.commentText,
+                            sourceLabel: "@\(match.videoHandle)",
+                            topic: match.videoTopic,
+                            metricBadge: match.likes.flatMap { $0 > 0 ? "\(SwissNumber.compact($0)) likes" : nil }
+                        )
+                    )
+                }
+            case .voc:
+                let vocEntries: [(video: Video, comment: SavedComment)] = scopedVideos
+                    .flatMap { video in video.usableComments.map { (video: video, comment: $0) } }
+                    .sorted { ($0.comment.likes ?? -1) > ($1.comment.likes ?? -1) }
+                for entry in vocEntries.prefix(30) {
+                    snippets.append(
+                        DiscoveredCopySnippet(
+                            id: "voc:\(entry.video.postKey):\(entry.comment.id)",
+                            kind: .voc,
+                            title: "Verbatim Comment",
+                            body: entry.comment.text,
+                            sourceLabel: "@\(entry.video.handle)",
+                            topic: entry.video.topic,
+                            metricBadge: entry.comment.likes.flatMap { $0 > 0 ? "\(SwissNumber.compact($0)) likes" : nil }
+                        )
+                    )
+                }
+            case .caption:
+                let topCaptions = scopedVideos
+                    .filter { !($0.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
+                    .sorted { ($0.views ?? -1) > ($1.views ?? -1) }
+                for video in topCaptions.prefix(25) {
+                    let cleanTitle = (video.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard cleanTitle.count >= 10 else { continue }
+                    snippets.append(
+                        DiscoveredCopySnippet(
+                            id: "cap:\(video.postKey)",
+                            kind: .caption,
+                            title: video.isLikelyAd ? "Ad Copy" : "Viral Caption",
+                            body: cleanTitle,
+                            sourceLabel: "@\(video.handle)",
+                            topic: video.topic,
+                            metricBadge: video.views.map { "\(SwissNumber.compact($0)) views" }
+                        )
+                    )
+                }
             }
-            if let summary = decon?.hookSummary, !summary.isEmpty {
-                lines.append(summary)
-            } else if let title = video.title, !title.isEmpty {
-                lines.append(title)
-            }
-            if let cta = video.ctaText ?? decon?.cta, !cta.isEmpty, cta.lowercased() != "none detected" {
-                lines.append("CTA: \(cta)")
-            }
-            let body = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !body.isEmpty else { continue }
-            snippets.append(
-                DiscoveredCopySnippet(
-                    id: "hook:\(video.postKey)",
-                    kind: .hook,
-                    title: hookType,
-                    body: body,
-                    sourceLabel: "@\(video.handle)",
-                    topic: video.topic,
-                    metricBadge: video.views.map { "\(SwissNumber.compact($0)) views" }
-                )
-            )
-        }
-
-        // 2. Opportunities (Frustrations, Requests, Mentions)
-        let report = CommentOpportunityAnalyzer.analyze(
-            videos: scopedVideos,
-            customKeywords: library.customKeywords(forTerm: topic)
-        )
-        for match in report.allMatches.prefix(30) {
-            snippets.append(
-                DiscoveredCopySnippet(
-                    id: "opp:\(match.id)",
-                    kind: .opportunity,
-                    title: "\(match.category.rawValue) · \(match.matchedTrigger)",
-                    body: match.commentText,
-                    sourceLabel: "@\(match.videoHandle)",
-                    topic: match.videoTopic,
-                    metricBadge: match.likes.flatMap { $0 > 0 ? "\(SwissNumber.compact($0)) likes" : nil }
-                )
-            )
-        }
-
-        // 3. Voice of Customer verbatim quotes
-        let vocEntries: [(video: Video, comment: SavedComment)] = scopedVideos
-            .flatMap { video in video.usableComments.map { (video: video, comment: $0) } }
-            .sorted { ($0.comment.likes ?? -1) > ($1.comment.likes ?? -1) }
-        for entry in vocEntries.prefix(30) {
-            snippets.append(
-                DiscoveredCopySnippet(
-                    id: "voc:\(entry.video.postKey):\(entry.comment.id)",
-                    kind: .voc,
-                    title: "Verbatim Comment",
-                    body: entry.comment.text,
-                    sourceLabel: "@\(entry.video.handle)",
-                    topic: entry.video.topic,
-                    metricBadge: entry.comment.likes.flatMap { $0 > 0 ? "\(SwissNumber.compact($0)) likes" : nil }
-                )
-            )
-        }
-
-        // 4. Top Performing Video Titles / Captions
-        let topCaptions = scopedVideos
-            .filter { !($0.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
-            .sorted { ($0.views ?? -1) > ($1.views ?? -1) }
-        for video in topCaptions.prefix(25) {
-            let cleanTitle = (video.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard cleanTitle.count >= 10 else { continue }
-            snippets.append(
-                DiscoveredCopySnippet(
-                    id: "cap:\(video.postKey)",
-                    kind: .caption,
-                    title: video.isLikelyAd ? "Ad Copy" : "Viral Caption",
-                    body: cleanTitle,
-                    sourceLabel: "@\(video.handle)",
-                    topic: video.topic,
-                    metricBadge: video.views.map { "\(SwissNumber.compact($0)) views" }
-                )
-            )
         }
 
         return snippets
@@ -611,11 +623,11 @@ enum HyperframesStoryboardGenerator {
                     id: w.id,
                     word: w.word,
                     start: w.start,
-                    duration: min(w.duration, max(0.08, directives.targetDurationSeconds - w.start))
+                    duration: min(w.duration, directives.targetDurationSeconds - w.start)
                 )
             }
 
-        let timedWords: [TimedWord] = clippedTranscribed.isEmpty
+        let timedWords: [TimedWord] = transcribedWords.isEmpty
             ? synthesizeWordTimings(script: effectiveScript, targetDuration: directives.targetDurationSeconds)
             : clippedTranscribed
 
@@ -1932,6 +1944,15 @@ enum VideoCreatorWorkspaceIO {
         var style: TeaserVisualStyle
         var sourceVideoPath: String?
         var storyboard: HyperframesStoryboard?
+        var transcribedWords: [TimedWord]? = nil
+
+        var sourceWords: [TimedWord] {
+            guard let sourceVideoPath else { return [] }
+            if let transcribedWords { return transcribedWords }
+            // Older drafts stored only the compiled timeline. Its synthesized words have different IDs.
+            guard let storyboard, storyboard.sourceVideoPath == sourceVideoPath else { return [] }
+            return storyboard.timedWords.filter { $0.id.hasPrefix("speech-") }
+        }
     }
 
     static func saveDraft(_ draft: DraftState, defaults: UserDefaults = .standard) {
@@ -2118,12 +2139,12 @@ enum VideoCreatorWorkspaceIO {
         private var process: Process?
         private var cancelled = false
 
-        func attach(_ process: Process) -> Bool {
+        func start(_ process: Process) throws {
             lock.lock()
             defer { lock.unlock() }
-            if cancelled { return false }
+            guard !cancelled else { throw CancellationError() }
+            try process.run()
             self.process = process
-            return true
         }
 
         func terminate() {
@@ -2188,10 +2209,6 @@ enum VideoCreatorWorkspaceIO {
             process.standardOutput = outPipe
             process.standardError = errPipe
 
-            guard box.attach(process) else {
-                throw CancellationError()
-            }
-
             let exitStatus: Int32
             let rawOut: Data
             let rawErr: Data
@@ -2207,7 +2224,7 @@ enum VideoCreatorWorkspaceIO {
                         continuation.resume(returning: proc.terminationStatus)
                     }
                     do {
-                        try process.run()
+                        try box.start(process)
                     } catch {
                         process.terminationHandler = nil
                         outPipe.fileHandleForWriting.closeFile()
@@ -2230,12 +2247,18 @@ enum VideoCreatorWorkspaceIO {
                 let parentFD = open(parent.path, O_RDONLY | O_DIRECTORY)
                 guard parentFD >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
                 defer { close(parentFD) }
-                guard flock(parentFD, LOCK_EX) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+                while flock(parentFD, LOCK_EX | LOCK_NB) != 0 {
+                    guard errno == EWOULDBLOCK || errno == EINTR else {
+                        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                    }
+                    try await Task.sleep(for: .milliseconds(25))
+                }
                 var original = stat(), current = stat()
                 guard fstat(projectFD, &original) == 0, lstat(projectDir.path, &current) == 0,
                       original.st_dev == current.st_dev, original.st_ino == current.st_ino else {
                     throw NSError(domain: "VideoCreator", code: 2, userInfo: [NSLocalizedDescriptionKey: "The project changed during rendering. Render the current edit again."])
                 }
+                try Task.checkCancellation()
                 guard renamex_np(stagedMovie.path, outputURL.path, UInt32(RENAME_EXCL)) == 0 else {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
                 }

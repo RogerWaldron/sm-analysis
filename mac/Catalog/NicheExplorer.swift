@@ -2566,7 +2566,7 @@ struct NicheExplorerView: View {
         }
         if let onSyncWindow {
             let report = try await onSyncWindow(scrape, topic, window, "Firecrawl Local \(window.displayName) search", resolved.context)
-            if !report.issues.isEmpty { throw WindowSyncRejections(saved: report.saved, errors: report.issues) }
+            if !report.issues.isEmpty { throw CatalogSaveIssues(saved: report.saved, errors: report.issues) }
             let prunedPart = report.prunedCount > 0 ? ", pruned \(report.prunedCount)" : ""
             return "\(window.shortLabel): \(report.top50Count) top50 / \(report.saved) tracked\(prunedPart)"
         }
@@ -2589,7 +2589,7 @@ struct NicheExplorerView: View {
                     resolved: resolved
                 )
                 return .succeeded("Synced \(summary) for \"\(q)\" [\(resolved.matchedReason)].")
-            } catch let rejection as WindowSyncRejections where rejection.saved > 0 {
+            } catch let rejection as CatalogSaveIssues where rejection.saved > 0 {
                 return .partial(message: "Saved \(rejection.saved) video snapshot(s).", warning: rejection.errors.joined(separator: " · "))
             } catch {
                 return .failed(message: error.localizedDescription)
@@ -2651,7 +2651,7 @@ struct NicheExplorerView: View {
                     resolved: resolved
                 )
                 notes.append(summary)
-            } catch let rejection as WindowSyncRejections where rejection.saved > 0 {
+            } catch let rejection as CatalogSaveIssues where rejection.saved > 0 {
                 notes.append("\(rejection.saved) videos")
                 failures += rejection.errors
             } catch { failures.append("Videos: \(error.localizedDescription)") }
@@ -2706,7 +2706,7 @@ struct NicheExplorerView: View {
                         resolved: resolved
                     )
                     notes.append(summary)
-                } catch let rejection as WindowSyncRejections where rejection.saved > 0 {
+                } catch let rejection as CatalogSaveIssues where rejection.saved > 0 {
                     notes.append("\(win.shortLabel): \(rejection.saved) videos")
                     failures += rejection.errors
                 } catch {

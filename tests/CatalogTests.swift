@@ -53,7 +53,7 @@ func decodeVideo(
     return try JSONDecoder().decode(Video.self, from: data)
 }
 
-private func decodeCreator(
+func decodeCreator(
     id: String,
     displayName: String,
     accounts: [(platform: String, handle: String, followers: Int?)],
@@ -100,6 +100,10 @@ actor AsyncGate {
         }
     }
 
+    func holdFirstCall() async throws {
+        if !started { try await signalStartedAndWait() }
+    }
+
     func waitUntilStarted() async {
         if started { return }
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
@@ -124,7 +128,7 @@ actor AsyncGate {
     }
 }
 
-private actor RecordingBox<T: Sendable> {
+actor RecordingBox<T: Sendable> {
     var values: [T] = []
     func append(_ value: T) { values.append(value) }
     func snapshot() -> [T] { values }
@@ -134,6 +138,17 @@ private actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Discovered copy follows catalog replacements", testDiscoveredCopyReplacement),
+            ("Speech draft restoration across durations", testSpeechDraftRestoration),
+            ("Spoken intervals stay inside the composition", testClipSpeechIntervals),
+            ("Finder actions belong to their success", testCreatorSuccessArtifact),
+            ("Cancellation retains batch acknowledgements", testCommittedBatchCancellation),
+            ("Reload failures retain committed counts", testCommittedReloadFailure),
+            ("Replacement quiet refresh owns its effects", testQuietRefreshReplacement),
+            ("Render cancellation before launch and publication", testRenderCancellationBoundaries),
+            ("Bounded follower and comment acknowledgements", testBoundedSaveCounts),
+            ("Observed zero followers survive refresh", testFollowerZeroRefresh),
+            ("Channel discovery preserves subscriber units", testChannelCountUnits),
             ("Quiet refresh loses eligibility on topic deletion", testDeletedRefresh),
             ("Dashboard inspection and downloads use current scoped data", testDashboardPostResolution),
             ("Ad save acknowledgements preserve later edits", testAdSaveAcknowledgement),
@@ -930,7 +945,7 @@ struct CatalogTests {
             do {
                 _ = try await store.importNichePosts([post,post],topic:"test",source:"manual",session:.anonymous)
                 throw TestFailure(description:"Batch rejections must reach the caller")
-            } catch let rejection as WindowSyncRejections {
+            } catch let rejection as CatalogSaveIssues {
                 try expectEqual(rejection.saved,saved)
                 try expectEqual(rejection.errors,["owner conflict"])
                 try expectEqual(store.savedNiches,["refreshed"])

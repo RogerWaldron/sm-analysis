@@ -268,3 +268,19 @@ Check rank provenance and creator agreement before writing a TikTok window. Veri
 | FP-336 | Keep rendered output associated with the export that produced it. Preserve ambiguous originals and exclude obsolete renders from the next standalone folder. Exercise detachment, replacement and repeated export. |
 | FP-337 | Reject lesson retries when the post, analysis or owned target is missing. Delete a post between selection and retry and check batch totals. |
 | FP-338 | Carry YouTube classification independently of creative style into brief references. Check the two creators cited in a mixed brief. |
+
+## Repairs for the review of e31e10a
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-339 | Derive visible snippets from the current library and filters when the drawer is open. Change the caption on the same post and check displayed text, search and ordering. |
+| FP-340 | Save raw recognized words with the attached source. On legacy drafts recover recognizable speech entries only for the matching source. Round-trip real timings through preferences, extend the duration, and exercise synthetic, mismatched and detached legacy drafts. |
+| FP-341 | Intersect recognized word intervals with the composition. Check words ending just before, at and after its boundary, including a word starting at the endpoint. An entirely excluded transcript should produce an empty rail and an absent transcript should still produce estimated timings. |
+| FP-342 | Carry the reveal URL on the successful operation that produced it. Check the sequence from exported folder to ordinary success and rendered file. |
+| FP-343 | Preserve acknowledged successes and partial writes while stopping future work. Cancel immediately after a fallback import or follower write and assert summary units, no subsequent step and no schedule advancement. |
+| FP-344 | Carry the acknowledged count through a reload failure in each store path and consume it in the batch runner. Fail a library read after the simulated write and check cancellation and ordinary error outcomes. |
+| FP-345 | Give each quiet refresh ownership of its late effects and cleanup. Suspend two real health-triggered scrapes, return the obsolete response first and verify CLI writes, the active indicator and refresh completion. |
+| FP-346 | Serialize process launch with cancellation and recheck cancellation at publication. Run a controllable renderer and exercise cancellation before launch, during execution and while the export directory is locked. Inspect the resulting files. |
+| FP-347 | Decode both CLI counts with the same bounded acknowledgement check used for legacy record-checks output. Exercise zero, the submitted count, invalid text, negative and excessive responses on each real client method. |
+| FP-348 | Preserve a measured zero through HTTP parsing, save and library lookup. Refresh both platforms to zero, compare with absent data, and ensure zero overrides an older estimate without producing a ratio. |
+| FP-349 | Select count text with subscriber semantics from YouTube channel cards. Validate known follower units in the library fallback for older rows. Compare a mixed card, video-only card, and a legacy subscriber label supplied under videoCountText. |

@@ -704,3 +704,335 @@ extension CatalogTests {
         try expect(brief.coreAngle.contains("pillar video (modeled on @longmaker)") && brief.coreAngle.contains("Shorts (modeled on @shortmaker)"), "Incorrect mixed brief references")
     }
 }
+
+extension CatalogTests {
+    static func testDiscoveredCopyReplacement() throws {
+        let other = try decodeVideo(platform: "youtube", postId: "other", handle: "bar", title: "Another longer caption", views: 20)
+        func rows(_ title: String, views: Int, search: String = "") throws -> [String] {
+            let edited = try decodeVideo(platform: "youtube", postId: "edited", handle: "foo", title: title, views: views)
+            return DiscoveredCopyCollector.visibleSnippets(in: Library(videos: [edited, other]), topic: nil,
+                                                          kind: .caption, search: search).map(\.body)
+        }
+        try expectEqual(try rows("Original coffee caption", views: 30), ["Original coffee caption", "Another longer caption"])
+        try expectEqual(try rows("Revised coffee caption", views: 10), ["Another longer caption", "Revised coffee caption"])
+        try expectEqual(try rows("Revised coffee caption", views: 10, search: " ORIGINAL "), [])
+        try expectEqual(try rows("Revised coffee caption", views: 10, search: "@FOO"), ["Revised coffee caption"])
+    }
+
+    static func testSpeechDraftRestoration() throws {
+        let suite = UUID().uuidString, defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let words = [
+            TimedWord(id: "speech-0", word: "First", start: 1, duration: 0.4),
+            TimedWord(id: "speech-1", word: "Second", start: 15.4, duration: 0.2)
+        ]
+        func board(_ prompt: String, _ words: [TimedWord]) -> HyperframesStoryboard {
+            HyperframesStoryboardGenerator.deterministicStoryboard(script: "First second", prompt: prompt,
+                sourceVideoPath: "coffee.mov", transcribedWords: words, id: "draft")
+        }
+        let short = board("15s opener", words)
+        try expectEqual(short.timedWords, [words[0]])
+        var draft = VideoCreatorWorkspaceIO.DraftState(prompt: short.prompt, script: short.script, aspect: short.aspect,
+            style: short.style, sourceVideoPath: short.sourceVideoPath, storyboard: short, transcribedWords: words)
+        func reopened() throws -> [TimedWord] {
+            VideoCreatorWorkspaceIO.saveDraft(draft, defaults: defaults)
+            guard let saved = VideoCreatorWorkspaceIO.loadDraft(defaults: defaults) else { throw TestFailure(description: "Lost draft") }
+            return saved.sourceWords
+        }
+        try expectEqual(try board("30s opener", reopened()), board("30s opener", words))
+        draft.transcribedWords = nil // Synthesized Codable omits this key, matching the legacy draft format.
+        try expectEqual(try reopened(), [words[0]])
+        draft.sourceVideoPath = "other.mov"
+        try expectEqual(try reopened(), [])
+        draft.sourceVideoPath = short.sourceVideoPath
+        draft.storyboard = board(short.prompt, [])
+        try expectEqual(try reopened(), [])
+        draft.transcribedWords = words
+        draft.sourceVideoPath = nil
+        try expectEqual(try reopened(), [])
+    }
+
+    static func testClipSpeechIntervals() throws {
+        let words = [29.0, 29.75, 29.98, 30.0, 30.1].enumerated().map { index, time in
+            TimedWord(id: "speech-\(index)", word: "word", start: time, duration: 0.25)
+        }
+        let board = HyperframesStoryboardGenerator.deterministicStoryboard(script: "word", prompt: "30s opener", transcribedWords: words)
+        try expectEqual(board.timedWords.map(\.id), words.prefix(3).map(\.id))
+        try expectEqual(board.timedWords.map { $0.start + $0.duration }, [29.25, 30, 30])
+        let silent = HyperframesStoryboardGenerator.deterministicStoryboard(script: "word", prompt: "30s opener", transcribedWords: Array(words.suffix(2)))
+        try expectEqual(silent.timedWords, [])
+        let estimated = HyperframesStoryboardGenerator.deterministicStoryboard(script: "word", prompt: "30s opener")
+        try expectEqual(estimated.timedWords.map(\.word), ["word"])
+    }
+
+    @MainActor static func testCreatorSuccessArtifact() throws {
+        try withDirectory { root in
+            let coordinator = VideoCreatorCoordinator()
+            let board = HyperframesStoryboardGenerator.deterministicStoryboard(script: "Coffee", prompt: "")
+            coordinator.exportProject(board, to: root)
+            guard case .succeeded(_, let folder?) = coordinator.status else { throw TestFailure(description: "Missing exported folder") }
+            try expect(FileManager.default.fileExists(atPath: folder.appending(path: "index.html").path), "Missing exported file")
+            coordinator.status = coordinator.stagePreview(success: .succeeded("Generated Tea"), stage: {}, clearPreview: {})
+            try expectEqual(coordinator.status, .succeeded("Generated Tea", artifact: nil))
+            let mp4 = folder.appending(path: "tea.mp4")
+            coordinator.status = .succeeded("Rendered", artifact: mp4)
+            guard case .succeeded(_, let selected) = coordinator.status else { throw TestFailure(description: "Missing render success") }
+            try expectEqual(selected, mp4)
+        }
+    }
+
+    @MainActor static func testCommittedBatchCancellation() async throws {
+        let creator = try decodeCreator(id: "a", displayName: "A", accounts: [("tiktok", "alice", nil), ("youtube", "alice", nil)])
+        for (followers, partial) in [(false, false), (false, true), (true, false)] {
+            var writes = 0, scheduled = false
+            let runner = BatchRefreshRunner()
+            let plan = BatchRefreshPlan(terms: followers ? [] : ["coffee", "tea"], includeTikTok: true, includeYouTube: false,
+                                        includeTrackedCreators: true, trackedCreators: [creator], localBaseURL: "unused")
+            let deps = BatchRefreshDependencies(scrapeTikTok: { _, _, _ in [] }, scrapeYouTube: { _, _, _ in [] },
+                importPosts: { _, _, _, _ in
+                    writes += 1
+                    runner.cancel()
+                    if partial { throw CatalogSaveIssues(saved: 2, errors: ["one rejected"]) }
+                    return 2
+                }, fetchFollowers: { _, _ in
+                    writes += 1
+                    runner.cancel()
+                    return 3
+                }, latestLibrary: { Library() }, recordRefreshNow: { scheduled = true })
+            await runner.start(plan: plan, librarySnapshot: Library(), dependencies: deps)?.value
+            guard case .finished(let completed, _, let summary, true, let logs, _) = runner.state else {
+                throw TestFailure(description: "Cancellation was lost")
+            }
+            try expectEqual(writes, 1)
+            try expectEqual(completed, 1)
+            try expectEqual(logs.first?.succeeded, !partial)
+            try expect(summary.contains(followers ? "0 video snapshot(s) saved, 3 creator(s) updated" : "2 video snapshot(s) saved"), summary)
+            try expect(!scheduled, "Cancelled run advanced the schedule")
+        }
+    }
+
+    @MainActor static func testCommittedReloadFailure() async throws {
+        try await withCatalog { _, sqlite in
+            let creator = try decodeCreator(id: "a", displayName: "A", accounts: [("youtube", "alice", nil)])
+            let suite = UUID().uuidString, prefs = UserDefaults(suiteName: suite)!
+            defer { prefs.removePersistentDomain(forName: suite) }
+            let post = NichePost(rank: 1, platform: .youtube, postId: "abcdefghijk", handle: CreatorHandle("alice"),
+                session: .anonymous, caption: "Coffee", postUrl: "https://www.youtube.com/watch?v=abcdefghijk",
+                thumbnailUrl: nil, publishedAt: nil, hashtags: [], views: 10, likes: nil, comments: nil, shares: nil)
+            for followers in [false, true] {
+                for cancelReload in [false, true] {
+                    let store = CatalogStore(cliRunner: { args in
+                        if args == ["library"] {
+                            if cancelReload { throw URLError(.cancelled) }
+                            throw TestFailure(description: "fixture read failure")
+                        }
+                        return try await sqlite(args)
+                    }, httpLoader: { req in
+                        (Data(#"{"subscriberCountText":{"simpleText":"101 subscribers"}}"#.utf8), makeHTTPResponse(url: req.url!))
+                    }, defaults: prefs)
+                    let runner = BatchRefreshRunner()
+                    let plan = BatchRefreshPlan(terms: followers ? [] : ["coffee"], includeTikTok: false, includeYouTube: true,
+                                                includeTrackedCreators: followers, trackedCreators: [creator], localBaseURL: "unused")
+                    var scheduled = false
+                    let deps = BatchRefreshDependencies(scrapeTikTok: { _, _, _ in [] }, scrapeYouTube: { _, _, _ in [post] },
+                        importPosts: { try await store.importNichePosts($0, topic: $1, source: $2, session: $3) },
+                        fetchFollowers: { try await store.fetchAndSaveFollowers(platform: $0, handles: $1) },
+                        latestLibrary: { Library() }, recordRefreshNow: { scheduled = true })
+                    await runner.start(plan: plan, librarySnapshot: Library(), dependencies: deps)?.value
+                    guard case .finished(_, _, let summary, let cancelled, let logs, _) = runner.state else {
+                        throw TestFailure(description: "Missing reload outcome")
+                    }
+                    try expectEqual(cancelled, cancelReload)
+                    try expectEqual(logs.first?.succeeded, false)
+                    try expect(logs.first?.detail.contains("Library reload") == true, summary)
+                    try expect(!scheduled && summary.contains(followers ? "1 creator(s) updated" : "1 video snapshot(s) saved"), summary)
+                    let library = try await CatalogClient.fetchLibrary(runner: sqlite)
+                    if followers { try expectEqual(library.followerCount(platform: .youtube, handle: CreatorHandle("alice")), 101) }
+                    else { try expectEqual(library.videos.map(\.postId), ["abcdefghijk"]) }
+                }
+            }
+        }
+    }
+}
+
+extension CatalogTests {
+    @MainActor static func testQuietRefreshReplacement() async throws {
+        let old = AsyncGate(), fresh = AsyncGate(), writes = RecordingBox<String>()
+        let suite = UUID().uuidString, defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        BatchRefreshStore.saveSchedule(.daily, defaults: defaults)
+        let library = Data(#"{"savedNiches":["coffee"],"savedTopicRevisions":{"coffee":"one"},"videos":[{"platform":"youtube","postId":"abcdefghijk","creatorId":"alice","handle":"alice","checkedAt":1000,"topic":"coffee"}]}"#.utf8)
+        let html = #"<script type="application/json">{"itemList":[{"id":"11000000000","author":{"uniqueId":"old"},"video":{"duration":20},"desc":"Coffee","stats":{"playCount":999},"createTime":100}]}</script>"#
+        let late = try JSONSerialization.data(withJSONObject: ["data": ["html": html, "markdown": "", "links": []]])
+        let empty = Data(#"{"data":{"markdown":"No results found"}}"#.utf8)
+        let now = Date(timeIntervalSince1970: 10_000)
+        let store = CatalogStore(cliRunner: { args in
+            if args == ["library"] { return library }
+            await writes.append(args[0])
+            return Data("1".utf8)
+        }, httpLoader: { request in
+            let url = request.url!
+            var body = empty
+            if request.httpMethod == "POST" {
+                let isOld = url.host == "old.invalid"
+                // This transport can deliver its first response even after the caller cancels it.
+                let gate = isOld ? old : fresh
+                try await Task.detached { try await gate.holdFirstCall() }.value
+                if isOld { body = late }
+            }
+            return (body, makeHTTPResponse(url: url))
+        }, defaults: defaults, now: { now })
+        try await store.reload()
+        let first = store.checkFirecrawlHealth(baseURL: "http://old.invalid")
+        await old.waitUntilStarted()
+        let second = store.checkFirecrawlHealth(baseURL: "http://fresh.invalid")
+        await fresh.waitUntilStarted()
+        await old.releaseAll()
+        await first.value
+        let stateBeforeRelease = store.loadState
+        let dateBeforeRelease = BatchRefreshStore.lastRefreshDate(defaults: defaults)
+        await fresh.releaseAll()
+        await second.value
+        guard case .backgroundRefreshing = stateBeforeRelease else { throw TestFailure(description: "Old request cleared the new refresh") }
+        try expectEqual(await writes.snapshot(), [])
+        try expectEqual(dateBeforeRelease, nil)
+        try expectEqual(BatchRefreshStore.lastRefreshDate(defaults: defaults), now)
+        guard case .ready = store.loadState else { throw TestFailure(description: "Refresh indicator did not clear") }
+    }
+
+    static func testRenderCancellationBoundaries() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(path: UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        var board = HyperframesStoryboardGenerator.deterministicStoryboard(script: "Tea", prompt: "")
+        board.title = "Tea"
+        let project = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: root)
+        let renderer = root.appending(path: "renderer")
+        let marker = project.appending(path: "render.pid")
+        func script(_ body: String) throws {
+            try ("#!/bin/sh\n" + body + "\n").write(to: renderer, atomically: false, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: renderer.path)
+        }
+        let renderBoard = board
+        @Sendable func render() async throws -> URL {
+            try await VideoCreatorWorkspaceIO.renderMP4(projectDir: project, storyboard: renderBoard, npxURL: renderer)
+        }
+        func waitUntil(_ predicate: () async -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(4)
+            while !(await predicate()) {
+                guard ContinuousClock.now < deadline else { throw TestFailure(description: "Renderer fixture timed out") }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        try script("echo $$ > render.pid\nexec /bin/sleep 8")
+        let beforeStart = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await render()
+        }
+        do { _ = try await beforeStart.value; throw TestFailure(description: "Precancelled render succeeded") }
+        catch is CancellationError {}
+        try expect(!fm.fileExists(atPath: marker.path), "Renderer launched after cancellation")
+
+        func pid() -> Int32? {
+            (try? String(contentsOf: marker, encoding: .utf8)).flatMap { Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        }
+        let running = Task { try await render() }
+        try await waitUntil { pid() != nil }
+        running.cancel()
+        try await waitUntil { pid().map { kill($0, 0) < 0 && errno == ESRCH } == true }
+        do { _ = try await running.value; throw TestFailure(description: "Running render survived cancellation") }
+        catch is CancellationError {}
+        try fm.removeItem(at: marker)
+
+        let fd = open(root.path, O_RDONLY | O_DIRECTORY)
+        guard fd >= 0 else { throw TestFailure(description: "Cannot open export root") }
+        defer { close(fd) }
+        try expectEqual(flock(fd, LOCK_EX), 0)
+        try script("echo $$ > render.pid\nprintf movie > \"$5\"")
+        let cancelled = RecordingBox<Bool>()
+        let publishing = Task {
+            do { _ = try await render(); await cancelled.append(false) }
+            catch is CancellationError { await cancelled.append(true) }
+        }
+        try await waitUntil { pid().map { kill($0, 0) < 0 && errno == ESRCH } == true }
+        publishing.cancel()
+        try await waitUntil { !(await cancelled.snapshot()).isEmpty }
+        try await publishing.value
+        try expectEqual(await cancelled.snapshot(), [true])
+        try expect(!fm.fileExists(atPath: project.appending(path: "tea.mp4").path), "Cancelled output published")
+        try expect(try fm.contentsOfDirectory(atPath: root.path).allSatisfy { !$0.hasPrefix(".render-") }, "Staged output leaked")
+    }
+
+    static func testBoundedSaveCounts() async throws {
+        let video = try decodeVideo(platform: "youtube", postId: "abcdefghijk", handle: "alice")
+        let comment = ScrapedCommentItem(author: nil, text: "Coffee!", likes: nil)
+        for response in ["0", "1\n", "", "updated", "-1", "2"] {
+            let run: CLICommandRunner = { _ in Data(response.utf8) }
+            for followers in [true, false] {
+                do {
+                    let count = followers
+                        ? try await CatalogClient.setFollowersBatch(platform: .youtube, counts: [CreatorHandle("alice"): 7], runner: run)
+                        : try await CatalogClient.saveComments(video: video, comments: [comment], runner: run)
+                    try expect(["0", "1\n"].contains(response), "Accepted invalid acknowledgement \(response)")
+                    try expectEqual(count, response == "0" ? 0 : 1)
+                } catch let error as CocoaError where error.code == .coderReadCorrupt {
+                    try expect(!["0", "1\n"].contains(response), "Rejected a valid count")
+                }
+            }
+        }
+    }
+
+    @MainActor static func testFollowerZeroRefresh() async throws {
+        try await withCatalog { _, sqlite in
+            let suite = UUID().uuidString, prefs = UserDefaults(suiteName: suite)!
+            defer { prefs.removePersistentDomain(forName: suite) }
+            let alice = CreatorHandle("alice"), unknown = CreatorHandle("unknown")
+            let store = CatalogStore(cliRunner: sqlite, httpLoader: { req in
+                let url = req.url!
+                let body: String
+                if url.path == "/@alice" {
+                    body = url.host?.contains("youtube") == true
+                        ? #"{"subscriberCountText":{"simpleText":"0 subscribers"}}"# : #"{"followerCount":0}"#
+                } else { body = #"{"data":{"markdown":""}}"# }
+                return (Data(body.utf8), makeHTTPResponse(url: url))
+            }, defaults: prefs)
+            for platform in [Platform.tiktok, .youtube] {
+                try await store.saveNicheMetadata(query: "coffee", platform: platform, session: .anonymous, suggestions: nil,
+                    users: [ScrapedNicheUser(handle: "alice", displayName: nil, followers: "80 followers", bio: nil)])
+                _ = try await CatalogClient.setFollowersBatch(platform: platform, counts: [alice: 99], runner: sqlite)
+                try await store.reload()
+                try expectEqual(store.library.followerCount(platform: platform, handle: alice), 99)
+                let count = try await store.fetchAndSaveFollowers(platform: platform, handles: [alice, unknown])
+                try expectEqual(count, 1)
+                try expectEqual(store.library.followerCount(platform: platform, handle: alice), 0)
+                try expectEqual(store.library.followerCount(platform: platform, handle: unknown), nil)
+                try expect(store.library.punchAboveWeight(views: 90, platform: platform, handle: alice) == nil, "Zero denominator")
+            }
+        }
+    }
+
+    @MainActor static func testChannelCountUnits() async throws {
+        func card(_ handle: String, videos: String, subscribers: String?) -> [String: Any] {
+            var fields: [String: Any] = ["navigationEndpoint": ["browseEndpoint": ["canonicalBaseUrl": "/@" + handle]],
+                                        "videoCountText": ["simpleText": videos]]
+            if let subscribers { fields["subscriberCountText"] = ["runs": [["text": subscribers]]] }
+            return ["channelRenderer": fields]
+        }
+        let cards = [card("mixed", videos: "12 videos", subscribers: "900 subscribers"),
+                     card("videoonly", videos: "15 videos", subscribers: nil),
+                     card("legacy", videos: "2K subscribers", subscribers: nil)]
+        let json = try JSONSerialization.data(withJSONObject: ["contents": cards])
+        let html = "<script>var ytInitialData=" + String(decoding: json, as: UTF8.self) + ";</script>"
+        let users = try await YouTubeLocalScraper.scrapeTopCreators(topic: "coffee", localBaseURL: "http://fixture.invalid",
+                                                                    httpLoader: fixtureLoader(search: html))
+        try expectEqual(users.map(\.followers), ["900 subscribers", nil, "2K subscribers"])
+        try await withCatalog { store, _ in
+            let old = ScrapedNicheUser(handle: "old", displayName: nil, followers: "48 videos", bio: nil)
+            try await store.saveNicheMetadata(query: "coffee", platform: .youtube, session: .anonymous, suggestions: nil, users: users + [old])
+            for (name, count): (String, Int?) in [("mixed", 900), ("videoonly", nil), ("legacy", 2000), ("old", nil)] {
+                try expectEqual(store.library.followerCount(platform: .youtube, handle: CreatorHandle(name)), count)
+            }
+        }
+    }
+}

@@ -49,6 +49,7 @@ final class CatalogStore {
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let now: @Sendable () -> Date
     @ObservationIgnored private var activeTask: Task<Void, Never>?
+    @ObservationIgnored private var quietRefreshID: UUID?
     @ObservationIgnored private var healthTask: Task<Void, Never>?
 
     @ObservationIgnored private var topicWrites: [String: (id: UUID, task: Task<Void, Never>)] = [:]
@@ -293,16 +294,20 @@ final class CatalogStore {
         let terms = keptNiches.compactMap { term in
             library.savedTopicRevisions[AnalyticsCore.normalizedTerm(term)].map { (term, $0) }
         }
-        guard !terms.isEmpty, !loadState.isBusy else { return }
+        guard !Task.isCancelled, !terms.isEmpty, !loadState.isBusy else { return }
+        let id = UUID()
+        quietRefreshID = id
+        func isCurrent() -> Bool { quietRefreshID == id && !Task.isCancelled }
         loadState = .backgroundRefreshing("Auto-refreshing \(terms.count) kept niche(s)…")
         defer {
-            if case .backgroundRefreshing = loadState {
-                loadState = .ready
+            if quietRefreshID == id {
+                quietRefreshID = nil
+                if case .backgroundRefreshing = loadState { loadState = .ready }
             }
         }
         var failures: [String] = []
         for (term, revision) in terms {
-            if Task.isCancelled { break }
+            guard isCurrent() else { return }
             let ttResolved = ResearchSessionStore.resolveSession(forPlatform: .tiktok, term: term, defaults: defaults)
             do {
                 let outcome = try await FirecrawlLocalScraper.scrapeTopicVideosResult(
@@ -311,6 +316,7 @@ final class CatalogStore {
                     authHeader: ttResolved.authHeader,
                     httpLoader: httpLoader
                 )
+                guard isCurrent() else { return }
                 if let profile = ttResolved.profile {
                     outcome.sessionHealth.apply(to: profile, defaults: defaults)
                 }
@@ -321,7 +327,7 @@ final class CatalogStore {
             } catch {
                 failures.append("TikTok (\(term)): \(error.localizedDescription)")
             }
-            if Task.isCancelled { break }
+            guard isCurrent() else { return }
             let ytResolved = ResearchSessionStore.resolveSession(forPlatform: .youtube, term: term, defaults: defaults)
             do {
                 let ytPosts = try await YouTubeLocalScraper.scrapeTopicVideos(
@@ -330,6 +336,7 @@ final class CatalogStore {
                     authHeader: ytResolved.authHeader,
                     httpLoader: httpLoader
                 )
+                guard isCurrent() else { return }
                 if !ytPosts.isEmpty {
                     _ = try await importNichePosts(ytPosts, topic: term, source: "Auto refresh YouTube", session: ytResolved.context, skipDroppedFavorites: true, savedTopicRevision: revision)
                 }
@@ -337,7 +344,7 @@ final class CatalogStore {
                 failures.append("YouTube (\(term)): \(error.localizedDescription)")
             }
         }
-        guard !Task.isCancelled else { return }
+        guard isCurrent() else { return }
         if failures.isEmpty {
             BatchRefreshStore.recordRefreshNow(now: now(), defaults: defaults)
         } else {
@@ -380,24 +387,34 @@ final class CatalogStore {
             guard post.handle.isPlaceholder, let owner = owners[post.postKey], !owner.isPlaceholder else { return post }
             return post.updating(handle: owner)
         }
-        let report = try await mutateAndReload {
-            try await CatalogClient.recordChecks(
-                posts: attributedPosts,
-                topic: topic,
-                source: source,
-                session: session,
-                now: now(),
-                skipDroppedFavorites: skipDroppedFavorites,
-                savedTopicRevision: savedTopicRevision,
-                runner: cliRunner
-            )
-        }
-        if !report.issues.isEmpty { throw WindowSyncRejections(saved: report.saved, errors: report.issues) }
+        let report = try await CatalogClient.recordChecks(
+            posts: attributedPosts,
+            topic: topic,
+            source: source,
+            session: session,
+            now: now(),
+            skipDroppedFavorites: skipDroppedFavorites,
+            savedTopicRevision: savedTopicRevision,
+            runner: cliRunner
+        )
+        try await reloadAfterSave(report.saved, unit: .videos, issues: report.issues)
 
         // Automatically backfill missing follower/subscriber counts for newly scraped creators
         // so Views ÷ Followers (V÷FOL) populates immediately without requiring a separate manual click.
-        if report.saved > 0 { await backfillMissingFollowers(for: attributedPosts) }
+        if report.saved > 0 && !Task.isCancelled { await backfillMissingFollowers(for: attributedPosts) }
         return report.saved
+    }
+
+    private func reloadAfterSave(_ saved: Int, unit: CatalogSaveIssues.Unit, issues: [String] = []) async throws {
+        do {
+            try await reload()
+        } catch {
+            guard saved > 0 || !issues.isEmpty else { throw error }
+            let cancelled = error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled
+            throw CatalogSaveIssues(saved: saved, errors: issues + ["Library reload: " + error.localizedDescription],
+                                    unit: unit, reloadCancelled: cancelled)
+        }
+        if !issues.isEmpty { throw CatalogSaveIssues(saved: saved, errors: issues, unit: unit) }
     }
 
     /// Atomically syncs a Top-100 ranking window (`tiktok`, `youtube_shorts`, `youtube_long`),
@@ -508,7 +525,7 @@ final class CatalogStore {
         let report = try await CatalogClient.recordChecks(checks, skipDroppedFavorites: true, runner: cliRunner)
         let videosUpdated = ownerCount + report.saved
         if report.saved > 0 { try await reload() }
-        if !report.issues.isEmpty { throw WindowSyncRejections(saved: videosUpdated, errors: report.issues) }
+        if !report.issues.isEmpty { throw CatalogSaveIssues(saved: videosUpdated, errors: report.issues) }
 
         var followersUpdated = 0
         let platforms = Set(eligible.map(\.platform))
@@ -558,7 +575,7 @@ final class CatalogStore {
             } catch { errors.append(error.localizedDescription) }
         }
         if saved > 0 { try await reload() }
-        if !errors.isEmpty { throw WindowSyncRejections(saved: saved, errors: errors) }
+        if !errors.isEmpty { throw CatalogSaveIssues(saved: saved, errors: errors) }
         return saved
     }
 
@@ -607,8 +624,9 @@ final class CatalogStore {
                 httpLoader: httpLoader
             )
         }
+        try Task.checkCancellation()
         let saved = try await CatalogClient.setFollowersBatch(platform: platform, counts: allCounts, runner: cliRunner)
-        if saved > 0 { try await reload() }
+        if saved > 0 { try await reloadAfterSave(saved, unit: .creators) }
         return saved
     }
 

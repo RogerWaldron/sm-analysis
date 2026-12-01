@@ -95,12 +95,20 @@ struct SyncWindowPayload: Encodable, Sendable {
     let entries: [SyncWindowEntryPayload]
 }
 
-struct WindowSyncRejections: LocalizedError {
+struct CatalogSaveIssues: LocalizedError {
+    enum Unit: String {
+        case videos = "video snapshot(s)"
+        case creators = "creator count(s)"
+    }
+
     let saved: Int
     let errors: [String]
 
+    var unit: Unit = .videos
+    var reloadCancelled = false
+
     var errorDescription: String? {
-        "Saved \(saved) video snapshot(s). " + errors.joined(separator: " · ")
+        "Saved \(saved) \(unit.rawValue). " + errors.joined(separator: " · ")
     }
 }
 
@@ -229,10 +237,7 @@ enum CatalogClient {
                (0...checks.count).contains(report.saved) {
                 return report
             }
-            guard let count = Int(String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)),
-                  (0...checks.count).contains(count) else {
-                throw CocoaError(.coderReadCorrupt, userInfo: [NSLocalizedDescriptionKey: "Unrecognized record-checks result."])
-            }
+            let count = try savedCount(data, submitted: checks.count, command: "record-checks")
             return BatchRecordReport(saved: count, errors: [])
         }
     }
@@ -266,6 +271,14 @@ enum CatalogClient {
         }
     }
 
+    private static func savedCount(_ data: Data, submitted: Int, command: String) throws -> Int {
+        let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let count = Int(text), (0...submitted).contains(count) else {
+            throw CocoaError(.coderReadCorrupt, userInfo: [NSLocalizedDescriptionKey: "Unrecognized \(command) result."])
+        }
+        return count
+    }
+
     static func setFollowersBatch(
         platform: Platform,
         counts: [CreatorHandle: Int],
@@ -278,7 +291,7 @@ enum CatalogClient {
         )
         return try await withTempJSONFile(payload) { file in
             let out = try await runner(["set-followers-batch", file.path])
-            return Int(String(decoding: out, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)) ?? counts.count
+            return try savedCount(out, submitted: counts.count, command: "set-followers-batch")
         }
     }
 
@@ -294,7 +307,7 @@ enum CatalogClient {
         )
         return try await withTempJSONFile(payload) { file in
             let out = try await runner(["save-comments", file.path])
-            return Int(String(decoding: out, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)) ?? comments.count
+            return try savedCount(out, submitted: comments.count, command: "save-comments")
         }
     }
 

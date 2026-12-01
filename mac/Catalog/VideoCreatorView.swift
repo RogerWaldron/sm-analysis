@@ -140,7 +140,7 @@ private struct HyperframesStageWebView: NSViewRepresentable {
 enum VideoCreatorStatus: Equatable, Sendable {
     case idle
     case busy(String)
-    case succeeded(String)
+    case succeeded(String, artifact: URL? = nil)
     case failed(String)
 
     var isBusy: Bool {
@@ -153,7 +153,6 @@ enum VideoCreatorStatus: Equatable, Sendable {
 @Observable
 final class VideoCreatorCoordinator {
     var status: VideoCreatorStatus = .idle
-    var lastExportedFolder: URL? = nil
 
     private var activeTask: Task<Void, Never>? = nil
     private var activeToken: UUID? = nil
@@ -178,6 +177,15 @@ final class VideoCreatorCoordinator {
             return apply(copy, words, board)
         } catch {
             return Task.isCancelled || !isCurrent() ? .idle : .failed(error.localizedDescription)
+        }
+    }
+
+    func exportProject(_ board: HyperframesStoryboard, to parentDir: URL) {
+        do {
+            let projectDir = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: parentDir)
+            status = .succeeded("Exported HyperFrames project to \(projectDir.path)", artifact: projectDir)
+        } catch {
+            status = .failed("Export failed: \(error.localizedDescription)")
         }
     }
 
@@ -500,13 +508,6 @@ private enum StageInspectorTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-private struct SnippetQueryKey: Equatable {
-    let videoCount: Int
-    let topic: String?
-    let kind: DiscoveredCopyKind
-    let search: String
-}
-
 struct VideoCreatorView: View {
     let library: Library
     @Binding var incomingSeed: VideoCreatorSeed?
@@ -517,7 +518,6 @@ struct VideoCreatorView: View {
     @State private var selectedTopic: String? = nil
     @State private var copyFilterKind: DiscoveredCopyKind = .hook
     @State private var copySearchText: String = ""
-    @State private var cachedSnippets: [DiscoveredCopySnippet] = []
     @State private var aspect: VideoAspectRatio = .vertical9x16
     @State private var style: TeaserVisualStyle = .swissEditorial
     @State private var sourceVideoPath: String? = nil
@@ -537,15 +537,6 @@ struct VideoCreatorView: View {
 
     private var allTopics: [String] {
         DiscoveredCopyCollector.topics(in: library)
-    }
-
-    private var snippetQueryKey: SnippetQueryKey {
-        SnippetQueryKey(
-            videoCount: library.videos.count,
-            topic: selectedTopic,
-            kind: copyFilterKind,
-            search: copySearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        )
     }
 
     private var downloadedCatalogVideos: [Video] {
@@ -582,16 +573,12 @@ struct VideoCreatorView: View {
         .background(SwissColor.canvas)
         .onAppear {
             bootstrapIfNeeded()
-            refreshDiscoveredSnippets()
             applyIncomingSeedIfPresent()
         }
         .onDisappear {
             stageController.pause()
             coordinator.cancelAll()
             persistDraftNow()
-        }
-        .onChange(of: snippetQueryKey) { _, _ in
-            refreshDiscoveredSnippets()
         }
         .onChange(of: incomingSeed) { _, _ in
             applyIncomingSeedIfPresent()
@@ -696,14 +683,14 @@ struct VideoCreatorView: View {
             .padding(.vertical, 8)
             .background(SwissColor.surfaceMuted)
             SwissHairline()
-        case .succeeded(let message):
+        case .succeeded(let message, let artifact):
             HStack(spacing: 10) {
                 Image(systemName: "checkmark.circle.fill").foregroundStyle(SwissColor.positive)
                 Text(message).font(SwissFont.micro).foregroundStyle(SwissColor.ink)
                 Spacer()
-                if let folder = coordinator.lastExportedFolder {
+                if let artifact {
                     Button("Reveal in Finder") {
-                        NSWorkspace.shared.activateFileViewerSelecting([folder])
+                        NSWorkspace.shared.activateFileViewerSelecting([artifact])
                     }
                     .buttonStyle(SwissLinkButtonStyle())
                 }
@@ -794,7 +781,8 @@ struct VideoCreatorView: View {
 
                 SwissSearchField(placeholder: "Filter discovered copy…", text: $copySearchText, width: 320)
 
-                if cachedSnippets.isEmpty {
+                let snippets = DiscoveredCopyCollector.visibleSnippets(in: library, topic: selectedTopic, kind: copyFilterKind, search: copySearchText)
+                if snippets.isEmpty {
                     Text("No \(copyFilterKind.rawValue.lowercased()) found for this filter yet. Click Auto-Draft Script or paste your own copy below.")
                         .font(SwissFont.micro)
                         .foregroundStyle(SwissColor.inkSecondary)
@@ -805,7 +793,7 @@ struct VideoCreatorView: View {
                 } else {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 6) {
-                            ForEach(cachedSnippets.prefix(18)) { snippet in
+                            ForEach(snippets.prefix(18)) { snippet in
                                 VStack(alignment: .leading, spacing: 4) {
                                     HStack(spacing: 6) {
                                         SwissTag(snippet.title, tone: snippet.kind == .hook ? .accent : .neutral)
@@ -1091,21 +1079,6 @@ struct VideoCreatorView: View {
 
     // MARK: - Actions
 
-    private func refreshDiscoveredSnippets() {
-        let key = snippetQueryKey
-        let byKind = DiscoveredCopyCollector.collect(from: library, topic: key.topic)
-            .filter { $0.kind == key.kind }
-        if key.search.isEmpty {
-            cachedSnippets = byKind
-        } else {
-            cachedSnippets = byKind.filter {
-                $0.title.lowercased().contains(key.search)
-                    || $0.body.lowercased().contains(key.search)
-                    || $0.sourceLabel.lowercased().contains(key.search)
-            }
-        }
-    }
-
     private func bootstrapIfNeeded() {
         guard !didBootstrap else { return }
         didBootstrap = true
@@ -1116,6 +1089,7 @@ struct VideoCreatorView: View {
             aspect = saved.aspect
             style = saved.style
             sourceVideoPath = saved.sourceVideoPath
+            transcribedWords = saved.sourceWords
             if let board = saved.storyboard {
                 commitStoryboard(board, saveDraft: false, preservePlayhead: false)
                 return
@@ -1130,7 +1104,8 @@ struct VideoCreatorView: View {
             topic: selectedTopic,
             aspect: aspect,
             style: style,
-            sourceVideoPath: sourceVideoPath
+            sourceVideoPath: sourceVideoPath,
+            transcribedWords: transcribedWords
         )
         commitStoryboard(initial, saveDraft: true, preservePlayhead: false)
     }
@@ -1153,13 +1128,12 @@ struct VideoCreatorView: View {
 
     private func generateTeaser(replaceExisting: Bool = true) {
         let input = draftState
-        let words = transcribedWords
         coordinator.runOperation(activity: "Building HyperFrames opener composition…", replaceExisting: replaceExisting) {
             let board = await HyperframesStoryboardGenerator.generate(
                 script: input.script, prompt: input.prompt, topic: input.topic, aspect: input.aspect,
-                style: input.style, sourceVideoPath: input.sourceVideoPath, transcribedWords: words
+                style: input.style, sourceVideoPath: input.sourceVideoPath, transcribedWords: input.sourceWords
             )
-            guard !Task.isCancelled, draftState == input, transcribedWords == words else { return .idle }
+            guard !Task.isCancelled, draftState == input else { return .idle }
             let modeLabel = board.generatedByModel ? "Apple Intelligence" : "deterministic HyperFrames"
             let terminalNote = board.directives.noTerminalMode ? " (no terminal commands run)" : ""
             return commitStoryboard(board, success: .succeeded("Generated \(board.beats.count) beats + \(board.punchIns.count) punch-ins via \(modeLabel)\(terminalNote)."))
@@ -1202,7 +1176,7 @@ struct VideoCreatorView: View {
 
     private var draftState: VideoCreatorWorkspaceIO.DraftState {
         .init(prompt: prompt, script: script, topic: selectedTopic, aspect: aspect,
-              style: style, sourceVideoPath: sourceVideoPath, storyboard: storyboard)
+              style: style, sourceVideoPath: sourceVideoPath, storyboard: storyboard, transcribedWords: transcribedWords)
     }
 
     private func scheduleDraftSave() {
@@ -1270,13 +1244,7 @@ struct VideoCreatorView: View {
     private func exportHyperframesFolder() {
         guard let board = storyboard else { return }
         let parentDir = VideoCreatorWorkspaceIO.defaultExportParentDirectory(mediaFolder: library.mediaFolder)
-        do {
-            let projectDir = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: parentDir)
-            coordinator.lastExportedFolder = projectDir
-            coordinator.status = .succeeded("Exported HyperFrames project to \(projectDir.path)")
-        } catch {
-            coordinator.status = .failed("Export failed: \(error.localizedDescription)")
-        }
+        coordinator.exportProject(board, to: parentDir)
     }
 
     private func renderMP4ViaCLI() {
@@ -1288,8 +1256,7 @@ struct VideoCreatorView: View {
                 let projectDir = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: parentDir)
                 let mp4URL = try await VideoCreatorWorkspaceIO.renderMP4(projectDir: projectDir, storyboard: board)
                 if Task.isCancelled { return .idle }
-                coordinator.lastExportedFolder = mp4URL
-                return .succeeded("Rendered MP4 to \(mp4URL.lastPathComponent)")
+                return .succeeded("Rendered MP4 to \(mp4URL.lastPathComponent)", artifact: mp4URL)
             } catch is CancellationError {
                 return .idle
             } catch {

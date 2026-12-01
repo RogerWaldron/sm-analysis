@@ -109,7 +109,6 @@ struct Library: Decodable, Sendable {
         for niche in nicheCreators {
             if let raw = niche.followers,
                let parsed = Self.parseCompactFollowerCount(raw),
-               parsed > 0,
                followers[niche.accountKey] == nil {
                 followers[niche.accountKey] = parsed
             }
@@ -120,7 +119,7 @@ struct Library: Decodable, Sendable {
                 if tracking[account.accountKey] == nil {
                     tracking[account.accountKey] = state
                 }
-                if let count = account.followerCount, count > 0 {
+                if let count = account.followerCount, count >= 0 {
                     followers[account.accountKey] = count
                 }
             }
@@ -147,7 +146,9 @@ struct Library: Decodable, Sendable {
     }
 
     static func parseCompactFollowerCount(_ raw: String) -> Int? {
-        AnalyticsCore.parseCompactCount(raw)
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let match = text.wholeMatch(of: /((?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?\s*[kmb]?)(?:\s+(?:followers?|subscribers?))?/) else { return nil }
+        return AnalyticsCore.parseCompactCount(String(match.1), includingZero: true)
     }
 
     func video(_ key: PostKey, in scope: SessionDataScope) -> Video? {

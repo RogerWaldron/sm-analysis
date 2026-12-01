@@ -293,16 +293,16 @@ final class BatchRefreshRunner {
         state.setStepLabel(activity)
         do {
             let result = try await operation()
-            try Task.checkCancellation()
             state.recordStep(BatchRefreshLogItem(label: label, detail: result.detail, succeeded: true))
             return .succeeded(result.count)
         } catch {
-            if Self.isCancellationError(error) || Task.isCancelled || state.isCancelling {
+            let issues = error as? CatalogSaveIssues
+            if Self.isCancellationError(error) || issues?.reloadCancelled == true || Task.isCancelled || state.isCancelling {
                 state.requestCancel()
-                return .cancelled
+                if (issues?.saved ?? 0) == 0 { return .cancelled }
             }
             state.recordStep(BatchRefreshLogItem(label: label, detail: error.localizedDescription, succeeded: false))
-            return .failed(saved: (error as? WindowSyncRejections)?.saved ?? 0)
+            return .failed(saved: issues?.saved ?? 0)
         }
     }
 
@@ -365,7 +365,7 @@ final class BatchRefreshRunner {
                                     errors.append("\(win.shortLabel): \(error.localizedDescription)")
                                 }
                             }
-                            if !errors.isEmpty { throw WindowSyncRejections(saved: savedInStep, errors: errors) }
+                            if !errors.isEmpty { throw CatalogSaveIssues(saved: savedInStep, errors: errors) }
                             return (savedInStep, "Top 50: \(top50Total) · Tracked: \(savedInStep) · Pruned: \(prunedTotal)")
                         }
                         switch outcome {
@@ -417,7 +417,9 @@ final class BatchRefreshRunner {
                     }
                     switch outcome {
                     case .succeeded(let updated): totalCreatorsUpdated += updated
-                    case .failed: failedCount += 1
+                    case .failed(let saved):
+                        totalCreatorsUpdated += saved
+                        failedCount += 1
                     case .cancelled: break
                     }
                 }

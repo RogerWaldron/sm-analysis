@@ -711,7 +711,7 @@ enum YouTubeLocalScraper {
             case .tiktok:
                 await fetchTikTokFollowerCount(handle: handle, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
             }
-            return count.flatMap { $0 > 0 ? $0 : nil }
+            return count
         }
     }
 
@@ -729,13 +729,13 @@ enum YouTubeLocalScraper {
               (200...299).contains(http.statusCode) else { return nil }
         let html = String(decoding: data, as: UTF8.self)
         if let m = html.firstMatch(of: /"subscriberCountText"\s*:\s*\{[^}]*"simpleText"\s*:\s*"([^"]+)"/) {
-            if let n = parseCompactCount(String(m.1)) { return n }
+            if let n = Library.parseCompactFollowerCount(String(m.1)) { return n }
         }
         if let m = html.lowercased().firstMatch(of: /"([0-9][0-9.,]*\s*[kmb]?)\s+subscribers"/) {
-            if let n = parseCompactCount(String(m.1)) { return n }
+            if let n = Library.parseCompactFollowerCount(String(m.1)) { return n }
         }
         if let m = html.lowercased().firstMatch(of: /([0-9][0-9.,]*\s*[kmb]?)\s+subscribers/) {
-            if let n = parseCompactCount(String(m.1)) { return n }
+            if let n = Library.parseCompactFollowerCount(String(m.1)) { return n }
         }
         return nil
     }
@@ -758,18 +758,18 @@ enum YouTubeLocalScraper {
                let http = response as? HTTPURLResponse,
                (200...299).contains(http.statusCode) {
                 let html = String(decoding: data, as: UTF8.self)
-                if let m = html.firstMatch(of: /"followerCount"\s*:\s*(\d+)/), let n = Int(m.1), n > 0 {
+                if let m = html.firstMatch(of: /"followerCount"\s*:\s*(\d+)/), let n = Int(m.1) {
                     return n
                 }
             }
         }
         if let page = try? await FirecrawlLocalScraper.scrapePage(url: profileURL, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader) {
-            if let m = page.html.firstMatch(of: /"followerCount"\s*:\s*(\d+)/), let n = Int(m.1), n > 0 {
+            if let m = page.html.firstMatch(of: /"followerCount"\s*:\s*(\d+)/), let n = Int(m.1) {
                 return n
             }
             let combined = page.markdown.lowercased()
             if let m = combined.firstMatch(of: /([0-9][0-9.,]*\s*[kmb]?)\s+followers/) {
-                if let n = parseCompactCount(String(m.1)) { return n }
+                if let n = Library.parseCompactFollowerCount(String(m.1)) { return n }
             }
         }
         return nil
@@ -801,8 +801,13 @@ enum YouTubeLocalScraper {
             collectDictionaries(named: "channelRenderer", in: initial, into: &renderers)
             for r in renderers {
                 let title = ((r["title"] as? [String: Any])?["simpleText"] as? String)
-                let sub = ((r["videoCountText"] as? [String: Any])?["simpleText"] as? String)
-                    ?? ((r["subscriberCountText"] as? [String: Any])?["simpleText"] as? String)
+                func label(_ key: String) -> String? {
+                    (r[key] as? [String: Any])?["simpleText"] as? String ?? runsText(r[key])
+                }
+                let sub = label("subscriberCountText").flatMap { Library.parseCompactFollowerCount($0) == nil ? nil : $0 }
+                    ?? label("videoCountText").flatMap { text in
+                        text.lowercased().contains("subscriber") && Library.parseCompactFollowerCount(text) != nil ? text : nil
+                    }
                 let canonical = (((r["navigationEndpoint"] as? [String: Any])?["browseEndpoint"] as? [String: Any])?["canonicalBaseUrl"] as? String) ?? ""
                 guard canonical.hasPrefix("/@") else { continue }
                 let handle = String(canonical.dropFirst(2))
@@ -1460,10 +1465,6 @@ enum YouTubeLocalScraper {
               let runs = dict["runs"] as? [[String: Any]] else { return nil }
         let joined = runs.compactMap { $0["text"] as? String }.joined()
         return joined.isEmpty ? nil : joined
-    }
-
-    private static func parseCompactCount(_ raw: String) -> Int? {
-        AnalyticsCore.parseCompactCount(raw)
     }
 
     private static func dedupe(_ items: [String], excluding: String, limit: Int) -> [String] {
