@@ -1278,3 +1278,35 @@ Verification will exercise the chart projections and their actual display bindin
 | FP-374 | Help now names each series and describes the larger red breakout point. Verified the text against the point size and foreground-style bindings and built the app. [Help](../../../mac/Catalog/HelpView.swift#L383) |
 
 All seven findings are closed in the working tree. The playlist probe, 122 Rust integration tests and 131 Swift catalog test groups passed. The macOS app built and passed strict signature verification. Verification covered chart inputs, plotted values and source bindings. Interactive appearance and render timing were outside this pass.
+
+## Hook and title pattern review of d3dc434
+
+This pass follows the dashboard’s selected video slice through pattern detection, ranking and presentation.
+
+SearchTermDashboardView passes its filtered videos and format label to HookPatternBreakdownCard. The card classifies the top 25, uses the full slice as the comparison baseline and optionally sends 20 entries to an on-device classifier. SwiftUI owns the selection and asynchronous work. The feature has no persistence effects.
+
+| ID | Finding on the reviewed revision | Specialist |
+| --- | --- | --- |
+| FP-375 | Bucket medians discard zero while the slice median includes it. A pattern with 0 and 100 views appears at 100 instead of 50. An all-zero bucket disappears from the chart, and a bucket with no measurements still names a top video. | Functional core |
+| FP-376 | Sampling sorts only by views. Equal views around positions 20 and 25 change which posts receive model or chart coverage when input order changes. Equal bucket medians and sizes inherit dictionary order and the takeaway can name an arbitrary leader. | Functional core |
+| FP-377 | Substring rules classify “Using a tripod” as a song via “sing” and “How to wrap a present” via “rap”. A blank manual hook type also masks the saved deconstruction, and curly apostrophes miss existing contraction rules. | Function composition |
+| FP-378 | The model response parser accepts unrequested post IDs and resolves conflicting duplicate assignments by response order. An ID from positions 21–25 can override a deterministic assignment even though the model never saw that post. | Function composition |
+| FP-379 | The model receives zero for unknown views and writes an unrestricted performance takeaway about 20 entries. The card displays it above metrics calculated for up to 25. The local takeaway also reports all videos as measured and can name a sole leader for tied medians. | Functional core |
+| FP-380 | Refinement state is cleared only when the format label changes. Same-label input replacements retain prior assignments. A response arriving after a format switch can overwrite the new card. Failure silently returns the button to its initial appearance. | State machine |
+| FP-381 | The chart and takeaway separately sort the sample, classify videos and compute bucket medians in one render. Each bucket then sorts its already ranked examples again. | Lazy evaluation |
+
+The scope includes selection, deterministic classification, model request and acceptance, result ownership, the chart, examples, takeaway and related help. Preserve the two sample limits and baseline population. Regression cases use controlled model assignments and do not require a particular output from Apple Intelligence.
+
+### Repair evidence
+
+| ID | Evidence |
+| --- | --- |
+| FP-375 | The pattern containing 0 and 100 produced two measurements, median 50 and 0.5× the full-slice median. A zero-only group produced 0× against a positive baseline. Missing and negative counts produced no median or top example. Two all-zero groups produced measured zeros and no divide-by-zero ratio. [Regression](../../../tests/CatalogMutationTests.swift#L1414) |
+| FP-376 | Forward and reversed arrays of 26 equally viewed posts produced the same top 20 model keys, the same top 25 chart posts and the same first examples. Equal-view ties use the platform-qualified ID. Equal bucket medians sort by group size, then pattern name. [Sample and response test](../../../tests/CatalogMutationTests.swift#L1446) |
+| FP-377 | Word and phrase matching distinguished “using” from “sing” and “wrap” from “rap”, preserved “singing lessons” as a song match, recognized a curly-apostrophe contraction and used the saved Problem / Agitation hint when the manual field contained only whitespace. [Classifier](../../../mac/Catalog/HookPatternBreakdownCard.swift#L85) · [Examples](../../../tests/CatalogMutationTests.swift#L1393) |
+| FP-378 | Duplicate equivalent labels produced a single override. A contradictory pair, unknown label, different platform and post outside the submitted 20 produced none. Reversing the responses gave identical chart assignments. [Acceptance](../../../mac/Catalog/HookPatternBreakdownCard.swift#L64) · [Regression](../../../tests/CatalogMutationTests.swift#L1446) |
+| FP-379 | The model supplies classification labels. The card computes the sentence from the same buckets it plots, names both tied leaders, counts measured examples and reports a tenfold comparison for medians of 100 and 10. Help identifies the whole slice as the separate benchmark for bar multipliers. [Takeaway](../../../mac/Catalog/HookPatternBreakdownCard.swift#L209) · [Measurement test](../../../tests/CatalogMutationTests.swift#L1414) |
+| FP-380 | Replacing a caption under the same format label hid the old result immediately. A late completion could neither settle the replacement request nor finish its retry. A failed or cancelled repeat attempt retained the last valid assignments for that input. The SwiftUI task is keyed to the request and checks cancellation before delivery. [State transitions](../../../mac/Catalog/HookPatternBreakdownCard.swift#L227) · [Regression](../../../tests/CatalogMutationTests.swift#L1473) |
+| FP-381 | The view constructs one ranked sample and calls its grouping function once per evaluation. The model request takes the first 20 from that order. Expanded examples reuse each ranked group. Source inspection verifies those evaluation sites, and the cutoff regression checks the resulting example order. [View binding](../../../mac/Catalog/HookPatternBreakdownCard.swift#L291) |
+
+All seven findings are closed in the working tree. The playlist probe, 122 Rust integration tests and all 135 Swift catalog test groups passed. The macOS app built and its code signature passed strict verification. Model response handling used controlled fixtures. Live Apple Intelligence generation, interactive SwiftUI lifecycle delivery and render timing were outside this verification.

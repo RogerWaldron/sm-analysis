@@ -324,3 +324,15 @@ Check rank provenance and creator agreement before writing a TikTok window. Veri
 | FP-372 | Supply the display calendar and time zone, use its day and month intervals and require each interval to contain its observation. Test a midnight boundary, an older Japanese era and dates outside Foundation’s supported intervals. |
 | FP-373 | Share one sample across the legend and selected chart and keep breakout detection in Distribution. Inspect evaluation sites, verify distribution classifications and compile the app. |
 | FP-374 | Describe series and breakout marks using the chart’s labels and symbols. Verify the help text against the chart bindings. |
+
+## Hook pattern repairs for the review of d3dc434
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-375 | Compute optional medians from nonnegative counts. Include zero on the chart and assign a top example only when measured. Compare mixed, zero, negative and missing counts with positive and zero baselines. |
+| FP-376 | Order equal views by platform and post ID, and break equal bucket ranks by pattern. Reverse a sample larger than both limits and compare membership, examples and ordering. |
+| FP-377 | Match the established keywords as words or phrases, including common inflections and contractions. Fall back to a nonblank deconstruction hint. Test common false positives, legitimate matches and precedence. |
+| FP-378 | Identify model inputs with platform-qualified keys and accept only unambiguous valid assignments for submitted entries. Exercise unexpected IDs, duplicates, invalid labels and partial results. |
+| FP-379 | Use the model only for classification and derive the performance sentence from the displayed bucket measurements. Test partial coverage, measured counts, ties and the denominator used for a comparison. |
+| FP-380 | Give model work an owner tied to its exact classification input and a cancellable view lifetime. Report an unsuccessful attempt and allow retry. Exercise replacement, late completion and cancellation. |
+| FP-381 | Build one ranked sample, group it once per render and use those groups for the chart, takeaway and examples. Inspect the view bindings and compile the app. |

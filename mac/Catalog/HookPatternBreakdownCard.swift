@@ -28,7 +28,7 @@ enum HookTitlePattern: String, CaseIterable, Identifiable, Sendable {
 struct HookPatternBucket: Identifiable {
     let pattern: HookTitlePattern
     let videos: [Video]
-    let medianViews: Double
+    let medianViews: Double?
     let withViewsCount: Int
     let multiplierVsSlice: Double?
     let topVideo: Video?
@@ -48,93 +48,96 @@ private struct GeneratedPatternAssignment {
 private struct GeneratedPatternBatch {
     @Guide(description: "Pattern classification for each supplied video.")
     var assignments: [GeneratedPatternAssignment]
-    @Guide(description: "One concise, data-grounded sentence summarizing which hook/title style is outperforming in this format.")
-    var takeaway: String
+}
+
+struct HookPatternInput: Hashable, Encodable, Sendable {
+    struct Entry: Hashable, Encodable, Sendable {
+        let postId: String
+        let title: String
+        let hook: String
+        let hashtags: [String]
+    }
+
+    let format: String
+    let videos: [Entry]
+
+    func accepted(_ assignments: [(postId: String, pattern: String)]) -> [String: HookTitlePattern] {
+        let responses = Dictionary(grouping: assignments, by: \.postId)
+        var result: [String: HookTitlePattern] = [:]
+        for entry in videos {
+            guard let rows = responses[entry.postId] else { continue }
+            let labels = Set(rows.map { $0.pattern.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+            if labels.count == 1, let label = labels.first,
+               let pattern = HookTitlePattern.allCases.first(where: { $0.rawValue.lowercased() == label }) {
+                result[entry.postId] = pattern
+            }
+        }
+        return result
+    }
 }
 
 enum HookPatternClassifier {
-    static func classifyDeterministic(_ video: Video) -> HookTitlePattern {
-        let hookHint = (video.hookType ?? video.parsedDeconstruction?.hookType ?? "").lowercased()
-        let text = [video.title ?? "", hookHint, video.hashtags.joined(separator: " ")]
-            .joined(separator: " ")
-            .lowercased()
+    static func hookHint(_ video: Video) -> String {
+        let manual = video.hookType?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return manual.isEmpty ? (video.parsedDeconstruction?.hookType ?? "") : manual
+    }
 
-        let mistakeKeywords = [
-            "mistake", "stop ", "don't ", "dont ", "never ", "wrong", "myth",
-            "avoid", "ruining", "truth about", "why your", " vs ", " vs.", "versus",
-            "common error", "you're doing", "youre doing",
-        ]
-        if mistakeKeywords.contains(where: { text.contains($0) }) || hookHint.contains("problem") || hookHint.contains("contrarian") {
+    static func classifyDeterministic(_ video: Video) -> HookTitlePattern {
+        func words(_ field: String) -> String {
+            let plain = field.lowercased().filter { $0 != "'" && $0 != "’" }
+            return " " + plain.split { !$0.isLetter && !$0.isNumber }.joined(separator: " ") + " "
+        }
+        let hint = words(hookHint(video))
+        let text = ([words(video.title ?? ""), hint] + video.hashtags.map(words)).joined(separator: "\n")
+        func contains(_ phrases: [String]) -> Bool {
+            phrases.contains { text.contains(" \($0) ") }
+        }
+
+        if contains(["mistake", "mistakes", "stop", "dont", "never", "wrong", "myth", "myths", "avoid",
+                     "ruining", "truth about", "why your", "vs", "versus", "common error", "common errors", "youre doing"])
+            || hint.contains(" problem ") || hint.contains(" contrarian ") {
             return .mistakeMyth
         }
 
-        let songChallengeKeywords = [
-            "song", "music", "sing", "rhythm", "dance", "challenge", "quiz",
-            "guess", "test your", "lyrics", "rap", "bruno", "karaoke", "game",
-        ]
-        if songChallengeKeywords.contains(where: { text.contains($0) }) {
+        if contains(["song", "songs", "music", "musical", "sing", "sings", "singer", "singers", "singing",
+                     "rhythm", "dance", "dances", "dancer", "dancing", "challenge", "challenges", "dancechallenge",
+                     "quiz", "quizzes", "guess", "guessing", "test your", "lyrics", "rap", "rapper", "rapping",
+                     "bruno", "karaoke", "game", "games", "gaming"]) {
             return .songChallenge
         }
 
-        if text.firstMatch(of: /\b([2-9]|[1-9]\d)\s+(?:signs|ways|tips|words|phrases|steps|things|verbs|nouns|mistakes|apps|hacks|lessons|reasons|facts|basics|rules)\b/) != nil
-            || text.contains("top 10") || text.contains("top 5") || text.contains("top 3")
-            || text.contains("a-z") || text.contains("a to z") || text.contains("alphabet") {
+        if text.contains(/\b(?:[2-9]|[1-9]\d+) (?:signs|ways|tips|words|phrases|steps|things|verbs|nouns|mistakes|apps|hacks|lessons|reasons|facts|basics|rules)\b/)
+            || text.contains(/\btop [1-9]\d*\b/) || contains(["a z", "a to z", "alphabet"]) {
             return .listicle
         }
 
-        let povKeywords = [
-            "pov", "when you", "storytime", "i tried", "i tested", "day in the life",
-            "relatable", "funny", "comedy", "skit", "reaction", "is sign language",
-            "why i ", "how i ", "my experience", "asked ", "what it's like",
-        ]
-        if povKeywords.contains(where: { text.contains($0) }) || hookHint.contains("pov") || hookHint.contains("story") {
+        if contains(["pov", "when you", "storytime", "i tried", "i tested", "day in the life", "relatable",
+                     "funny", "comedy", "skit", "skits", "reaction", "reactions", "is sign language",
+                     "why i", "how i", "my experience", "asked", "what its like"])
+            || hint.contains(" story ") || hint.contains(" storytelling ") {
             return .povStory
         }
 
-        let tutorialKeywords = [
-            "how to", "learn", "lesson", "tutorial", "guide", "beginner",
-            "explained", "step by step", "step-by-step", "basics", "course",
-            "class", "practice", "teach", "introduction", "vocab", "grammar",
-        ]
-        if tutorialKeywords.contains(where: { text.contains($0) }) || hookHint.contains("tutorial") || hookHint.contains("demo") {
+        if contains(["how to", "learn", "learning", "learned", "lesson", "lessons", "tutorial", "tutorials",
+                     "guide", "guides", "beginner", "beginners", "explained", "step by step", "basics",
+                     "course", "courses", "class", "classes", "practice", "practicing", "teach", "teacher",
+                     "teaching", "introduction", "vocab", "vocabulary", "grammar"]) || hint.contains(" demo ") {
             return .howToTutorial
         }
 
         return .demoOther
     }
 
-    static func refineWithAI(
-        videos: [Video],
-        sliceLabel: String,
-        timeoutSeconds: Double = 10
-    ) async -> (assignments: [String: HookTitlePattern], takeaway: String?)? {
+    static func refineWithAI(input: HookPatternInput) async -> [String: HookTitlePattern]? {
         let model = SystemLanguageModel.default
-        guard case .available = model.availability, !videos.isEmpty else { return nil }
-        let sample = Array(videos.sorted { ($0.views ?? -1) > ($1.views ?? -1) }.prefix(20))
-        let payload: [[String: Any]] = sample.map { v in
-            [
-                "postId": v.postId,
-                "title": String(v.name.prefix(140)),
-                "views": v.views ?? 0,
-                "hashtags": Array(v.hashtags.prefix(5)),
-            ]
-        }
-        guard let data = try? JSONSerialization.data(withJSONObject: ["format": sliceLabel, "videos": payload], options: [.sortedKeys]) else {
-            return nil
-        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard case .available = model.availability, !input.videos.isEmpty,
+              let data = try? encoder.encode(input) else { return nil }
         let prompt = String(decoding: data, as: UTF8.self)
-        let instructions = """
-            Classify each video's title/hook into exactly one of these 6 buckets:
-            - Mistake / Myth-Bust
-            - Listicle / Numbered
-            - How-To / Tutorial
-            - POV / Relatable
-            - Song / Challenge
-            - Demo / General
-            Then write one concrete, data-grounded takeaway sentence comparing which pattern earns higher views in this format.
-            """
+        let instructions = "Assign each supplied postId one hook pattern from the six allowed labels using its title, hook and hashtags."
         do {
-            let result: ([String: HookTitlePattern], String?)? = try await withThrowingTaskGroup(of: ([String: HookTitlePattern], String?)?.self) { group in
+            let result = try await withThrowingTaskGroup(of: [String: HookTitlePattern]?.self) { group -> [String: HookTitlePattern]? in
                 group.addTask {
                     let session = LanguageModelSession(model: model, instructions: instructions)
                     #if compiler(>=6.4)
@@ -143,17 +146,11 @@ enum HookPatternClassifier {
                     let options = GenerationOptions(sampling: .greedy)
                     #endif
                     let res = try await session.respond(to: prompt, generating: GeneratedPatternBatch.self, options: options)
-                    var map: [String: HookTitlePattern] = [:]
-                    for item in res.content.assignments {
-                        if let parsed = HookTitlePattern.allCases.first(where: { $0.rawValue.caseInsensitiveCompare(item.pattern.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame }) {
-                            map[item.postId] = parsed
-                        }
-                    }
-                    let note = res.content.takeaway.trimmingCharacters(in: .whitespacesAndNewlines)
-                    return (map, note.isEmpty ? nil : note)
+                    let accepted = input.accepted(res.content.assignments.map { ($0.postId, $0.pattern) })
+                    return accepted.isEmpty ? nil : accepted
                 }
                 group.addTask {
-                    try await Task.sleep(for: .seconds(timeoutSeconds))
+                    try await Task.sleep(for: .seconds(10))
                     return nil
                 }
                 let first = try await group.next() ?? nil
@@ -167,62 +164,117 @@ enum HookPatternClassifier {
     }
 }
 
+private extension Video {
+    var patternViews: Int? { views.flatMap { $0 >= 0 ? $0 : nil } }
+}
+
+struct HookPatternSample {
+    private let ranked: [Video]
+    private let sliceMedian: Double?
+    let input: HookPatternInput
+
+    init(videos: [Video], label: String) {
+        let sorted = videos.sorted { lhs, rhs in
+            let left = lhs.patternViews ?? -1
+            let right = rhs.patternViews ?? -1
+            return left == right ? lhs.postKey.description < rhs.postKey.description : left > right
+        }
+        ranked = Array(sorted.prefix(25))
+        sliceMedian = AnalyticsCore.median(videos.compactMap(\.patternViews))
+        input = HookPatternInput(format: label, videos: ranked.prefix(20).map { video in
+            HookPatternInput.Entry(postId: video.postKey.description, title: String(video.name.prefix(140)),
+                                   hook: String(HookPatternClassifier.hookHint(video).prefix(140)),
+                                   hashtags: Array(video.hashtags.prefix(5)))
+        })
+    }
+
+    func buckets(assignments: [String: HookTitlePattern]) -> [HookPatternBucket] {
+        Dictionary(grouping: ranked) {
+            assignments[$0.postKey.description] ?? HookPatternClassifier.classifyDeterministic($0)
+        }.map { pattern, group in
+            let views = group.compactMap(\.patternViews)
+            let median = AnalyticsCore.median(views)
+            let multiplier = sliceMedian.flatMap { base in base > 0 ? median.map { $0 / base } : nil }
+            return HookPatternBucket(pattern: pattern, videos: group, medianViews: median, withViewsCount: views.count,
+                                     multiplierVsSlice: multiplier, topVideo: views.isEmpty ? nil : group.first)
+        }.sorted { lhs, rhs in
+            let left = lhs.medianViews ?? -1
+            let right = rhs.medianViews ?? -1
+            if left != right { return left > right }
+            if lhs.videos.count != rhs.videos.count { return lhs.videos.count > rhs.videos.count }
+            return lhs.pattern.rawValue < rhs.pattern.rawValue
+        }
+    }
+
+    static func takeaway(buckets: [HookPatternBucket], label: String) -> String? {
+        let scored = buckets.compactMap { bucket in bucket.medianViews.map { (bucket: bucket, median: $0) } }
+        guard scored.count >= 2, let best = scored.first else { return nil }
+        let leaders = scored.prefix { $0.median == best.median }
+        if leaders.count > 1 {
+            let names = leaders.map { $0.bucket.pattern.rawValue }.joined(separator: ", ")
+            return "\(names) tie for highest median views (\(SwissNumber.compact(best.median))) in \(label)."
+        }
+        let others = scored.dropFirst()
+        if let baseline = others.first(where: { $0.bucket.pattern == .howToTutorial }) ?? others.last,
+           baseline.median > 0, best.median / baseline.median >= 1.25 {
+            let ratio = (best.median / baseline.median).formatted(.number.precision(.fractionLength(1)))
+            return "\(best.bucket.pattern.rawValue) has \(ratio)× the median views of \(baseline.bucket.pattern.rawValue) in \(label) (\(SwissNumber.compact(best.median)) vs. \(SwissNumber.compact(baseline.median)))."
+        }
+        return "\(best.bucket.pattern.rawValue) leads \(label) with \(SwissNumber.compact(best.median)) median views across \(best.bucket.withViewsCount) measured video(s)."
+    }
+}
+
+enum HookPatternRefinement {
+    struct Request: Equatable {
+        let id = UUID()
+        let input: HookPatternInput
+        let previous: [String: HookTitlePattern]
+    }
+    case idle
+    case running(Request)
+    case applied(HookPatternInput, [String: HookTitlePattern])
+    case failed(HookPatternInput, [String: HookTitlePattern])
+
+    func pending(for input: HookPatternInput) -> Request? {
+        guard case let .running(request) = self, request.input == input else { return nil }
+        return request
+    }
+
+    func assignments(for input: HookPatternInput) -> [String: HookTitlePattern] {
+        switch self {
+        case let .running(request): request.input == input ? request.previous : [:]
+        case let .applied(owner, values), let .failed(owner, values): owner == input ? values : [:]
+        case .idle: [:]
+        }
+    }
+
+    mutating func start(_ input: HookPatternInput) {
+        guard pending(for: input) == nil else { return }
+        self = .running(Request(input: input, previous: assignments(for: input)))
+    }
+
+    mutating func cancel() {
+        guard case let .running(request) = self else { return }
+        self = request.previous.isEmpty ? .idle : .applied(request.input, request.previous)
+    }
+
+    mutating func finish(_ request: Request, assignments: [String: HookTitlePattern]?) {
+        guard pending(for: request.input) == request else { return }
+        if let assignments, !assignments.isEmpty {
+            self = .applied(request.input, assignments)
+        } else {
+            self = .failed(request.input, request.previous)
+        }
+    }
+}
+
 struct HookPatternBreakdownCard: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let sliceLabel: String
     let videos: [Video]
 
-    @State private var aiAssignments: [String: HookTitlePattern] = [:]
-    @State private var aiTakeaway: String?
-    @State private var refining = false
+    @State private var refinement: HookPatternRefinement = .idle
     @State private var expandedPattern: HookTitlePattern?
-
-    private var sliceMedianViews: Double {
-        AnalyticsCore.median(videos.compactMap(\.views)) ?? 0
-    }
-
-    private var buckets: [HookPatternBucket] {
-        let topSample = Array(videos.sorted { ($0.views ?? -1) > ($1.views ?? -1) }.prefix(25))
-        guard !topSample.isEmpty else { return [] }
-        let baseMed = sliceMedianViews
-
-        let grouped = Dictionary(grouping: topSample) { video -> HookTitlePattern in
-            aiAssignments[video.postId] ?? HookPatternClassifier.classifyDeterministic(video)
-        }
-
-        return grouped.compactMap { pattern, group -> HookPatternBucket? in
-            let views = group.compactMap(\.views).filter { $0 > 0 }
-            let med = AnalyticsCore.median(views) ?? 0
-            let mult: Double? = (baseMed > 0 && med > 0) ? (med / baseMed) : nil
-            let topVid = group.max { ($0.views ?? -1) < ($1.views ?? -1) }
-            return HookPatternBucket(
-                pattern: pattern,
-                videos: group.sorted { ($0.views ?? -1) > ($1.views ?? -1) },
-                medianViews: med,
-                withViewsCount: views.count,
-                multiplierVsSlice: mult,
-                topVideo: topVid
-            )
-        }
-        .sorted { lhs, rhs in
-            if lhs.medianViews != rhs.medianViews { return lhs.medianViews > rhs.medianViews }
-            return lhs.videos.count > rhs.videos.count
-        }
-    }
-
-    private var autoTakeaway: String? {
-        if let aiTakeaway { return aiTakeaway }
-        let scored = buckets.filter { $0.medianViews > 0 && $0.withViewsCount >= 1 }
-        guard scored.count >= 2,
-              let best = scored.first,
-              let baseline = scored.first(where: { $0.pattern == .howToTutorial && $0.pattern != best.pattern }) ?? scored.last,
-              baseline.medianViews > 0 else { return nil }
-        let ratio = best.medianViews / baseline.medianViews
-        if ratio >= 1.25 {
-            return "\(best.pattern.rawValue) averages \(ratio.formatted(.number.precision(.fractionLength(1))))× higher median views (\(SwissNumber.compact(best.medianViews))) than \(baseline.pattern.rawValue) (\(SwissNumber.compact(baseline.medianViews))) in \(sliceLabel)."
-        }
-        return "\(best.pattern.rawValue) leads \(sliceLabel) with \(SwissNumber.compact(best.medianViews)) median views across \(best.videos.count) video(s)."
-    }
 
     private func barColor(for bucket: HookPatternBucket, index: Int) -> Color {
         if let mult = bucket.multiplierVsSlice, mult >= 1.5 {
@@ -232,9 +284,13 @@ struct HookPatternBreakdownCard: View {
     }
 
     var body: some View {
-        let activeBuckets = buckets
-        let chartBuckets = activeBuckets.filter { $0.medianViews > 0 }
-        let maxMed = chartBuckets.map(\.medianViews).max() ?? 0
+        let sample = HookPatternSample(videos: videos, label: sliceLabel)
+        let input = sample.input
+        let request = refinement.pending(for: input)
+        let assignments = refinement.assignments(for: input)
+        let activeBuckets = sample.buckets(assignments: assignments)
+        let chartBuckets = activeBuckets.filter { $0.medianViews != nil }
+        let maxMed = chartBuckets.compactMap(\.medianViews).max() ?? 0
 
         if !activeBuckets.isEmpty {
             VStack(alignment: .leading, spacing: 14) {
@@ -244,23 +300,29 @@ struct HookPatternBreakdownCard: View {
                     subtitle: sliceLabel
                 ) {
                     Button {
-                        runAIRefine()
+                        refinement.start(input)
                     } label: {
-                        if refining {
+                        if request != nil {
                             HStack(spacing: 5) {
                                 ProgressView().controlSize(.mini)
                                 Text("Refining…")
                             }
                         } else {
-                            Text(aiAssignments.isEmpty ? "Refine with AI" : "AI Refined")
+                            Text(assignments.isEmpty ? "Refine with AI" : "AI Refined")
                         }
                     }
-                    .buttonStyle(SwissOutlineButtonStyle(active: !aiAssignments.isEmpty, compact: true))
-                    .disabled(refining)
+                    .buttonStyle(SwissOutlineButtonStyle(active: !assignments.isEmpty, compact: true))
+                    .disabled(request != nil)
                     .help("Use on-device Apple Intelligence to refine hook/title bucket assignments for the top 20 videos")
                 }
 
-                if let takeaway = autoTakeaway {
+                if case let .failed(owner, _) = refinement, owner == input {
+                    Text(assignments.isEmpty ? "AI refinement didn’t complete. Showing title-based patterns." : "AI refinement didn’t complete. Showing the previous refinement.")
+                        .font(SwissFont.micro)
+                        .foregroundStyle(SwissColor.inkSecondary)
+                }
+
+                if let takeaway = HookPatternSample.takeaway(buckets: activeBuckets, label: sliceLabel) {
                     HStack(alignment: .top, spacing: 10) {
                         Rectangle()
                             .fill(SwissColor.accent)
@@ -272,10 +334,10 @@ struct HookPatternBreakdownCard: View {
                     .fixedSize(horizontal: false, vertical: true)
                 }
 
-                if !chartBuckets.isEmpty && maxMed > 0 {
+                if !chartBuckets.isEmpty {
                     Chart(Array(chartBuckets.enumerated()), id: \.element.id) { idx, bucket in
                         BarMark(
-                            x: .value("Median Views", bucket.medianViews),
+                            x: .value("Median Views", bucket.medianViews ?? 0),
                             y: .value("Pattern", bucket.pattern.rawValue),
                             height: .fixed(14)
                         )
@@ -283,7 +345,7 @@ struct HookPatternBreakdownCard: View {
                         .cornerRadius(0)
                         .annotation(position: .trailing, alignment: .leading, spacing: 8) {
                             HStack(spacing: 5) {
-                                Text(SwissNumber.compact(bucket.medianViews))
+                                Text(SwissNumber.compact(bucket.medianViews ?? 0))
                                     .font(SwissFont.microTabular)
                                     .foregroundStyle(SwissColor.ink)
                                 if let mult = bucket.multiplierVsSlice {
@@ -297,7 +359,7 @@ struct HookPatternBreakdownCard: View {
                             }
                         }
                     }
-                    .chartXScale(domain: 0...(maxMed * 1.32))
+                    .chartXScale(domain: 0...(max(1, maxMed) * 1.32))
                     .chartYAxis {
                         AxisMarks(preset: .aligned, position: .leading) { value in
                             AxisValueLabel {
@@ -393,7 +455,7 @@ struct HookPatternBreakdownCard: View {
                                                 .foregroundStyle(SwissColor.inkSecondary)
                                                 .lineLimit(1)
                                             Spacer()
-                                            Text(video.views.map { SwissNumber.compact($0) } ?? "—")
+                                            Text(video.patternViews.map { SwissNumber.compact($0) } ?? "—")
                                                 .font(SwissFont.microTabular)
                                                 .foregroundStyle(SwissColor.ink)
                                                 .frame(width: 56, alignment: .trailing)
@@ -410,24 +472,16 @@ struct HookPatternBreakdownCard: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .onChange(of: sliceLabel) { _, _ in
-                aiAssignments = [:]
-                aiTakeaway = nil
+            .onChange(of: input) { _, _ in
+                refinement = .idle
                 expandedPattern = nil
             }
-        }
-    }
-
-    private func runAIRefine() {
-        guard !refining else { return }
-        refining = true
-        let currentVideos = videos
-        let label = sliceLabel
-        Task {
-            defer { refining = false }
-            if let result = await HookPatternClassifier.refineWithAI(videos: currentVideos, sliceLabel: label, timeoutSeconds: 10) {
-                aiAssignments = result.assignments
-                aiTakeaway = result.takeaway
+            .onDisappear { refinement.cancel() }
+            .task(id: request?.id) {
+                guard let request else { return }
+                let result = await HookPatternClassifier.refineWithAI(input: request.input)
+                guard !Task.isCancelled else { return }
+                refinement.finish(request, assignments: result)
             }
         }
     }

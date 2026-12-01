@@ -1388,3 +1388,125 @@ extension CatalogTests {
         try expectEqual(partial.points.map(\.totalViews), [3])
     }
 }
+
+extension CatalogTests {
+    static func testHookPatternWords() throws {
+        let cases: [(String, HookTitlePattern)] = [
+            ("Using a tripod", .demoOther), ("How to wrap a present", .howToTutorial),
+            ("A classic portrait", .demoOther), ("A poverty study", .demoOther),
+            ("Don’t skip this", .mistakeMyth), ("Singing lessons", .songChallenge),
+            ("STEP-BY-STEP lighting", .howToTutorial), ("100 tips for photos", .listicle),
+            ("Top 4 cameras", .listicle), ("A to Z", .listicle), ("POV: A new lens", .povStory),
+            ("3 mistakes beginners make", .mistakeMyth),
+        ]
+        for (title, pattern) in cases {
+            let video = try decodeVideo(platform: "tiktok", postId: "one", handle: "alice", title: title)
+            try expectEqual(HookPatternClassifier.classifyDeterministic(video), pattern, title)
+        }
+        let deconstruction = CreativeDeconstruction(hookType: "Problem / Agitation", hookSummary: "", creativeFormat: "", marketingAngle: "",
+                                                   appRevealTiming: "", cta: "", onScreenHookText: [], transcriptExcerpt: "", generatedByModel: false)
+        let payload: [String: Any] = ["platform": "youtube", "postId": "one", "creatorId": "alice", "handle": "alice", "checkedAt": 1000,
+                                      "hookType": " \n ", "deconstructionJson": String(decoding: try JSONEncoder().encode(deconstruction), as: UTF8.self)]
+        let video = try JSONDecoder().decode(Video.self, from: JSONSerialization.data(withJSONObject: payload))
+        try expectEqual(HookPatternClassifier.classifyDeterministic(video), .mistakeMyth)
+    }
+
+    static func testHookPatternMeasurements() throws {
+        func video(_ id: String, _ title: String, _ views: Int?) throws -> Video {
+            try decodeVideo(platform: "tiktok", postId: id, handle: "alice", title: title, views: views)
+        }
+        let videos = try [video("a", "Guide", 0), video("b", "Guide", 100), video("c", "Song", 0),
+                          video("d", "Top 3", 200), video("e", "POV", 200), video("f", "Camera", nil), video("g", "Camera", -1)]
+        let buckets = HookPatternSample(videos: videos, label: "TikTok").buckets(assignments: [:])
+        let tutorial = try require(buckets.first { $0.pattern == .howToTutorial })
+        try expectEqual(tutorial.withViewsCount, 2)
+        try expectEqual(tutorial.medianViews, 50)
+        try expectEqual(tutorial.multiplierVsSlice, 0.5)
+        try expectEqual(tutorial.topVideo?.postId, "b")
+        let song = try require(buckets.first { $0.pattern == .songChallenge })
+        try expectEqual(song.medianViews, 0)
+        try expectEqual(song.multiplierVsSlice, 0)
+        let unknown = try require(buckets.first { $0.pattern == .demoOther })
+        try expectEqual(unknown.medianViews, nil)
+        try expectEqual(unknown.topVideo?.postId, nil)
+        try expectEqual(unknown.withViewsCount, 0)
+        let tie = try require(HookPatternSample.takeaway(buckets: buckets, label: "TikTok"))
+        try expect(tie.contains("POV / Relatable") && tie.contains("Listicle / Numbered") && tie.contains("tie"), tie)
+
+        let sparse = try [video("one", "Guide", 100), video("two", "Guide", nil), video("three", "Song", 90)]
+        let measured = HookPatternSample(videos: sparse, label: "TikTok").buckets(assignments: [:])
+        let lead = try require(HookPatternSample.takeaway(buckets: measured, label: "TikTok"))
+        try expect(lead.contains("1 measured video"), lead)
+
+        let zero = HookPatternSample(videos: [videos[0], videos[2]], label: "TikTok").buckets(assignments: [:])
+        try expectEqual(zero.compactMap(\.medianViews), [0, 0])
+        try expect(zero.allSatisfy { $0.multiplierVsSlice == nil }, "Division by zero must be absent")
+    }
+
+    static func testHookPatternSampleAndResponse() throws {
+        let videos = try (0..<26).map { i in
+            try decodeVideo(platform: "tiktok", postId: String(format: "%02d", i), handle: "alice", title: "Camera", views: 10)
+        }
+        for input in [videos, Array(videos.reversed())] {
+            let sample = HookPatternSample(videos: input, label: "TikTok")
+            try expectEqual(sample.input.videos.map(\.postId), videos.prefix(20).map(\.postKey.description))
+            let response = [("tiktok:00", " POV / relatable "), ("tiktok:00", "POV / Relatable"),
+                            ("tiktok:01", "Song / Challenge"), ("tiktok:01", "POV / Relatable"),
+                            ("tiktok:02", "Unknown"), ("tiktok:21", "Song / Challenge"), ("youtube:03", "Song / Challenge")]
+            for rows in [response, Array(response.reversed())] {
+                let accepted = sample.input.accepted(rows)
+                try expectEqual(accepted, ["tiktok:00": .povStory])
+                let buckets = sample.buckets(assignments: accepted)
+                try expectEqual(buckets.map(\.pattern), [.demoOther, .povStory])
+                try expectEqual(buckets.map(\.topVideo?.postId), ["01", "00"])
+                try expectEqual(buckets[0].videos.map(\.postId), Array(videos[1...24].map(\.postId)))
+            }
+        }
+        let tutorial = try decodeVideo(platform: "tiktok", postId: "z", handle: "alice", title: "Guide", views: 100)
+        let sample = HookPatternSample(videos: videos + [tutorial], label: "TikTok")
+        let buckets = sample.buckets(assignments: [:])
+        let takeaway = try require(HookPatternSample.takeaway(buckets: buckets, label: "TikTok"))
+        let tenfold = 10.0.formatted(.number.precision(.fractionLength(1))) + "×"
+        try expect(takeaway.contains(tenfold) && takeaway.contains("100 vs. 10"), takeaway)
+    }
+
+    static func testHookPatternRefinementOwnership() throws {
+        func input(_ title: String) throws -> HookPatternInput {
+            let video = try decodeVideo(platform: "tiktok", postId: "one", handle: "alice", title: title, views: 10)
+            return HookPatternSample(videos: [video], label: "TikTok").input
+        }
+        let a = try input("Old caption"), b = try input("Updated caption")
+        var state = HookPatternRefinement.idle
+        state.start(a)
+        let first = try require(state.pending(for: a))
+        let values: [String: HookTitlePattern] = ["tiktok:one": .listicle]
+        try expectEqual(state.pending(for: b), nil)
+        state.start(b)
+        let replacement = try require(state.pending(for: b))
+        state.finish(first, assignments: values)
+        try expectEqual(state.pending(for: b), replacement)
+        state.finish(replacement, assignments: nil)
+        guard case .failed(b, _) = state else { throw TestFailure(description: "Missing refinement failure") }
+        state.start(b)
+        let retry = try require(state.pending(for: b))
+        state.finish(replacement, assignments: values)
+        try expectEqual(state.pending(for: b), retry)
+        state.finish(retry, assignments: values)
+        try expectEqual(state.assignments(for: b), values)
+        try expectEqual(state.assignments(for: a), [:])
+        state.start(b)
+        let refresh = try require(state.pending(for: b))
+        try expectEqual(state.assignments(for: b), values)
+        state.finish(refresh, assignments: nil)
+        try expectEqual(state.assignments(for: b), values)
+        state.start(b)
+        let cancelled = try require(state.pending(for: b))
+        state.cancel()
+        state.finish(cancelled, assignments: ["tiktok:one": .demoOther])
+        try expectEqual(state.assignments(for: b), values)
+        state.start(a)
+        state.cancel()
+        state.finish(first, assignments: values)
+        try expectEqual(state.assignments(for: a), [:])
+    }
+}
