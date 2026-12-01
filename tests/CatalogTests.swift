@@ -134,6 +134,14 @@ private actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Ranked TikTok script provenance", testTikTokScriptProvenance),
+            ("Disputed TikTok ranked owner", testTikTokDisputedOwner),
+            ("Momentum measurement time", testMomentumMeasurementTime),
+            ("Rendered TikTok card boundaries", testRenderedTikTokCards),
+            ("Split TikTok detail facts", testSplitTikTokDetails),
+            ("Titles containing view counts", testTitleViewCount),
+            ("Duplicate reel disclosure", testDuplicateReelCaption),
+            ("TikTok calendar validity", testTikTokCalendarValidity),
             ("TikTok primary search rank and pruning", testTikTokPrimaryPruning),
             ("Ranked reel duration conflicts", testRankedReelDuration),
             ("TikTok detail identity", testTikTokDetailIdentity),

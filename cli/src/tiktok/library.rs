@@ -980,12 +980,6 @@ fn outliers(videos: &[Video]) -> Vec<Outlier> {
         let Some(published) = video.published_at else {
             continue;
         };
-        let age = match (video.checked_at - published) / 86400 {
-            0 => "under 1 day",
-            1..=6 => "1–6 days",
-            7..=29 => "7–29 days",
-            _ => "30+ days",
-        };
         let mut labels: Vec<_> = video
             .hashtags
             .iter()
@@ -999,17 +993,23 @@ fn outliers(videos: &[Video]) -> Vec<Outlier> {
         {
             labels.push(("topic", super::topic_key(topic)));
         }
-        for (metric, count) in [
-            ("likes", video.likes),
-            ("comments", video.comments),
-            ("shares", video.shares),
-            ("views", video.views),
+        for (metric, measurement) in [
+            ("likes", &video.latest_totals.likes),
+            ("comments", &video.latest_totals.comments),
+            ("shares", &video.latest_totals.shares),
+            ("views", &video.latest_totals.views),
         ] {
-            if let Some(count) = count {
+            if let Some(measurement) = measurement {
+                let age = match (measurement.checked_at - published) / 86400 {
+                    0 => "under 1 day",
+                    1..=6 => "1–6 days",
+                    7..=29 => "7–29 days",
+                    _ => "30+ days",
+                };
                 cohorts
                     .entry((video.platform, &video.creator_id, &video.handle, age, metric))
                     .or_insert_with(Vec::new)
-                    .push((labels.clone(), &video.post_id, count));
+                    .push((labels.clone(), &video.post_id, measurement.value));
             }
         }
     }

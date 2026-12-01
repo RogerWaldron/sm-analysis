@@ -495,3 +495,133 @@ private func require<T>(_ value: T?, file: StaticString = #fileID, line: UInt = 
     guard let value else { throw TestFailure(description: "Missing fixture value at \(file):\(line)") }
     return value
 }
+
+extension CatalogTests {
+    @MainActor static func testTikTokScriptProvenance() async throws {
+        let real = (0..<100).map { tikItem(10_000_000_000 + $0) }
+        let other = (0..<100).map { tikItem(20_000_000_000 + $0) }
+        let search = try tikHTML(["__DEFAULT_SCOPE__": ["webapp.search-video": ["itemList": real]]])
+        let recs = try tikHTML(["type": "recommendation", "itemList": other])
+        try await withCatalog { _, runner in
+            for (html,time) in [(search,1000), (recs + search,2000), (search + recs,2000)] {
+                let outcome = try await FirecrawlLocalScraper.scrapeTopicVideosResult(topic: searchTopic, includeRelated: false,
+                    localBaseURL: "http://fixture.invalid", httpLoader: fixtureLoader(search: html))
+                let ranked = try outcome.windowScrape
+                try expectEqual(ranked.posts.map(\.postId), real.compactMap { $0["id"] as? String })
+                let report = try await CatalogClient.syncWindow(term: searchTopic, window: .tiktok, posts: ranked.posts,
+                    source: "fixture", session: .anonymous, complete: ranked.isComplete,
+                    now: Date(timeIntervalSince1970: Double(time)), runner: runner)
+                try expectEqual(ranked.isComplete, true)
+                try expectEqual(report.saved, 100)
+                try expectEqual(report.prunedCount, 0)
+            }
+        }
+        let a = try tikHTML(["itemList": real]), b = try tikHTML(["itemList": other])
+        for html in [a+b, b+a, recs] {
+            try expectEqual(FirecrawlLocalScraper.parseTopicVideos(from: .init(markdown: "", html: html, links: []), primaryOnly: true).count, 0)
+        }
+    }
+
+    @MainActor static func testTikTokDisputedOwner() async throws {
+        let first = tikItem(10_000_000_000)
+        var alice = tikItem(10_000_000_001), bob = alice
+        alice["author"] = ["uniqueId": "alice"]
+        bob["author"] = ["uniqueId": "bob"]
+        try await withCatalog { _, runner in
+            for (rows, expected) in [([first,alice,bob],["author"]), ([first,bob,alice],["author"]), ([first,bob],["author","bob"])] {
+                let page = try tikHTML(["itemList": rows])
+                let outcome = try await FirecrawlLocalScraper.scrapeTopicVideosResult(topic: searchTopic, includeRelated: false,
+                    localBaseURL: "http://fixture.invalid", httpLoader: fixtureLoader(search: page))
+                let scrape = try outcome.windowScrape
+                try expectEqual(scrape.posts.map(\.handle.rawValue), expected)
+                let report = try await CatalogClient.syncWindow(term: searchTopic, window: .tiktok, posts: scrape.posts,
+                    source: "fixture", session: .anonymous, complete: false,
+                    now: Date(timeIntervalSince1970: expected.count == 1 ? 1000 : 2000), runner: runner)
+                try expectEqual(report.saved, expected.count)
+                try expectEqual(report.errors, [])
+            }
+        }
+    }
+
+    @MainActor static func testMomentumMeasurementTime() async throws {
+        try await withCatalog { store, _ in
+            for (time,views,likes,unread) in [(1000,100 as Int?,nil as Int?,false),(2000,200,nil,false),
+                                               (3000,nil,8,false),(4000,300,nil,true)] {
+                _ = try await sync(partial(observedPost("Coffee", views: views).updating(likes: likes), at: Double(time)), store: store)
+                if time > 1000 {
+                    let signal = try require(RisingFeedBuilder.build(library: store.library, lastSeenAt: 2500).first)
+                    try expectEqual(signal.kinds, [.momentum])
+                    try expectEqual(signal.isUnread, unread)
+                }
+            }
+        }
+    }
+
+    static func testRenderedTikTokCards() throws {
+        func card(_ id: Int, _ title: String, _ count: String) -> String {
+            "<article><a href='/@owner/video/\(id)'><img alt=\"\(title)\"></a><strong data-e2e=\"video-views\">\(count)</strong></article>"
+        }
+        let a = card(10_000_000_001, "Coffee #ad", "1K"), b = card(10_000_000_002, "Tea leaves", "9K")
+        for rows in [[a], [b], [a,b], [b,a]] {
+            let posts = FirecrawlLocalScraper.parseTopicVideos(from: .init(markdown: "", html: rows.joined(), links: []))
+            try expectEqual(posts.map(\.caption), rows.map { $0 == a ? "Coffee #ad" : "Tea leaves" })
+            try expectEqual(posts.map(\.views), rows.map { $0 == a ? 1000 : 9000 })
+            try expectEqual(posts.map(\.isLikelyAd), rows.map { $0 == a })
+        }
+    }
+
+    static func testSplitTikTokDetails() throws {
+        let id = "10000000001"
+        let title: [String: Any] = ["id":id, "desc":"Tea #ad"]
+        let counts: [String: Any] = ["id":id, "stats":["playCount":42]]
+        for items in [[title,counts], [counts,title]] {
+            let stats = FirecrawlLocalScraper.parseTikTokVideoStats(html: try tikHTML(["items":items]), expectedID: id)
+            try expectEqual(stats.caption, "Tea #ad")
+            try expectEqual(stats.views, 42)
+            try expectEqual(stats.hashtags, ["ad"])
+        }
+    }
+
+    static func testTitleViewCount() throws {
+        for title in ["How I got 1M views", "Tips by 1M views club"] {
+            for (label, expected) in [("42 views", 42 as Int?), ("", nil)] {
+                let link = "[\(title)](/watch?v=first000001)"
+                let html = "<article><a href='/watch?v=first000001' aria-label='\(title)'>\(title)</a> \(label)</article>"
+                for posts in [youtubeFallback("\(link) \(label)"), youtubeFallback("\(link) \(link) \(label)"), youtubeFallback(html: html)] {
+                    try expectEqual(posts.map(\.views), [expected])
+                    try expectEqual(posts.map(\.caption), [title])
+                }
+            }
+        }
+    }
+
+    static func testDuplicateReelCaption() async throws {
+        let titled = #"{"reelItemRenderer":{"videoId":"first000001","headline":{"simpleText":"Coffee #ad"}}}"#
+        let empty = #"{"reelItemRenderer":{"videoId":"first000001"}}"#
+        for rows in [[titled], [empty,titled], [titled,empty]] {
+            let html = "<script>var ytInitialData={\"contents\":[" + rows.joined(separator: ",") + "]};</script>"
+            let scrape = try await shorts(html, "", at: 1000)
+            try expectEqual(scrape.posts.map(\.caption), ["Coffee #ad"])
+            try expectEqual(scrape.posts.map(\.hashtags), [["ad"]])
+        }
+        // Ownership and caption may arrive on different cards for the same video.
+        let owned = #"{"videoRenderer":{"videoId":"first000001","ownerText":{"runs":[{"navigationEndpoint":{"browseEndpoint":{"canonicalBaseUrl":"/@alice"}}}]}}}"#
+        let captioned = #"{"videoRenderer":{"videoId":"first000001","title":{"simpleText":"Coffee #ad"}}}"#
+        for rows in [[owned,captioned], [captioned,owned]] {
+            let html = "<script>var ytInitialData={\"contents\":[" + rows.joined(separator: ",") + "]};</script>"
+            let scrape = try await YouTubeLocalScraper.scrapeWindowVideos(topic: searchTopic, window: .youtubeLong,
+                localBaseURL: "http://fixture.invalid", httpLoader: fixtureLoader(search: html))
+            try expectEqual(scrape.posts.map(\.handle.rawValue), ["alice"])
+            try expectEqual(scrape.posts.map(\.caption), ["Coffee #ad"])
+            try expectEqual(scrape.posts.map(\.hashtags), [["ad"]])
+        }
+    }
+
+    static func testTikTokCalendarValidity() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        for raw in ["2025-02-31", "2025-02-29", "2024-04-31"] {
+            try expectEqual(FirecrawlLocalScraper.parseTikTokDate(raw, now: now), nil)
+        }
+        try expectEqual(FirecrawlLocalScraper.parseTikTokDate("2024-02-29", now: now)?.timeIntervalSince1970, 1_709_164_800)
+    }
+}

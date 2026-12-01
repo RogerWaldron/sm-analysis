@@ -273,16 +273,19 @@ enum YouTubeLocalScraper {
         let strongest = confirmed.isEmpty ? evidence : confirmed
         guard Set(strongest.map(\.isYouTubeShort)).count == 1 else { return nil }
         func metadata(_ card: NichePost) -> [String] {
-            [card.handle.isPlaceholder ? "1" : "0", card.caption == "Post \(card.postId)" ? "1" : "0",
+            [card.handle.isPlaceholder ? "1" : "0", card.hasObservedCaption ? "0" : "1",
              card.handle.rawValue, card.caption, card.postUrl, card.thumbnailUrl ?? ""]
         }
-        let card = strongest.min { left, right in
+        func precedes(_ left: NichePost, _ right: NichePost) -> Bool {
             for (a, b) in zip(metadata(left), metadata(right)) where !a.utf8.elementsEqual(b.utf8) {
                 return a.utf8.lexicographicallyPrecedes(b.utf8)
             }
             return false
         }
-        return card?.updating(publishedAt: evidence.compactMap(\.publishedAt).min(),
+        guard let card = strongest.min(by: precedes) else { return nil }
+        let titled = card.hasObservedCaption ? card : evidence.filter(\.hasObservedCaption).min(by: precedes)
+        return card.updating(caption: titled?.caption, publishedAt: evidence.compactMap(\.publishedAt).min(),
+                              hashtags: titled?.hashtags,
                               views: evidence.compactMap(\.views).max(), likes: evidence.compactMap(\.likes).max(),
                               comments: evidence.compactMap(\.comments).max(), shares: evidence.compactMap(\.shares).max())
     }
@@ -822,16 +825,22 @@ enum YouTubeLocalScraper {
     private struct RenderedVideoLink {
         let id: String
         let short: Bool
-        var title: String
+        let title: String
+        var cardTitle: String?
         let label: String
         var text = ""
         var owner: String?
         var cardText = ""
 
-        var anchorTitle: String {
+        var explicitTitle: String {
             if !title.isEmpty { return title }
             let visible = YouTubeLocalScraper.decodeHTMLEntities(text).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !visible.isEmpty { return visible }
+            return visible
+        }
+
+        var anchorTitle: String {
+            if let cardTitle { return cardTitle }
+            if !explicitTitle.isEmpty { return explicitTitle }
             return label.components(separatedBy: " by ").first ?? label
         }
     }
@@ -849,10 +858,10 @@ enum YouTubeLocalScraper {
         var cards: [RenderedCard] = []
         var links: [RenderedVideoLink] = []
         var activeLink: Int?
-        visitPageElements(in: html) { element in
+        CatalogHTML.visitPageElements(in: html) { element in
             switch element {
             case let .text(text):
-                if !cards.isEmpty { cards[cards.count - 1].text += " " + text }
+                if activeLink == nil, !cards.isEmpty { cards[cards.count - 1].text += " " + text }
                 if let activeLink { links[activeLink].text += text }
             case let .tag(name, attributesText, _):
                 if cardNames.contains(name) {
@@ -871,7 +880,7 @@ enum YouTubeLocalScraper {
                         for index in card.links {
                             links[index].owner = owner
                             links[index].cardText = card.text
-                            links[index].title = title
+                            links[index].cardTitle = title
                         }
                     }
                     activeLink = nil
@@ -879,7 +888,7 @@ enum YouTubeLocalScraper {
                     activeLink = nil
                 } else if name == "a" {
                     activeLink = nil
-                    let fields = attributes(in: attributesText)
+                    let fields = CatalogHTML.attributes(in: attributesText)
                     guard let href = fields["href"] else { return false }
                     if let video = videoDestination(href), video.id.wholeMatch(of: /[A-Za-z0-9_-]{11}/) != nil {
                         let index = links.count
@@ -960,7 +969,9 @@ enum YouTubeLocalScraper {
         }
 
         for link in renderedVideoLinks(in: page.html) where !seen.contains(link.id) {
-            let context = (link.label + " " + link.cardText).lowercased()
+            let labelMetadata = !link.explicitTitle.isEmpty && link.label.hasPrefix(link.explicitTitle + " by ")
+                ? String(link.label.dropFirst(link.explicitTitle.count + 4)) : ""
+            let context = (link.cardText + " " + labelMetadata).lowercased()
             let views = videoViewCount(in: context)
             guard !link.anchorTitle.isEmpty || link.owner != nil || views != nil else { continue }
             appendPost(videoId: link.id, handle: link.owner ?? (link.short ? "youtube_shorts" : "youtube_creator"),
@@ -976,7 +987,9 @@ enum YouTubeLocalScraper {
             let end = lines.indices.dropFirst(index + 1).prefix(4).prefix {
                 !lines[$0].isEmpty && !links[$0].contains { videoDestination($0.url) != nil }
             }.last ?? index
-            let context = single ? lines[index...end].joined(separator: " ") : ""
+            // The title can itself mention counts or dates. Only read metadata after the video destination.
+            let suffix = videos.last.map { String(lines[index][$0.0.end...]) } ?? ""
+            let context = single ? ([suffix] + lines[index...end].dropFirst()).joined(separator: " ") : ""
             let owner = single ? links[index...end].joined().compactMap { link -> String? in
                 guard let url = URLComponents(string: link.url),
                       url.host.map({ $0.lowercased() == "youtube.com" || $0.lowercased().hasSuffix(".youtube.com") }) ?? true,
@@ -1296,66 +1309,6 @@ enum YouTubeLocalScraper {
         scriptObjects(from: html, assignment: "ytInitialData", firstOnly: true).first
     }
 
-    private enum PageElement {
-        case script(attributes: Substring, body: Substring)
-        case tag(name: String, attributes: Substring, inHead: Bool)
-        case text(Substring)
-        case title(Substring)
-    }
-
-    // Only active elements may contribute player assignments or document metadata.
-    private static func visitPageElements(in html: String, until stop: (PageElement) -> Bool) {
-        let tags = #/
-            (?is) <!--.*?(?:-->|$) | <!doctype\s+[^>]*>
-            | <(noscript|textarea|title|style|xmp|iframe|noembed|noframes)(?=[\s/>])(?:[^>'"]|"[^"]*"|'[^']*')*>(.*?)(?:</\1\s*>|$)
-            | <(/?template)(?=[\s/>])(?:[^>'"]|"[^"]*"|'[^']*')*>
-            | <script(?=[\s/>])((?:[^>'"]|"[^"]*"|'[^']*')*)>(.*?)(?:</script\s*>|$)
-            | <(/?[a-z][a-z0-9:-]*)((?:[^>'"]|"[^"]*"|'[^']*')*)>
-            /#
-        var remaining = html[...]
-        var templateDepth = 0
-        var inHead = true   // HTML and metadata fragments can omit the opening head tag.
-        while let tag = remaining.firstMatch(of: tags) {
-            let text = remaining[..<tag.range.lowerBound]
-            if templateDepth == 0, !text.isEmpty, stop(.text(text)) { return }
-            if inHead, templateDepth == 0, text.contains(where: { !$0.isWhitespace }) {
-                inHead = false
-            }
-            remaining = remaining[tag.range.upperBound...]
-            if let template = tag.3 {
-                templateDepth = template.hasPrefix("/") ? max(0, templateDepth - 1) : templateDepth + 1
-                continue
-            }
-            guard templateDepth == 0 else { continue }
-            let element: PageElement
-            if let attributes = tag.4, let body = tag.5 {
-                guard body.endIndex < tag.range.upperBound else { continue }
-                element = .script(attributes: attributes, body: body)
-            } else if let rawTag = tag.1?.lowercased() {
-                if rawTag == "title", inHead, let body = tag.2 { element = .title(body) }
-                else {
-                    if !["title", "style", "noscript"].contains(rawTag) { inHead = false }
-                    continue
-                }
-            } else if let name = tag.6?.lowercased(), let attributes = tag.7 {
-                if !["html", "head", "base", "basefont", "bgsound", "link", "meta"].contains(name) { inHead = false }
-                element = .tag(name: name, attributes: attributes, inHead: inHead)
-            } else { continue }
-            if stop(element) { return }
-        }
-    }
-
-    private static func attributes(in text: Substring) -> [String: String] {
-        var result: [String: String] = [:]
-        for attribute in text.matches(of: #/([^\s/="'<>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/#) {
-            let name = attribute.1.lowercased()
-            if result[name] == nil {
-                result[name] = String(attribute.2 ?? attribute.3 ?? attribute.4 ?? "")
-            }
-        }
-        return result
-    }
-
     private static func videoViewCount(in text: String, acceptsBareCount: Bool = false) -> Int? {
         let lower = text.lowercased()
         let token: String
@@ -1382,15 +1335,15 @@ enum YouTubeLocalScraper {
     private static func documentTitle(in html: String, expectedID: String?, needsDocumentID: Bool) -> String? {
         var ids = Set<String>()
         var fallback: String?, metadata: String?
-        visitPageElements(in: html) { element in
+        CatalogHTML.visitPageElements(in: html) { element in
             switch element {
             case let .tag("link", text, true):
-                let fields = attributes(in: text)
+                let fields = CatalogHTML.attributes(in: text)
                 if fields["rel"]?.lowercased().split(whereSeparator: \.isWhitespace).contains("canonical") == true {
                     ids.insert(fields["href"].flatMap(videoDestination)?.id ?? "")
                 }
             case let .tag("meta", text, true):
-                let fields = attributes(in: text)
+                let fields = CatalogHTML.attributes(in: text)
                 if fields["property"]?.lowercased() == "og:url" {
                     ids.insert(fields["content"].flatMap(videoDestination)?.id ?? "")
                 }
@@ -1423,9 +1376,9 @@ enum YouTubeLocalScraper {
         let skipped = #"//[^\r\n]*|/\*[\s\S]*?(?:\*/|$)|"(?:\\[\s\S]|[^"\\])*"|\x27(?:\\[\s\S]|[^\x27\\])*\x27|`(?:\\[\s\S]|[^`\\])*`"#
         guard let tokens = try? NSRegularExpression(pattern: skipped + "|(" + assignment + ")") else { return [] }
         var objects: [Any] = []
-        visitPageElements(in: html) { element in
+        CatalogHTML.visitPageElements(in: html) { element in
             guard case let .script(text, script) = element, script.contains(name) else { return false }
-            let fields = attributes(in: text)
+            let fields = CatalogHTML.attributes(in: text)
             let type = fields["type"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
             guard fields["src"] == nil, ["", "module", "text/javascript", "application/javascript",
                 "text/ecmascript", "application/ecmascript"].contains(type) else { return false }

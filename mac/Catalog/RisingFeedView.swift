@@ -97,13 +97,23 @@ enum RisingFeedBuilder {
                 kinds.append(.breakout)
             }
             let adSince = video.adDisclosedAt ?? video.firstObservedAt ?? video.checkedAt
-            let measurementUnread = !kinds.isEmpty && video.checkedAt > lastSeenAt
+            let momentumUnread = delta != nil && (video.latestTotals?.views?.checkedAt ?? video.checkedAt) > lastSeenAt
+            let breakoutUnread = outlierMap[video.postKey]?.signals.contains { signal in
+                let measuredAt: Double? = switch signal.metric {
+                case "Views": video.latestTotals?.views?.checkedAt
+                case "Likes": video.latestTotals?.likes?.checkedAt
+                case "Comments": video.latestTotals?.comments?.checkedAt
+                case "Shares": video.latestTotals?.shares?.checkedAt
+                default: video.checkedAt // The like rate uses one paired observation.
+                }
+                return (measuredAt ?? video.checkedAt) > lastSeenAt
+            } ?? false
             if video.isLikelyAd && adSince >= cutoff {
                 kinds.append(.newAd)
             }
             guard !kinds.isEmpty else { return nil }
 
-            let isUnread = measurementUnread || (kinds.contains(.newAd) && adSince > lastSeenAt)
+            let isUnread = momentumUnread || breakoutUnread || (kinds.contains(.newAd) && adSince > lastSeenAt)
             return RisingFeedItem(
                 video: video,
                 kinds: kinds,

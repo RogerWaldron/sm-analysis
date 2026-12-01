@@ -228,3 +228,7 @@ For FP-235, continue scanning player assignments until one matches the requested
 ## FP-250 through FP-264
 
 Exercise each reported input through the existing scraper and catalog harness. For FP-250–253, bind ranked and detail evidence to its result list, format and identity before authorizing a complete window. For FP-254–257, verify the writer transition, per-field observation times, sparse imports and persistent ownership against SQLite. For FP-258–264, compare reordered title links and adjacent cards, validate destinations and whole count tokens, and distinguish missing, invalid and zero counts.
+
+## FP-265 through FP-274
+
+Check rank provenance and creator agreement before writing a TikTok window. Verify historical digest compatibility in both retry orders. Use each metric’s observation time for cohorts and feed signals. Bind HTML and Markdown measurements to card metadata, combine complementary detail evidence, prefer observed reel captions and round-trip calendar dates. Exercise each reported counterexample through its production entry point.

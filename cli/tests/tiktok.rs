@@ -1492,7 +1492,7 @@ fn upgrading_v11_preserves_scope_and_recovers_chronological_rank() {
     assert_eq!(db.json(&["library"])["nicheCreators"].as_array().unwrap().len(), 2);
     let conn = rusqlite::Connection::open(path).unwrap();
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 30);
+    assert_eq!(version, 31);
 }
 
 #[test]
@@ -4591,4 +4591,65 @@ fn known_video_owner_receives_placeholder_checks_without_changing_raw_replay_ide
     let lib = db.json(&["library"]);
     assert_eq!(lib["videos"][0]["handle"], "author");
     assert_eq!(lib["creators"][0]["accounts"][0]["lastAttempt"], 2000);
+}
+
+#[test]
+fn historical_sparse_replays_are_independent_of_arrival_order() {
+    for reverse in [false, true] {
+        let db = Catalog::new();
+        let run = |time, views: Option<i64>, likes: Option<i64>| {
+            db.sync(time, vec![
+            json!({"rank":1,"creator":"author","video":{"postId":"video1","title":"Coffee","hashtags":[],
+                                                       "views":views,"likes":likes}})
+        ], json!({"complete":false}))
+        };
+        for t in [1000, 2000] {
+            assert_eq!(run(t, Some(100), Some(20))["saved"], 1);
+        }
+        let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+        conn.execute_batch("DROP TABLE legacy_window_replay; DROP TABLE legacy_window_input; PRAGMA user_version=29;").unwrap();
+        let mut retries = [(Some(100), None), (None, Some(20))];
+        if reverse {
+            retries.reverse();
+        }
+        assert_eq!(run(2000, retries[0].0, retries[0].1)["saved"], 1);
+        // Schema 30 kept only the first verified sparse digest.
+        conn.execute_batch(
+            "UPDATE legacy_window_input SET input_digest=(
+            SELECT digest FROM legacy_window_replay WHERE check_id=legacy_window_input.check_id);
+            DROP TABLE legacy_window_replay; PRAGMA user_version=30;",
+        )
+        .unwrap();
+        for (views, likes) in retries.into_iter().rev().cycle().take(4) {
+            assert_eq!(run(2000, views, likes)["saved"], 1);
+        }
+        assert_eq!(run(2000, None, Some(21))["saved"], 0);
+    }
+}
+
+#[test]
+fn outlier_count_and_age_follow_the_metric_observation() {
+    let db = Catalog::new();
+    let posts: Vec<_> = (0..6)
+        .map(|i| {
+            json!({"postId":i.to_string(), "publishedAt":100,
+        "topic":if i == 0 {"coffee"} else {"peers"}, "views":if i == 0 {1000} else {10}})
+        })
+        .collect();
+    db.save(&check(1000, json!(posts)));
+    let views_outliers = || {
+        db.json(&["library"])["outliers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["topic"] == "coffee" && row["metric"] == "views")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let first = views_outliers();
+    assert_eq!(first.len(), 1);
+    db.save(&check(100_000, json!([{"postId":"0","likes":20}])));
+    assert_eq!(views_outliers(), first);
+    db.save(&check(101_000, json!([{"postId":"0","views":10}])));
+    assert!(views_outliers().is_empty());
 }

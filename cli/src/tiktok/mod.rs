@@ -1974,8 +1974,10 @@ fn matches_legacy_window_input(
         return Ok(false);
     };
     let raw_digest = check_digest(raw)?;
-    if let Some(bound) = bound {
-        return Ok(bound == raw_digest);
+    if bound.as_ref() == Some(&raw_digest) || db.prepare_cached(
+        "SELECT 1 FROM legacy_window_replay WHERE check_id=?1 AND digest=?2"
+    )?.exists(params![id,raw_digest])? {
+        return Ok(true);
     }
     let mut candidate = raw.clone();
     let v = &mut candidate.videos[0];
@@ -2049,7 +2051,7 @@ fn matches_legacy_window_input(
         return Ok(false);
     }
     db.execute(
-        "UPDATE legacy_window_input SET input_digest=?1 WHERE check_id=?2",
+        "INSERT OR IGNORE INTO legacy_window_replay(check_id,digest) VALUES (?2,?1)",
         params![raw_digest, id],
     )?;
     Ok(true)
@@ -2381,7 +2383,7 @@ fn connect(path: &Path) -> Result<Connection> {
         )?;
         ensure!(empty, "selected database already contains other tables");
         tx.execute_batch(include_str!("schema.sql"))?;
-    } else if app == CREATOR_DB_APP_ID && (1..=30).contains(&version) {
+    } else if app == CREATOR_DB_APP_ID && (1..=31).contains(&version) {
         if version < 2 {
             tx.execute_batch(
                 "ALTER TABLE account_check ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated'));
@@ -2634,7 +2636,7 @@ fn connect(path: &Path) -> Result<Connection> {
     }
     tx.commit()?;
     db.pragma_update(None, "foreign_keys", true)?;
-    if version < 30 {
+    if version < 31 {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prior: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if prior < 20 {
@@ -2704,6 +2706,12 @@ fn connect(path: &Path) -> Result<Connection> {
                 check_id INTEGER PRIMARY KEY REFERENCES account_check(id) ON DELETE CASCADE, input_digest TEXT);
                 INSERT OR IGNORE INTO legacy_window_input(check_id) SELECT id FROM account_check WHERE scope LIKE 'post:%:window:%';
                 PRAGMA user_version=30;")?;
+        }
+        if prior < 31 {
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS legacy_window_replay (
+                check_id INTEGER NOT NULL REFERENCES account_check(id) ON DELETE CASCADE, digest TEXT NOT NULL,
+                PRIMARY KEY(check_id,digest)) WITHOUT ROWID;
+                PRAGMA user_version=31;")?;
         }
         tx.commit()?;
     }
