@@ -148,6 +148,7 @@ struct CatalogTests {
             ("AnalyticsCore scorecard opportunity scoring & creator aggregation", testScorecardAndCreatorAggregation),
             ("Unified parsers & CommentMiner with stub HTTP", testParsersAndCommentMiner),
             ("Watch page evidence boundaries", testWatchEvidenceBoundaries),
+            ("Player evidence, window membership and pruning", testPlayerWindowMembership),
             ("Scrape timestamp payloads", testScrapeTimestampPayloads),
             ("Video stat enrichment, abbreviated dates & merge preservation", testVideoStatEnrichmentAndMerge),
             ("Persistence stores with isolated UserDefaults & injected Date", testPersistenceStores),
@@ -2023,6 +2024,118 @@ struct CatalogTests {
         let matching = #"{"videoId":"first000001","videoDetails":{"viewCount":777,"lengthSeconds":60}}"#
         try expectEqual(parse(matching).views, 777)
         try expectEqual(parse(matching).lengthSeconds, 60)
+
+        // Unidentified assignments cannot hide a foreign identity or prevent a title-only fallback.
+        let idlessPlayer = player(#"{"viewCount":999}"#)
+        for assignments in [idlessPlayer + foreignPlayer, foreignPlayer + idlessPlayer] {
+            try expect(!parse(meta + assignments).hasAnyValue, "Unmatched page supplied another video's metadata")
+        }
+        try expectEqual(parse(meta + idlessPlayer).title, "Page title")
+
+        // Choose the actions for this video independently of assignment order.
+        let boundAction = actionData.replacingOccurrences(of: #"{"contents":"#, with:
+            #"{"currentVideoEndpoint":{"watchEndpoint":{"videoId":"first000001"}},"contents":"#)
+        let otherAction = boundAction.replacingOccurrences(of: "first000001", with: "foreign0001")
+            .replacingOccurrences(of: "42 other", with: "99 other")
+        let plainPlayer = player(#"{"videoId":"first000001"}"#)
+        for actions in [otherAction + boundAction, boundAction + otherAction] {
+            try expectEqual(parse(plainPlayer + actions).likes, 42)
+            try expectEqual(parse(plainPlayer + actions.replacingOccurrences(of: "</script><script>", with: "")).likes, 42)
+        }
+        try expectEqual(parse(plainPlayer + otherAction).likes, nil)
+
+        let description = #"{"videoDetails":{"videoId":"first000001","viewCount":42,"shortDescription":"<meta name='title' content='Code example'> <title>Example</title>"}}"#
+        for response in [description, "<script>" + description + "</script>"] {
+            try expectEqual(parse(response).title, nil)
+            try expectEqual(parse(response).views, 42)
+            try expectEqual(parse(meta + response).title, "Page title")
+        }
+        let body = "<body><svg><title>Play</title></svg><meta name='title' content='Body example'></body>"
+        try expectEqual(parse("<html><head></head>" + body + "</html>").title, nil)
+        try expectEqual(parse("<svg><title>Play</title></svg>").title, nil)
+        let document = "<!doctype html><html><head><title>Actual title - YouTube</title></head>" + body + "</html>"
+        try expectEqual(parse(document).title, "Actual title")
+        try expectEqual(parse(document + requested).title, "Primary")
+    }
+
+    private static func testPlayerWindowMembership() async throws {
+        let firstID = "first000001"
+        let ids = (1...100).map { String(format: "short%06d", $0) }
+        let reels: [[String: Any]] = ids.map { ["reelItemRenderer": ["videoId": $0]] }
+        let caption = "Coffee #shorts"
+        func card(_ title: String) -> [String: Any] {
+            ["videoRenderer": ["videoId": firstID, "title": ["simpleText": title]]]
+        }
+        func player(_ fields: String) -> String {
+            "<script>var ytInitialPlayerResponse={\"videoDetails\":{\"videoId\":\"" + firstID + "\"" + fields + "}};</script>"
+        }
+        func checkWindow(_ window: RankingWindow, rows: [[String: Any]], watch: String,
+                         expectedIDs: [String], frozen: Set<String> = []) async throws -> [NichePost] {
+            let json = try JSONSerialization.data(withJSONObject: ["contents": rows])
+            let search = "<script>var ytInitialData=" + String(decoding: json, as: UTF8.self) + ";</script>"
+            let scrape = try await YouTubeLocalScraper.scrapeWindowVideos(topic: "coffee", window: window,
+                localBaseURL: "http://fixture.invalid", skipEnrichmentIDs: frozen, now: Date(timeIntervalSince1970: 2000)) { request in
+                let url = request.url!
+                let body = url.path == "/results" ? search : (url.path == "/watch" && url.query == "v=" + firstID ? watch : "")
+                return (Data(body.utf8), makeHTTPResponse(url: url))
+            }
+            let complete = expectedIDs.count == 100
+            try expectEqual(scrape.posts.map(\.postId), expectedIDs)
+            try expectEqual(scrape.isComplete, complete)
+            _ = try await CatalogClient.syncWindow(term: "coffee", window: window, posts: scrape.posts, source: "fixture",
+                session: .anonymous, complete: scrape.isComplete, now: scrape.observedAt) { args in
+                try expectEqual(args.first, "sync-window")
+                let file = try Data(contentsOf: URL(fileURLWithPath: args[1]))
+                let payload = try JSONSerialization.jsonObject(with: file) as? [String: Any]
+                let entries = payload?["entries"] as? [[String: Any]]
+                try expectEqual(entries?.compactMap { ($0["video"] as? [String: Any])?["postId"] as? String }, expectedIDs)
+                try expectEqual(payload?["complete"] as? Bool, complete)
+                try expectEqual(payload?["prune"] as? Bool, complete)
+                return Data(#"{"saved":0,"skippedFrozenFavorites":0,"prunedCount":0,"droppedFavorites":0,"top50Count":0,"top100Count":0,"errors":[]}"#.utf8)
+            }
+            return scrape.posts
+        }
+
+        let titledPlayer = player(#","title":"Coffee #shorts","lengthSeconds":60,"viewCount":42"#)
+        for title in ["", caption] {
+            let rows = [card(title)] + reels
+            let shorts = try await checkWindow(.youtubeShorts, rows: rows, watch: titledPlayer, expectedIDs: [firstID] + ids.prefix(99))
+            try expectEqual(shorts.first?.caption, caption)
+            try expectEqual(shorts.first?.hashtags, ["shorts"])
+            _ = try await checkWindow(.youtubeLong, rows: rows, watch: titledPlayer, expectedIDs: [])
+        }
+        let frozenRows = Array(reels.prefix(50)) + [card("")] + Array(reels.dropFirst(50))
+        let frozen = try await checkWindow(.youtubeShorts, rows: frozenRows, watch: titledPlayer,
+            expectedIDs: Array(ids.prefix(50)) + [firstID] + Array(ids[50..<99]), frozen: [firstID])
+        try expectEqual(frozen[50].views, nil)
+        try expectEqual(frozen[50].caption, "")
+
+        let titleOnly = player(#","title":"Title from sparse player""#)
+        let longPlayer = player(#","lengthSeconds":1564,"viewCount":42"#)
+        let firstReel = ["reelItemRenderer": ["videoId": firstID]]
+        let rows = [reels[0], firstReel] + Array(reels.dropFirst())
+        for assignments in [titleOnly + longPlayer, longPlayer + titleOnly] {
+            for html in [assignments, assignments.replacingOccurrences(of: "</script><script>", with: "")] {
+                let details = YouTubeLocalScraper.parseWatchPageDetails(html: html, expectedVideoID: firstID)
+                try expectEqual(details.title, "Title from sparse player")
+                try expectEqual(details.views, 42)
+                try expectEqual(details.lengthSeconds, 1564)
+                _ = try await checkWindow(.youtubeShorts, rows: rows, watch: html, expectedIDs: [ids[0]])
+            }
+        }
+        // Incompatible player durations also block a weak search card in either window.
+        let shortPlayer = player(#","lengthSeconds":60"#)
+        for html in [shortPlayer + longPlayer, longPlayer + shortPlayer] {
+            _ = try await checkWindow(.youtubeShorts, rows: [card(caption)] + reels, watch: html, expectedIDs: [])
+            _ = try await checkWindow(.youtubeLong, rows: [card("")], watch: html, expectedIDs: [])
+        }
+        let otherTitle = player(#","title":"Coffee brewing""#)
+        for html in [titledPlayer + otherTitle, otherTitle + titledPlayer] {
+            _ = try await checkWindow(.youtubeShorts, rows: [card("")] + reels, watch: html, expectedIDs: [])
+        }
+        let anotherShort = player(#","title":"Brewing #shorts""#)
+        _ = try await checkWindow(.youtubeShorts, rows: [card("")] + reels, watch: titledPlayer + anotherShort,
+                                  expectedIDs: [firstID] + ids.prefix(99))
     }
 
     private static func testScrapeTimestampPayloads() async throws {
@@ -2036,38 +2149,42 @@ struct CatalogTests {
                       handle: CreatorHandle("author"), session: .anonymous, caption: "Sample", postUrl: "",
                       thumbnailUrl: nil, publishedAt: date, hashtags: [], views: 42, likes: nil, comments: nil, shares: nil)
         }
-        let runner: CLICommandRunner = { args in
-            let json = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: args[1])))
-            let videos: [[String: Any]]
-            let result: String
-            if args.first == "sync-window", let window = json as? [String: Any], let entries = window["entries"] as? [[String: Any]] {
-                try expectEqual(window["scrapedAt"] as? Int, 1000)
-                videos = entries.compactMap { $0["video"] as? [String: Any] }
-                result = #"{"saved":3,"skippedFrozenFavorites":0,"prunedCount":0,"droppedFavorites":0,"top50Count":3,"top100Count":0,"errors":[]}"#
-            } else if args.first == "record-checks", let checks = json as? [[String: Any]] {
-                try expectEqual(checks.compactMap { $0["checkedAt"] as? Int }, [1000, 1000, 1000])
-                videos = checks.flatMap { $0["videos"] as? [[String: Any]] ?? [] }
-                result = "3"
-            } else { throw TestFailure(description: "Unexpected payload") }
-            try expectEqual(videos.map { $0["publishedAt"] as? Int }, [nil, 999, nil])
-            return Data(result.utf8)
-        }
-        _ = try await CatalogClient.syncWindow(term: "coffee", window: .youtubeLong, posts: posts, source: "test",
-                                               session: .anonymous, now: now, runner: runner)
-        _ = try await CatalogClient.recordChecks(posts: posts, topic: "coffee", source: "test", session: .anonymous,
-                                                 now: now, runner: runner)
-        let invalid = Date(timeIntervalSince1970: .infinity)
-        let forbidden: CLICommandRunner = { _ in throw TestFailure(description: "Invalid clock reached CLI") }
-        do {
+        for seconds in [1000, 253_402_300_799] {
+            let observation = seconds == 1000 ? now : Date(timeIntervalSince1970: Double(seconds))
+            let runner: CLICommandRunner = { args in
+                let json = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: args[1])))
+                let videos: [[String: Any]]
+                let result: String
+                if args.first == "sync-window", let window = json as? [String: Any], let entries = window["entries"] as? [[String: Any]] {
+                    try expectEqual(window["scrapedAt"] as? Int, seconds)
+                    videos = entries.compactMap { $0["video"] as? [String: Any] }
+                    result = #"{"saved":3,"skippedFrozenFavorites":0,"prunedCount":0,"droppedFavorites":0,"top50Count":3,"top100Count":0,"errors":[]}"#
+                } else if args.first == "record-checks", let checks = json as? [[String: Any]] {
+                    try expectEqual(checks.compactMap { $0["checkedAt"] as? Int }, [seconds, seconds, seconds])
+                    videos = checks.flatMap { $0["videos"] as? [[String: Any]] ?? [] }
+                    result = "3"
+                } else { throw TestFailure(description: "Unexpected payload") }
+                try expectEqual(videos.map { $0["publishedAt"] as? Int }, [nil, 999, seconds == 1000 ? nil : 1001])
+                return Data(result.utf8)
+            }
             _ = try await CatalogClient.syncWindow(term: "coffee", window: .youtubeLong, posts: posts, source: "test",
-                                                   session: .anonymous, now: invalid, runner: forbidden)
-            throw TestFailure(description: "Invalid observation time accepted")
-        } catch let error as CocoaError where error.code == .coderInvalidValue {}
-        do {
+                                                   session: .anonymous, now: observation, runner: runner)
             _ = try await CatalogClient.recordChecks(posts: posts, topic: "coffee", source: "test", session: .anonymous,
-                                                     now: invalid, runner: forbidden)
-            throw TestFailure(description: "Invalid observation time accepted")
-        } catch let error as CocoaError where error.code == .coderInvalidValue {}
+                                                     now: observation, runner: runner)
+        }
+        let forbidden: CLICommandRunner = { _ in throw TestFailure(description: "Invalid clock reached CLI") }
+        for invalid in [Date(timeIntervalSince1970: .infinity), Date(timeIntervalSince1970: 253_402_300_800)] {
+            do {
+                _ = try await CatalogClient.syncWindow(term: "coffee", window: .youtubeLong, posts: posts, source: "test",
+                                                       session: .anonymous, now: invalid, runner: forbidden)
+                throw TestFailure(description: "Invalid observation time accepted")
+            } catch let error as CocoaError where error.code == .coderInvalidValue {}
+            do {
+                _ = try await CatalogClient.recordChecks(posts: posts, topic: "coffee", source: "test", session: .anonymous,
+                                                         now: invalid, runner: forbidden)
+                throw TestFailure(description: "Invalid observation time accepted")
+            } catch let error as CocoaError where error.code == .coderInvalidValue {}
+        }
     }
 
     @MainActor

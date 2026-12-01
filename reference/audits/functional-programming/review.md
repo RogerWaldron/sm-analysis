@@ -774,3 +774,46 @@ During verification of FP-235, a second case at the same identity boundary was c
 | FP-235 | All supplied player IDs must agree with the request. Conflicts at either level supplied no metadata. Matching root-only JSON returned 777 views and a 60-second duration. Both player orders resolved to 42 views in one script and across separate elements. The foreign-only and idless legacy controls passed. |
 
 `make check` passed the playlist probe, all 111 Rust integration tests and all 36 Swift catalog test groups. The two new Swift groups use deterministic inputs and read the actual JSON files supplied to the injected CLI runner. The existing Rust integration tests exercise the storage side independently. Verification used fixture HTML.
+
+## Review of YouTube scrape evidence at `9e3f39e`
+
+On 1 December 2026 the working tree was clean and `main` was one commit ahead of `origin/main` at `6e66c31`. This review covers that commit, from the Swift 6 watch-page parser through window classification and the Swift and Rust catalog write boundaries.
+
+- **FP-236 · P3 · Verified. Swift accepts observation times the CLI rejects.** `CatalogClient.observationTimestamp` accepts positive integral seconds through the representable `Int64` range. Both Rust commands impose an inclusive limit of 253402300799 (`cli/src/tiktok/mod.rs:1049` and `:1593`). A clock one second above that limit can reach the temporary file and runner. Apply the wire range in the Swift conversion and exercise the maximum and its successor through both writers, including the runner invocation count. [Swift conversion](../../../mac/Catalog/CatalogClient.swift#L138)
+
+- **FP-237 · P1 · Verified. The same title on the card and on the player produces different Shorts rankings.** A first-position video card had no format or title. The identified player's title was “Coffee #shorts” and its duration was 60 seconds. With 100 reels after it, the Shorts scraper skipped the card before enrichment and returned the following 100 as complete. The long-form scraper enriched the card and excluded it as a Short. Moving the same title onto the search card restored the video to Shorts rank 1. Admit unresolved candidates to the existing bounded enrichment loop in either window, then apply the format decision once. Compare both payloads, including the 100th ID and the prune flag. [Pre-enrichment filter](../../../mac/Catalog/YouTubeScraper.swift#L230)
+
+- **FP-238 · P1 · Verified. A sparse matching player hides a later duration for the same video.** Both assignments identified the same reel. One contained only its ID. The other supplied 42 views and a 1,564-second duration. Putting the sparse assignment first returned a complete 100-reel window. Reversing them returned an empty, incomplete prefix because the player duration contradicted the first reel. An ID match ends the scan before the parser has gathered the fields used by ranking. Combine compatible fields from matching players and carry conflicting format evidence into the existing ranking decision. Test both orders and their outgoing sync flags. [Player evidence](../../../mac/Catalog/YouTubeScraper.swift#L510)
+
+- **FP-239 · P2 · Verified. An unidentified player can admit a foreign video's page title.** The page contained a title, an ID-less player status and a player identifying another video. Putting the status first returned the foreign title for the requested ID. Reversing the two assignments returned no details. Preserve whether any identified player conflicted throughout the scan. When none matches, use that fact to gate the document-title fallback. Keep the existing title-only page behavior and check both permutations. [Document fallback](../../../mac/Catalog/YouTubeScraper.swift#L550)
+
+- **FP-240 · P2 · Verified. An unrelated action block can suppress a matching like count.** Two `ytInitialData` assignments supplied primary watch actions with explicit, different video IDs. The matching block supplied 42 likes. With the foreign block first the requested video lost its count. Reversing them returned 42. Apply the video ID predicate when selecting action data, before stopping the scan. Verify both orders and a foreign-only page. [Action lookup](../../../mac/Catalog/YouTubeScraper.swift#L591)
+
+- **FP-241 · P2 · Verified. The title fallback accepts text outside the document metadata.** A supported standalone response with the requested ID, 42 views, no title and a description containing a meta-tag example returned “Code example” as the video title. An HTML page with an empty head and an SVG icon titled “Play” likewise returned “Play” for the video. Restrict the fallback to document metadata, including the supported leading meta tags before a standalone JSON response. Check both cases against a real document title, a leading meta tag and a player with its own title. [Standalone response decoding](../../../mac/Catalog/YouTubeScraper.swift#L577)
+
+### Verification at `9e3f39e`
+
+| Check | Observed outcome |
+| --- | --- |
+| FP-237 · Shorts membership | Seeded a disposable SQLite catalog with the 100 results from the card-title case. The next scrape moved the title to the player, saved 100 entries and pruned the previously first-ranked video. Replaying the card-title payload at that same timestamp saved zero and returned “entry set differs from the completed window”. |
+| FP-238 · Conflicting duration | Seeded a second catalog with 100 reels. With a new reel before them, the sparse-first page saved 100 entries and pruned the previous 100th reel. The full-first page yielded an empty, incomplete payload. Both databases passed SQLite integrity checks. |
+| FP-239–241 · Metadata ownership | A temporary Swift executable called the production watch parser on the player and action permutations, the standalone JSON description and the SVG title. The observed titles, counts and absent fields are recorded above. |
+| FP-236 · Write boundary | Swift accepted 253402300799 and 253402300800. The production CLI accepted the former for both commands and rejected the latter for both. |
+| Repository tests | All 36 Swift catalog test groups, six Rust unit tests and the playlist probe passed. Of 111 Rust integration tests, 110 passed on the initial run. The remaining test passed on rerun with permission to bind its local fixture listener. |
+
+The ranking checks exercised `scrapeWindowVideos` with an injected HTTP loader and preserved the JSON files written by `CatalogClient.syncWindow` for the CLI checks. This review used fixture responses. The frequency of these page shapes on live YouTube is unmeasured. All six findings were open at that revision.
+
+### Verification of FP-236 through FP-241
+
+| Finding | Regression and observed result |
+| --- | --- |
+| FP-236 | Both catalog writers encoded 253402300799. At 253402300800 and at infinity, both threw the invalid-clock error before invoking the runner. [Timestamp payload tests](../../../tests/CatalogTests.swift#L2141) |
+| FP-237 | The same title on the player or the search card produced identical decoded sync payloads, including hashtags, ordered IDs and prune eligibility. The video ranked first in Shorts and was absent from long form. A frozen favorite at rank 51 used the title to classify its format while retaining its frozen caption and metrics. [Window membership tests](../../../tests/CatalogTests.swift#L2061) |
+| FP-238 | Complementary player assignments in either order supplied the title, 42 views and the 1,564-second duration, within one script and across scripts. A reel contradicted by that duration stopped the ranked prefix. Incompatible player durations also stopped both windows. Different titles that both indicated Shorts preserved the rank. [Player evidence tests](../../../tests/CatalogTests.swift#L2061) |
+| FP-239 | Both orders of the unidentified and foreign players suppressed the document title and all measurements. A title-only page and an unidentified player with genuine document metadata retained the fallback. [Watch page tests](../../../tests/CatalogTests.swift#L1981) |
+| FP-240 | The requested video's actions returned 42 likes in both assignment orders, within one script and across scripts. A foreign-only action block supplied no count. The existing legacy action without an endpoint still returned 42. [Action identity tests](../../../tests/CatalogTests.swift#L1981) |
+| FP-241 | Plain and script-wrapped JSON descriptions containing markup retained 42 views and supplied no title. Leading meta tags and the actual document head supplied their titles. SVG and body metadata supplied none. A matching player title took precedence. [Document title tests](../../../tests/CatalogTests.swift#L1981) |
+
+The original ranking fixtures were replayed through the repaired Swift scraper and the production Rust CLI. In one disposable catalog the card-title and player-title variants each saved 100 entries, including on replay at the same timestamp, with zero removals. In a second catalog both orders of the contradictory reel evidence produced an incomplete sync with zero removals. A corrected 100-entry ranking at that timestamp succeeded. Both catalogs passed SQLite integrity and foreign-key checks.
+
+The playlist probe, all 37 Swift catalog test groups, all 111 Rust integration tests and all six Rust unit tests passed. YouTube responses were local fixtures.

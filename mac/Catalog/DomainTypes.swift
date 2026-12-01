@@ -345,8 +345,8 @@ enum ContentClassifier {
         "fyp", "foryou", "foryoupage", "viral", "trending", "tiktok", "xyzbca",
     ]
 
-    private static func titleTags(_ lower: String) -> Set<String> {
-        Set(lower.matches(of: /#([\p{L}\p{M}\p{N}_]+)/).map { String($0.1) })
+    static func titleTags(_ title: String) -> Set<String> {
+        Set(title.matches(of: /#([\p{L}\p{M}\p{N}_]+)/).map { $0.1.lowercased() })
     }
 
     static func isConfirmedAd(
@@ -403,7 +403,7 @@ enum ContentClassifier {
         if let postUrl, postUrl.lowercased().contains("/shorts/") { return true }
         if handle.canonical == "youtube_shorts" { return true }
         if hashtags.contains("shorts") || hashtags.contains("short") { return true }
-        if let title = title?.lowercased(), !titleTags(title).isDisjoint(with: ["short", "shorts"]) { return true }
+        if let title, !titleTags(title).isDisjoint(with: ["short", "shorts"]) { return true }
         return false
     }
 

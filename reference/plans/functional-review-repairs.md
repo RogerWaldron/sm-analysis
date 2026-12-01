@@ -200,3 +200,14 @@
 | FP-235 | Check root and nested player IDs before publishing legacy metadata. | Test mismatches in either position, a matching root alone and the legacy idless control. |
 
 For FP-235, continue scanning player assignments until one matches the requested video. Preserve the existing outcome for a solitary legacy or foreign player. Compare both assignment orders within a script and across script elements.
+
+## FP-236 through FP-241
+
+| Finding | Repair | Regression check |
+| --- | --- | --- |
+| FP-236 | Enforce the CLI's maximum observation second before creating either payload. | Submit the maximum through both writers and reject its successor before the runner is invoked. |
+| FP-237 | Enrich candidates with unresolved format in either window, including format evidence for frozen favorites. | Move the same Shorts title from card to player and compare ordered IDs and pruning flags. |
+| FP-238 | Combine compatible fields from all players for the requested ID. Stop the ranked prefix when durations disagree about the Shorts limit. | Reverse split player assignments and verify measurements, ranked IDs and the outgoing completeness and prune flags. |
+| FP-239 | Track foreign player identities across the page before using the document title. | Reverse an unidentified and a foreign player. Check both against a genuine title-only page. |
+| FP-240 | Read the primary action counts belonging to the requested video across action blocks. | Reverse foreign and matching actions. Exercise foreign-only and unidentified legacy actions. |
+| FP-241 | Decode standalone JSON separately and restrict HTML title extraction to document metadata. | Exercise markup in JSON strings, SVG and body titles, a real head, a legacy leading meta tag and a player title. |
