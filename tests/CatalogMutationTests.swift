@@ -3329,3 +3329,88 @@ extension CatalogTests {
         }
     }
 }
+
+extension CatalogTests {
+    @MainActor static func testAnalysisSurvivesThumbnailReload() async throws {
+        func response(thumbnail: String, likes: Int) throws -> NicheSearchResponse {
+            let video = try metricVideo("clip", ["thumbnailUrl": thumbnail, "likes": likes, "views": 100])
+            let post = NichePost.catalogResult(video, term: "tea", window: .tiktok, scope: .anonymous)
+            return NicheSearchResponse(query: "tea", posts: [post], totalIndexed: 1, fetchedAt: Date())
+        }
+        let original = try response(thumbnail: "old.jpg", likes: 2)
+        let reload = NicheAnalysisInput(try response(thumbnail: "new.jpg", likes: 2), scope: .all)
+        let changed = NicheAnalysisInput(try response(thumbnail: "new.jpg", likes: 3), scope: .all)
+        let coordinator = NicheExplorerCoordinator()
+        let gate = AsyncGate()
+        let pending = coordinator.runAnalysis(original, scope: .all) { rows, scope in
+            _ = try? await gate.signalStartedAndWait()
+            return NicheAnalyzer.deterministicFallback(rows, scope: scope)
+        }
+        await gate.waitUntilStarted()
+        coordinator.invalidateAnalysis(unless: reload)
+        let stillRunning = coordinator.analysisState(for: reload).isAnalyzing
+        await gate.releaseAll()
+        await pending.value
+        try expect(stillRunning, "Thumbnail refresh cancelled analysis")
+        coordinator.invalidateAnalysis(unless: reload)
+        try expect(coordinator.analysisState(for: reload).insights != nil, "Thumbnail refresh hid matching insights")
+        coordinator.invalidateAnalysis(unless: changed)
+        try expect(coordinator.analysisState.insights == nil, "Changed likes retained old analysis")
+    }
+
+    static func testSynthesisUsesPairedCounts() async throws {
+        let video = try metricVideo("clip", ["views": 100, "likes": 2,
+            "latestTotals": ["views": ["value": 400, "checkedAt": 1200], "shares": ["value": 7, "checkedAt": 900]]])
+        let post = NichePost.catalogResult(video, term: "tea", window: .tiktok, scope: .anonymous)
+        try expectEqual(post.views, 400)
+        let local = NicheSearchResponse(query: "tea", posts: [post], totalIndexed: 1, fetchedAt: Date())
+        let remote = try await alexandriaReply(["alexandria": [["results": [["id": "1", "views": 100, "likes": 2]]]]])
+        for response in [local, remote] {
+            let sample = try require(NicheAnalyzer.synthesisPayload(response, scope: .all).posts.first)
+            try expectEqual(sample.views, 100)
+            try expectEqual(sample.likes, 2)
+            try expectEqual(sample.likeRatePercent, 2)
+            try expectEqual(sample.shares, nil)
+        }
+    }
+
+    @MainActor static func testFailedSearchRefreshRetainsAnalysis() async throws {
+        let initial = try await alexandriaReply(["alexandria": [["results": [["id": "1", "caption": "First"]]]]])
+        let updated = try await alexandriaReply(["alexandria": [["results": [["id": "1", "caption": "Updated"]]]]])
+        let coordinator = NicheExplorerCoordinator()
+        let input = NicheAnalysisInput(initial, scope: .all)
+        await coordinator.runAnalysis(initial, scope: .all, analyzer: NicheAnalyzer.deterministicFallback).value
+        var received = 0
+        let failed = try require(coordinator.refreshSearch { throw URLError(.timedOut) } receive: { _ in received += 1 })
+        await failed.value
+        guard case .failed = coordinator.status else { throw TestFailure(description: "Expected refresh failure") }
+        try expectEqual(received, 0)
+        try expect(coordinator.analysisState(for: input).insights != nil, "Failed refresh erased the visible overview")
+        let success = try require(coordinator.refreshSearch { updated } receive: { result in
+            received += 1
+            coordinator.invalidateAnalysis(unless: NicheAnalysisInput(result, scope: .all))
+        })
+        await success.value
+        try expectEqual(received, 1)
+        try expect(coordinator.analysisState.insights == nil, "Updated caption retained the old overview")
+        await coordinator.runAnalysis(updated, scope: .all, analyzer: NicheAnalyzer.deterministicFallback).value
+        coordinator.queryChanged(to: "coffee", source: .alexandria, prepare: {}, start: {})
+        try expect(coordinator.analysisState.insights == nil, "Changing the query retained the previous overview")
+    }
+
+    @MainActor static func testAnalysisUsesDisplayedCreator() async throws {
+        func result(_ handle: String) throws -> NicheSearchResponse {
+            let video = try metricVideo("clip", ["handle": handle])
+            let post = NichePost.catalogResult(video, term: "tea", window: .tiktok, scope: .anonymous)
+            return NicheSearchResponse(query: "tea", posts: [post], totalIndexed: 1, fetchedAt: Date())
+        }
+        let original = try result("TeaLab")
+        let corrected = try result("TEALAB")
+        let coordinator = NicheExplorerCoordinator()
+        await coordinator.runAnalysis(original, scope: .all, analyzer: NicheAnalyzer.deterministicFallback).value
+        let input = NicheAnalysisInput(corrected, scope: .all)
+        coordinator.invalidateAnalysis(unless: input)
+        try expect(coordinator.analysisState.insights == nil, "Analysis retained an obsolete creator spelling")
+        try expectEqual(NicheAnalyzer.synthesisPayload(corrected, scope: .all).posts.first?.creator, "@TEALAB")
+    }
+}

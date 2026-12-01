@@ -508,3 +508,15 @@ For FP-469, normalize valid tag fields within each local TikTok observation, ret
 For FP-470, reuse the CLI's existing hashtag normalization for stored disclosure and window marker comparisons, including archived tag evidence and export membership. Seed a temporary catalog with noncanonical spellings, then read the disclosure time, complete each YouTube window and inspect membership through the CLI. Preserve the encoding of new writes and retry digests.
 
 Extend the FP-464 counting repair to the CLI export using distinct validated tags per post. Inspect the exported counts for a legacy post carrying two variants of a single tag.
+
+## Niche analysis refresh at 2535f6e
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-471 | Use ordered post identities and analysis evidence for input equality. Reuse the model and fallback evidence where practical. Exercise a thumbnail-only catalog reload in the ready and pending states, and check that changed evidence invalidates both. |
+| FP-472 | Populate synthesis counts and rate from the same EngagementMetrics value. Exercise catalog rows with sparse observations and direct search results. |
+| FP-473 | Defer replacement of current insights until search success supplies the replacement response. Exercise a failed same-query refresh, changed evidence and an explicit query reset. |
+
+Run the Swift catalog suite, build the macOS app and verify its signature.
+
+For FP-474, use the display handle in analysis evidence. Exercise a casing-only catalog correction, verify that it invalidates ready insights and confirm that the corrected spelling reaches the model payload.

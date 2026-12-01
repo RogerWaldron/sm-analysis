@@ -1724,3 +1724,28 @@ The CLI's hashtag export also groups verbatim stored strings, the same per-post 
 | FP-470 | Before the repair the CLI pruned the fixture during long-form refresh, leaving nothing for the Shorts refresh. After repair the two prune counts are zero and one respectively. The library retains the original disclosure time and the export attributes the post to the sponsored cohort. [Window classification](../../../cli/src/tiktok/mod.rs#L1037) · [CLI regression](../../../cli/tests/tiktok.rs#L2445) |
 
 FP-463 through FP-470 are closed for this scope. Seven new Swift tests and one new CLI integration test passed. The full run passed all 211 Swift catalog tests, 7 Rust unit tests, 123 Rust integration tests and the playlist probe. The macOS app built and passed strict code-signature verification. Search and model inputs were supplied by fixtures. Interactive SwiftUI clicks, the live provider and on-device generation were outside this run. The suggestion check establishes lexical support from supplied organic content.
+
+## Niche analysis refresh at 2535f6e
+
+Starting from clean local main, trace the active response and content scope through analysis selection, invalidation and publication. Check whether input equality and UI observations agree with what the analysis reads.
+
+FP-471 is open. NicheAnalysisInput compares entire NichePost values. Replacing a thumbnail URL on a catalog reload therefore hides ready insights and cancels pending analysis. Neither the model nor the fallback consumes the URL. Compare analysis evidence and ordered post identities while retaining the existing source, scope and window reset boundaries. Verify both ready and suspended analysis across a metadata-only reload, with a changed analysis field as a control.
+
+FP-472 is open. NicheAnalyzer.synthesisPayload takes views, likes and shares from the latest individual totals, but computes likeRatePercent from the catalog's single metric observation. After a partial observation the payload can imply a rate from two different checks, even though the fallback uses the paired rate. Use the same observation for all engagement fields in an analysis sample. Check partial catalog observations and a provider post with ordinary counts.
+
+FP-473 is open. Starting another Alexandria search for the same query calls resetAnalysis before the request succeeds. A failed request keeps the previous visible response but permanently removes its matching overview. Retain analysis while those results remain current. Cover refresh failure, success with changed evidence and a query change.
+
+Inspection is complete for the view, coordinator, model payload and deterministic fallback. Source, account and ranking-window changes already reset the coordinator. Cancellation is checked again after the analyzer returns. The fetch timestamp is deliberately excluded from input equality.
+
+FP-474 surfaced while checking field equality for FP-471. CreatorHandle compares case-insensitively, while both the synthesis sample and fallback repeat-creator text display the original spelling. A catalog reload from “TeaLab” to “TEALAB” can reuse text containing the previous spelling. Compare the displayed creator string in analysis inputs and keep canonical account equality for grouping.
+
+| ID | Verified repair in the working tree |
+| --- | --- |
+| FP-471 | A thumbnail reload retained the pending task and its eventual overview. A changed like count invalidated it. The input keeps ordered post identities, content scope and analysis fields. [Input](../../../mac/Catalog/NicheExplorer.swift#L223) · [Regression](../../../tests/CatalogMutationTests.swift#L3334) |
+| FP-472 | A catalog row with a current display total of 400 views supplied 100 views, two likes and a 2% rate from the measurement used for analysis. A separately observed share count stayed absent. The equivalent provider response also yielded 2%. [Sample](../../../mac/Catalog/NicheExplorer.swift#L658) · [Regression](../../../tests/CatalogMutationTests.swift#L3361) |
+| FP-473 | A timed-out refresh published a failure and retained the existing overview. A successful refresh delivered its replacement response, and changed evidence invalidated the old overview. Query changes still clear the analysis. The view also defers clearing the hashtag filter and selected rows until it accepts a replacement. [Refresh operation](../../../mac/Catalog/NicheExplorer.swift#L1127) · [View](../../../mac/Catalog/NicheExplorer.swift#L2835) · [Regression](../../../tests/CatalogMutationTests.swift#L3377) |
+| FP-474 | A catalog change from “TeaLab” to “TEALAB” invalidated the existing analysis and supplied “@TEALAB” in the model sample. [Regression](../../../tests/CatalogMutationTests.swift#L3401) |
+
+All four regressions passed in the 215-test Swift catalog suite. The tests used decoded catalog rows, fixture provider responses and controlled async operations. Interactive SwiftUI rendering, live provider requests and on-device generation were outside this run.
+
+The macOS app built and passed strict code-signature verification. FP-471 through FP-474 are closed for this scope.

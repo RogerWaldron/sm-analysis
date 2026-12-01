@@ -221,14 +221,41 @@ enum NicheSort: String, CaseIterable, Identifiable {
 }
 
 struct NicheAnalysisInput: Equatable {
+    struct Post: Equatable {
+        let id: PostKey
+        let rank: Int?
+        let creator: String
+        let caption: String
+        let publishedAt: Date?
+        let hashtags: [String]
+        let likelyAd: Bool
+        let views: Int?
+        let likes: Int?
+        let shares: Int?
+
+        init(_ post: NichePost) {
+            id = post.id
+            rank = post.rank
+            creator = post.handle.display
+            caption = post.caption
+            publishedAt = post.publishedAt
+            hashtags = post.hashtags
+            likelyAd = post.isLikelyAd
+            let metrics = post.metrics
+            views = metrics.views
+            likes = metrics.likes
+            shares = metrics.shares
+        }
+    }
+
     let query: String
-    let posts: [NichePost]
+    let posts: [Post]
     let indexed: Int?
     let scope: NicheContentFilter
 
     init(_ response: NicheSearchResponse, scope: NicheContentFilter) {
         query = response.query
-        posts = response.posts
+        posts = response.posts.map(Post.init)
         indexed = response.totalIndexed
         self.scope = scope
     }
@@ -628,15 +655,16 @@ enum NicheAnalyzer {
         let dateFormatter = ISO8601DateFormatter()
         dateFormatter.formatOptions = [.withFullDate]
 
-        let sample = targetPosts.prefix(15).map { post in
-            SynthesisPostInput(
-                platform: post.platform, rank: post.rank,
-                creator: post.handle.display,
+        let sample = targetPosts.prefix(15).map { result in
+            let post = NicheAnalysisInput.Post(result)
+            return SynthesisPostInput(
+                platform: post.id.platform, rank: post.rank,
+                creator: post.creator,
                 views: post.views,
                 likes: post.likes,
-                likeRatePercent: post.likeRate.map { ($0 * 1000).rounded() / 10 },
+                likeRatePercent: result.likeRate.map { ($0 * 1000).rounded() / 10 },
                 shares: post.shares,
-                likelyAd: post.isLikelyAd,
+                likelyAd: post.likelyAd,
                 publishedDate: post.publishedAt.map { dateFormatter.string(from: $0) },
                 hashtags: Array(post.hashtags.prefix(6)),
                 caption: String(post.caption.prefix(240))
@@ -1090,7 +1118,28 @@ final class NicheExplorerCoordinator {
 
     func publishSearch(query: String, currentQuery: String, source: NicheSourceMode, publish: () -> Void) {
         guard !Task.isCancelled, source == .alexandria, query == currentQuery else { return }
+        activeHashtag = nil
+        selectedIDs.removeAll()
         publish()
+    }
+
+    @discardableResult
+    func refreshSearch(
+        fetch: @escaping @MainActor () async throws -> NicheSearchResponse,
+        receive: @escaping @MainActor (NicheSearchResponse) -> Void
+    ) -> Task<Void, Never>? {
+        runOperation(initialStatus: .searching) {
+            do {
+                let response = try await fetch()
+                guard !Task.isCancelled else { return .idle }
+                receive(response)
+                return .idle
+            } catch FirecrawlError.termsRequired(let url, let message) {
+                return .failed(message: message, termsURL: url)
+            } catch {
+                return .failed(message: error.localizedDescription)
+            }
+        }
     }
 
     @discardableResult
@@ -2779,35 +2828,23 @@ struct NicheExplorerView: View {
             return
         }
         guard !coordinator.status.isBusy else { return }
-        coordinator.activeHashtag = nil
-        coordinator.selectedIDs.removeAll()
-        coordinator.resetAnalysis()
         let currentQuery = query
         let currentSort = apiSort
         let currentLimit = resultLimit
 
-        coordinator.runOperation(initialStatus: .searching) {
-            do {
-                let result = try await FirecrawlAlexandriaClient.searchTikTokNiche(
-                    query: currentQuery,
-                    sort: currentSort,
-                    limit: currentLimit,
-                    backend: currentBackend,
-                    localBaseURL: currentLocalURL,
-                    apiKey: apiKey
-                )
-                coordinator.publishSearch(query: currentQuery, currentQuery: query, source: sourceMode) {
-                    response = result
-                    if let activeResponse { runAnalysis(activeResponse, scope: contentFilter) }
-                }
-                return .idle
-            } catch let err as FirecrawlError {
-                if case .termsRequired(let url, let message) = err {
-                    return .failed(message: message, termsURL: url)
-                }
-                return .failed(message: err.localizedDescription)
-            } catch {
-                return .failed(message: error.localizedDescription)
+        coordinator.refreshSearch {
+            try await FirecrawlAlexandriaClient.searchTikTokNiche(
+                query: currentQuery,
+                sort: currentSort,
+                limit: currentLimit,
+                backend: currentBackend,
+                localBaseURL: currentLocalURL,
+                apiKey: apiKey
+            )
+        } receive: { result in
+            coordinator.publishSearch(query: currentQuery, currentQuery: query, source: sourceMode) {
+                response = result
+                if let activeResponse { runAnalysis(activeResponse, scope: contentFilter) }
             }
         }
     }
