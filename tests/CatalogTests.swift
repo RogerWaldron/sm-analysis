@@ -174,6 +174,13 @@ struct CatalogTests {
             ("Creator CRM per-account statistics", testCreatorAccountStats),
             ("Independent outreach writes and contact retries", testCreatorOutreachWrites),
             ("Copy before marking contacted", testOutreachCopyPrerequisites),
+            ("Outreach featured post order and ownership", testOutreachPostOrder),
+            ("Outreach pitch evidence from one account and post", testOutreachAttribution),
+            ("Outreach without a handle or titled post", testOutreachMissingFacts),
+            ("Outreach model prompt preserves unknown metrics", testOutreachPrompt),
+            ("Outreach settings preserve customized drafts", testOutreachSettings),
+            ("Outreach model response validation", testOutreachResponse),
+            ("Outreach refinement cancellation and copy", testOutreachCancellation),
             ("Command palette selection ownership", testCommandPaletteSelection),
             ("Command palette ranking, discovery and catalog reuse", testCommandPaletteSearch),
             ("Command palette and dashboard hashtag membership", testCommandPaletteHashtagCount),
@@ -2095,11 +2102,8 @@ struct CatalogTests {
         let hookVideo = try JSONDecoder().decode(Video.self, from: JSONSerialization.data(withJSONObject: hookVideoJSON))
         let outreachLib = Library(creators: [creator], videos: [hookVideo])
         let dm = CreatorOutreachDrafter.instantDraft(
-            creator: creator,
-            videos: outreachLib.videos,
-            library: outreachLib,
-            tone: .paidUGC,
-            productContext: "SignFlow ASL app"
+            evidence: OutreachEvidence(creator: creator, library: outreachLib),
+            settings: OutreachSettings(tone: .paidUGC, productContext: "SignFlow ASL app")
         )
         try expect(dm.message.contains("3 ASL signs every beginner misses"), "DM must reference standout video title")
         let expectedRatio = 12.0.formatted(.number.precision(.fractionLength(1))) + "×"

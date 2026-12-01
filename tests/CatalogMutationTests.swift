@@ -308,17 +308,22 @@ extension CatalogTests {
     }
 
     @MainActor static func testOutreachEdits() async throws {
-        let base = CreatorOutreachDraft(creatorID: "alice", creatorHandle: CreatorHandle("alice"), platformLabel: "TikTok", tone: .paidUGC, subject: "Collaboration", message: "Original", bestVideoTitle: nil, bestViews: nil, breakoutRatio: nil, topHookStyle: nil, generatedByModel: false)
-        typealias Input = CreatorOutreachDrafter.RefinementInput
-        var current = Input(draft: base, context: "coffee", message: "Edited before refinement")
+        let creator = try decodeCreator(id: "alice", displayName: "Alice", accounts: [])
+        var editor = OutreachEditor(evidence: OutreachEvidence(creator: creator, library: Library(creators: [creator], videos: [])))
+        editor.editMessage("Edited before refinement")
+        editor.startRefinement()
+        let initial = try require(editor.refinement)
         var applied = false
-        await CreatorOutreachDrafter.refine(current: { current }, enhance: { input in
-            guard input.message == current.message else { return (nil, nil) }
-            current = Input(draft: base, context: "coffee", message: "My later edit")
-            return (base, nil)
+        await CreatorOutreachDrafter.refine(initial, current: { editor.refinement }, enhance: { input in
+            guard input.message == editor.editableMessage else { return (nil, nil) }
+            editor.editMessage("My later edit")
+            return (initial.draft, nil)
         }, publish: { _, _ in applied = true })
-        try expect(!applied && current.message == "My later edit", "Late refinement overwrote the editor")
-        await CreatorOutreachDrafter.refine(current: { current }, enhance: { _ in (base, nil) }, publish: { _, _ in applied = true })
+        try expect(!applied && editor.editableMessage == "My later edit", "Late refinement overwrote the editor")
+        editor.startRefinement()
+        let fresh = try require(editor.refinement)
+        await CreatorOutreachDrafter.refine(fresh, current: { editor.refinement }, enhance: { _ in (fresh.draft, nil) },
+                                            publish: { _, _ in applied = true })
         try expect(applied, "Current refinement was discarded")
     }
 
@@ -1837,5 +1842,202 @@ extension CatalogTests {
         } catch let error as CocoaError {
             try expectEqual(error.code, .fileWriteNoPermission)
         }
+    }
+}
+
+extension CatalogTests {
+    static func testOutreachPostOrder() throws {
+        let owner = try decodeCreator(id: "owner", displayName: "Studio", accounts: [])
+        let rows = try [
+            metricVideo("a", ["creatorId": "owner", "title": "TikTok A", "views": 0]),
+            metricVideo("b", ["creatorId": "owner", "title": "TikTok B", "views": 0]),
+            metricVideo("a", ["creatorId": "owner", "platform": "youtube", "title": "YouTube A", "views": 0]),
+            metricVideo("missing", ["creatorId": "owner", "title": "Unmeasured"]),
+            metricVideo("invalid", ["creatorId": "owner", "views": -1]),
+            metricVideo("foreign", ["views": 1000])
+        ]
+        func featured(_ videos: [Video]) -> OutreachEvidence.FeaturedPost? {
+            OutreachEvidence(creator: owner, library: Library(creators: [owner], videos: videos)).post
+        }
+        for offset in rows.indices {
+            let rotated = Array(rows[offset...] + rows[..<offset])
+            for ordered in [rotated, Array(rotated.reversed())] {
+                try expectEqual(featured(ordered)?.title, "TikTok A")
+                try expectEqual(featured(ordered)?.views, 0)
+            }
+        }
+        try expectEqual(featured(Array(rows.suffix(3))), nil)
+    }
+
+    static func testOutreachAttribution() throws {
+        let owner = try decodeCreator(id: "owner", displayName: "Studio",
+                                      accounts: [("tiktok", "primary", 1), ("youtube", "channel", 100)])
+        let smaller = try metricVideo("viral", ["creatorId": "owner", "handle": "primary", "views": 90,
+                                                "title": "Other title", "hookType": "Other hook"])
+        let analysis = CreativeDeconstruction(hookType: "Tutorial", hookSummary: "", creativeFormat: "", marketingAngle: "",
+                                              appRevealTiming: "", cta: "", onScreenHookText: [], transcriptExcerpt: "", generatedByModel: false)
+        let json = String(decoding: try JSONEncoder().encode(analysis), as: UTF8.self)
+        for (tag, expected) in [(" \n", "Tutorial"), (" Manual ", "Manual")] {
+            let featured = try metricVideo("top", ["creatorId": "owner", "platform": "youtube", "handle": "channel",
+                                                   "views": 600, "title": "Top title", "hookType": tag, "deconstructionJson": json])
+            for ordered in [[smaller, featured], [featured, smaller]] {
+                let evidence = OutreachEvidence(creator: owner, library: Library(creators: [owner], videos: ordered))
+                let draft = CreatorOutreachDrafter.instantDraft(evidence: evidence, settings: OutreachSettings(tone: .casualDM))
+                try expectEqual(evidence.post?.ratio, 6)
+                try expectEqual(evidence.post?.hook, expected)
+                try expect(draft.subject.contains("YouTube"), "Wrong account platform")
+                for fact in ["@channel", "Top title", expected.lowercased(), 6.0.formatted(.number.precision(.fractionLength(1))) + "×"] {
+                    try expect(draft.message.contains(fact), "Missing selected post evidence: \(fact)")
+                }
+                for other in ["@primary", "Other title", "other hook"] {
+                    try expect(!draft.message.contains(other), "Another post's evidence leaked into the pitch")
+                }
+            }
+        }
+    }
+
+    static func testOutreachMissingFacts() throws {
+        let owner = try decodeCreator(id: "owner", displayName: "Studio Name", accounts: [])
+        let untitled = try metricVideo("internal-key", ["creatorId": "owner", "platform": "youtube", "handle": "youtube_creator",
+                                                        "views": 11, "title": " ", "topic": "catalog topic"])
+        for videos in [[], [untitled]] {
+            let evidence = OutreachEvidence(creator: owner, library: Library(creators: [owner], videos: videos))
+            try expectEqual(evidence.handle, nil)
+            try expectEqual(evidence.platform, videos.isEmpty ? nil : .youtube)
+            try expectEqual(evidence.post?.title, nil)
+            for tone in OutreachPitchTone.allCases {
+                let draft = CreatorOutreachDrafter.instantDraft(evidence: evidence, settings: OutreachSettings(tone: tone))
+                let text = draft.subject + " " + draft.message
+                try expect(text.contains("Studio Name"), "Missing creator greeting")
+                for unsupported in ["@", "TikTok", "internal-key", "catalog topic", "youtube_creator"] {
+                    try expect(!text.contains(unsupported), "Unsupported pitch text: \(unsupported)")
+                }
+                if videos.isEmpty {
+                    try expect(!text.contains("watch") && !text.contains("enjoyed"), "Implied a reviewed video without evidence")
+                } else {
+                    try expect(text.contains("your video (11 views)"), "Known view count was dropped")
+                }
+            }
+        }
+        let linked = try decodeCreator(id: "linked", displayName: "Studio", accounts: [("youtube", "channel", nil)])
+        let linkedEvidence = OutreachEvidence(creator: linked, library: Library(creators: [linked], videos: []))
+        try expectEqual(linkedEvidence.handle?.display, "@channel")
+        try expectEqual(linkedEvidence.platform, .youtube)
+    }
+
+    static func testOutreachPrompt() throws {
+        let owner = try decodeCreator(id: "owner", displayName: "Studio", accounts: [])
+        let linked = try decodeCreator(id: "owner", displayName: "Studio", accounts: [("tiktok", "owner", 5)])
+        let zero = try metricVideo("owner", ["views": 0])
+        func payload(_ creator: Creator, videos: [Video], product: String) throws -> [String: Any] {
+            let evidence = OutreachEvidence(creator: creator, library: Library(creators: [creator], videos: videos))
+            var editor = OutreachEditor(evidence: evidence)
+            editor.setSettings(tone: .affiliate, productContext: product)
+            editor.editMessage("Current hand edit")
+            editor.startRefinement()
+            let prompt = try require(editor.refinement).prompt()
+            return try require(JSONSerialization.jsonObject(with: Data(prompt.utf8)) as? [String: Any])
+        }
+        let missing = try payload(owner, videos: [], product: " \n ")
+        try expectEqual(Set(missing.keys), ["creatorName", "tone", "productContext", "currentDraft"])
+        try expectEqual(missing["productContext"] as? String, "our mobile app")
+        try expectEqual(missing["currentDraft"] as? String, "Current hand edit")
+        let measured = try payload(linked, videos: [zero], product: " Coffee ")
+        try expectEqual(measured["bestViews"] as? Int, 0)
+        try expectEqual(measured["viewsToFollowersRatio"] as? Double, 0)
+        try expectEqual(measured["creatorHandle"] as? String, "@owner")
+        try expectEqual(measured["productContext"] as? String, "Coffee")
+        try expect(measured["bestVideoTitle"] == nil && measured["topHookStyle"] == nil, "Unknown text must stay absent")
+    }
+
+    static func testOutreachSettings() throws {
+        let owner = try decodeCreator(id: "owner", displayName: "Studio", accounts: [])
+        let evidence = OutreachEvidence(creator: owner, library: Library(creators: [owner], videos: []))
+        for refined in [false, true] {
+            var editor = OutreachEditor(evidence: evidence)
+            editor.setSettings(tone: .paidUGC, productContext: "Coffee")
+            try expect(editor.editableMessage.contains("Coffee"), "Clean draft did not follow the product")
+            let custom = "Keep my coffee wording."
+            if refined {
+                editor.startRefinement()
+                editor.finishRefinement(try editor.draft.refined(subject: "Coffee", message: custom))
+            } else {
+                editor.editMessage(custom)
+            }
+            let saved = editor.draft
+            editor.setSettings(tone: .paidUGC, productContext: " Coffee ")
+            editor.applySettings()
+            try expectEqual(editor.messageForCopy(), custom)
+            editor.setSettings(tone: .affiliate, productContext: "Tea")
+            try expect(editor.hasPendingSettings, "Unapplied settings were lost")
+            try expectEqual(editor.draft, saved)
+            try expectEqual(editor.editableMessage, custom)
+            try expectEqual(editor.messageForCopy(), nil)
+            editor.startRefinement()
+            try expectEqual(editor.refinement, nil)
+            editor.keepCurrentDraft()
+            try expectEqual(editor.messageForCopy(), custom)
+            try expectEqual(editor.productContext, "Coffee")
+            try expectEqual(editor.tone, .paidUGC)
+            editor.setSettings(tone: .affiliate, productContext: "Tea")
+            editor.applySettings()
+            try expectEqual(editor.draft.settings, OutreachSettings(tone: .affiliate, productContext: "Tea"))
+            try expectEqual(editor.draft.evidence, evidence)
+            try expect(editor.messageForCopy()?.contains("Tea") == true, "Explicit replacement ignored the new product")
+            try expect(!editor.draft.generatedByModel && !editor.hasPendingSettings, "Replacement should restore template editing")
+        }
+    }
+
+    static func testOutreachResponse() throws {
+        let owner = try decodeCreator(id: "owner", displayName: "Studio", accounts: [])
+        let base = CreatorOutreachDrafter.instantDraft(evidence: OutreachEvidence(creator: owner, library: Library(creators: [owner], videos: [])))
+        for (subject, message) in [(" ", "Message"), ("Subject", "\n")] {
+            do {
+                _ = try base.refined(subject: subject, message: message)
+                throw TestFailure(description: "An incomplete pitch was accepted")
+            } catch CreatorOutreachDraft.RefinementError.emptyResponse {}
+        }
+        let refined = try base.refined(subject: " Subject ", message: " Body\n")
+        try expectEqual(refined.evidence, base.evidence)
+        try expectEqual(refined.settings, base.settings)
+        try expectEqual(refined.subject, "Subject")
+        try expectEqual(refined.message, "Body")
+        try expect(refined.generatedByModel, "Successful refinement did not reach the draft")
+    }
+
+    @MainActor static func testOutreachCancellation() async throws {
+        let owner = try decodeCreator(id: "owner", displayName: "Studio", accounts: [])
+        var editor = OutreachEditor(evidence: OutreachEvidence(creator: owner, library: Library(creators: [owner], videos: [])))
+        editor.startRefinement()
+        let request = try require(editor.refinement)
+        let gate = AsyncGate()
+        var published = false
+        let task = Task {
+            await CreatorOutreachDrafter.refine(request, current: { editor.refinement }, enhance: { _ in
+                try? await gate.signalStartedAndWait()
+                return (request.draft, nil)
+            }, publish: { _, _ in published = true })
+        }
+        await gate.waitUntilStarted()
+        task.cancel()
+        await task.value
+        try expect(!published, "Cancelled sheet task published a model result")
+
+        let original = editor.editableMessage
+        var copied: String?
+        await CreatorOutreachDrafter.refine(request, current: { editor.refinement }, enhance: { _ in
+            copied = editor.messageForCopy()
+            editor.startRefinement()
+            return (request.draft, "late")
+        }, publish: { _, _ in published = true })
+        try expectEqual(copied, original)
+        try expect(!published && editor.refinement?.id != request.id, "Old completion replaced a newer request for identical text")
+        var calls = 0
+        await CreatorOutreachDrafter.refine(request, current: { editor.refinement }, enhance: { _ in
+            calls += 1
+            return (nil, nil)
+        }, publish: { _, _ in published = true })
+        try expectEqual(calls, 0)
+        try expect(!published, "A superseded request started or published")
     }
 }

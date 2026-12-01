@@ -375,3 +375,15 @@ Check rank provenance and creator agreement before writing a TikTok window. Veri
 | FP-403 | Bind stage to the loaded creator. Keep unsaved notes local to that creator and dispatch stage-only and notes-only writes independently. Verify field preservation and explicit clearing at SQLite and the editor's response to reloads. |
 | FP-404 | At both contact entry points request an atomic note default, applied by SQLite only when the stored note is empty. Test an intervening edit and retry. |
 | FP-405 | Require a nonblank message and a successful clipboard write before invoking the contact action. Keep a failed copy visible for retry. Exercise empty, rejected and successful copies using injected effects. |
+
+## Outreach drafting repairs for the review of aa98e06
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-406 | Select one of the creator's measured posts in a single pass. Prefer most views and then ascending platform and post ID. Exercise permutations, missing views, a measured zero and a foreign post. |
+| FP-407 | Use the selected post's account, title, ratio and first nonblank manual or analyzed hook. Compare two accounts with different view and ratio winners and check both hook sources. |
+| FP-408 | Address the creator by display name when a usable handle is absent. Mention a title only when it exists and use a neutral invitation without a measured post. Inspect all three tones, a placeholder handle and an untitled post. |
+| FP-409 | Encode only known model facts, keeping measured zero, and share the normalized product with the template. Inspect the serialized request without calling the model. |
+| FP-410 | Retain an evidence snapshot for the editor. Update an untouched template immediately. Preserve edited or refined wording when settings change, and require the user to apply the new settings or keep the current ones before copying or refining. Exercise no-op, change, apply and revert sequences. |
+| FP-411 | Validate both returned strings before updating the draft. Exercise blank subject, blank message and valid generated copy, preserving identity and evidence. |
+| FP-412 | Bind refinement to the sheet's task lifetime and captured input. Invalidate it on copy and editor changes. Verify cancellation, superseded input and successful publication through a controlled generator. |
