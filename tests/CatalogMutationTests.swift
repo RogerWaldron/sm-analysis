@@ -399,7 +399,7 @@ extension CatalogTests {
         func bars(_ videos: [Video], _ metric: TrafficCompareMetric) -> [PlatformMetricBar] {
             let chart = PlatformTrafficChartCard(term: "coffee", allTermVideos: videos, selectedPlatform: .constant(.tiktok),
                                                 selectedYouTubeTab: .constant(.all), onScrapePlatform: { _ in })
-            return PlatformTrafficChartCard.compareBars(chart.seriesSummaries, metric: metric)
+            return PlatformTrafficChartCard.compareBars(chart.sample.summaries(now: Date()), metric: metric)
         }
         let zero = try video("zero", views: 0, rate: 0)
         let fast = try video("fast", views: 100, rate: 100)
@@ -1279,5 +1279,112 @@ extension CatalogTests {
         for evidence in ["Research boundary", "Bright flavor", "#tasting", "50 / 50"] {
             try expect(included.contains(evidence) && !expired.contains(evidence), "Report section disagrees at cutoff for \(evidence)")
         }
+    }
+}
+
+extension CatalogTests {
+    private static func trafficVideo(_ id: String, _ fields: [String: Any]) throws -> Video {
+        var raw: [String: Any] = ["platform": "tiktok", "postId": id, "creatorId": id, "handle": id, "checkedAt": 1000]
+        raw.merge(fields) { _, value in value }
+        return try JSONDecoder().decode(Video.self, from: JSONSerialization.data(withJSONObject: raw))
+    }
+
+    @MainActor static func testTrafficMetricEvidence() throws {
+        let now = Date(timeIntervalSince1970: 300_000)
+        let videos = try [
+            trafficVideo("dated", ["publishedAt": 127_200, "views": 100, "viewsPerDay": 100]),
+            trafficVideo("future", ["publishedAt": 300_001, "views": 0, "viewsPerDay": 90]),
+            trafficVideo("organic", ["views": 0, "viewsPerDay": 0]),
+            trafficVideo("ad", ["views": 10, "adOverride": true]),
+            trafficVideo("invalid", ["views": -1, "viewsPerDay": -1]),
+            trafficVideo("missing", [:]),
+        ]
+        let sample = TrafficChartSample(videos: videos, shortFormOnly: false, matchTopN: false)
+        let summaries = sample.summaries(now: now)
+        let bars = PlatformTrafficChartCard.compareBars(summaries, metric: .velocity)
+        try expectEqual(bars.map(\.sampleCount), [2])
+        try expectEqual(bars.map(\.value), [25])
+        let split = PlatformTrafficChartCard.compareBars(summaries, metric: .totalSplit)
+        try expectEqual(split.map(\.value), [100, 10])
+        try expectEqual(split.map(\.sampleCount), [3, 1])
+        try expectEqual(sample.distributionPoints.map(\.views).sorted(), [0, 0, 10, 100])
+        try expect(sample.distributionPoints.allSatisfy { $0.logViews.isFinite }, "Finite distribution coordinates")
+        let trend = sample.trend(calendar: Calendar(identifier: .gregorian))
+        try expectEqual(trend.points.map(\.videoCount), [4])
+        try expectEqual(trend.points.map(\.totalViews), [110])
+
+        let cohort = try [10, 10, 10, 100].enumerated().map { try trafficVideo("p\($0.offset)", ["views": $0.element]) }
+        let distribution = TrafficChartSample(videos: cohort, shortFormOnly: false, matchTopN: false).distributionPoints
+        try expectEqual(distribution.filter { $0.kind == "Outlier" }.map(\.views), [100])
+    }
+
+    static func testMatchedTrafficSample() throws {
+        let videos = try [
+            trafficVideo("a", ["views": 10, "adOverride": true]),
+            trafficVideo("b", ["views": 10]),
+            trafficVideo("long", ["platform": "youtube", "views": 12]),
+            trafficVideo("short", ["platform": "youtube", "handle": "youtube_shorts", "viewsPerDay": 80,
+                                   "snapshots": [["checkedAt": 800, "views": 8]]]),
+        ]
+        for input in [videos, Array(videos.reversed())] {
+            let sample = TrafficChartSample(videos: input, shortFormOnly: false, matchTopN: true)
+            try expectEqual(sample.matchedLimit, 1)
+            let summaries = sample.summaries(now: Date(timeIntervalSince1970: 1000))
+            try expectEqual(summaries.map(\.sponsoredViews), [10, 0, 0])
+            try expectEqual(summaries.map(\.velocityCount), [0, 0, 0])
+            try expectEqual(Set(sample.distributionPoints.map(\.handle.rawValue)), ["a", "long"])
+            try expectEqual(Set(sample.trend(calendar: .current).points.map(\.series)), ["TikTok", "YouTube Long-Form"])
+        }
+        let unmatched = TrafficChartSample(videos: videos, shortFormOnly: true, matchTopN: true)
+        try expectEqual(unmatched.matchedLimit, nil)
+        try expectEqual(unmatched.summaries(now: Date(timeIntervalSince1970: 1000)).map(\.velocityCount), [0, 1])
+    }
+
+    static func testTrafficObservationProvenance() throws {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = try require(TimeZone(secondsFromGMT: 0))
+        let latest: [String: Any] = ["checkedAt": 86_500, "value": 42]
+        func trend(history: [[String: Int]]) throws -> [TrendPoint] {
+            let video = try trafficVideo("post", ["checkedAt": 172_900, "latestTotals": ["views": latest], "snapshots": history])
+            return TrafficChartSample(videos: [video], shortFormOnly: false, matchTopN: false).trend(calendar: utc).points
+        }
+        for history in [[], [["checkedAt": 172_900, "likes": 99]]] {
+            let points = try trend(history: history)
+            try expectEqual(points.map(\.date.timeIntervalSince1970), [86_400])
+            try expectEqual(points.map(\.totalViews), [42])
+        }
+        let points = try trend(history: [["checkedAt": 86_450, "views": 75], ["checkedAt": 300, "views": 35],
+                                         ["checkedAt": 86_500, "views": 42], ["checkedAt": 100, "views": 15]])
+        try expectEqual(points.map(\.totalViews), [35, 42])
+        try expectEqual(points.map(\.videoCount), [1, 1])
+    }
+
+    static func testTrafficCalendarBoundaries() throws {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = try require(TimeZone(secondsFromGMT: 0))
+        var sydney = utc
+        sydney.timeZone = try require(TimeZone(identifier: "Australia/Sydney"))
+        // The repeated 02:30 on 7 April in Sydney follows two measurements straddling local midnight.
+        let times = try ["2024-04-06T12:59:59Z", "2024-04-06T13:00:00Z", "2024-04-06T15:30:00Z", "2024-04-06T16:30:00Z"]
+            .map { try Date($0, strategy: .iso8601).timeIntervalSince1970 }
+        let snapshots = times.enumerated().map { ["checkedAt": $0.element, "views": Double($0.offset + 1)] }
+        let video = try trafficVideo("clock", ["snapshots": snapshots])
+        let daily = TrafficChartSample(videos: [video], shortFormOnly: false, matchTopN: false)
+        try expectEqual(daily.trend(calendar: sydney).points.map(\.totalViews), [1, 4])
+        try expectEqual(daily.trend(calendar: utc).points.map(\.totalViews), [4])
+
+        var japanese = Calendar(identifier: .japanese)
+        japanese.timeZone = utc.timeZone
+        let published = try Date("2018-05-15T12:00:00Z", strategy: .iso8601)
+        let expected = try Date("2018-05-01T00:00:00Z", strategy: .iso8601)
+        let releases = try (1...3).map { try trafficVideo("p\($0)", ["publishedAt": published.timeIntervalSince1970, "views": $0]) }
+        let monthly = TrafficChartSample(videos: releases, shortFormOnly: false, matchTopN: false).trend(calendar: japanese)
+        try expect(monthly.usesPublishDate, "Three valid publication months qualify")
+        try expectEqual(monthly.points.map(\.date), [expected])
+
+        let invalid = try trafficVideo("outside", ["checkedAt": -1e20, "publishedAt": 1e20, "views": 999])
+        let partial = TrafficChartSample(videos: releases.prefix(2) + [invalid], shortFormOnly: false, matchTopN: false).trend(calendar: utc)
+        try expect(!partial.usesPublishDate, "An unsupported date must not count toward publication coverage")
+        try expectEqual(partial.points.map(\.totalViews), [3])
     }
 }

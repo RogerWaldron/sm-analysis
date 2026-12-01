@@ -379,10 +379,10 @@ struct AnalyticsHelpView: View {
                     icon: "chart.bar.xaxis",
                     tint: .cyan
                 ) {
-                    bullet("3-Way Split", "Separates TikTok (cyan), YouTube Shorts (pink), and YouTube Long-Form (red) so 30-second vertical feeds are never averaged together with 10-minute search videos.")
+                    bullet("3-Way Split", "Separates TikTok, YouTube Shorts, and YouTube Long-Form so 30-second vertical feeds are never averaged together with 10-minute search videos.")
                     bullet("Shorts vs TikTok Scope", "Switch the chart scope to Shorts vs TikTok for a pure short-form vertical comparison.")
                     bullet("Match Top-N", "Compares an equal number of top-performing videos (up to 15) from each active series so a deeper 80-video YouTube scrape does not unfairly drag its median down against a 15-video TikTok scrape.")
-                    bullet("Compare · Distribution · Trend", "Use Compare for Median / Organic vs Ads / Views/Day / Ceiling, Distribution for log-scale spread (diamond = median, purple = breakout outlier), and Trend for momentum over publish month or repeat scrapes.")
+                    bullet("Compare · Distribution · Trend", "Use Compare for Median / Organic vs Ads / Views/Day / Ceiling, Distribution for log-scale spread (diamond = median, larger red point = breakout outlier), and Trend for momentum over publish month or repeat scrapes.")
                 }
 
                 card(

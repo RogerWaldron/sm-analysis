@@ -224,7 +224,7 @@ extension CatalogTests {
             }
             let chart = PlatformTrafficChartCard(term: searchTopic, allTermVideos: store.library.videos,
                 selectedPlatform: .constant(.youtube), selectedYouTubeTab: .constant(.all), onScrapePlatform: { _ in })
-            let trend = chart.trendData
+            let trend = chart.sample.trend(calendar: .current)
             try expect(!trend.usesPublishDate, "Expected daily observation mode")
             try expectEqual(trend.points.map(\.totalViews), [120, 200, 300])
             try expectEqual(trend.points.map(\.videoCount), [1, 1, 1])
@@ -236,7 +236,7 @@ extension CatalogTests {
                                 publishedAt: days[id - 1].timeIntervalSince1970)
             }
             let monthly = PlatformTrafficChartCard(term: searchTopic, allTermVideos: videos,
-                selectedPlatform: .constant(.youtube), selectedYouTubeTab: .constant(.all), onScrapePlatform: { _ in }).trendData
+                selectedPlatform: .constant(.youtube), selectedYouTubeTab: .constant(.all), onScrapePlatform: { _ in }).sample.trend(calendar: .current)
             try expect(monthly.usesPublishDate, "Expected publish-month mode")
             try expectEqual(monthly.points.map(\.totalViews), [600])
             try expectEqual(monthly.points.map(\.videoCount), [3])
@@ -460,10 +460,10 @@ extension CatalogTests {
             try expectEqual(videos.first { $0.postId == focusID }?.latestTotals?.views?.value, 0)
             let chart = PlatformTrafficChartCard(term: searchTopic, allTermVideos: videos, selectedPlatform: .constant(.youtube),
                                                  selectedYouTubeTab: .constant(.all), onScrapePlatform: { _ in })
-            let series = try require(chart.seriesSummaries.first { $0.platform == .youtube && $0.totalCount == 3 })
+            let series = try require(chart.sample.summaries(now: Date()).first { $0.platform == .youtube && $0.totalCount == 3 })
             try expectEqual(series.sampledCount, 2)
             try expectEqual(series.medianViews, 5)
-            let trend = chart.trendData
+            let trend = chart.sample.trend(calendar: .current)
             try expectEqual(trend.points.map(\.totalViews), [10])
             try expectEqual(trend.points.map(\.videoCount), [2])
         }
@@ -851,7 +851,7 @@ extension CatalogTests {
                 let video = try require(store.library.videos.first)
                 try expectEqual(video.likes, range.upperBound)
                 let trend = PlatformTrafficChartCard(term: searchTopic, allTermVideos: [video], selectedPlatform: .constant(.youtube),
-                    selectedYouTubeTab: .constant(.all), onScrapePlatform: { _ in }).trendData
+                    selectedYouTubeTab: .constant(.all), onScrapePlatform: { _ in }).sample.trend(calendar: .current)
                 try expectEqual(trend.points.map(\.totalViews), [42])
                 try expectEqual(trend.points.map(\.date), [Calendar.current.startOfDay(for: observed)])
             }

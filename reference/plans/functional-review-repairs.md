@@ -312,3 +312,15 @@ Check rank provenance and creator agreement before writing a TikTok window. Veri
 | FP-365 | Share catalog term identity, picker choices and selection across the Hook Bank and discovered-copy entry points. Check a retained membership, normalized spelling and nearby distinct terms through research outputs. |
 | FP-366 | Capture one clock and one video cohort for a dashboard export. Derive the ranking, outliers, hashtags and quote sources from it. Exercise the report at the inclusive recency endpoint and immediately after it. |
 | FP-367 | Compute a single opportunity report per body evaluation and pass it to the tab count, detail controls and export actions. Inspect those consumers, verify filtered and full-topic report behavior, and compile the app. |
+
+## Traffic chart repairs for the review of c02cb2e
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-368 | Supply one evaluation instant to the shared velocity calculation. Check a stale cached rate, a future publication and observation-only rates including zero. |
+| FP-369 | Use nonnegative counts for all traffic projections and show split totals only for measured series. Exercise negative, missing, zero and positive counts through summaries, points and trends. |
+| FP-370 | Rank measured posts only when matching formats and use post identity to break equal-view ties. Reverse a cutoff fixture and check its selected IDs and totals. |
+| FP-371 | Merge the dated view total with snapshots before selecting the latest measurement per video and day. Exercise missing history, partial history, overlap and a downward correction. Retain the undated legacy fallback at the post check time. |
+| FP-372 | Supply the display calendar and time zone, use its day and month intervals and require each interval to contain its observation. Test a midnight boundary, an older Japanese era and dates outside Foundation’s supported intervals. |
+| FP-373 | Share one sample across the legend and selected chart and keep breakout detection in Distribution. Inspect evaluation sites, verify distribution classifications and compile the app. |
+| FP-374 | Describe series and breakout marks using the chart’s labels and symbols. Verify the help text against the chart bindings. |

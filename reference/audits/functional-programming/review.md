@@ -1246,3 +1246,35 @@ The Hook Bank exports a topic-wide summary and offers separate controls for dril
 | FP-367 | The Hook Bank has one analyzer invocation per body evaluation. The tab count, list and both export actions consume that result. Searching one creator in the request category yielded one visible row while the topic CSV retained all three signals. [View bindings](../../../mac/Catalog/HookBankView.swift#L78) · [Test](../../../tests/CatalogMutationTests.swift#L1246) |
 
 All nine findings are closed in the working tree. The playlist probe, 122 Rust integration tests and 127 Swift catalog test groups passed. The macOS app built and passed strict code-signature verification. Tests used real temporary files and an injected destination picker and error recorder. Visual presentation of the native dialogs was outside the automated checks. Reuse of the Hook Bank report was verified in the view bindings without a rendering benchmark.
+
+## Traffic chart review of c02cb2e
+
+This pass follows Swift catalog and niche traffic charts from the selected videos to their plotted metrics and comparisons.
+
+The dashboard passes session-projected topic videos to PlatformTrafficChartCard. Format and Match N determine the cohort. Compare consumes aggregates, Distribution plots individual counts, and Trend chooses publish months once three sampled videos have dated view measurements. These operations read the catalog and produce display values. The chart owns no writes.
+
+| ID | Finding on the reviewed revision | Specialist |
+| --- | --- | --- |
+| FP-368 | The Views/Day comparison reads only the cached rate from the last library load. A video with 100 views published two days ago and a cached rate of 100 shows 100/day while the dashboard’s shared calculation shows 50/day. | Functional core |
+| FP-369 | A legacy negative view count enters sample sizes, split totals, date totals and the distribution logarithm, even though the median rejects it. Minus one produces an infinite plot coordinate. The split footer also renders zero for a format with no measurements. | Total functions |
+| FP-370 | With two measured formats, Match N takes a prefix even from a third entirely unmeasured format. A rate or historical snapshot in that prefix can then appear as a top-by-views result. Equal views at the cutoff also let input order determine the ad split and the velocity sample. | Function composition |
+| FP-371 | The daily trend ignores a dated latest view total when any snapshots exist. With no snapshots it places that same total on the post’s latest check date, which can belong to a likes-only check. | Temporal invariants |
+| FP-372 | Trend reads Calendar.current and rebuilds months from year and month alone. The resulting month can belong to another era, and chart buckets can disagree with the display time zone. Foundation also returns a clamped calendar interval for a finite Unix timestamp such as 1e20. Reporting that interval invents a date. | Temporal invariants |
+| FP-373 | Every legend summary runs all five breakout passes and discards their only output, an unread count. Distribution runs the detector again. The same render also rebuilds format buckets and sorts the top sample independently for summaries and points. | Lazy evaluation |
+| FP-374 | Traffic help identifies the three series as cyan, pink and red and outliers as purple. The chart binds ink, red and gray to the series and red to outliers. A reader following the help can identify the wrong series. | Function composition |
+
+Verification will exercise the chart projections and their actual display bindings. The existing 15-post cap, three-date threshold and choice of last measured views per video per day are part of the reviewed behavior.
+
+### Repair evidence
+
+| ID | Verified outcome |
+| --- | --- |
+| FP-368 | With the viewing time fixed, 100 views after two days contributed 50/day. A measured observation-only zero contributed 0/day and a future publication contributed no rate. The bar showed 25/day over two measurements. [Calculation](../../../mac/Catalog/PlatformTrafficChartCard.swift#L122) · [Regression](../../../tests/CatalogMutationTests.swift#L1292) |
+| FP-369 | Input counts of 100, 0, 0, 10, −1 and missing produced four finite distribution points, a daily total of 110 and organic/ad bar counts of three and one. The split footer uses the measured sample count for eligibility. [Regression](../../../tests/CatalogMutationTests.swift#L1292) |
+| FP-370 | Reversing two equally viewed TikTok posts at a one-post cutoff selected the same sponsored post. The third, unrankable format contributed neither velocity nor historical points in matched mode. Its independent velocity remained available without matching. Ties use ascending post ID within the format. [Regression](../../../tests/CatalogMutationTests.swift#L1321) |
+| FP-371 | A dated 42-view measurement stayed on its own day with empty history and with a later likes-only snapshot. Overlapping history and a same-day downward correction yielded daily counts of 35 and 42, each for one video. [Trend](../../../mac/Catalog/PlatformTrafficChartCard.swift#L180) · [Regression](../../../tests/CatalogMutationTests.swift#L1343) |
+| FP-372 | The same four observations yielded two daily buckets in Sydney and one in UTC. Both occurrences of Sydney’s repeated 02:30 went into the same local day. A May 2018 publication grouped into May 2018 under the Japanese calendar. Out-of-range dates did not manufacture a plotted day or qualify a cohort for monthly mode. [Regression](../../../tests/CatalogMutationTests.swift#L1362) |
+| FP-373 | The view constructs the selected sample once per body evaluation. The only breakout detector call is inside the distribution projection, and a 100-view post among three 10-view peers retained its breakout marker. Evaluation sites were inspected in source. [View](../../../mac/Catalog/PlatformTrafficChartCard.swift#L277) · [Distribution](../../../mac/Catalog/PlatformTrafficChartCard.swift#L149) |
+| FP-374 | Help now names each series and describes the larger red breakout point. Verified the text against the point size and foreground-style bindings and built the app. [Help](../../../mac/Catalog/HelpView.swift#L383) |
+
+All seven findings are closed in the working tree. The playlist probe, 122 Rust integration tests and 131 Swift catalog test groups passed. The macOS app built and passed strict signature verification. Verification covered chart inputs, plotted values and source bindings. Interactive appearance and render timing were outside this pass.

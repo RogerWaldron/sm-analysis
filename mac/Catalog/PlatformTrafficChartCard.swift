@@ -39,7 +39,7 @@ struct TrafficSeriesSummary: Identifiable {
     let velocityCount: Int
     let medianVelocity: Double
     let maxViews: Double
-    let outlierCount: Int
+    let organicCount: Int
 }
 
 struct PlatformMetricBar: Identifiable {
@@ -50,7 +50,7 @@ struct PlatformMetricBar: Identifiable {
     let sampleCount: Int
 }
 
-private struct DistributionPoint: Identifiable {
+struct DistributionPoint: Identifiable {
     let id: String
     let series: String
     let handle: CreatorHandle
@@ -68,8 +68,171 @@ struct TrendPoint: Identifiable {
     let videoCount: Int
 }
 
+private enum TrafficSeries: String, CaseIterable {
+    case tiktok = "TikTok"
+    case shorts = "YouTube Shorts"
+    case longForm = "YouTube Long-Form"
+
+    init(video: Video) {
+        if video.platform == .tiktok { self = .tiktok }
+        else { self = video.isYouTubeShort ? .shorts : .longForm }
+    }
+
+    var platform: Platform { self == .tiktok ? .tiktok : .youtube }
+    var tint: Color {
+        switch self {
+        case .tiktok: SwissColor.seriesPrimary
+        case .shorts: SwissColor.accent
+        case .longForm: SwissColor.seriesSecondary
+        }
+    }
+}
+
+private extension Video {
+    var trafficViews: Int? { views.flatMap { $0 >= 0 ? $0 : nil } }
+}
+
+struct TrafficChartSample {
+    private let buckets: [(series: TrafficSeries, totalCount: Int, videos: [Video])]
+    let matchedLimit: Int?
+    let availablePlatforms: Set<Platform>
+
+    init(videos: [Video], shortFormOnly: Bool, matchTopN: Bool) {
+        let grouped = Dictionary(grouping: videos, by: TrafficSeries.init(video:))
+        availablePlatforms = Set(grouped.keys.map(\.platform))
+        let series = TrafficSeries.allCases.filter { !shortFormOnly || $0 != .longForm }
+        let measuredCounts = series.map { key in
+            grouped[key, default: []].count { $0.trafficViews != nil }
+        }.filter { $0 > 0 }
+        let limit = matchTopN && measuredCounts.count >= 2 ? measuredCounts.min().map { min($0, 15) } : nil
+        matchedLimit = limit
+        buckets = series.map { key in
+            let all = grouped[key, default: []]
+            guard let limit else { return (key, all.count, all) }
+            let ranked = all.compactMap { video -> (video: Video, views: Int)? in
+                guard let views = video.trafficViews else { return nil }
+                return (video, views)
+            }.sorted { lhs, rhs in
+                lhs.views == rhs.views ? lhs.video.postId < rhs.video.postId : lhs.views > rhs.views
+            }
+            return (key, all.count, ranked.prefix(limit).map(\.video))
+        }
+    }
+
+    func summaries(now: Date) -> [TrafficSeriesSummary] {
+        buckets.map { bucket in
+            let measured = bucket.videos.filter { $0.trafficViews != nil }
+            let views = measured.compactMap(\.views)
+            let organic = measured.filter { !$0.isLikelyAd }
+            let organicViews = organic.compactMap(\.views).reduce(0.0) { $0 + Double($1) }
+            let sponsoredViews = measured.filter(\.isLikelyAd).compactMap(\.views).reduce(0.0) { $0 + Double($1) }
+            let velocities = bucket.videos.compactMap { AnalyticsCore.effectiveViewsPerDay(for: $0, now: now) }
+            return TrafficSeriesSummary(
+                id: bucket.series.rawValue,
+                label: bucket.series.rawValue,
+                platform: bucket.series.platform,
+                tint: bucket.series.tint,
+                totalCount: bucket.totalCount,
+                sampledCount: views.count,
+                medianViews: AnalyticsCore.median(views) ?? 0,
+                totalViews: organicViews + sponsoredViews,
+                organicViews: organicViews,
+                sponsoredViews: sponsoredViews,
+                velocityCount: velocities.count,
+                medianVelocity: AnalyticsCore.median(velocities, includingZero: true) ?? 0,
+                maxViews: Double(views.max() ?? 0),
+                organicCount: organic.count
+            )
+        }
+    }
+
+    var distributionPoints: [DistributionPoint] {
+        var points: [DistributionPoint] = []
+        for bucket in buckets {
+            let slice = bucket.videos
+            let outliers = CohortOutlierDetector.detect(in: slice.map {
+                OutlierMetricItem(id: $0.id, video: $0)
+            })
+            for video in slice {
+                guard let views = video.trafficViews else { continue }
+                let kind: String
+                if outliers[video.id] != nil {
+                    kind = "Outlier"
+                } else if video.isLikelyAd {
+                    kind = "Sponsored / Ad"
+                } else {
+                    kind = "Organic"
+                }
+                points.append(DistributionPoint(
+                    id: "\(bucket.series.rawValue):\(video.id)",
+                    series: bucket.series.rawValue,
+                    handle: video.handle,
+                    title: video.name,
+                    views: views,
+                    logViews: log10(1 + Double(views)),
+                    kind: kind
+                ))
+            }
+        }
+        return points
+    }
+
+    func trend(calendar: Calendar) -> (points: [TrendPoint], usesPublishDate: Bool) {
+        func bucketStart(_ timestamp: Double, unit: Calendar.Component) -> Date? {
+            let date = Date(timeIntervalSince1970: timestamp)
+            guard let interval = calendar.dateInterval(of: unit, for: date),
+                  interval.start <= date, date < interval.end else { return nil }
+            return interval.start
+        }
+
+        let published = buckets.flatMap { bucket in
+            bucket.videos.compactMap { video -> (TrafficSeries, Date, Int)? in
+                guard let views = video.trafficViews, let timestamp = video.publishedAt,
+                      let month = bucketStart(timestamp, unit: .month) else { return nil }
+                return (bucket.series, month, views)
+            }
+        }
+        var totals: [TrafficSeries: [Date: (views: Double, count: Int)]] = [:]
+        func add(_ views: Int, series: TrafficSeries, date: Date) {
+            totals[series, default: [:]][date, default: (0, 0)].views += Double(views)
+            totals[series, default: [:]][date, default: (0, 0)].count += 1
+        }
+        let usePublish = published.count >= 3
+        if usePublish {
+            for (series, month, views) in published { add(views, series: series, date: month) }
+        } else {
+            for bucket in buckets {
+                for video in bucket.videos {
+                    var latestByDay: [Date: (time: Double, views: Int)] = [:]
+                    func observe(_ views: Int?, at time: Double) {
+                        guard let views, views >= 0, let day = bucketStart(time, unit: .day) else { return }
+                        if let previous = latestByDay[day], previous.time > time { return }
+                        latestByDay[day] = (time, views)
+                    }
+                    for snapshot in video.snapshots ?? [] { observe(snapshot.views, at: snapshot.checkedAt) }
+                    if let latest = video.latestTotals?.views {
+                        observe(latest.value, at: latest.checkedAt)
+                    } else {
+                        observe(video.metrics.views, at: video.checkedAt)
+                    }
+                    for (day, last) in latestByDay { add(last.views, series: bucket.series, date: day) }
+                }
+            }
+        }
+        let points = totals.flatMap { series, dates in
+            dates.map { date, total in
+                TrendPoint(id: "\(series.rawValue):\(date.timeIntervalSince1970)", series: series.rawValue,
+                           date: date, totalViews: total.views, videoCount: total.count)
+            }
+        }.sorted { ($0.date, $0.series) < ($1.date, $1.series) }
+        return (points, usePublish)
+    }
+}
+
 struct PlatformTrafficChartCard: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.calendar) private var calendar
+    @Environment(\.timeZone) private var timeZone
     let term: String
     let allTermVideos: [Video]
     @Binding var selectedPlatform: Platform
@@ -81,71 +244,8 @@ struct PlatformTrafficChartCard: View {
     @State private var formatScope: TrafficFormatScope = .allThree
     @State private var matchTopN = true
 
-    private var tiktokVideos: [Video] { allTermVideos.filter { $0.platform == .tiktok } }
-    private var youtubeShortVideos: [Video] { allTermVideos.filter { $0.platform == .youtube && $0.isYouTubeShort } }
-    private var youtubeLongVideos: [Video] { allTermVideos.filter { $0.platform == .youtube && !$0.isYouTubeShort } }
-
-    private var activeSeriesBuckets: [(label: String, platform: Platform, tint: Color, videos: [Video])] {
-        switch formatScope {
-        case .shortFormOnly:
-            return [
-                ("TikTok", .tiktok, SwissColor.seriesPrimary, tiktokVideos),
-                ("YouTube Shorts", .youtube, SwissColor.accent, youtubeShortVideos),
-            ]
-        case .allThree:
-            return [
-                ("TikTok", .tiktok, SwissColor.seriesPrimary, tiktokVideos),
-                ("YouTube Shorts", .youtube, SwissColor.accent, youtubeShortVideos),
-                ("YouTube Long-Form", .youtube, SwissColor.seriesSecondary, youtubeLongVideos),
-            ]
-        }
-    }
-
-    private var matchedSampleLimit: Int? {
-        guard matchTopN else { return nil }
-        let nonEmptyViewCounts = activeSeriesBuckets.map { bucket in
-            bucket.videos.filter { $0.views != nil }.count
-        }.filter { $0 > 0 }
-        guard nonEmptyViewCounts.count >= 2, let minCount = nonEmptyViewCounts.min() else {
-            return nil
-        }
-        return min(minCount, 15)
-    }
-
-    private func sampledVideos(from videos: [Video], limit: Int?) -> [Video] {
-        guard let limit else { return videos }
-        let sorted = videos.sorted { ($0.views ?? -1) > ($1.views ?? -1) }
-        return Array(sorted.prefix(limit))
-    }
-
-    var seriesSummaries: [TrafficSeriesSummary] {
-        let limit = matchedSampleLimit
-        return activeSeriesBuckets.map { bucket in
-            let slice = sampledVideos(from: bucket.videos, limit: limit)
-            let views = slice.compactMap(\.views)
-            let organicViews = slice.filter { !$0.isLikelyAd }.compactMap(\.views).reduce(0.0) { $0 + Double($1) }
-            let sponsoredViews = slice.filter(\.isLikelyAd).compactMap(\.views).reduce(0.0) { $0 + Double($1) }
-            let velocities = slice.compactMap(\.viewsPerDay)
-            let outliers = CohortOutlierDetector.detect(in: slice.map {
-                OutlierMetricItem(id: $0.id, video: $0)
-            })
-            return TrafficSeriesSummary(
-                id: bucket.label,
-                label: bucket.label,
-                platform: bucket.platform,
-                tint: bucket.tint,
-                totalCount: bucket.videos.count,
-                sampledCount: views.count,
-                medianViews: AnalyticsCore.median(views.map(Double.init), includingZero: true) ?? 0,
-                totalViews: organicViews + sponsoredViews,
-                organicViews: organicViews,
-                sponsoredViews: sponsoredViews,
-                velocityCount: velocities.count,
-                medianVelocity: AnalyticsCore.median(velocities, includingZero: true) ?? 0,
-                maxViews: Double(views.max() ?? 0),
-                outlierCount: outliers.count
-            )
-        }
+    var sample: TrafficChartSample {
+        TrafficChartSample(videos: allTermVideos, shortFormOnly: formatScope == .shortFormOnly, matchTopN: matchTopN)
     }
 
     static func compareBars(_ summaries: [TrafficSeriesSummary], metric: TrafficCompareMetric) -> [PlatformMetricBar] {
@@ -158,8 +258,8 @@ struct PlatformTrafficChartCard: View {
         case .totalSplit:
             return samples.flatMap { s in
                 [
-                    PlatformMetricBar(id: "\(s.id)-org", series: s.label, category: "Organic", value: s.organicViews, sampleCount: s.sampledCount),
-                    PlatformMetricBar(id: "\(s.id)-ad", series: s.label, category: "Sponsored / Ad", value: s.sponsoredViews, sampleCount: s.sampledCount),
+                    PlatformMetricBar(id: "\(s.id)-org", series: s.label, category: "Organic", value: s.organicViews, sampleCount: s.organicCount),
+                    PlatformMetricBar(id: "\(s.id)-ad", series: s.label, category: "Sponsored / Ad", value: s.sponsoredViews, sampleCount: s.sampledCount - s.organicCount),
                 ]
             }
         case .velocity:
@@ -173,88 +273,10 @@ struct PlatformTrafficChartCard: View {
         }
     }
 
-    private var distributionPoints: [DistributionPoint] {
-        let limit = matchedSampleLimit
-        var points: [DistributionPoint] = []
-        for bucket in activeSeriesBuckets {
-            let slice = sampledVideos(from: bucket.videos, limit: limit)
-            let outliers = CohortOutlierDetector.detect(in: slice.map {
-                OutlierMetricItem(id: $0.id, video: $0)
-            })
-            for video in slice {
-                guard let views = video.views else { continue }
-                let kind: String
-                if outliers[video.id] != nil {
-                    kind = "Outlier"
-                } else if video.isLikelyAd {
-                    kind = "Sponsored / Ad"
-                } else {
-                    kind = "Organic"
-                }
-                points.append(DistributionPoint(
-                    id: "\(bucket.label):\(video.id)",
-                    series: bucket.label,
-                    handle: video.handle,
-                    title: video.name,
-                    views: views,
-                    logViews: log10(1 + Double(views)),
-                    kind: kind
-                ))
-            }
-        }
-        return points
-    }
-
-    var trendData: (points: [TrendPoint], usesPublishDate: Bool) {
-        let limit = matchedSampleLimit
-        let activePairs: [(series: String, video: Video)] = activeSeriesBuckets.flatMap { bucket in
-            sampledVideos(from: bucket.videos, limit: limit).map { (bucket.label, $0) }
-        }
-        let withPublish = activePairs.filter { $0.video.publishedAt != nil && $0.video.views != nil }
-        let usePublish = withPublish.count >= 3
-        let cal = Calendar.current
-        var buckets: [String: (series: String, date: Date, views: Double, count: Int)] = [:]
-        func add(_ views: Int, series: String, date: Date) {
-            let key = "\(series):\(Int(date.timeIntervalSince1970))"
-            var entry = buckets[key] ?? (series, date, 0, 0)
-            entry.views += Double(views)
-            entry.count += 1
-            buckets[key] = entry
-        }
-
-        if usePublish {
-            for (series, video) in withPublish {
-                guard let published = video.publishedAt, let views = video.views else { continue }
-                let date = Date(timeIntervalSince1970: published)
-                let month = cal.date(from: cal.dateComponents([.year, .month], from: date)) ?? date
-                add(views, series: series, date: month)
-            }
-        } else {
-            for (series, video) in activePairs {
-                if let snapshots = video.snapshots, !snapshots.isEmpty {
-                    var latestByDay: [Date: (time: Double, views: Int)] = [:]
-                    for snapshot in snapshots {
-                        guard let views = snapshot.views else { continue }
-                        let day = cal.startOfDay(for: snapshot.date)
-                        if let latest = latestByDay[day], latest.time > snapshot.checkedAt { continue }
-                        latestByDay[day] = (snapshot.checkedAt, views)
-                    }
-                    for (day, last) in latestByDay { add(last.views, series: series, date: day) }
-                } else if let views = video.views {
-                    let day = cal.startOfDay(for: Date(timeIntervalSince1970: video.checkedAt))
-                    add(views, series: series, date: day)
-                }
-            }
-        }
-        let points = buckets.map { key, val in
-            TrendPoint(id: key, series: val.series, date: val.date, totalViews: val.views, videoCount: val.count)
-        }.sorted { ($0.date, $0.series) < ($1.date, $1.series) }
-        return (points, usePublish)
-    }
-
     var body: some View {
-        let summaries = seriesSummaries
-        let matchedN = matchedSampleLimit
+        let sample = self.sample
+        let summaries = sample.summaries(now: Date())
+        let matchedN = sample.matchedLimit
 
         VStack(alignment: .leading, spacing: 14) {
             SwissSectionHeader(
@@ -275,11 +297,11 @@ struct PlatformTrafficChartCard: View {
                     seriesLegendButton(summary: summary)
                 }
 
-                if tiktokVideos.isEmpty {
+                if !sample.availablePlatforms.contains(.tiktok) {
                     Button("Scrape TikTok") { onScrapePlatform(.tiktok) }
                         .buttonStyle(SwissOutlineButtonStyle(compact: true))
                 }
-                if youtubeShortVideos.isEmpty && youtubeLongVideos.isEmpty {
+                if !sample.availablePlatforms.contains(.youtube) {
                     Button("Scrape YouTube") { onScrapePlatform(.youtube) }
                         .buttonStyle(SwissOutlineButtonStyle(compact: true))
                 }
@@ -312,10 +334,10 @@ struct PlatformTrafficChartCard: View {
                     }
                     .transition(.opacity)
                 } else if viewMode == .distribution {
-                    distributionChartView(summaries: summaries)
+                    distributionChartView(summaries: summaries, points: sample.distributionPoints)
                         .transition(.opacity)
                 } else {
-                    trendChartView
+                    trendChartView(sample: sample)
                         .transition(.opacity)
                 }
             }
@@ -471,7 +493,7 @@ struct PlatformTrafficChartCard: View {
 
             if compareMetric == .totalSplit {
                 HStack(spacing: 16) {
-                    ForEach(summaries) { s in
+                    ForEach(summaries.filter { $0.sampledCount > 0 }) { s in
                         Text("\(s.label)  \(SwissNumber.compact(s.totalViews)) (n=\(s.sampledCount))")
                             .font(SwissFont.microTabular)
                             .foregroundStyle(SwissColor.inkSecondary)
@@ -483,8 +505,7 @@ struct PlatformTrafficChartCard: View {
     }
 
     @ViewBuilder
-    private func distributionChartView(summaries: [TrafficSeriesSummary]) -> some View {
-        let points = distributionPoints
+    private func distributionChartView(summaries: [TrafficSeriesSummary], points: [DistributionPoint]) -> some View {
         let chartHeight: CGFloat = formatScope == .allThree ? 140 : 104
         if points.isEmpty {
             Text("No videos with view counts yet to plot traffic distribution.")
@@ -559,9 +580,15 @@ struct PlatformTrafficChartCard: View {
         }
     }
 
+    private var displayCalendar: Calendar {
+        var result = calendar
+        result.timeZone = timeZone
+        return result
+    }
+
     @ViewBuilder
-    private var trendChartView: some View {
-        let data = trendData
+    private func trendChartView(sample: TrafficChartSample) -> some View {
+        let data = sample.trend(calendar: displayCalendar)
         if data.points.isEmpty {
             Text("No videos with view counts yet to plot traffic over time.")
                 .font(SwissFont.micro)
