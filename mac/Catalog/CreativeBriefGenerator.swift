@@ -19,10 +19,29 @@ struct BriefReferenceItem: Identifiable, Sendable {
     let views: Int?
     let likes: Int?
     let hookType: String?
+    let rankingWindow: RankingWindow
     let creativeFormat: String?
     let cta: String?
     let outlierNote: String?
     let sampleComments: [String]
+}
+
+extension BriefReferenceItem {
+    init(video: Video, outlierNote: String?) {
+        self.init(
+            id: video.postKey.description,
+            platformLabel: video.platformLabel,
+            handle: video.handle.rawValue,
+            title: video.name,
+            url: AnalyticsCore.postURL(for: video)?.absoluteString ?? "https://www.tiktok.com/@\(video.handle)/video/\(video.postId)",
+            views: video.views, likes: video.likes,
+            hookType: video.hookType ?? video.parsedDeconstruction?.hookType,
+            rankingWindow: video.rankingWindow,
+            creativeFormat: video.marketingFormat ?? video.parsedDeconstruction?.creativeFormat,
+            cta: video.ctaText ?? video.parsedDeconstruction?.cta,
+            outlierNote: outlierNote, sampleComments: video.usableComments.map(\.text)
+        )
+    }
 }
 
 struct OpportunityBriefContext: Equatable, Sendable {
@@ -144,6 +163,7 @@ struct CreativeBrief: Identifiable, Sendable {
         lines.append("## Reference Videos")
         for ref in references {
             let stats = [
+                ref.rankingWindow.platform == .youtube ? ref.rankingWindow.displayName : nil,
                 ref.creativeFormat,
                 ref.views.map { "\($0.formatted(.number.notation(.compactName))) views" },
                 ref.outlierNote,
@@ -226,6 +246,7 @@ enum CreativeBriefGenerator {
                 "views": item.views ?? 0,
                 "likes": item.likes ?? 0,
                 "hookType": item.hookType ?? "",
+                "rankingWindow": item.rankingWindow.rawValue,
                 "format": item.creativeFormat ?? "",
                 "cta": item.cta ?? "",
                 "outlier": item.outlierNote ?? "",
@@ -404,8 +425,8 @@ enum CreativeBriefGenerator {
             )
 
         case .mixed:
-            let shortRef = items.first { ($0.creativeFormat ?? "").lowercased().contains("short") }
-            let longRef = items.first { !($0.creativeFormat ?? "").lowercased().contains("short") }
+            let shortRef = items.first { $0.rankingWindow == .youtubeShorts }
+            let longRef = items.first { $0.rankingWindow == .youtubeLong }
             let longNote = longRef.map { "@\($0.handle)" } ?? topHandleNote
             let shortNote = shortRef.map { "@\($0.handle)" } ?? topHandleNote
 

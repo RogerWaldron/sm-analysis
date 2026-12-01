@@ -308,6 +308,9 @@ enum CatalogCommand {
         /// Exclude automatic measurements for a favorite dropped from every tracked window.
         #[arg(long)]
         skip_dropped_favorites: bool,
+        /// Save only while the post topic is still saved at this revision.
+        #[arg(long)]
+        saved_topic_revision: Option<String>,
     },
     /// Update follower/subscriber counts for multiple creators in one transaction.
     SetFollowersBatch { file: PathBuf },
@@ -400,6 +403,9 @@ enum CatalogCommand {
         format: Option<String>,
         #[arg(long)]
         creative_style: Option<String>,
+        /// Override YouTube classification. An empty value restores observed classification.
+        #[arg(long, conflicts_with = "format")]
+        platform_format: Option<String>,
         #[arg(long)]
         hook: Option<String>,
         #[arg(long)]
@@ -1515,7 +1521,7 @@ struct BatchRecordReport {
     errors: Vec<String>,
 }
 
-fn record_batch(db: &mut Connection, file: &Path, skip_dropped_favorites: bool) -> Result<BatchRecordReport> {
+fn record_batch(db: &mut Connection, file: &Path, skip_dropped_favorites: bool, saved_topic_revision: Option<&str>) -> Result<BatchRecordReport> {
     let file = fs::canonicalize(file).context("opening batch creator checks")?;
     let checks: Vec<Check> = crate::read(&file)?;
     let base = file.parent().context("check batch must be a file")?;
@@ -1526,6 +1532,14 @@ fn record_batch(db: &mut Connection, file: &Path, skip_dropped_favorites: bool) 
     for check in checks {
         let plat = check.platform.as_str().to_owned();
         let posts: Vec<_> = check.videos.iter().map(|video| video.post_id.trim().to_owned()).collect();
+        if let Some(revision) = saved_topic_revision {
+            ensure!(check.single_post && check.videos.len() == 1, "topic refresh requires one post per check");
+            let topic = check.videos[0].topic.as_deref().context("topic refresh requires a topic")?;
+            if !tx.prepare_cached("SELECT 1 FROM topic_state JOIN topic_refresh_revision USING(term)
+                WHERE term=catalog_term(?1) AND status='saved' AND revision=?2")?.exists(params![topic, revision])? {
+                continue;
+            }
+        }
         if skip_dropped_favorites {
             ensure!(check.single_post && posts.len() == 1, "automatic measurements require one post per check");
             let frozen = tx.query_row("SELECT EXISTS(SELECT 1 FROM video v
@@ -1824,7 +1838,19 @@ fn recover_check_formats(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn youtube_style(format: &str, analysis: Option<&serde_json::Value>) -> bool {
+    if matches!(format, "YouTube Short" | "YouTube Long-Form") { return false; }
+    let lower = format.to_ascii_lowercase();
+    analysis.and_then(|v| v["creativeFormat"].as_str()) == Some(format)
+        || (!lower.contains("short") && !lower.contains("long"))
+}
+
 fn observe_format(db: &Connection, platform: &str, post: &str, format: &str, at: i64, confirmed: bool) -> Result<bool> {
+    if platform == "youtube" && youtube_style(format, None) {
+        db.execute("UPDATE video SET creative_style=?1 WHERE platform='youtube' AND post=?2 AND creative_style IS NULL",
+            params![format, post])?;
+        return Ok(false);
+    }
     let changed = platform == "youtube" && matches!(format, "YouTube Short" | "YouTube Long-Form")
         && remember_youtube_format(db, post, format, at, confirmed)?;
     // Confirmed evidence outranks inferences. Within a confidence level prefer
@@ -2417,7 +2443,7 @@ fn connect(path: &Path) -> Result<Connection> {
         )?;
         ensure!(empty, "selected database already contains other tables");
         tx.execute_batch(include_str!("schema.sql"))?;
-    } else if app == CREATOR_DB_APP_ID && (1..=32).contains(&version) {
+    } else if app == CREATOR_DB_APP_ID && (1..=33).contains(&version) {
         if version < 2 {
             tx.execute_batch(
                 "ALTER TABLE account_check ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated'));
@@ -2670,7 +2696,7 @@ fn connect(path: &Path) -> Result<Connection> {
     }
     tx.commit()?;
     db.pragma_update(None, "foreign_keys", true)?;
-    if version < 32 {
+    if version < 33 {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prior: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if prior < 20 {
@@ -2755,6 +2781,7 @@ fn connect(path: &Path) -> Result<Connection> {
             }
             tx.execute_batch(include_str!("migrate_v32.sql"))?;
         }
+        if prior < 33 { tx.execute_batch(include_str!("migrate_v33.sql"))?; }
         tx.commit()?;
     }
     if media::configured(&db)?.is_none() {
@@ -2897,8 +2924,8 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             tx.commit()?;
         }
         CatalogCommand::RecordCheck { file } => record(&mut db, &file)?,
-        CatalogCommand::RecordChecks { file, skip_dropped_favorites } => {
-            let report = record_batch(&mut db, &file, skip_dropped_favorites)?;
+        CatalogCommand::RecordChecks { file, skip_dropped_favorites, saved_topic_revision } => {
+            let report = record_batch(&mut db, &file, skip_dropped_favorites, saved_topic_revision.as_deref())?;
             println!("{}", serde_json::to_string(&report)?);
         }
         CatalogCommand::SetFollowersBatch { file } => {
@@ -3108,29 +3135,29 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             cta,
             deconstruction_file,
             creative_style,
+            platform_format,
         } => {
             let deconstruction = deconstruction_file.as_deref().map(read_deconstruction).transpose()?;
-            let clean = |v: Option<String>| {
-                v.as_deref()
-                    .map(str::trim)
-                    .map(str::to_owned)
-            };
-            // Older clients used --format for both the platform classification and the creative style.
-            let legacy_style = format.as_deref().is_some_and(|format| {
-                let format = format.trim();
-                if format.is_empty() || matches!(format, "YouTube Short" | "YouTube Long-Form") {
-                    return false;
-                }
-                let lower = format.to_ascii_lowercase();
-                let from_analysis = deconstruction.as_ref().and_then(|v| v["creativeFormat"].as_str()) == Some(format);
-                from_analysis || (!lower.contains("short") && !lower.contains("long"))
-            });
+            let clean = |v: Option<String>| v.map(|value| value.trim().to_owned());
+            ensure!(platform == Platform::Youtube || platform_format.is_none(), "--platform-format requires YouTube");
+            let platform_format = clean(platform_format);
+            if let Some(value) = platform_format.as_deref() {
+                ensure!(matches!(value, "" | "YouTube Short" | "YouTube Long-Form"), "unknown YouTube platform format");
+            }
+            let format = clean(format);
             let (format, style) = match platform {
-                Platform::Youtube if legacy_style => (None, creative_style.or(format)),
-                Platform::Youtube => (format, creative_style),
-                Platform::Tiktok => (creative_style.or(format), None),
+                Platform::Youtube if format.as_deref().is_some_and(|f| youtube_style(f, deconstruction.as_ref())) =>
+                    (None, creative_style.or(format)),
+                Platform::Youtube => (platform_format.or(format), creative_style),
+                Platform::Tiktok => (clean(creative_style).or(format), None),
             };
-            let updated = db.execute(
+            let brand = clean(brand);
+            let hook = clean(hook);
+            let cta = clean(cta);
+            let style = clean(style);
+            let analysis = deconstruction.map(|analysis| analysis.to_string());
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let updated = tx.execute(
                 "UPDATE video
                  SET brand = NULLIF(COALESCE(?1, brand), ''),
                      creative_format = NULLIF(COALESCE(?2, creative_format), ''),
@@ -3140,18 +3167,24 @@ pub fn run(args: CatalogArgs) -> Result<()> {
                      deconstruction_json = COALESCE(?5, deconstruction_json),
                      creative_style = NULLIF(COALESCE(?8, creative_style), '')
                  WHERE platform=?6 AND post=?7",
-                params![
-                    clean(brand),
-                    clean(format),
-                    clean(hook),
-                    clean(cta),
-                    deconstruction.map(|analysis| analysis.to_string()),
-                    platform.as_str(),
-                    &post_id,
-                    clean(style),
-                ],
+                params![brand, format, hook, cta, analysis, platform.as_str(), post_id, style],
             )?;
             ensure!(updated == 1, "unknown post ID {post_id} on {}", platform.as_str());
+            if platform == Platform::Youtube {
+                // Explicit edits also supersede the copy retained for historical recovery.
+                tx.execute("UPDATE pruned_video SET brand=NULLIF(COALESCE(?1,brand),''),
+                    manual_format=NULLIF(COALESCE(?2,manual_format),''),hook_type=NULLIF(COALESCE(?3,hook_type),''),
+                    cta_text=NULLIF(COALESCE(?4,cta_text),''),deconstruction_json=COALESCE(?5,deconstruction_json),
+                    creative_style=NULLIF(COALESCE(?6,creative_style),'') WHERE post=?7",
+                    params![brand, format, hook, cta, analysis, style, post_id])?;
+                if format.as_deref() == Some("") {
+                    tx.execute("UPDATE video SET creative_format=f.format, format_observed_at=f.checked, format_confirmed=f.confirmed
+                        FROM (SELECT format, checked, confirmed FROM format_observation WHERE platform='youtube' AND post=?1
+                            ORDER BY confirmed DESC,checked DESC,(format='YouTube Long-Form') DESC LIMIT 1) f
+                        WHERE platform='youtube' AND post=?1", [&post_id])?;
+                }
+            }
+            tx.commit()?;
         }
         CatalogCommand::SaveComments { file } => {
             let count = save_comments(&mut db, &file)?;

@@ -730,21 +730,7 @@ struct AdExplorerView: View {
         if case .failed = coordinator.status { coordinator.status = .idle }
         let outliers = adOutliers
         let refs = sourceAds.map { ad in
-            let url = AnalyticsCore.postURL(for: ad)?.absoluteString ?? "https://www.tiktok.com/@\(ad.handle)/video/\(ad.postId)"
-            return BriefReferenceItem(
-                id: ad.postKey.description,
-                platformLabel: ad.platformLabel,
-                handle: ad.handle.rawValue,
-                title: ad.name,
-                url: url,
-                views: ad.views,
-                likes: ad.likes,
-                hookType: ad.hookType ?? ad.parsedDeconstruction?.hookType,
-                creativeFormat: ad.marketingFormat ?? ad.parsedDeconstruction?.creativeFormat,
-                cta: ad.ctaText ?? ad.parsedDeconstruction?.cta,
-                outlierNote: outliers[ad.id]?.best?.badgeText,
-                sampleComments: ad.usableComments.map(\.text)
-            )
+            BriefReferenceItem(video: ad, outlierNote: outliers[ad.id]?.best?.badgeText)
         }
         let topic = selectedTopic ?? selectedBrand ?? sourceAds.first?.topic ?? "Mobile App Ad"
         generatedBrief = CreativeBriefGenerator.instantBrief(
@@ -775,13 +761,38 @@ struct AdTagDraft: Equatable {
                 hook == saved.hook ? nil : hook, cta == saved.cta ? nil : cta)
     }
 
-    func rebased(from original: Self, onto saved: Self) -> Self {
-        guard post == original.post, post == saved.post else { return saved }
+    typealias Field = WritableKeyPath<AdTagDraft, String>
+    private static var fields: [Field] { [\.brand, \.format, \.hook, \.cta] }
+
+    var trimmed: Self {
+        var result = self
+        for field in Self.fields {
+            result[keyPath: field] = self[keyPath: field].trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return result
+    }
+
+    func pendingFields(from original: Self) -> [Field: String] {
+        var pending: [Field: String] = [:]
+        for field in Self.fields where self[keyPath: field] != original[keyPath: field] {
+            pending[field] = self[keyPath: field]
+        }
+        return pending
+    }
+
+    func rebased(from original: Self, onto saved: Self, pending: inout [Field: String]) -> Self {
+        guard post == original.post, post == saved.post else { pending.removeAll(); return saved }
         var result = saved
-        if brand != original.brand { result.brand = brand }
-        if format != original.format { result.format = format }
-        if hook != original.hook { result.hook = hook }
-        if cta != original.cta { result.cta = cta }
+        for field in Self.fields {
+            let edit = self[keyPath: field]
+            if let submitted = pending[field] {
+                let acknowledged = saved[keyPath: field] == submitted
+                if acknowledged { pending[field] = nil }
+                if !acknowledged || edit != submitted { result[keyPath: field] = edit }
+            } else if edit != original[keyPath: field] {
+                result[keyPath: field] = edit
+            }
+        }
         return result
     }
 
@@ -804,6 +815,7 @@ private struct AdInspector: View {
     let onSetAdOverride: (AdOverrideState) async throws -> Void
 
     @State private var baseline: AdTagDraft?
+    @State private var pendingTags: [AdTagDraft.Field: String] = [:]
     @State private var brandDraft = ""
     @State private var formatDraft = ""
     @State private var hookDraft = ""
@@ -1076,7 +1088,7 @@ private struct AdInspector: View {
         .onAppear { syncDrafts() }
         .onChange(of: AdTagDraft(video: video)) { _, saved in
             guard let original = baseline, original.post == saved.post else { syncDrafts(); return }
-            let draft = editedTags.rebased(from: original, onto: saved)
+            let draft = editedTags.rebased(from: original, onto: saved, pending: &pendingTags)
             baseline = saved
             display(draft)
         }
@@ -1111,6 +1123,7 @@ private struct AdInspector: View {
     }
 
     private func syncDrafts() {
+        pendingTags.removeAll()
         let saved = AdTagDraft(video: video)
         baseline = saved
         display(saved)
@@ -1125,8 +1138,10 @@ private struct AdInspector: View {
 
     private func saveTags() {
         guard let baseline else { return }
-        let submitted = editedTags
+        let submitted = editedTags.trimmed
+        display(submitted)
         let changes = submitted.changes(from: baseline)
+        pendingTags = submitted.pendingFields(from: baseline)
         localBusy = true
         inspectorMessage = nil
         inspectorError = nil
@@ -1136,6 +1151,7 @@ private struct AdInspector: View {
                 try await onTagVideo(video, changes.brand, changes.format, changes.hook, changes.cta, nil)
                 inspectorMessage = "Saved tags."
             } catch {
+                pendingTags.removeAll()
                 inspectorError = error.localizedDescription
             }
         }

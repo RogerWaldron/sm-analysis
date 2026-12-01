@@ -251,3 +251,20 @@ Check rank provenance and creator agreement before writing a TikTok window. Veri
 | FP-286 | Preserve dated view measurements for the chart. Cross the 60-check boundary with likes-only observations. |
 | FP-287 | Use independent latest counts for creator totals. Verify total and best views after a sparse refresh. |
 | FP-288 | Compute creator rates over paired posts. Compare disjoint inputs with a genuinely measured high rate. |
+
+## Repairs for the review of 8e769eb
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-327 | Route an empty legacy marketing format to style and provide an explicit platform override. Exercise both clears through the CLI. |
+| FP-328 | Route imported YouTube styles separately and repair affected schema 32 rows. Compare both arrival orders and existing catalogs. |
+| FP-329 | Apply explicit tag edits to the recovery copy in the same transaction. Clear a reacquired post, deliver its historical correction and verify untouched fields also survive. |
+| FP-330 | Check a saved topic’s eligibility inside the import transaction and invalidate older local refreshes across deletion. Gate the response across Delete. |
+| FP-331 | Resolve the batch post from the live store after downloading. Verify analysis receives the attached movie on the first run. |
+| FP-332 | Resolve the inspector selection within its dashboard session and dismiss missing posts. Verify Anonymous and authenticated observations after reload. |
+| FP-333 | Merge acknowledgement against the submitted fields. Exercise clearing the brand again during the save. |
+| FP-334 | Require a regular attachment before staging. Replace it with a directory and compare the published files after rejection. |
+| FP-335 | Use the volume’s case semantics when discovering project folders. Test case-only renames with an ownership collision. |
+| FP-336 | Keep rendered output associated with the export that produced it. Preserve ambiguous originals and exclude obsolete renders from the next standalone folder. Exercise detachment, replacement and repeated export. |
+| FP-337 | Reject lesson retries when the post, analysis or owned target is missing. Delete a post between selection and retry and check batch totals. |
+| FP-338 | Carry YouTube classification independently of creative style into brief references. Check the two creators cited in a mixed brief. |

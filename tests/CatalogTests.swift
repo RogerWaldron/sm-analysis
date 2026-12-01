@@ -134,6 +134,13 @@ private actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Quiet refresh loses eligibility on topic deletion", testDeletedRefresh),
+            ("Dashboard inspection and downloads use current scoped data", testDashboardPostResolution),
+            ("Ad save acknowledgements preserve later edits", testAdSaveAcknowledgement),
+            ("Export rejects a directory attachment", testDirectoryAttachment),
+            ("Case-only project rename and owner collision", testExportFolderCase),
+            ("Detached footage stays with its original render", testRenderedExport),
+            ("Mixed brief keeps both reference creators", testMixedBriefAttribution),
             ("Export folder gaps and unknown source extensions", testExportAfterCollisionMoves),
             ("Topic deletion follows older state writes", testOrderedTopicDeletion),
             ("Measured zeros in traffic bars", testTrafficZeroMeasurements),
@@ -718,7 +725,7 @@ struct CatalogTests {
         let refreshed = CatalogStore(cliRunner: { _ in Data("{}".utf8) }, httpLoader: { req in
             (Data(#"{"data":{"markdown":"No results found"}}"#.utf8),makeHTTPResponse(url:req.url!))
         }, defaults: defaults, now: { now })
-        let saved = try JSONDecoder().decode(Library.self, from: Data(#"{"savedNiches":["coffee"],"videos":[{"platform":"youtube","postId":"abcdefghijk","creatorId":"y","handle":"author","checkedAt":1000,"topic":"coffee"}]}"#.utf8))
+        let saved = try JSONDecoder().decode(Library.self, from: Data(#"{"savedNiches":["coffee"],"savedTopicRevisions":{"coffee":"test-revision"},"videos":[{"platform":"youtube","postId":"abcdefghijk","creatorId":"y","handle":"author","checkedAt":1000,"topic":"coffee"}]}"#.utf8))
         refreshed.library = saved
         let cancelled = Task { await refreshed.runQuietBackgroundRefresh(baseURL:"http://localhost:3002") }
         cancelled.cancel()
@@ -1879,6 +1886,7 @@ struct CatalogTests {
             views: 120_000,
             likes: 6_000,
             hookType: "Demo-first",
+            rankingWindow: .tiktok,
             creativeFormat: "UGC talking head",
             cta: "Link in bio",
             outlierNote: "3.2× views",
@@ -1982,16 +1990,25 @@ struct CatalogTests {
             transcriptExcerpt: "Watch this",
             generatedByModel: false
         )
+        var attachedJSON = risingJSON
+        attachedJSON["downloaded"] = true
+        attachedJSON["moviePath"] = "/tmp/source.mp4"
+        let attached = try JSONDecoder().decode(Video.self, from: JSONSerialization.data(withJSONObject: attachedJSON))
+        var current = risingVideo
         let task = runner.start(
             videos: [risingVideo],
             limit: 5,
             dependencies: BatchDeconstructionDependencies(
                 downloadVideo: { video in
                     await downloadedBox.append(video.postKey)
+                    current = attached
                     return "/tmp/source.mp4"
                 },
-                latestVideo: { _ in risingVideo },
-                deconstruct: { _ in stubDecon },
+                latestVideo: { _ in current },
+                deconstruct: { video in
+                    try expectEqual(video.moviePath, "/tmp/source.mp4")
+                    return stubDecon
+                },
                 reconcileLesson: { _ in },
                 tagVideo: { video, _ in
                     await taggedBox.append(video.postKey)

@@ -176,6 +176,7 @@ enum CatalogClient {
         session: SessionContext,
         now: Date = Date(),
         skipDroppedFavorites: Bool = false,
+        savedTopicRevision: String? = nil,
         runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
     ) async throws -> BatchRecordReport {
         guard !posts.isEmpty else { return BatchRecordReport(saved: 0, errors: []) }
@@ -214,13 +215,16 @@ enum CatalogClient {
             )
         }
 
-        return try await recordChecks(checks, skipDroppedFavorites: skipDroppedFavorites, runner: runner)
+        return try await recordChecks(checks, skipDroppedFavorites: skipDroppedFavorites, savedTopicRevision: savedTopicRevision, runner: runner)
     }
 
-    static func recordChecks(_ checks: [AccountCheckPayload], skipDroppedFavorites: Bool = false, runner: CLICommandRunner) async throws -> BatchRecordReport {
+    static func recordChecks(_ checks: [AccountCheckPayload], skipDroppedFavorites: Bool = false, savedTopicRevision: String? = nil, runner: CLICommandRunner) async throws -> BatchRecordReport {
         guard !checks.isEmpty else { return BatchRecordReport(saved: 0, errors: []) }
         return try await withTempJSONFile(checks) { file in
-            let data = try await runner(["record-checks", file.path] + (skipDroppedFavorites ? ["--skip-dropped-favorites"] : []))
+            var arguments = ["record-checks", file.path]
+            if skipDroppedFavorites { arguments.append("--skip-dropped-favorites") }
+            if let savedTopicRevision { arguments += ["--saved-topic-revision", savedTopicRevision] }
+            let data = try await runner(arguments)
             if let report = try? JSONDecoder().decode(BatchRecordReport.self, from: data),
                (0...checks.count).contains(report.saved) {
                 return report

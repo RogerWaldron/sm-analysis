@@ -270,13 +270,15 @@ enum CreativeDeconstructor {
         } catch { return true }
     }
 
-    static func persistIntoLessonJSON(for video: Video, deconstruction: CreativeDeconstruction) throws {
-        guard let (lessonURL, original) = try ownedLesson(for: video) else { return }
+    @discardableResult
+    static func persistIntoLessonJSON(for video: Video, deconstruction: CreativeDeconstruction) throws -> Bool {
+        guard let (lessonURL, original) = try ownedLesson(for: video) else { return false }
         var json = original
         let encoded = try JSONEncoder().encode(deconstruction)
         json["deconstruction"] = try JSONSerialization.jsonObject(with: encoded)
         let updated = try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys])
         try updated.write(to: lessonURL, options: .atomic)
+        return true
     }
 }
 
@@ -373,7 +375,9 @@ final class BatchDeconstructionRunner {
                     failed: failed
                 )
                 do {
-                    var currentVideo = dependencies.latestVideo(initialVideo.postKey) ?? initialVideo
+                    guard var currentVideo = dependencies.latestVideo(initialVideo.postKey) else {
+                        throw CocoaError(.fileNoSuchFile)
+                    }
                     if currentVideo.deconstruction != nil {
                         try await dependencies.reconcileLesson(currentVideo.postKey)
                         completed += 1
@@ -382,7 +386,10 @@ final class BatchDeconstructionRunner {
                     if !currentVideo.downloaded {
                         _ = try await dependencies.downloadVideo(currentVideo)
                         try Task.checkCancellation()
-                        currentVideo = dependencies.latestVideo(initialVideo.postKey) ?? currentVideo
+                        guard let attached = dependencies.latestVideo(initialVideo.postKey), attached.downloaded else {
+                            throw CocoaError(.fileReadNoSuchFile)
+                        }
+                        currentVideo = attached
                     }
                     let decon = try await dependencies.deconstruct(currentVideo)
                     try Task.checkCancellation()

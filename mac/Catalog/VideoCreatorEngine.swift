@@ -1960,7 +1960,8 @@ enum VideoCreatorWorkspaceIO {
 
         var previewVideoSrc: String? = nil
         var exportVideoSrc: String? = nil
-        if let path = storyboard.sourceVideoPath, fileManager.isReadableFile(atPath: path) {
+        if let path = storyboard.sourceVideoPath, fileManager.isReadableFile(atPath: path),
+           (try? URL(fileURLWithPath: path).resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
             let srcURL = URL(fileURLWithPath: path)
             let ext = srcURL.pathExtension.isEmpty ? "mp4" : srcURL.pathExtension
             let stagedName = "source.\(ext)"
@@ -2018,6 +2019,7 @@ enum VideoCreatorWorkspaceIO {
         guard flock(fd, LOCK_EX) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
 
         let slug = HyperframesHTMLCompiler.slugify(storyboard.title)
+        let caseSensitive = try parentDirectory.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames ?? true
         let entries = try fileManager.contentsOfDirectory(atPath: parentDirectory.path)
         let occupied = Set(entries)
         var suffix = 1
@@ -2029,25 +2031,32 @@ enum VideoCreatorWorkspaceIO {
         var destination = parentDirectory.appending(path: folderName(suffix))
         var template: URL?
         var oldAssets: [String] = []
-        let candidates = entries.compactMap { name -> Int? in
-            if name == slug { return 1 }
+        var previousRender: String?
+        let candidates = entries.compactMap { entry -> (Int, String)? in
+            let name = caseSensitive ? entry : entry.lowercased()
+            if name == slug { return (1, entry) }
             guard name.hasPrefix(slug + "-"), let index = Int(name.dropFirst(slug.count + 1)),
                   index >= 2, folderName(index) == name else { return nil }
-            return index
-        }.sorted()
-        for index in candidates {
-            let candidate = parentDirectory.appending(path: folderName(index))
+            return (index, entry)
+        }.sorted { $0.0 < $1.0 }
+        for (_, name) in candidates {
+            let candidate = parentDirectory.appending(path: name)
             if (try? candidate.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true,
                (try? fileManager.destinationOfSymbolicLink(atPath: candidate.appending(path: "storyboard.json").path)) == nil,
                let data = try? Data(contentsOf: candidate.appending(path: "storyboard.json")),
                let owner = try? JSONDecoder().decode(HyperframesStoryboard.self, from: data), owner.id == storyboard.id {
                 let names = try exportAssets(in: candidate, owner: owner, fileManager: fileManager)
                 let recorded = owner.sourceVideoPath.map(sourceAssetName)
-                let canReplace = names.allSatisfy { $0 == recorded }
-                if template == nil || canReplace {
-                    template = candidate
-                    oldAssets = names
+                // A rendered folder is a snapshot. Its MP4 stays with the exact
+                // project that produced it, including legacy or user-supplied outputs.
+                let outputName = HyperframesHTMLCompiler.slugify(owner.title) + ".mp4"
+                let render = try fileManager.contentsOfDirectory(atPath: candidate.path).first {
+                    (caseSensitive ? $0 : $0.lowercased()) == outputName
                 }
+                let canReplace = render == nil && names.allSatisfy { $0 == recorded }
+                template = candidate
+                oldAssets = names
+                previousRender = render
                 if canReplace { destination = candidate; break }
             }
         }
@@ -2055,6 +2064,7 @@ enum VideoCreatorWorkspaceIO {
         defer { try? fileManager.removeItem(at: projectDir) }
         if let template {
             try fileManager.copyItem(at: template, to: projectDir)
+            if let previousRender { try fileManager.removeItem(at: projectDir.appending(path: previousRender)) }
             for asset in oldAssets {
                 try fileManager.removeItem(at: projectDir.appending(path: "assets").appending(path: asset))
             }
@@ -2067,7 +2077,8 @@ enum VideoCreatorWorkspaceIO {
             let assetsDir = projectDir.appending(path: "assets", directoryHint: .isDirectory)
             try fileManager.createDirectory(at: assetsDir, withIntermediateDirectories: true)
             let source = URL(fileURLWithPath: path).resolvingSymlinksInPath()
-            guard fileManager.isReadableFile(atPath: source.path) else {
+            guard try source.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true,
+                  fileManager.isReadableFile(atPath: source.path) else {
                 throw CocoaError(.fileReadNoSuchFile, userInfo: [NSFilePathErrorKey: path])
             }
             let name = sourceAssetName(path)
@@ -2128,11 +2139,25 @@ enum VideoCreatorWorkspaceIO {
     /// Drains stdout/stderr concurrently without blocking Swift concurrency threads and honors `Task` cancellation.
     static func renderMP4(
         projectDir: URL,
-        outputFilename: String,
+        storyboard: HyperframesStoryboard,
+        npxURL: URL? = nil,
         fileManager: FileManager = .default
     ) async throws -> URL {
+        let outputFilename = HyperframesHTMLCompiler.slugify(storyboard.title) + ".mp4"
         let outputURL = projectDir.appending(path: outputFilename)
-        guard let npxPath = findExecutable("npx", fileManager: fileManager) else {
+        let projectFD = open(projectDir.path, O_RDONLY | O_DIRECTORY)
+        guard projectFD >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        defer { close(projectFD) }
+        let manifest = try Data(contentsOf: projectDir.appending(path: "storyboard.json"))
+        guard try JSONDecoder().decode(HyperframesStoryboard.self, from: manifest) == storyboard else {
+            throw CocoaError(.fileWriteFileExists)
+        }
+        let parent = projectDir.deletingLastPathComponent()
+        let staging = parent.appending(path: ".render-" + UUID().uuidString)
+        try fileManager.createDirectory(at: staging, withIntermediateDirectories: false)
+        defer { try? fileManager.removeItem(at: staging) }
+        let stagedMovie = staging.appending(path: outputFilename)
+        guard let npxPath = npxURL?.path ?? findExecutable("npx", fileManager: fileManager) else {
             throw NSError(
                 domain: "VideoCreator",
                 code: 1,
@@ -2145,7 +2170,7 @@ enum VideoCreatorWorkspaceIO {
             try Task.checkCancellation()
             let process = Process()
             process.executableURL = URL(fileURLWithPath: npxPath)
-            process.arguments = ["--yes", "hyperframes", "render", "--output", outputURL.path]
+            process.arguments = ["--yes", "hyperframes", "render", "--output", stagedMovie.path]
             process.currentDirectoryURL = projectDir
             var env = ProcessInfo.processInfo.environment
             let extraPaths = [
@@ -2197,7 +2222,23 @@ enum VideoCreatorWorkspaceIO {
             if Task.isCancelled {
                 throw CancellationError()
             }
-            if exitStatus == 0 && FileManager.default.fileExists(atPath: outputURL.path) {
+            if exitStatus == 0 {
+                let movie = try stagedMovie.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+                guard movie.isRegularFile == true, (movie.fileSize ?? 0) > 0 else { throw CocoaError(.fileReadCorruptFile) }
+                // An export may replace the project while the renderer is running.
+                // Publish only into the directory this render started with.
+                let parentFD = open(parent.path, O_RDONLY | O_DIRECTORY)
+                guard parentFD >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+                defer { close(parentFD) }
+                guard flock(parentFD, LOCK_EX) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+                var original = stat(), current = stat()
+                guard fstat(projectFD, &original) == 0, lstat(projectDir.path, &current) == 0,
+                      original.st_dev == current.st_dev, original.st_ino == current.st_ino else {
+                    throw NSError(domain: "VideoCreator", code: 2, userInfo: [NSLocalizedDescriptionKey: "The project changed during rendering. Render the current edit again."])
+                }
+                guard renamex_np(stagedMovie.path, outputURL.path, UInt32(RENAME_EXCL)) == 0 else {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
                 return outputURL
             }
             let errText = String(decoding: rawErr, as: UTF8.self)

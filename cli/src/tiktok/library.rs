@@ -393,6 +393,7 @@ pub(super) struct Library {
     niche_suggestions: Vec<NicheSuggestion>,
     niche_creators: Vec<NicheCreator>,
     saved_niches: Vec<String>,
+    saved_topic_revisions: BTreeMap<String, String>,
     archived_topics: Vec<String>,
     opportunity_keywords: Vec<OpportunityKeyword>,
 }
@@ -924,15 +925,17 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
     let mut topic_state_stmt = db.prepare(
-        "SELECT term, status FROM topic_state ORDER BY term",
+        "SELECT term, status, revision FROM topic_state JOIN topic_refresh_revision USING(term) ORDER BY term",
     )?;
     let mut saved_niches = Vec::new();
+    let mut saved_topic_revisions = BTreeMap::new();
     let mut archived_topics = Vec::new();
     for row in topic_state_stmt.query_map([], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
     })? {
-        let (term, status) = row?;
+        let (term, status, revision) = row?;
         if status == "saved" {
+            saved_topic_revisions.insert(term.clone(), revision);
             saved_niches.push(term);
         } else if status == "archived" {
             archived_topics.push(term);
@@ -965,6 +968,7 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
         niche_suggestions,
         niche_creators,
         saved_niches,
+        saved_topic_revisions,
         archived_topics,
         opportunity_keywords,
     })

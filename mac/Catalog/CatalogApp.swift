@@ -549,6 +549,7 @@ struct CatalogView: View {
                 onFetchFollowers: { platform, handles in
                     try await fetchAndSaveFollowers(platform: platform, handles: handles)
                 },
+                batchDeconstruction: { scope in store.batchDeconstruction(in: scope, download: downloadCatalogVideo) },
                 onDownloadVideo: { video in
                     try await downloadCatalogVideo(video)
                 },

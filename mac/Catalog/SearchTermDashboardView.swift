@@ -78,6 +78,7 @@ struct SearchTermDashboardView: View {
     let onSetTracking: (CreatorHandle, Platform, Bool, Bool) async throws -> Void
     let onResolveYouTubeCreators: ([Video], String) async throws -> Int
     let onFetchFollowers: (Platform, [CreatorHandle]) async throws -> Int
+    let batchDeconstruction: @MainActor (SessionDataScope) -> BatchDeconstructionDependencies
     let onDownloadVideo: (Video) async throws -> String
     let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> Void
     let onReconcileLesson: @MainActor (PostKey) async throws -> Void
@@ -107,7 +108,7 @@ struct SearchTermDashboardView: View {
     @State private var copiedOpportunityID: String? = nil
     @State private var overflowHovered = false
     @State private var showDeleteConfirm = false
-    @State private var inspectingVideo: Video?
+    @State private var inspectingPost: PostKey?
     @State private var statusMessage: String?
     @State private var errorMessage: String?
     @State private var dataScope: SessionDataScope = .anonymous
@@ -477,74 +478,15 @@ struct SearchTermDashboardView: View {
         .sheet(item: $generatedBrief) { brief in
             CreativeBriefSheet(brief: brief)
         }
-        .sheet(item: $inspectingVideo) { initialVideo in
-            let video = library.videos.first(where: { $0.postKey == initialVideo.postKey }) ?? initialVideo
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack(alignment: .top) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            SwissKicker("\(video.platformLabel) · @\(video.handle)")
-                            Text(video.name)
-                                .font(.system(size: 16, weight: .bold))
-                                .foregroundStyle(SwissColor.ink)
-                        }
-                        Spacer()
-                        if let onToggleFavorite {
-                            Button {
-                                let nextFav = !video.favorite
-                                Task {
-                                    do {
-                                        try await onToggleFavorite(video, nextFav)
-                                    } catch {
-                                        errorMessage = error.localizedDescription
-                                    }
-                                }
-                            } label: {
-                                Label(video.favorite ? "Favorited" : "Favorite", systemImage: video.favorite ? "star.fill" : "star")
-                            }
-                            .buttonStyle(SwissOutlineButtonStyle(active: video.favorite, compact: true))
-                            .help(video.favorite ? "Keep permanently even if it drops out of Top 100" : "Favorite to preserve in DB if dropped from Top 100")
-                        }
-                        Button("Close") { inspectingVideo = nil }
-                            .buttonStyle(SwissOutlineButtonStyle(compact: true))
-                    }
-                    SwissHairline(strong: true)
-                    if video.downloaded, let path = video.moviePath {
-                        InlineVideoPreview(moviePath: path)
-                    }
-                    SwissKPIStrip(items: [
-                        SwissKPIItem(label: "Views", value: video.views.map { SwissNumber.compact($0) } ?? "—", detail: video.viewsDelta.flatMap { $0 > 0 ? "+\(SwissNumber.compact($0)) delta" : nil } ?? "Total"),
-                        SwissKPIItem(label: "Likes", value: video.likes.map { SwissNumber.compact($0) } ?? "—", detail: video.likeRate.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))% rate" } ?? "—"),
-                        SwissKPIItem(label: "Comments", value: video.comments.map { SwissNumber.compact($0) } ?? "—", detail: "\(video.usableComments.count) mined"),
-                        SwissKPIItem(label: "Shares", value: video.shares.map { SwissNumber.compact($0) } ?? "—", detail: video.isLikelyAd ? "Ad / Sponsored" : "Organic"),
-                        SwissKPIItem(
-                            label: "Weighted Eng.",
-                            value: video.metrics.weightedEngagementRate.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))%" } ?? "—",
-                            detail: video.metrics.engagementRate.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))% std" } ?? "1×L 3×C 5×S"
-                        ),
-                    ])
-                    VideoRankHistoryCard(video: video, term: term, window: activeRankingWindow ?? video.rankingWindow)
-                    SwissHairline()
-                    VideoSnapshotTimelineCard(video: video)
-                    SwissHairline()
-                    VideoCreativeToolsSection(
-                        video: video,
-                        onDownloadVideo: onDownloadVideo,
-                        onTagVideo: onTagVideo,
-                        onReconcileLesson: onReconcileLesson,
-                        onSaveComments: onSaveComments
-                    )
-                    if !video.hashtags.isEmpty {
-                        SwissHairline()
-                        Text(video.hashtags.map { "#\($0)" }.joined(separator: " "))
-                            .font(SwissFont.micro)
-                            .foregroundStyle(SwissColor.inkSecondary)
-                    }
-                }
-                .padding(22)
+        .sheet(isPresented: Binding(
+            get: { inspectingPost != nil },
+            set: { if !$0 { inspectingPost = nil } }
+        )) {
+            if let inspectingPost, let video = library.video(inspectingPost, in: dataScope) {
+                dashboardInspector(video)
+            } else {
+                Color.clear.onAppear { inspectingPost = nil }
             }
-            .frame(minWidth: 500, idealWidth: 580, minHeight: 420, idealHeight: 580)
-            .background(SwissColor.surface)
         }
         .alert("Delete \"\(term)\"?", isPresented: $showDeleteConfirm) {
             Button("Cancel", role: .cancel) {}
@@ -554,6 +496,75 @@ struct SearchTermDashboardView: View {
         } message: {
             Text("This permanently deletes the suggestions and creator search results for \"\(term)\". Videos and their saved media are removed when used only by this topic.")
         }
+    }
+
+    private func dashboardInspector(_ video: Video) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        SwissKicker("\(video.platformLabel) · @\(video.handle)")
+                        Text(video.name)
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundStyle(SwissColor.ink)
+                    }
+                    Spacer()
+                    if let onToggleFavorite {
+                        Button {
+                            let nextFav = !video.favorite
+                            Task {
+                                do {
+                                    try await onToggleFavorite(video, nextFav)
+                                } catch {
+                                    errorMessage = error.localizedDescription
+                                }
+                            }
+                        } label: {
+                            Label(video.favorite ? "Favorited" : "Favorite", systemImage: video.favorite ? "star.fill" : "star")
+                        }
+                        .buttonStyle(SwissOutlineButtonStyle(active: video.favorite, compact: true))
+                        .help(video.favorite ? "Keep permanently even if it drops out of Top 100" : "Favorite to preserve in DB if dropped from Top 100")
+                    }
+                    Button("Close") { inspectingPost = nil }
+                        .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                }
+                SwissHairline(strong: true)
+                if video.downloaded, let path = video.moviePath {
+                    InlineVideoPreview(moviePath: path)
+                }
+                SwissKPIStrip(items: [
+                    SwissKPIItem(label: "Views", value: video.views.map { SwissNumber.compact($0) } ?? "—", detail: video.viewsDelta.flatMap { $0 > 0 ? "+\(SwissNumber.compact($0)) delta" : nil } ?? "Total"),
+                    SwissKPIItem(label: "Likes", value: video.likes.map { SwissNumber.compact($0) } ?? "—", detail: video.likeRate.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))% rate" } ?? "—"),
+                    SwissKPIItem(label: "Comments", value: video.comments.map { SwissNumber.compact($0) } ?? "—", detail: "\(video.usableComments.count) mined"),
+                    SwissKPIItem(label: "Shares", value: video.shares.map { SwissNumber.compact($0) } ?? "—", detail: video.isLikelyAd ? "Ad / Sponsored" : "Organic"),
+                    SwissKPIItem(
+                        label: "Weighted Eng.",
+                        value: video.metrics.weightedEngagementRate.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))%" } ?? "—",
+                        detail: video.metrics.engagementRate.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))% std" } ?? "1×L 3×C 5×S"
+                    ),
+                ])
+                VideoRankHistoryCard(video: video, term: term, window: activeRankingWindow ?? video.rankingWindow)
+                SwissHairline()
+                VideoSnapshotTimelineCard(video: video)
+                SwissHairline()
+                VideoCreativeToolsSection(
+                    video: video,
+                    onDownloadVideo: onDownloadVideo,
+                    onTagVideo: onTagVideo,
+                    onReconcileLesson: onReconcileLesson,
+                    onSaveComments: onSaveComments
+                )
+                if !video.hashtags.isEmpty {
+                    SwissHairline()
+                    Text(video.hashtags.map { "#\($0)" }.joined(separator: " "))
+                        .font(SwissFont.micro)
+                        .foregroundStyle(SwissColor.inkSecondary)
+                }
+            }
+            .padding(22)
+        }
+        .frame(minWidth: 500, idealWidth: 580, minHeight: 420, idealHeight: 580)
+        .background(SwissColor.surface)
     }
 
     private var headerBar: some View {
@@ -1004,7 +1015,7 @@ struct SearchTermDashboardView: View {
 
                         VStack(alignment: .leading, spacing: 2) {
                             Button {
-                                inspectingVideo = video
+                                inspectingPost = video.postKey
                             } label: {
                                 Text(video.name)
                                     .font(SwissFont.bodyStrong)
@@ -1546,7 +1557,7 @@ struct SearchTermDashboardView: View {
                                         SwissTag(match.matchedTrigger, tone: match.category == .frustration ? .accent : .neutral)
                                         Button {
                                             if let target = topBreakoutVideos.first(where: { $0.postKey == match.videoPostKey }) {
-                                                inspectingVideo = target
+                                                inspectingPost = target.postKey
                                             }
                                         } label: {
                                             Text("@\(match.videoHandle) · \(match.videoTitle)")
@@ -1775,23 +1786,7 @@ struct SearchTermDashboardView: View {
     }
 
     private func runBatchDeconstructTop5() {
-        let targets = topBreakoutVideos
-        let deps = BatchDeconstructionDependencies(
-            downloadVideo: { video in
-                try await onDownloadVideo(video)
-            },
-            latestVideo: { key in
-                library.videos.first { $0.postKey == key }
-            },
-            deconstruct: { video in
-                try await CreativeDeconstructor.deconstruct(video: video)
-            },
-            reconcileLesson: onReconcileLesson,
-            tagVideo: { video, decon in
-                try await onTagVideo(video, nil, decon.creativeFormat, decon.hookType, decon.cta, decon)
-            }
-        )
-        deconstructionRunner.start(videos: targets, limit: 5, dependencies: deps)
+        deconstructionRunner.start(videos: topBreakoutVideos, limit: 5, dependencies: batchDeconstruction(dataScope))
     }
 
     private func generateBrief(format: BriefFormat = .shortForm) {
@@ -1822,24 +1817,7 @@ struct SearchTermDashboardView: View {
         }
         errorMessage = nil
         let refs = source.map { video in
-            let url = AnalyticsCore.postURL(for: video)?.absoluteString ?? "https://www.tiktok.com/@\(video.handle)/video/\(video.postId)"
-            let formatTag: String? = video.creativeFormat ?? video.parsedDeconstruction?.creativeFormat ?? (
-                video.platform == .youtube ? (video.isYouTubeShort ? "YouTube Short" : "YouTube Long-Form") : nil
-            )
-            return BriefReferenceItem(
-                id: video.postKey.description,
-                platformLabel: video.platformLabel,
-                handle: video.handle.rawValue,
-                title: video.name,
-                url: url,
-                views: video.views,
-                likes: video.likes,
-                hookType: video.hookType ?? video.parsedDeconstruction?.hookType,
-                creativeFormat: formatTag,
-                cta: video.ctaText ?? video.parsedDeconstruction?.cta,
-                outlierNote: map[video.postKey]?.best?.badgeText,
-                sampleComments: video.usableComments.map(\.text)
-            )
+            BriefReferenceItem(video: video, outlierNote: map[video.postKey]?.best?.badgeText)
         }
         generatedBrief = CreativeBriefGenerator.instantBrief(
             topic: term,

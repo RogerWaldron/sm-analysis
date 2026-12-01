@@ -32,6 +32,7 @@ struct Library: Decodable, Sendable {
     let nicheSuggestions: [SavedNicheSuggestion]
     let nicheCreators: [SavedNicheCreator]
     let savedNiches: [String]?
+    let savedTopicRevisions: [String: String]
     let archivedTopics: [String]?
     let opportunityKeywords: [CustomOpportunityKeyword]
 
@@ -40,7 +41,7 @@ struct Library: Decodable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case mediaFolder, playlists, creators, videos, outliers
-        case nicheSuggestions, nicheCreators, savedNiches, archivedTopics
+        case nicheSuggestions, nicheCreators, savedNiches, savedTopicRevisions, archivedTopics
         case opportunityKeywords
     }
 
@@ -53,6 +54,7 @@ struct Library: Decodable, Sendable {
         nicheSuggestions: [SavedNicheSuggestion] = [],
         nicheCreators: [SavedNicheCreator] = [],
         savedNiches: [String]? = nil,
+        savedTopicRevisions: [String: String] = [:],
         archivedTopics: [String]? = nil,
         opportunityKeywords: [CustomOpportunityKeyword] = []
     ) {
@@ -64,6 +66,7 @@ struct Library: Decodable, Sendable {
         self.nicheSuggestions = nicheSuggestions
         self.nicheCreators = nicheCreators
         self.savedNiches = savedNiches
+        self.savedTopicRevisions = savedTopicRevisions
         self.archivedTopics = archivedTopics
         self.opportunityKeywords = opportunityKeywords
         let indices = Self.buildIndices(creators: creators, nicheCreators: nicheCreators)
@@ -82,6 +85,7 @@ struct Library: Decodable, Sendable {
             nicheSuggestions: try c.decodeIfPresent([SavedNicheSuggestion].self, forKey: .nicheSuggestions) ?? [],
             nicheCreators: try c.decodeIfPresent([SavedNicheCreator].self, forKey: .nicheCreators) ?? [],
             savedNiches: try c.decodeIfPresent([String].self, forKey: .savedNiches),
+            savedTopicRevisions: try c.decodeIfPresent([String: String].self, forKey: .savedTopicRevisions) ?? [:],
             archivedTopics: try c.decodeIfPresent([String].self, forKey: .archivedTopics),
             opportunityKeywords: try c.decodeIfPresent([CustomOpportunityKeyword].self, forKey: .opportunityKeywords) ?? []
         )
@@ -144,6 +148,10 @@ struct Library: Decodable, Sendable {
 
     static func parseCompactFollowerCount(_ raw: String) -> Int? {
         AnalyticsCore.parseCompactCount(raw)
+    }
+
+    func video(_ key: PostKey, in scope: SessionDataScope) -> Video? {
+        videos.first { $0.postKey == key }?.projected(in: scope)
     }
 
     func frozenFavoritePostIDs(forTerm term: String, window: RankingWindow, scope: SessionDataScope) -> Set<String> {
@@ -223,6 +231,7 @@ struct Library: Decodable, Sendable {
             nicheSuggestions: nicheSuggestions.filter { scope.matches($0.session) },
             nicheCreators: nicheCreators.filter { scope.matches($0.session) },
             savedNiches: savedNiches,
+            savedTopicRevisions: savedTopicRevisions,
             archivedTopics: archivedTopics,
             opportunityKeywords: opportunityKeywords
         )

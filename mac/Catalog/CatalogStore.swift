@@ -290,7 +290,9 @@ final class CatalogStore {
     }
 
     func runQuietBackgroundRefresh(baseURL: String) async {
-        let terms = keptNiches
+        let terms = keptNiches.compactMap { term in
+            library.savedTopicRevisions[AnalyticsCore.normalizedTerm(term)].map { (term, $0) }
+        }
         guard !terms.isEmpty, !loadState.isBusy else { return }
         loadState = .backgroundRefreshing("Auto-refreshing \(terms.count) kept niche(s)…")
         defer {
@@ -299,7 +301,7 @@ final class CatalogStore {
             }
         }
         var failures: [String] = []
-        for term in terms {
+        for (term, revision) in terms {
             if Task.isCancelled { break }
             let ttResolved = ResearchSessionStore.resolveSession(forPlatform: .tiktok, term: term, defaults: defaults)
             do {
@@ -313,7 +315,7 @@ final class CatalogStore {
                     outcome.sessionHealth.apply(to: profile, defaults: defaults)
                 }
                 if !outcome.posts.isEmpty {
-                    _ = try await importNichePosts(outcome.posts, topic: term, source: "Auto refresh TikTok", session: ttResolved.context, skipDroppedFavorites: true)
+                    _ = try await importNichePosts(outcome.posts, topic: term, source: "Auto refresh TikTok", session: ttResolved.context, skipDroppedFavorites: true, savedTopicRevision: revision)
                 }
                 if !outcome.collectionSucceeded { failures.append("TikTok (\(term)): incomplete collection") }
             } catch {
@@ -329,7 +331,7 @@ final class CatalogStore {
                     httpLoader: httpLoader
                 )
                 if !ytPosts.isEmpty {
-                    _ = try await importNichePosts(ytPosts, topic: term, source: "Auto refresh YouTube", session: ytResolved.context, skipDroppedFavorites: true)
+                    _ = try await importNichePosts(ytPosts, topic: term, source: "Auto refresh YouTube", session: ytResolved.context, skipDroppedFavorites: true, savedTopicRevision: revision)
                 }
             } catch {
                 failures.append("YouTube (\(term)): \(error.localizedDescription)")
@@ -372,7 +374,7 @@ final class CatalogStore {
         try await downloadVideo(url: url, topic: topic, handle: handle, cookieFile: cookieFile, bucket: .ad)
     }
 
-    func importNichePosts(_ posts: [NichePost], topic: String, source: String, session: SessionContext, skipDroppedFavorites: Bool = false) async throws -> Int {
+    func importNichePosts(_ posts: [NichePost], topic: String, source: String, session: SessionContext, skipDroppedFavorites: Bool = false, savedTopicRevision: String? = nil) async throws -> Int {
         let owners = Dictionary(library.videos.map { ($0.postKey, $0.handle) }, uniquingKeysWith: { _, latest in latest })
         let attributedPosts = posts.map { post in
             guard post.handle.isPlaceholder, let owner = owners[post.postKey], !owner.isPlaceholder else { return post }
@@ -386,6 +388,7 @@ final class CatalogStore {
                 session: session,
                 now: now(),
                 skipDroppedFavorites: skipDroppedFavorites,
+                savedTopicRevision: savedTopicRevision,
                 runner: cliRunner
             )
         }
@@ -393,7 +396,7 @@ final class CatalogStore {
 
         // Automatically backfill missing follower/subscriber counts for newly scraped creators
         // so Views ÷ Followers (V÷FOL) populates immediately without requiring a separate manual click.
-        await backfillMissingFollowers(for: attributedPosts)
+        if report.saved > 0 { await backfillMissingFollowers(for: attributedPosts) }
         return report.saved
     }
 
@@ -645,6 +648,20 @@ final class CatalogStore {
         }
     }
 
+    func batchDeconstruction(in scope: SessionDataScope,
+                             download: @escaping @MainActor (Video) async throws -> String) -> BatchDeconstructionDependencies {
+        BatchDeconstructionDependencies(
+            downloadVideo: download,
+            latestVideo: { key in self.library.video(key, in: scope) },
+            deconstruct: { try await CreativeDeconstructor.deconstruct(video: $0) },
+            reconcileLesson: { try await self.reconcileLesson(for: $0) },
+            tagVideo: { video, analysis in
+                try await self.tagVideo(video, brand: nil, format: analysis.creativeFormat, hook: analysis.hookType,
+                                        cta: analysis.cta, deconstruction: analysis)
+            }
+        )
+    }
+
     func tagVideo(
         _ video: Video,
         brand: String?,
@@ -664,21 +681,24 @@ final class CatalogStore {
                 runner: cliRunner
             )
         }
-        if deconstruction != nil { try publishSavedLesson(for: video.postKey) }
+        if deconstruction != nil { _ = try publishSavedLesson(for: video.postKey) }
     }
 
     func reconcileLesson(for post: PostKey) async throws {
         try await reload()
-        try publishSavedLesson(for: post)
+        guard try publishSavedLesson(for: post) else {
+            throw NSError(domain: "SMAnalysis", code: 1, userInfo: [NSLocalizedDescriptionKey: "The original lesson file is no longer available for this post."])
+        }
     }
 
-    private func publishSavedLesson(for post: PostKey) throws {
-        if let current = library.videos.first(where: { $0.postKey == post }), let saved = current.deconstruction {
-            do { try CreativeDeconstructor.persistIntoLessonJSON(for: current, deconstruction: saved) }
-            catch {
-                throw NSError(domain: "SMAnalysis", code: 1, userInfo: [NSLocalizedDescriptionKey:
-                    "Analysis saved to the catalog. Could not update lesson.json: " + error.localizedDescription])
-            }
+    private func publishSavedLesson(for post: PostKey) throws -> Bool {
+        guard let current = library.videos.first(where: { $0.postKey == post }), let saved = current.deconstruction else {
+            throw NSError(domain: "SMAnalysis", code: 1, userInfo: [NSLocalizedDescriptionKey: "No saved analysis is available for this post."])
+        }
+        do { return try CreativeDeconstructor.persistIntoLessonJSON(for: current, deconstruction: saved) }
+        catch {
+            throw NSError(domain: "SMAnalysis", code: 1, userInfo: [NSLocalizedDescriptionKey:
+                "Analysis saved to the catalog. Could not update lesson.json: " + error.localizedDescription])
         }
     }
 

@@ -1282,12 +1282,11 @@ struct VideoCreatorView: View {
     private func renderMP4ViaCLI() {
         guard let board = storyboard else { return }
         let parentDir = VideoCreatorWorkspaceIO.defaultExportParentDirectory(mediaFolder: library.mediaFolder)
-        let outputName = "\(HyperframesHTMLCompiler.slugify(board.title)).mp4"
 
         coordinator.runOperation(activity: "Exporting & running `npx hyperframes render`…") {
             do {
                 let projectDir = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: parentDir)
-                let mp4URL = try await VideoCreatorWorkspaceIO.renderMP4(projectDir: projectDir, outputFilename: outputName)
+                let mp4URL = try await VideoCreatorWorkspaceIO.renderMP4(projectDir: projectDir, storyboard: board)
                 if Task.isCancelled { return .idle }
                 coordinator.lastExportedFolder = mp4URL
                 return .succeeded("Rendered MP4 to \(mp4URL.lastPathComponent)")

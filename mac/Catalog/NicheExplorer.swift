@@ -2425,9 +2425,6 @@ struct NicheExplorerView: View {
         let outliers = cohortOutliers
         let items = chosen.map { post in
             let matchingVideo = library.videos.first { $0.postKey == post.postKey }
-            let formatTag: String? = matchingVideo?.creativeFormat ?? (
-                post.platform == .youtube ? (post.isYouTubeShort ? "YouTube Short" : "YouTube Long-Form") : nil
-            )
             return BriefReferenceItem(
                 id: post.postKey.description,
                 platformLabel: post.platformLabel,
@@ -2437,7 +2434,8 @@ struct NicheExplorerView: View {
                 views: post.views,
                 likes: post.likes,
                 hookType: matchingVideo?.hookType,
-                creativeFormat: formatTag,
+                rankingWindow: post.platform == .tiktok ? .tiktok : (post.isYouTubeShort ? .youtubeShorts : .youtubeLong),
+                creativeFormat: matchingVideo?.marketingFormat ?? matchingVideo?.parsedDeconstruction?.creativeFormat,
                 cta: matchingVideo?.ctaText,
                 outlierNote: outliers[post.postKey]?.best?.badgeText,
                 sampleComments: matchingVideo?.usableComments.map(\.text) ?? []

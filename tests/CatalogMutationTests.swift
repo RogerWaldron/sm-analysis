@@ -272,7 +272,8 @@ extension CatalogTests {
         var current = AdTagDraft(video: a)
         let old = current
         current = AdTagDraft(video: b)
-        try expectEqual(old.rebased(from: old, onto: current), current)
+        var pending: [AdTagDraft.Field: String] = [:]
+        try expectEqual(old.rebased(from: old, onto: current, pending: &pending), current)
         current.brand = "Acme"
         let edits = current.changes(from: AdTagDraft(video: b))
         try expectEqual(edits.brand, "Acme")
@@ -294,7 +295,7 @@ extension CatalogTests {
             _ = try await runner(["tag-video", "two", "--platform", "youtube", "--creative-style", "POV"])
             try await save("YouTube Long-Form", at: 2000)
             let refreshed = AdTagDraft(video: try require(try await CatalogClient.fetchLibrary(runner: runner).videos.first))
-            let rebased = draft.rebased(from: baseline, onto: refreshed)
+            let rebased = draft.rebased(from: baseline, onto: refreshed, pending: &pending)
             try expectEqual(rebased.brand, "Acme")
             try expectEqual(rebased.format, "POV")
             let changes = rebased.changes(from: refreshed)
@@ -462,7 +463,7 @@ extension CatalogTests {
             try Data([7]).write(to: movie)
             let check = root.appending(path: "check.json")
             let payload: [String: Any] = ["platform":"tiktok", "creator":"alice", "checkedAt":1000, "source":"fixture",
-                "status":"complete", "videos":[["postId":"42", "moviePath":movie.path, "views":42]]]
+                "status":"complete", "videos":[["postId":"42", "topic":"coffee", "moviePath":movie.path, "views":42]]]
             try JSONSerialization.data(withJSONObject: payload).write(to: check)
             _ = try await runner(["record-check", check.path])
             let video = try require(try await CatalogClient.fetchLibrary(runner: runner).videos.first)
@@ -495,6 +496,211 @@ extension CatalogTests {
             let json = try JSONSerialization.jsonObject(with: Data(contentsOf: sidecar)) as? [String: Any]
             try expectEqual((json?["deconstruction"] as? [String: Any])?["transcriptExcerpt"] as? String, "sample")
             try expect(batch.start(videos:[saved], dependencies:deps) == nil, "Already published lesson was retried")
+
+            try FileManager.default.removeItem(at: sidecar)
+            do {
+                try await store.reconcileLesson(for: saved.postKey)
+                throw TestFailure(description: "Retry claimed a missing sidecar")
+            } catch let error as NSError where error.localizedDescription.contains("no longer available") {}
+            try original.write(to: sidecar)
+            _ = try await runner(["delete-topic","coffee"])
+            await batch.start(videos:[saved], dependencies:deps)?.value
+            guard case .finished(0, 1, false, _) = batch.state else {
+                throw TestFailure(description: "Missing post counted as a published lesson")
+            }
+            try expectEqual(try Data(contentsOf: sidecar), original)
+
         }
+    }
+}
+
+extension CatalogTests {
+    @MainActor static func testDeletedRefresh() async throws {
+        try await withCatalog { _, runner in
+            let gate = AsyncGate()
+            let suite = UUID().uuidString, prefs = UserDefaults(suiteName: suite)!
+            defer { prefs.removePersistentDomain(forName: suite) }
+            let html = #"<script type="application/json">{"itemList":[{"id":"11000000000","author":{"uniqueId":"other"},"video":{"duration":20},"desc":"Coffee","stats":{"playCount":999},"createTime":100}]}</script>"#
+            let posts = FirecrawlLocalScraper.parseTopicVideos(from: .init(markdown: "", html: html, links: []), primaryOnly: true)
+            let initial = try await CatalogClient.recordChecks(posts: posts, topic: "coffee", source: "seed", session: .anonymous, now: Date(timeIntervalSince1970: 1000), runner: runner)
+            try expectEqual(initial.saved, 1)
+            try await CatalogClient.setTopicState(term: "coffee", state: .saved, runner: runner)
+            let store = CatalogStore(cliRunner: { args in
+                if args.first == "record-checks" { try await gate.signalStartedAndWait() }
+                return try await runner(args)
+            }, httpLoader: try fixtureLoader(search: html), defaults: prefs, now: { Date(timeIntervalSince1970: 2000) })
+            try await store.reload()
+            try expectEqual(store.keptNiches, ["coffee"])
+            let refresh = Task { await store.runQuietBackgroundRefresh(baseURL: "http://fixture.invalid") }
+            await gate.waitUntilStarted()
+            await store.deleteTopic("coffee")?.value
+            await gate.releaseAll()
+            await refresh.value
+            try expectEqual(store.allSearchTerms, [])
+            try expect(try await CatalogClient.fetchLibrary(runner: runner).videos.isEmpty, "Deleted post returned after refresh")
+        }
+    }
+
+    @MainActor static func testDashboardPostResolution() async throws {
+        try await withCatalog { store, runner in
+            let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            func observe(_ at: Int, views: Int, account: String?) async throws {
+                let file = root.appending(path: "check.json")
+                var body: [String: Any] = ["platform":"tiktok", "creator":"alice", "source":"test", "status":"complete", "singlePost":true,
+                    "checkedAt":at, "videos":[["postId":"42", "title":account ?? "Public", "topic":"coffee", "views":views]]]
+                if let account { body["sessionMode"] = "authenticated"; body["sessionLabel"] = account }
+                try JSONSerialization.data(withJSONObject: body).write(to: file)
+                _ = try await runner(["record-check", file.path])
+            }
+            try await observe(1000, views: 42, account: nil)
+            try await observe(2000, views: 999, account: "Work")
+            try await store.reload()
+            let key = try require(store.library.videos.first).postKey
+            let selected = try require(store.library.video(key, in: .anonymous))
+            try expectEqual(selected.views, 42)
+            try expectEqual(store.library.video(key, in: .account("Work"))?.title, "Work")
+            try expectEqual(store.library.video(key, in: .account("Other"))?.views, nil)
+            let movie = root.appending(path: "download.mp4")
+            let batch = BatchDeconstructionRunner()
+            var dependencies = store.batchDeconstruction(in: .anonymous) { video in
+                try Data([42]).write(to: movie)
+                _ = try await runner(["attach-movie", video.postId, movie.path])
+                try await store.reload()
+                return movie.path
+            }
+            dependencies.deconstruct = { video in
+                try expectEqual(video.views, 42)
+                let path = try require(video.localMedia.fileURL)
+                try expectEqual(try Data(contentsOf: path), Data([42]))
+                return CreativeDeconstruction(hookType:"Demo", hookSummary:"Intro", creativeFormat:"Tutorial", marketingAngle:"coffee",
+                    appRevealTiming:"start", cta:"Try", onScreenHookText:[], transcriptExcerpt:"sample", generatedByModel:false)
+            }
+            await batch.start(videos: [selected], dependencies: dependencies)?.value
+            guard case .finished(1, 0, false, _) = batch.state else { throw TestFailure(description: "Failed first analysis after download") }
+            try expectEqual(store.library.video(key, in: .anonymous)?.deconstruction?.creativeFormat, "Tutorial")
+            await store.deleteTopic("coffee")?.value
+            try expect(store.library.video(key, in: .anonymous) == nil, "Inspector retained deleted selection")
+        }
+    }
+
+    static func testAdSaveAcknowledgement() throws {
+        let initial = AdTagDraft(video: try decodeVideo(platform:"youtube",postId:"42",handle:"alice"))
+        var submission = initial
+        submission.brand = "Acme"
+        var pending = submission.pendingFields(from: initial)
+        var external = initial
+        external.format = "Interview"
+        let undo = initial.rebased(from: initial, onto: external, pending: &pending)
+        try expectEqual(undo.brand, "")
+        try expectEqual(undo.format, "Interview")
+        var acknowledged = external
+        acknowledged.brand = "Acme"
+        let next = undo.rebased(from: external, onto: acknowledged, pending: &pending)
+        try expectEqual(next.changes(from: acknowledged).brand, "")
+        try expect(pending.isEmpty, "Acknowledged edit remained pending")
+    }
+
+    static func testDirectoryAttachment() throws {
+        try withDirectory { root in
+            let movie = root.appending(path: "clip.mov")
+            let original = Data([42])
+            try original.write(to: movie)
+            let board = HyperframesStoryboardGenerator.deterministicStoryboard(script:"Coffee", prompt:"", sourceVideoPath: movie.path)
+            let dir = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: root)
+            try FileManager.default.removeItem(at: movie)
+            try FileManager.default.createDirectory(at: movie, withIntermediateDirectories: false)
+            try Data([7]).write(to: movie.appending(path:"unrelated"))
+            do {
+                _ = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: root)
+                throw TestFailure(description: "Directory published as footage")
+            } catch is CocoaError {}
+            try expectEqual(try Data(contentsOf: dir.appending(path:"assets/source.mov")), original)
+        }
+    }
+
+    static func testExportFolderCase() throws {
+        try withDirectory { root in
+            let fm = FileManager.default
+            var board = HyperframesStoryboardGenerator.deterministicStoryboard(script:"Coffee",prompt:"",sourceVideoPath:nil)
+            board.title = "Coffee"
+            let first = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: root)
+            let renamed = root.appending(path:"COFFEE")
+            try fm.moveItem(at: first, to: renamed)
+            try Data([9]).write(to: renamed.appending(path:"music.txt"))
+            let caseInsensitive = fm.fileExists(atPath: first.path)
+            var other = board
+            other.id = UUID().uuidString
+            let otherDir = try VideoCreatorWorkspaceIO.exportProject(storyboard: other, to: root)
+            let next = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: root)
+            try expect(next != otherDir, "Export used a different board's folder")
+            if caseInsensitive {
+                try expectEqual(next.lastPathComponent, "COFFEE")
+                try expectEqual(try Data(contentsOf: next.appending(path:"music.txt")), Data([9]))
+            } else {
+                try expect(next != renamed, "A distinct case-sensitive name was claimed")
+            }
+        }
+    }
+
+    static func testRenderedExport() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(path: UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let source = root.appending(path:"input.mp4")
+        try Data([42]).write(to:source)
+        let npx = root.appending(path:"fixture-render")
+        try "#!/bin/sh\ncp assets/source.mp4 \"$5\"\n".write(to:npx,atomically:true,encoding:.utf8)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath:npx.path)
+        var board = HyperframesStoryboardGenerator.deterministicStoryboard(script:"Coffee",prompt:"",sourceVideoPath:source.path)
+        board.title = "Coffee"
+        let first = try VideoCreatorWorkspaceIO.exportProject(storyboard:board,to:root)
+        let rendered = try await VideoCreatorWorkspaceIO.renderMP4(projectDir:first,storyboard:board,npxURL:npx)
+        try Data([1]).write(to:first.appending(path:"music.txt"))
+        board.sourceVideoPath = nil
+        let next = try VideoCreatorWorkspaceIO.exportProject(storyboard:board,to:root)
+        try expectEqual(try Data(contentsOf: rendered), Data([42]))
+        try expect(!fm.fileExists(atPath:next.appending(path:"coffee.mp4").path), "Detached render leaked")
+        try expect(!fm.fileExists(atPath:next.appending(path:"assets/source.mp4").path), "Detached source leaked")
+        try expectEqual(try Data(contentsOf: next.appending(path:"music.txt")), Data([1]))
+        try expectEqual(try VideoCreatorWorkspaceIO.exportProject(storyboard:board,to:root), next)
+        board.sourceVideoPath = source.path
+        try Data([17]).write(to:source)
+        let changed = try VideoCreatorWorkspaceIO.exportProject(storyboard:board,to:root)
+        try expect(!fm.fileExists(atPath:changed.appending(path:"coffee.mp4").path), "Replacement inherited an older render")
+        try expectEqual(try Data(contentsOf: changed.appending(path:"assets/source.mp4")), Data([17]))
+
+        // Replace the project directory after the renderer reads the clip but before it publishes.
+        let lateRenderer = """
+        #!/bin/sh
+        set -e
+        cp assets/source.mp4 "$5"
+        mv "$PWD" "$PWD.previous"
+        mkdir "$PWD"
+        """
+        try lateRenderer.write(to: npx, atomically: false, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: npx.path)
+        do {
+            _ = try await VideoCreatorWorkspaceIO.renderMP4(projectDir: changed, storyboard: board, npxURL: npx)
+            throw TestFailure(description: "A superseded render was published")
+        } catch let error as NSError where error.domain == "VideoCreator" && error.code == 2 {}
+        try expect(!fm.fileExists(atPath: changed.appending(path: "coffee.mp4").path), "Late render entered the replacement project")
+    }
+
+    static func testMixedBriefAttribution() throws {
+        let long = try decodeVideo(platform:"youtube",postId:"long",handle:"longmaker",title:"Coffee walkthrough")
+        let analysis = CreativeDeconstruction(hookType:"Demo", hookSummary:"Intro", creativeFormat:"Tutorial", marketingAngle:"coffee",
+            appRevealTiming:"start", cta:"Try", onScreenHookText:[], transcriptExcerpt:"sample", generatedByModel:false)
+        let row: [String: Any] = ["platform":"youtube", "postId":"short", "creatorId":"shortmaker", "handle":"shortmaker",
+            "title":"Coffee #shorts", "checkedAt":100, "deconstructionJson":String(decoding:try JSONEncoder().encode(analysis),as:UTF8.self)]
+        let short = try JSONDecoder().decode(Video.self, from: JSONSerialization.data(withJSONObject:row))
+        try expectEqual(short.deconstruction, analysis)
+        let refs = [long, short].map { BriefReferenceItem(video:$0,outlierNote:nil) }
+        try expectEqual(refs.map(\.rankingWindow), [.youtubeLong,.youtubeShorts])
+        try expectEqual(refs.last?.creativeFormat, "Tutorial")
+        let brief = CreativeBriefGenerator.instantBrief(topic:"coffee",platform:"YouTube",format:.mixed,items:refs)
+        try expect(brief.coreAngle.contains("pillar video (modeled on @longmaker)") && brief.coreAngle.contains("Shorts (modeled on @shortmaker)"), "Incorrect mixed brief references")
     }
 }

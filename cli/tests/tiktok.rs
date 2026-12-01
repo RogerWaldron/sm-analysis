@@ -1492,7 +1492,7 @@ fn upgrading_v11_preserves_scope_and_recovers_chronological_rank() {
     assert_eq!(db.json(&["library"])["nicheCreators"].as_array().unwrap().len(), 2);
     let conn = rusqlite::Connection::open(path).unwrap();
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 32);
+    assert_eq!(version, 33);
 }
 
 #[test]
@@ -4718,4 +4718,90 @@ fn analysis_style_survives_classification_updates_and_legacy_upgrade() {
     let lib = db.json(&["library"]);
     assert_eq!(lib["videos"][0]["creativeFormat"], "YouTube Long-Form");
     assert!(lib["videos"][0]["creativeStyle"].is_null());
+}
+
+#[test]
+fn legacy_style_clear_and_platform_override_clear_target_independent_fields() {
+    let db = Catalog::new();
+    db.save(&json!({"platform":"youtube","creator":"alice","checkedAt":1000,"source":"test","status":"complete",
+        "singlePost":true,"videos":[{"postId":"clip","creativeFormat":"YouTube Short","formatConfirmed":true}]}));
+    let tag = |flag, value| db.ok(&["tag-video", "clip", "--platform", "youtube", flag, value]);
+    let fields = || {
+        let lib = db.json(&["library"]);
+        let video = &lib["videos"][0];
+        json!([video["creativeFormat"], video["creativeStyle"]])
+    };
+    tag("--format", "Tutorial");
+    tag("--format", "");
+    assert_eq!(fields(), json!(["YouTube Short", null]));
+    tag("--creative-style", "Tutorial");
+    tag("--platform-format", "YouTube Long-Form");
+    assert_eq!(fields(), json!(["YouTube Long-Form", "Tutorial"]));
+    tag("--platform-format", "");
+    assert_eq!(fields(), json!(["YouTube Short", "Tutorial"]));
+}
+
+#[test]
+fn imported_styles_and_platform_evidence_agree_across_arrival_order_and_upgrade() {
+    for style_first in [false, true] {
+        let db = Catalog::new();
+        let observe = |format, at| db.save(&json!({"platform":"youtube","creator":"alice","checkedAt":at,
+            "source":"test","singlePost":true,"status":"complete","videos":[{"postId":"clip","creativeFormat":format,"formatConfirmed":true}]}));
+        if style_first { observe("Tutorial", 100); }
+        observe("YouTube Short", 200);
+        if !style_first { observe("Tutorial", 100); }
+        let assert_video = |style: &str| {
+            let library = db.json(&["library"]);
+            assert_eq!(library["videos"][0]["creativeFormat"], "YouTube Short");
+            assert_eq!(library["videos"][0]["creativeStyle"], style);
+        };
+        assert_video("Tutorial");
+
+        // Recreate the version 32 representation that blocked the saved confirmed observation.
+        let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+        conn.execute("UPDATE video SET creative_format='Tutorial',format_observed_at=100,creative_style=?1",
+            [if style_first { None } else { Some("Manual edit") }]).unwrap();
+        conn.execute_batch("PRAGMA user_version=32").unwrap();
+        assert_video(if style_first { "Tutorial" } else { "Manual edit" });
+    }
+}
+
+#[test]
+fn historical_recovery_respects_cleared_and_untouched_tags() {
+    let db = Catalog::new();
+    let observe = |at, topic, title| db.save(&json!({"platform":"youtube","creator":"author","checkedAt":at,
+        "source":"test","singlePost":true,"status":"complete","videos":[{"postId":"v1","topic":topic,"title":title}]}));
+    observe(100, "coffee", "Demo #shorts");
+    db.ok(&["tag-video","v1","--platform","youtube","--brand","Acme","--creative-style","Tutorial","--hook","Question"]);
+    let report = db.sync(200, vec![ranked(2,1)], json!({"term":"coffee","window":"youtube_shorts","complete":true}));
+    assert_eq!(report["prunedCount"], 1);
+    observe(350, "tea", "Demo");
+    db.ok(&["tag-video","v1","--platform","youtube","--brand","New","--creative-style","Walkthrough"]);
+    db.ok(&["tag-video","v1","--platform","youtube","--brand","","--creative-style","","--cta","Try"]);
+    observe(150, "coffee", "A long tutorial");
+    let lib = db.json(&["library"]);
+    let card = lib["videos"].as_array().unwrap().iter().find(|v| v["postId"]=="v1").unwrap();
+    assert_eq!(card["hookType"], "Question");
+    assert_eq!(card["ctaText"], "Try");
+    assert!(card["creativeStyle"].is_null() && card["brand"].is_null());
+    assert_eq!(db.json(&["history","v1","--platform","youtube"]).as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn quiet_import_requires_the_original_saved_topic_revision() {
+    let db = Catalog::new();
+    let rev = || db.json(&["library"])["savedTopicRevisions"]["coffee"].as_str().unwrap().to_owned();
+    db.ok(&["set-topic-state","coffee","--state","saved"]);
+    let old = rev();
+    let path = db.0.path().join("refresh.json");
+    fs::write(&path, json!([{"platform":"tiktok","creator":"author","checkedAt":250,"source":"auto","singlePost":true,
+        "status":"complete","videos":[{"postId":"1","topic":"Coffee","views":25}]}]).to_string()).unwrap();
+    let write = |revision: &str| db.json(&["record-checks",path.to_str().unwrap(),"--saved-topic-revision",revision]);
+    db.ok(&["delete-topic","coffee"]);
+    assert_eq!(write(&old)["saved"], 0);
+    db.ok(&["set-topic-state","coffee","--state","saved"]);
+    assert_ne!(rev(), old);
+    assert_eq!(write(&old)["saved"], 0);
+    assert!(db.json(&["library"])["videos"].as_array().unwrap().is_empty());
+    assert_eq!(write(&rev())["saved"], 1);
 }
