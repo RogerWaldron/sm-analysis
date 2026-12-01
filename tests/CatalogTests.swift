@@ -169,6 +169,12 @@ struct CatalogTests {
             ("Mixed brief keeps both reference creators", testMixedBriefAttribution),
             ("Export folder gaps and unknown source extensions", testExportAfterCollisionMoves),
             ("Topic deletion follows older state writes", testOrderedTopicDeletion),
+            ("Rising Feed read cutoffs by source", testRisingFeedReadScopes),
+            ("Rising Feed disclosure and expiry boundaries", testRisingFeedDisclosureWindow),
+            ("Rising Feed deterministic ranking and filter counts", testRisingFeedRankAndFilters),
+            ("Rising Feed paired engagement evidence", testRisingFeedMetricProvenance),
+            ("Rising Feed topic cohorts and measurement times", testRisingFeedCohortAndEvidenceTimes),
+            ("Rising Feed scoped projection arithmetic", testRisingFeedScopedArithmetic),
             ("Hook keywords and blank manual hints", testHookPatternWords),
             ("Hook pattern medians, ties and takeaways", testHookPatternMeasurements),
             ("Ranked hook samples and model assignment validation", testHookPatternSampleAndResponse),
@@ -262,7 +268,7 @@ struct CatalogTests {
             ("FP totality, algebraic models, combinators & deterministic parsing", testFunctionalInvariantsAndCombinators),
             ("Comment opportunity filter & 3-source analyzer", testCommentOpportunityAnalyzer),
             ("Mention entity rollup, custom keywords, brief pain points & opportunity export", testOpportunitiesBriefsAndExporters),
-            ("RisingFeedBuilder, BatchDeconstructionRunner & CreatorOutreachDrafter", testRisingFeedBatchDeconAndOutreach),
+            ("Rising Feed, BatchDeconstructionRunner & CreatorOutreachDrafter", testRisingFeedBatchDeconAndOutreach),
             ("BatchRefreshRunner happy path & momentum deltas", testBatchRefreshHappyPath),
             ("BatchRefreshRunner partial failure continues cleanly", testBatchRefreshPartialFailure),
             ("Window refresh account identity, rejected entries and observation time", testWindowRefreshEvidence),
@@ -555,9 +561,9 @@ struct CatalogTests {
                 data["adDisclosedAt"] = 3000
             }
             let video = try JSONDecoder().decode(Video.self, from: JSONSerialization.data(withJSONObject:data))
-            let items = RisingFeedBuilder.build(library: Library(videos:[video]), lastSeenAt:2000, now:Date(timeIntervalSince1970:4001))
+            let items = RisingFeedSnapshot(library: Library(videos:[video]), scope: .anonymous, lastSeenAt:2000, now:Date(timeIntervalSince1970:4001)).items
             try expectEqual(items.first?.isUnread, hasDisclosure)
-            let read = RisingFeedBuilder.build(library: Library(videos:[video]), lastSeenAt:3500, now:Date(timeIntervalSince1970:4001))
+            let read = RisingFeedSnapshot(library: Library(videos:[video]), scope: .anonymous, lastSeenAt:3500, now:Date(timeIntervalSince1970:4001)).items
             try expectEqual(read.first?.isUnread, false)
         }
     }
@@ -1962,7 +1968,7 @@ struct CatalogTests {
     private static func testRisingFeedBatchDeconAndOutreach() async throws {
         let now = Date(timeIntervalSince1970: 1_700_500_000)
 
-        // 1. RisingFeedBuilder & unread badge tracking with isolated UserDefaults
+        // 1. Rising Feed & unread badge tracking with isolated UserDefaults
         let risingJSON: [String: Any] = [
             "platform": "tiktok",
             "postId": "rise1",
@@ -1992,9 +1998,10 @@ struct CatalogTests {
         }
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let initialUnread = RisingFeedBuilder.unreadCount(library: lib, lastSeenAt: RisingFeedStore.lastSeenAt(defaults: defaults), now: now)
-        try expectEqual(initialUnread, 1)
-        let feedItems = RisingFeedBuilder.build(library: lib, lastSeenAt: 0, now: now)
+        var reads = RisingFeedReadState(defaults: defaults)
+        let initial = RisingFeedSnapshot(library: lib, scope: .anonymous, lastSeenAt: reads.lastSeenAt(in: .anonymous), now: now)
+        try expectEqual(initial.unreadCount, 1)
+        let feedItems = initial.items
         try expectEqual(feedItems.first?.id, risingVideo.postKey)
         try expect(feedItems.first?.kinds.contains(.momentum) == true, "Must flag positive viewsDelta as momentum")
         try expect(feedItems.first?.kinds.contains(.newAd) == true, "Must flag recent ad")
@@ -2006,8 +2013,8 @@ struct CatalogTests {
         let likesOnlyMetrics = EngagementMetrics(views: 100_000, likes: 4_000, comments: nil, shares: nil)
         try expectEqual(likesOnlyMetrics.engagementRate, likesOnlyMetrics.weightedEngagementRate, "Likes-only videos must match across standard and weighted engagement")
 
-        RisingFeedStore.markAllSeen(now: now, defaults: defaults)
-        try expectEqual(RisingFeedBuilder.unreadCount(library: lib, lastSeenAt: RisingFeedStore.lastSeenAt(defaults: defaults), now: now), 0)
+        reads.markAllSeen(in: .anonymous, through: now, defaults: defaults)
+        try expectEqual(RisingFeedSnapshot(library: lib, scope: .anonymous, lastSeenAt: reads.lastSeenAt(in: .anonymous), now: now).unreadCount, 0)
 
         // 2. BatchDeconstructionRunner downloads missing videos, deconstructs, persists & tags
         let runner = BatchDeconstructionRunner()
@@ -2939,7 +2946,9 @@ struct CatalogTests {
             try expectEqual(scoped.videos.first?.views, views)
             try expectEqual(scoped.videos.first?.observationCount, 1)
             try expect(scoped.videos.first?.viewsDelta == nil, "A single observation cannot establish momentum")
-            try expect(RisingFeedBuilder.build(library: scoped, lastSeenAt: 0).isEmpty, "Cross-account growth must not appear in Rising Feed")
+            let feed = RisingFeedSnapshot(library: library, scope: scope, lastSeenAt: 0, now: Date(timeIntervalSince1970: 2001))
+            try expect(feed.items.isEmpty, "Cross-account growth must not appear in Rising Feed")
+            try expectEqual(feed.unreadCount, 0)
         }
         try expect(library.scoped(to: .account("Personal")).videos.isEmpty, "Unobserved account must have no sample")
     }

@@ -731,12 +731,18 @@ struct Video: Decodable, Identifiable, Sendable {
             result.adDisclosedAt = series.adDisclosedAt
             result.lastObservedAt = series.lastObservedAt ?? latest.checkedAt
             result.firstObservedAt = series.firstObservedAt
-            result.daysActive = Int((result.lastObservedAt - series.firstObservedAt) / 86_400)
+            let elapsed = result.lastObservedAt - series.firstObservedAt
+            result.daysActive = elapsed >= 0 ? Int(exactly: (elapsed / 86_400).rounded(.down)) : nil
             result.observationCount = series.observationCount
             result.viewsPerDay = series.viewsPerDay
             result.latestTotals = series.latestTotals
             result.metrics = EngagementMetrics(views: latest.views, likes: latest.likes, comments: latest.comments, shares: latest.shares)
-            let delta = result.views.flatMap { views in series.previousViews.map { views - $0 } }
+            let delta: Int?
+            if let views = result.views, views >= 0, let previous = series.previousViews, previous >= 0 {
+                delta = views - previous
+            } else {
+                delta = nil
+            }
             let percent = series.previousViews.flatMap { previous in
                 previous > 0 ? delta.map { Double($0) / Double(previous) } : nil
             }

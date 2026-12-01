@@ -336,3 +336,18 @@ Check rank provenance and creator agreement before writing a TikTok window. Veri
 | FP-379 | Use the model only for classification and derive the performance sentence from the displayed bucket measurements. Test partial coverage, measured counts, ties and the denominator used for a comparison. |
 | FP-380 | Give model work an owner tied to its exact classification input and a cancellable view lifetime. Report an unsuccessful attempt and allow retry. Exercise replacement, late completion and cancellation. |
 | FP-381 | Build one ranked sample, group it once per render and use those groups for the chart, takeaway and examples. Inspect the view bindings and compile the app. |
+
+## Rising Feed repairs for the review of 6ce852f
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-382 | Construct one source-specific feed snapshot for the badge, filters, KPI counts and rows. Make the source and evaluation time required inputs. Check mixed-source measurements and filter counts through the shared snapshot. |
+| FP-383 | Store a monotonic read cutoff per source, using the existing global cutoff as a baseline for existing users. Test separate anonymous, aggregate and named sources, equivalent account spellings, restart and clock rollback. |
+| FP-384 | Apply the existing seven-day recency predicate to the disclosure time. Test both inclusive endpoints, adjacent seconds and the read boundary. |
+| FP-385 | Preserve the three ranking criteria and use platform-qualified post identity as the final tie breaker. Reverse a tied cohort larger than the visible limit. |
+| FP-386 | Use the same valid paired observation for the rate and tooltip, retaining measured zero. Check disjoint and partially populated observations, including invalid negative counts. |
+| FP-387 | Group by platform and normalized optional topic. Test a literal “uncategorized” topic, missing and whitespace-only topics and platform isolation. |
+| FP-388 | Require a representable nonnegative elapsed day count and nonnegative measured endpoints for a scoped delta. Exercise extreme, reversed and ordinary inputs through scoped projection. |
+| FP-389 | Check the evidence time for each measurement before cohort detection and for each momentum signal before admission. Verify partial observations on either side of the viewing time and the minimum peer count. |
+| FP-390 | Re-evaluate the shared snapshot on a minute schedule while the workspace is displayed. Advance the evaluation clock through disclosure and expiry and verify the SwiftUI schedule and app build. |
+| FP-391 | Describe the distinct prerequisites in the empty state and label positive deltas as view growth. Check the text against a one-observation ad, two-reading gain and four-post breakout. |

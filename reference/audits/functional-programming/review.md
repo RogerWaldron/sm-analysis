@@ -1310,3 +1310,41 @@ The scope includes selection, deterministic classification, model request and ac
 | FP-381 | The view constructs one ranked sample and calls its grouping function once per evaluation. The model request takes the first 20 from that order. Expanded examples reuse each ranked group. Source inspection verifies those evaluation sites, and the cutoff regression checks the resulting example order. [View binding](../../../mac/Catalog/HookPatternBreakdownCard.swift#L291) |
 
 All seven findings are closed in the working tree. The playlist probe, 122 Rust integration tests and all 135 Swift catalog test groups passed. The macOS app built and its code signature passed strict verification. Model response handling used controlled fixtures. Live Apple Intelligence generation, interactive SwiftUI lifecycle delivery and render timing were outside this verification.
+
+## Rising Feed review of 6ce852f
+
+This pass follows catalog measurements through Rising Feed selection, ranking and presentation. The review covers time inputs, evidence requirements, ordering and their effects on the displayed feed.
+
+| ID | Finding on the reviewed revision | Specialist |
+| --- | --- | --- |
+| FP-382 | The sidebar passes the raw catalog to `unreadCount`. One anonymous observation at 100 views and one account observation at 900 can produce an unread gain of 800. The selected feed correctly finds no gain within either source. The feed also builds and sorts its rows twice with separate clocks for the filter and header. | Function composition and lazy evaluation |
+| FP-383 | Marking one data source read writes a single global timestamp. Reading an anonymous ad clears a named account's unseen ad from the same day. An earlier clock reading can also move the stored cutoff backwards. | Functional core and temporal invariants |
+| FP-384 | The recent-ad check has only a lower bound. An ad disclosed tomorrow appears in today's seven-day feed and stays unread after marking it read. | Temporal invariants |
+| FP-385 | Tied unread status, score and check time leave rows in catalog order. Reversing 61 otherwise identical ads changes which post disappears at the 60-row display limit. | Functional core |
+| FP-386 | The engagement cell divides counts from one observation, while its tooltip describes independently carried-forward totals. A likes-only observation after a views measurement can show an unavailable rate beside a tooltip claiming a complete calculation. | Function composition |
+| FP-387 | The outlier grouping key substitutes the literal topic “uncategorized” for missing topics. Three posts with missing topics at ten views can make a single post from a real niche named “uncategorized” a tenfold breakout. Whitespace-only topics also form a separate cohort from missing topics. | Functional core |
+| FP-388 | `Video.projected(in:)` converts elapsed days directly to `Int` and subtracts unchecked signed counts. A mixed-session record with extreme finite observation times or opposite integer limits can terminate feed evaluation. Reversed dates can also produce negative active days. | Total functions |
+| FP-389 | Positive view deltas and cohort measurements have no upper time bound. A view increase dated tomorrow appears unread today, and a peer measured tomorrow can supply the fourth observation required for a breakout today. | Temporal invariants |
+| FP-390 | The feed has no clock-driven refresh. An idle window can keep an expired ad in its rows and badge until another interaction re-evaluates the view. | Temporal invariants |
+| FP-391 | The empty state advises two refreshes for all signals. A newly disclosed ad qualifies on the first observation, while a breakout needs four measured posts in the same cohort and a qualifying lift. Positive growth between two readings alone also cannot establish acceleration. | Function composition |
+
+CatalogView owns navigation and the read action. The banner selects an observation source, Video projects its measurements, and the outlier detector applies a leave-one-out median and Tukey fence. Review included the sidebar, read persistence, projected arithmetic, per-signal eligibility and timestamps, ranking, filters, KPI counts, rows and empty-state guidance. The catalog supplies the latest measurements and limited history. The review evaluated eligibility against the measurements available in that snapshot.
+
+### Repair evidence
+
+The [repair plan](../../plans/functional-review-repairs.md#rising-feed-repairs-for-the-review-of-6ce852f) was saved before implementation.
+
+| ID | Evidence on the repaired working tree |
+| --- | --- |
+| FP-382 | The same post at 100 anonymous views and 900 account views yielded zero rows and zero unread videos in each selectable source. The sidebar and detail consume the same snapshot. On a multi-signal fixture each filter count equalled its row count. [Scope regression](../../../tests/CatalogTests.swift#L2929) · [Snapshot](../../../mac/Catalog/RisingFeedView.swift#L195) |
+| FP-383 | The legacy cutoff of 100 carried into every source. Acknowledging the anonymous ad left the account ad unread. A stale copy writing an earlier time preserved both later cutoffs across reload. Case and surrounding whitespace identified the same account. The aggregate and named account remained independently readable. [Regression](../../../tests/CatalogMutationTests.swift#L1515) |
+| FP-384 | The ad was absent one second before disclosure, present at disclosure and exactly seven days later, and absent a second after expiry. A read at the exact disclosure time cleared its unread flag. [Boundary regression](../../../tests/CatalogMutationTests.swift#L1548) |
+| FP-385 | Reversing 63 inputs, including duplicate post IDs on different platforms and 62 tied ads, produced the same ordered first 60. The higher-scoring video remained first. [Ranking regression](../../../tests/CatalogMutationTests.swift#L1564) |
+| FP-386 | A likes-only observation with an earlier view total showed 200 views and an unavailable engagement rate in both cell and tooltip. Paired counts of ten likes and 100 views yielded 10%. Negative comments and separately timed shares were excluded. A measured zero remained visible. [Regression](../../../tests/CatalogMutationTests.swift#L1585) |
+| FP-387 | Three peers with missing or blank topics established a tenfold breakout. Neither the named “uncategorized” niche nor another platform contributed a peer or received that breakout. [Cohort regression](../../../tests/CatalogMutationTests.swift#L1605) |
+| FP-388 | Opposite integer limits and dates spanning ±10³⁰⁰ seconds returned absent derived values. Reversed timestamps produced no duration. An ordinary 86,401-second interval produced one day, and a valid drop from Int.max to zero preserved the signed correction. [Projection](../../../mac/Catalog/Library.swift#L734) · [Regression](../../../tests/CatalogMutationTests.swift#L1632) |
+| FP-389 | A future fourth peer produced no breakout until its measurement time. A view gain of 15 appeared exactly when measured, even though the latest likes observation was still in the future. A legacy delta without a current total retained its growth signal. [Measurement regression](../../../tests/CatalogMutationTests.swift#L1605) |
+| FP-390 | Advancing the supplied time across the disclosure window changed both the rows and badge. The workspace requests a fresh snapshot on SwiftUI’s minute schedule. [Clock binding](../../../mac/Catalog/CatalogApp.swift#L235) · [Boundary regression](../../../tests/CatalogMutationTests.swift#L1548) |
+| FP-391 | The empty state explains the separate requirements for growth, disclosure and cohort size. The KPI and command palette describe the measured change as view growth. The disclosure, ranking and cohort fixtures exercise each prerequisite. [Empty state](../../../mac/Catalog/RisingFeedView.swift#L291) |
+
+All ten findings are closed in the working tree. All 141 Swift catalog test groups, the playlist probe and 122 Rust integration tests passed. The macOS app built and passed strict code-signature verification. The idle refresh was checked through deterministic time inputs, the SwiftUI schedule binding and compilation. Interactive delivery in a running window was outside this pass.

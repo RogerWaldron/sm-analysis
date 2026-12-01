@@ -17,7 +17,7 @@ enum SessionDataScope: Hashable, Sendable {
         }
     }
 
-    private static func accountKey(_ label: String) -> String {
+    static func accountKey(_ label: String) -> String {
         label.trimmingCharacters(in: .whitespacesAndNewlines)
             .folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX"))
             .precomposedStringWithCanonicalMapping

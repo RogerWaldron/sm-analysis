@@ -549,7 +549,8 @@ extension CatalogTests {
                                                (3000,nil,8,false),(4000,300,nil,true)] {
                 _ = try await sync(partial(observedPost("Coffee", views: views).updating(likes: likes), at: Double(time)), store: store)
                 if time > 1000 {
-                    let signal = try require(RisingFeedBuilder.build(library: store.library, lastSeenAt: 2500).first)
+                    let signal = try require(RisingFeedSnapshot(library: store.library, scope: .anonymous, lastSeenAt: 2500,
+                                                                     now: Date(timeIntervalSince1970: 4000)).items.first)
                     try expectEqual(signal.kinds, [.momentum])
                     try expectEqual(signal.isUnread, unread)
                 }

@@ -1283,7 +1283,7 @@ extension CatalogTests {
 }
 
 extension CatalogTests {
-    private static func trafficVideo(_ id: String, _ fields: [String: Any]) throws -> Video {
+    private static func metricVideo(_ id: String, _ fields: [String: Any]) throws -> Video {
         var raw: [String: Any] = ["platform": "tiktok", "postId": id, "creatorId": id, "handle": id, "checkedAt": 1000]
         raw.merge(fields) { _, value in value }
         return try JSONDecoder().decode(Video.self, from: JSONSerialization.data(withJSONObject: raw))
@@ -1292,12 +1292,12 @@ extension CatalogTests {
     @MainActor static func testTrafficMetricEvidence() throws {
         let now = Date(timeIntervalSince1970: 300_000)
         let videos = try [
-            trafficVideo("dated", ["publishedAt": 127_200, "views": 100, "viewsPerDay": 100]),
-            trafficVideo("future", ["publishedAt": 300_001, "views": 0, "viewsPerDay": 90]),
-            trafficVideo("organic", ["views": 0, "viewsPerDay": 0]),
-            trafficVideo("ad", ["views": 10, "adOverride": true]),
-            trafficVideo("invalid", ["views": -1, "viewsPerDay": -1]),
-            trafficVideo("missing", [:]),
+            metricVideo("dated", ["publishedAt": 127_200, "views": 100, "viewsPerDay": 100]),
+            metricVideo("future", ["publishedAt": 300_001, "views": 0, "viewsPerDay": 90]),
+            metricVideo("organic", ["views": 0, "viewsPerDay": 0]),
+            metricVideo("ad", ["views": 10, "adOverride": true]),
+            metricVideo("invalid", ["views": -1, "viewsPerDay": -1]),
+            metricVideo("missing", [:]),
         ]
         let sample = TrafficChartSample(videos: videos, shortFormOnly: false, matchTopN: false)
         let summaries = sample.summaries(now: now)
@@ -1313,17 +1313,17 @@ extension CatalogTests {
         try expectEqual(trend.points.map(\.videoCount), [4])
         try expectEqual(trend.points.map(\.totalViews), [110])
 
-        let cohort = try [10, 10, 10, 100].enumerated().map { try trafficVideo("p\($0.offset)", ["views": $0.element]) }
+        let cohort = try [10, 10, 10, 100].enumerated().map { try metricVideo("p\($0.offset)", ["views": $0.element]) }
         let distribution = TrafficChartSample(videos: cohort, shortFormOnly: false, matchTopN: false).distributionPoints
         try expectEqual(distribution.filter { $0.kind == "Outlier" }.map(\.views), [100])
     }
 
     static func testMatchedTrafficSample() throws {
         let videos = try [
-            trafficVideo("a", ["views": 10, "adOverride": true]),
-            trafficVideo("b", ["views": 10]),
-            trafficVideo("long", ["platform": "youtube", "views": 12]),
-            trafficVideo("short", ["platform": "youtube", "handle": "youtube_shorts", "viewsPerDay": 80,
+            metricVideo("a", ["views": 10, "adOverride": true]),
+            metricVideo("b", ["views": 10]),
+            metricVideo("long", ["platform": "youtube", "views": 12]),
+            metricVideo("short", ["platform": "youtube", "handle": "youtube_shorts", "viewsPerDay": 80,
                                    "snapshots": [["checkedAt": 800, "views": 8]]]),
         ]
         for input in [videos, Array(videos.reversed())] {
@@ -1345,7 +1345,7 @@ extension CatalogTests {
         utc.timeZone = try require(TimeZone(secondsFromGMT: 0))
         let latest: [String: Any] = ["checkedAt": 86_500, "value": 42]
         func trend(history: [[String: Int]]) throws -> [TrendPoint] {
-            let video = try trafficVideo("post", ["checkedAt": 172_900, "latestTotals": ["views": latest], "snapshots": history])
+            let video = try metricVideo("post", ["checkedAt": 172_900, "latestTotals": ["views": latest], "snapshots": history])
             return TrafficChartSample(videos: [video], shortFormOnly: false, matchTopN: false).trend(calendar: utc).points
         }
         for history in [[], [["checkedAt": 172_900, "likes": 99]]] {
@@ -1368,7 +1368,7 @@ extension CatalogTests {
         let times = try ["2024-04-06T12:59:59Z", "2024-04-06T13:00:00Z", "2024-04-06T15:30:00Z", "2024-04-06T16:30:00Z"]
             .map { try Date($0, strategy: .iso8601).timeIntervalSince1970 }
         let snapshots = times.enumerated().map { ["checkedAt": $0.element, "views": Double($0.offset + 1)] }
-        let video = try trafficVideo("clock", ["snapshots": snapshots])
+        let video = try metricVideo("clock", ["snapshots": snapshots])
         let daily = TrafficChartSample(videos: [video], shortFormOnly: false, matchTopN: false)
         try expectEqual(daily.trend(calendar: sydney).points.map(\.totalViews), [1, 4])
         try expectEqual(daily.trend(calendar: utc).points.map(\.totalViews), [4])
@@ -1377,12 +1377,12 @@ extension CatalogTests {
         japanese.timeZone = utc.timeZone
         let published = try Date("2018-05-15T12:00:00Z", strategy: .iso8601)
         let expected = try Date("2018-05-01T00:00:00Z", strategy: .iso8601)
-        let releases = try (1...3).map { try trafficVideo("p\($0)", ["publishedAt": published.timeIntervalSince1970, "views": $0]) }
+        let releases = try (1...3).map { try metricVideo("p\($0)", ["publishedAt": published.timeIntervalSince1970, "views": $0]) }
         let monthly = TrafficChartSample(videos: releases, shortFormOnly: false, matchTopN: false).trend(calendar: japanese)
         try expect(monthly.usesPublishDate, "Three valid publication months qualify")
         try expectEqual(monthly.points.map(\.date), [expected])
 
-        let invalid = try trafficVideo("outside", ["checkedAt": -1e20, "publishedAt": 1e20, "views": 999])
+        let invalid = try metricVideo("outside", ["checkedAt": -1e20, "publishedAt": 1e20, "views": 999])
         let partial = TrafficChartSample(videos: releases.prefix(2) + [invalid], shortFormOnly: false, matchTopN: false).trend(calendar: utc)
         try expect(!partial.usesPublishDate, "An unsupported date must not count toward publication coverage")
         try expectEqual(partial.points.map(\.totalViews), [3])
@@ -1508,5 +1508,145 @@ extension CatalogTests {
         state.cancel()
         state.finish(first, assignments: values)
         try expectEqual(state.assignments(for: a), [:])
+    }
+}
+
+extension CatalogTests {
+    @MainActor static func testRisingFeedReadScopes() throws {
+        let name = "SMAnalysis.ReadScopes." + UUID().uuidString
+        let defaults = try require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        defaults.set(100.0, forKey: "SMAnalysis.risingFeedLastSeenAt")
+        let videos = try [
+            metricVideo("public", ["hashtags": ["ad"], "checkedAt": 150]),
+            metricVideo("work", ["hashtags": ["ad"], "checkedAt": 180, "sessionMode": "authenticated", "sessionLabel": "Work"]),
+        ]
+        let library = Library(videos: videos)
+        let now = Date(timeIntervalSince1970: 200)
+        var state = RisingFeedReadState(defaults: defaults)
+        func feed(_ scope: SessionDataScope) -> RisingFeedSnapshot {
+            RisingFeedSnapshot(library: library, scope: scope, lastSeenAt: state.lastSeenAt(in: scope), now: now)
+        }
+        try expectEqual(feed(.anonymous).items.map(\.video.postId), ["public"])
+        try expectEqual(feed(.account("Work")).items.map(\.video.postId), ["work"])
+        try expectEqual(feed(.anonymous).unreadCount, 1)
+        var earlierState = state
+        state.markAllSeen(in: .anonymous, through: now, defaults: defaults)
+        try expectEqual(feed(.anonymous).unreadCount, 0)
+        try expectEqual(feed(.account("Work")).unreadCount, 1)
+        state.markAllSeen(in: .account(" Work "), through: now, defaults: defaults)
+        earlierState.markAllSeen(in: .account("work"), through: Date(timeIntervalSince1970: 120), defaults: defaults)
+        state = RisingFeedReadState(defaults: defaults)
+        try expectEqual(state.lastSeenAt(in: .anonymous), 200)
+        try expectEqual(state.lastSeenAt(in: .account("WORK")), 200)
+        try expectEqual(feed(.account("work")).unreadCount, 0)
+        try expectEqual(feed(.allAccounts).unreadCount, 1)
+        try expectEqual(state.lastSeenAt(in: .account("anonymous")), 100)
+        try expectEqual(state.lastSeenAt(in: .account("allAccounts")), 100)
+    }
+
+    static func testRisingFeedDisclosureWindow() throws {
+        let disclosed = 1_000_000
+        let ad = try metricVideo("ad", ["checkedAt": disclosed - 100, "adDisclosedAt": disclosed, "hashtags": ["ad"]])
+        let library = Library(videos: [ad])
+        for (offset, count) in [(-1, 0), (0, 1), (1, 1), (604_800, 1), (604_801, 0)] {
+            let now = Date(timeIntervalSince1970: Double(disclosed + offset))
+            let feed = RisingFeedSnapshot(library: library, scope: .anonymous, lastSeenAt: Double(disclosed - 1), now: now)
+            try expectEqual(feed.rows(for: .ads).map(\.kinds), count == 1 ? [[.newAd]] : [])
+            try expectEqual(feed.unreadCount, count)
+            try expectEqual(feed.count(for: .ads), count)
+            try expectEqual(feed.count(for: .all), count)
+            let read = RisingFeedSnapshot(library: library, scope: .anonymous, lastSeenAt: Double(disclosed), now: now)
+            try expectEqual(read.unreadCount, 0)
+        }
+    }
+
+    static func testRisingFeedRankAndFilters() throws {
+        let videos = try (0..<62).map { i in
+            try metricVideo(String(format: "%02d", i / 2), ["platform": i.isMultiple(of: 2) ? "tiktok" : "youtube",
+                                                             "hashtags": ["ad"], "views": 10])
+        }
+        let rising = try metricVideo("growth", ["views": 100, "previousViews": 25, "viewsDelta": 75, "hashtags": ["ad"]])
+        let expected = [rising.id.description] + videos.map(\.id.description).sorted()
+        for input in [videos + [rising], [rising] + videos.reversed()] {
+            let feed = RisingFeedSnapshot(library: Library(videos: input), scope: .anonymous, lastSeenAt: 0, now: Date(timeIntervalSince1970: 1000))
+            try expectEqual(feed.items.prefix(60).map(\.id.description), Array(expected.prefix(60)))
+            try expectEqual(feed.items.first?.kinds, [.momentum, .breakout, .newAd])
+            try expectEqual(feed.items.first?.deltaPercent, 3)
+            try expectEqual(feed.unreadCount, 63)
+            for filter in RisingFeedFilter.allCases {
+                let expectedCount = (filter == .all || filter == .ads) ? 63 : 1
+                try expectEqual(feed.count(for: filter), expectedCount)
+                try expectEqual(feed.rows(for: filter).count, expectedCount)
+            }
+        }
+    }
+
+    static func testRisingFeedMetricProvenance() throws {
+        let totals = ["views": ["checkedAt": 900, "value": 200], "shares": ["checkedAt": 850, "value": 8]]
+        func item(_ fields: [String: Any]) throws -> RisingFeedItem {
+            let base: [String: Any] = ["latestTotals": totals, "hashtags": ["ad"]]
+            let video = try metricVideo("partial", base.merging(fields) { _, value in value })
+            return try require(RisingFeedSnapshot(library: Library(videos: [video]), scope: .anonymous, lastSeenAt: 0,
+                                                  now: Date(timeIntervalSince1970: 1000)).items.first)
+        }
+        let incomplete = try item(["likes": 10])
+        try expectEqual(incomplete.views, 200)
+        try expectEqual(incomplete.engagementRate, nil)
+        try expect(incomplete.engagementHelpText.contains("unavailable"), incomplete.engagementHelpText)
+        let complete = try item(["views": 100, "likes": 10, "comments": -1])
+        try expectEqual(complete.engagementRate, 0.1)
+        try expectEqual(complete.engagementHelpText, "(10 likes) ÷ 100 views")
+        let zero = try item(["views": 100, "shares": 0])
+        try expectEqual(zero.engagementRate, 0)
+        try expectEqual(zero.engagementHelpText, "(0 shares) ÷ 100 views")
+    }
+
+    static func testRisingFeedCohortAndEvidenceTimes() throws {
+        let peers = try [metricVideo("a", ["views": 10]), metricVideo("b", ["topic": " \n ", "views": 10]),
+                         metricVideo("c", ["views": 10, "checkedAt": 1001])]
+        let namesake = try metricVideo("named", ["topic": "uncategorized", "views": 1000])
+        let otherPlatform = try metricVideo("other", ["platform": "youtube", "views": 1000])
+        let leader = try metricVideo("leader", ["views": 100])
+        func feed(_ videos: [Video], at time: Double) -> RisingFeedSnapshot {
+            RisingFeedSnapshot(library: Library(videos: videos), scope: .anonymous, lastSeenAt: 999, now: Date(timeIntervalSince1970: time))
+        }
+        let videos = peers + [leader, namesake, otherPlatform]
+        try expectEqual(feed(videos, at: 1000).count(for: .breakouts), 0)
+        let admitted = feed(videos, at: 1001)
+        try expectEqual(admitted.rows(for: .breakouts).map(\.video.postId), ["leader"])
+        try expectEqual(admitted.items.first?.outlierMultiplier, 10)
+        let growth = try metricVideo("later", ["previousViews": 5, "previousViewsAt": 900, "viewsDelta": 15,
+                                               "checkedAt": 1002, "likes": 3, "latestTotals": ["views": ["checkedAt": 1001, "value": 20]]])
+        try expectEqual(feed([growth], at: 1000).items.count, 0)
+        let atMeasurement = try require(feed([growth], at: 1001).items.first)
+        try expectEqual(atMeasurement.kinds, [.momentum])
+        try expectEqual(atMeasurement.deltaViews, 15)
+        try expectEqual(atMeasurement.deltaPercent, 3)
+        try expectEqual(atMeasurement.engagementRate, nil)
+        try expectEqual(atMeasurement.isUnread, true)
+        let deltaOnly = try metricVideo("legacy", ["previousViews": 5, "viewsDelta": 15])
+        try expectEqual(feed([deltaOnly], at: 1000).items.first?.deltaViews, 15)
+    }
+
+    static func testRisingFeedScopedArithmetic() throws {
+        func projection(first: Double, last: Double, previous: Int, current: Int) throws -> Video {
+            let series: [String: Any] = ["sessionMode": "anonymous", "allAccounts": false, "firstObservedAt": first, "lastObservedAt": last,
+                                         "previousViews": previous, "observationCount": 2, "hashtags": [],
+                                         "snapshots": [["checkedAt": 1000, "views": current]]]
+            let video = try metricVideo("scoped", ["sessionMode": "authenticated", "sessionLabel": "Work",
+                                                   "observedSessions": [["sessionMode": "anonymous"]], "scopedMetrics": [series]])
+            return try require(video.projected(in: .anonymous))
+        }
+        let extreme = try projection(first: -1e300, last: 1e300, previous: .min, current: .max)
+        try expectEqual(extreme.daysActive, nil)
+        try expectEqual(extreme.viewsDelta, nil)
+        let reversed = try projection(first: 1001, last: 1000, previous: .max, current: .min)
+        try expectEqual(reversed.daysActive, nil)
+        try expectEqual(reversed.viewsDelta, nil)
+        let valid = try projection(first: 0, last: 86_401, previous: .max, current: 0)
+        try expectEqual(valid.daysActive, 1)
+        try expectEqual(valid.viewsDelta, -Int.max)
+        try expectEqual(valid.viewsDeltaPercent, -1)
     }
 }

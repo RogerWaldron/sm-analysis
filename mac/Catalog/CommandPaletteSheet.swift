@@ -65,7 +65,7 @@ struct CommandPaletteSheet: View {
 
     private var items: [CommandPaletteAction] {
         let workspaces: [CommandPaletteAction] = [
-            .route(.risingFeed, title: "Rising Feed", subtitle: "Accelerating videos, breakouts & recent ads"),
+            .route(.risingFeed, title: "Rising Feed", subtitle: "View growth, breakouts & recent ads"),
             .route(.scorecard, title: "Compare Niches", subtitle: "Scorecard across TikTok, Shorts & Long-Form"),
             .route(.nicheExplorer, title: "Niche Explorer", subtitle: "Scrape keywords, suggestions & top creators"),
             .route(.adExplorer, title: "Ad Explorer", subtitle: "Swipe file, OCR deconstruction & VoC"),

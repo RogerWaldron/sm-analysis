@@ -51,7 +51,8 @@ struct CatalogView: View {
     @State private var linkHandle = ""
     @State private var linkPlatform: Platform = .youtube
     @State private var outreachNotesDraft = ""
-    @State private var risingLastSeenAt: Double = RisingFeedStore.lastSeenAt()
+    @State private var risingReads = RisingFeedReadState()
+    @State private var risingScope: SessionDataScope?
     @State private var videoCreatorSeed: VideoCreatorSeed? = nil
 
     private var library: Library { store.library }
@@ -76,15 +77,17 @@ struct CatalogView: View {
         return Set(base.flatMap(\.hashtags)).sorted()
     }
 
-    var body: some View {
-        NavigationSplitView {
+    private func workspace(now: Date) -> some View {
+        let scope = risingScope ?? .anonymous
+        let feed = RisingFeedSnapshot(library: library, scope: scope, lastSeenAt: risingReads.lastSeenAt(in: scope), now: now)
+        return NavigationSplitView {
             List(selection: Binding(get: { route }, set: { navigate(to: $0 ?? .allVideos) })) {
                 Section {
                     Label("All Videos", systemImage: "square.grid.2x2").tag(WorkspaceRoute.allVideos)
                     HStack {
                         Label("Rising Feed", systemImage: "chart.line.uptrend.xyaxis")
                         Spacer()
-                        let unread = RisingFeedBuilder.unreadCount(library: library, lastSeenAt: risingLastSeenAt)
+                        let unread = feed.unreadCount
                         if unread > 0 {
                             Text("\(unread)")
                                 .font(SwissFont.kicker.monospacedDigit())
@@ -94,10 +97,10 @@ struct CatalogView: View {
                                 .padding(.vertical, 1)
                                 .background(SwissColor.accent, in: Rectangle())
                                 .transition(SwissMotion.transition(reduceMotion: reduceMotion))
-                                .accessibilityLabel("\(unread) unread rising signals")
+                                .accessibilityLabel("\(unread) unread videos in \(scope.displayName)")
                         }
                     }
-                    .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: risingLastSeenAt)
+                    .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: feed.unreadCount)
                     .tag(WorkspaceRoute.risingFeed)
                     Label("Niche Explorer", systemImage: "magnifyingglass").tag(WorkspaceRoute.nicheExplorer)
                     Label("Ad Explorer", systemImage: "megaphone").tag(WorkspaceRoute.adExplorer)
@@ -225,7 +228,14 @@ struct CatalogView: View {
                 }
             }
         } detail: {
-            detailContent
+            detailContent(feed: feed)
+        }
+    }
+
+    var body: some View {
+        let availableScopes = SessionDataScope.availableScopes(in: library.videos, includeAllAccountsOption: true).map(\.scope)
+        TimelineView(.everyMinute) { _ in
+            workspace(now: Date())
         }
         .frame(minWidth: 680, maxWidth: .infinity, minHeight: 460, maxHeight: .infinity)
         .toolbar {
@@ -256,6 +266,12 @@ struct CatalogView: View {
                 .keyboardShortcut("r")
         }
         .disabled(loadState.isBusy)
+        .onChange(of: availableScopes, initial: true) { _, available in
+            guard !library.videos.isEmpty, risingScope.map(available.contains) != true else { return }
+            let preferred = SessionDataScope.preferredScope(videos: library.videos, allowAllAccounts: true)
+            risingScope = available.contains(preferred) ? preferred :
+                SessionDataScope.preferredScope(assignedAccountNames: [], videos: library.videos, allowAllAccounts: true)
+        }
         .task {
             if !loadState.isLoaded { run() }
             checkFirecrawlHealth()
@@ -438,7 +454,7 @@ struct CatalogView: View {
         }
     }
 
-    @ViewBuilder private var detailContent: some View {
+    @ViewBuilder private func detailContent(feed: RisingFeedSnapshot) -> some View {
         switch route {
         case .help:
             HelpView(mediaFolder: library.mediaFolder)
@@ -447,11 +463,10 @@ struct CatalogView: View {
         case .risingFeed:
             RisingFeedView(
                 library: library,
-                lastSeenAt: risingLastSeenAt,
+                feed: feed,
+                dataScope: Binding(get: { feed.scope }, set: { risingScope = $0 }),
                 onMarkAllSeen: {
-                    let now = Date()
-                    RisingFeedStore.markAllSeen(now: now)
-                    risingLastSeenAt = now.timeIntervalSince1970
+                    risingReads.markAllSeen(in: feed.scope, through: feed.evaluatedAt)
                 },
                 onOpenVideo: { video in
                     navigate(to: .allVideos)
