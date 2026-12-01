@@ -36,7 +36,7 @@ extension BriefReferenceItem {
             url: AnalyticsCore.postURL(for: video)?.absoluteString ?? "https://www.tiktok.com/@\(video.handle)/video/\(video.postId)",
             views: video.views, likes: video.likes,
             hookType: video.hookType ?? video.parsedDeconstruction?.hookType,
-            rankingWindow: video.rankingWindow,
+            rankingWindow: video.resultWindow,
             creativeFormat: video.marketingFormat ?? video.parsedDeconstruction?.creativeFormat,
             cta: video.ctaText ?? video.parsedDeconstruction?.cta,
             outlierNote: outlierNote, sampleComments: video.usableComments.map(\.text)

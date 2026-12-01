@@ -99,6 +99,10 @@ enum RankingWindow: String, CaseIterable, Codable, Hashable, Identifiable, Senda
     static let trackedLimit = 100
     static let positions = 1...trackedLimit
 
+    static func rankLabel(_ rank: Int?) -> String {
+        rank.map { String(format: "%02ld", $0) } ?? "—"
+    }
+
     var id: String { rawValue }
 
     var platform: Platform {

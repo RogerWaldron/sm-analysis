@@ -421,3 +421,16 @@ Check rank provenance and creator agreement before writing a TikTok window. Veri
 | FP-429 | Retain only rank changes possible between two tracked positions. Check both directions, zero, absence, and integer extremes through decoded memberships. |
 
 For FP-429, validate each optional summary position against 1 through 100 and keep the rest of a partial membership when a field falls outside that interval.
+
+## Catalog result ranking repairs for 0207f75
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-430 | Keep the local rank optional through result construction, labels and model encoding. Reject missing or out-of-window positions before sync. Check a dropped favorite, an unranked legacy row, a measured rank and the sync effect boundary. |
+| FP-431 | Render the external response's position. Use local movement and dropout badges only on local results. Test a saved external result with a different local membership. |
+| FP-432 | Break ties by platform and post ID after existing sort keys, before truncation. Compare forward and reversed inputs across a 50-row cutoff and dashboard sorts. |
+| FP-433 | Carry the selected partition's window on its returned values. Use it for rows, sorting, inspection and brief references. Check conflicting metadata and a combined YouTube partition. |
+| FP-434 | Build brief candidates separately for each requested platform window using the dashboard's eligibility rules. Keep the menu counts and generation in agreement. Check a foreign platform, filtered and hidden results, and both YouTube formats. |
+| FP-435 | Encode the platform with each model example, use the catalog ad classification in the instructions and describe the actual evidence in the fallback. Resolve equal creator counts deterministically. Verify the model input and fallback with a YouTube sample without invoking the model. |
+
+For FP-435, retain the catalog's confirmed ad evidence beside the selected window through result construction and updates. Preserve the topic fallback for display. Verify that media-path evidence selects the sponsored sample, an explicit organic override still takes precedence, and a missing caption stays empty in the model input.

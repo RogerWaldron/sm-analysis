@@ -2379,3 +2379,141 @@ extension CatalogTests {
         }
     }
 }
+
+extension CatalogTests {
+    private static func catalogListing(_ id: String, window: RankingWindow, status: String, rank: Int?,
+                                       favorite: Bool = false, published: Int = 1000) throws -> Video {
+        var membership = rankMembership("coffee", status: status)
+        membership["window"] = window.rawValue
+        membership["currentRank"] = rank
+        return try metricVideo(id, ["platform": window.platform.rawValue, "topic": "coffee", "favorite": favorite,
+                                    "publishedAt": published, "views": 100, "windowMemberships": [membership]])
+    }
+
+    static func testMissingCatalogRank() async throws {
+        let dropped = try catalogListing("dropped", window: .tiktok, status: "dropped", rank: nil, favorite: true)
+        let legacy = try metricVideo("legacy", ["topic": "coffee"])
+        let active = try catalogListing("active", window: .tiktok, status: "top50", rank: 8)
+        let posts = [dropped, legacy, active].map { NichePost.catalogResult($0, term: "coffee", window: .tiktok, scope: .anonymous) }
+        let response = NicheSearchResponse(query: "coffee", posts: posts, totalIndexed: 3, fetchedAt: Date(timeIntervalSince1970: 1000))
+        let rows = response.forPlatform(.tiktok, source: .ownDB, indexed: 3).posts
+        try expectEqual(rows.map { RankingWindow.rankLabel($0.rank) }, ["—", "—", "08"])
+        let data = try JSONEncoder().encode(NicheAnalyzer.synthesisPayload(response, scope: .all))
+        let json = try require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let encoded = try require(json["posts"] as? [[String: Any]])
+        try expectEqual(encoded.map { $0["rank"] as? Int }, [nil, nil, 8])
+        var stale = rankMembership("coffee", status: "dropped")
+        stale["currentRank"] = 2
+        stale["rankDelta"] = 3
+        let staleVideo = try metricVideo("stale", ["windowMemberships": [stale]])
+        let membership = try require(staleVideo.membership(forTerm: "coffee", window: .tiktok))
+        try expect(membership.currentRank == nil && membership.rankDelta == nil, "Dropped membership retained a current position")
+        for post in [posts[0], posts[2].withRank(101)] {
+            do {
+                _ = try await CatalogClient.syncWindow(term: "coffee", window: .tiktok, posts: [posts[2], post], source: "test", session: .anonymous) { _ in
+                    throw TestFailure(description: "Missing or invalid rank reached the sync command")
+                }
+                throw TestFailure(description: "Missing or invalid rank accepted for sync")
+            } catch let error as CocoaError where error.code == .coderInvalidValue {}
+        }
+    }
+
+    static func testExternalResultRank() throws {
+        let saved = try catalogListing("saved", window: .tiktok, status: "top50", rank: 20)
+        let local = NichePost.catalogResult(saved, term: "coffee", window: .tiktok, scope: .anonymous)
+        // Alexandria returns ordinary posts with a search position and no local window.
+        let hit = NichePost(rank: 7, platform: .tiktok, postId: saved.postId, handle: saved.handle,
+                            session: .anonymous, caption: "", postUrl: "", thumbnailUrl: nil, publishedAt: nil,
+                            hashtags: [], views: nil, likes: nil, comments: nil, shares: nil)
+        let response = NicheSearchResponse(query: "coffee", posts: [hit], totalIndexed: 300, fetchedAt: Date(timeIntervalSince1970: 1000))
+        let row = try require(response.forPlatform(.tiktok, source: .alexandria, indexed: 300).posts.first)
+        try expectEqual(RankingWindow.rankLabel(row.rank), "01")
+        try expect(row.catalogMembership(in: saved, term: "coffee") == nil, "External position inherited local movement")
+        try expectEqual(local.catalogMembership(in: saved, term: "coffee")?.currentRank, 20)
+    }
+
+    static func testResultCutoffOrder() throws {
+        let rows = try (0..<52).map { try metricVideo(String(format: "%02d", $0), ["topic": "coffee", "views": 100]) }
+        let expected = Array(rows.prefix(50)).map(\.postKey)
+        for input in [rows, Array(rows.reversed())] {
+            let library = Library(videos: input)
+            let split = library.windowPartition(forTerm: "coffee", window: .tiktok, scope: .anonymous)
+            try expectEqual(split.visibleTop50.map(\.postKey), expected)
+            for sort in DashboardVideoSort.allCases {
+                let selection = DashboardVideoSelection(term: "coffee", window: .tiktok, sort: sort, recency: .allTime, favoritesOnly: false)
+                try expectEqual(selection.topVideos(in: input, outliers: [:], library: library, now: Date(timeIntervalSince1970: 2000)).map(\.postKey), expected)
+            }
+        }
+    }
+
+    static func testResultWindowProvenance() throws {
+        let original = try catalogListing("short", window: .youtubeShorts, status: "top50", rank: 4)
+        let library = Library(videos: [original])
+        let shorts = library.windowPartition(forTerm: "coffee", window: .youtubeShorts, scope: .anonymous)
+        let long = library.windowPartition(forTerm: "coffee", window: .youtubeLong, scope: .anonymous)
+        let listed = try require(shorts.combined(with: long).visibleTop50.first)
+        try expectEqual(original.rankingWindow, .youtubeLong)
+        try expectEqual(listed.resultWindow, .youtubeShorts)
+        try expectEqual(listed.membership(forTerm: "coffee", window: listed.resultWindow)?.currentRank, 4)
+        let post = NichePost.catalogResult(listed, term: "coffee", window: listed.resultWindow, scope: .anonymous)
+        try expectEqual(post.resultWindow, .youtubeShorts)
+        try expectEqual(post.updating(likes: 3).resultWindow, .youtubeShorts)
+        try expectEqual(BriefReferenceItem(video: listed, outlierNote: nil).rankingWindow, .youtubeShorts)
+        try expectEqual(original.resultWindow, .youtubeLong)
+    }
+
+    static func testBriefCandidateWindows() throws {
+        let now = Date(timeIntervalSince1970: 4_000_000)
+        let rows = try [catalogListing("short", window: .youtubeShorts, status: "top50", rank: 5, favorite: true, published: 3_999_999),
+                        catalogListing("long", window: .youtubeLong, status: "top50", rank: 8, favorite: true, published: 3_999_999),
+                        catalogListing("hidden", window: .youtubeLong, status: "top100", rank: 90, favorite: true, published: 3_999_999),
+                        catalogListing("old", window: .youtubeLong, status: "top50", rank: 3, favorite: true),
+                        catalogListing("other", window: .youtubeShorts, status: "top50", rank: 2, published: 3_999_999)]
+        let selection = DashboardVideoSelection(term: "coffee", window: .youtubeLong, sort: .windowRank, recency: .last30Days, favoritesOnly: true)
+        let library = Library(videos: rows)
+        for platform in Platform.allCases {
+            let choices = DashboardBriefCandidates(platform: platform, selection: selection, library: library, topicVideos: rows, scope: .anonymous, now: now)
+            let refs = choices.references(format: .mixed, library: library, now: now)
+            if platform == .tiktok {
+                try expectEqual(refs.count, 0)
+                try expectEqual(choices.videos[.tiktok]?.count, 0)
+            } else {
+                try expectEqual(refs.map(\.id), ["youtube:long", "youtube:short"])
+                try expectEqual(refs.map(\.rankingWindow), [.youtubeLong, .youtubeShorts])
+                try expectEqual(choices.videos[.youtubeShorts]?.count, 1)
+                try expectEqual(choices.references(format: .shortForm, library: library, now: now).map(\.id), ["youtube:short"])
+            }
+        }
+    }
+
+    static func testNicheSynthesisEvidence() throws {
+        let media: [String: Any] = ["downloaded": true, "moviePath": "/tmp/catalog/Ads/example.mp4", "platform": "youtube", "topic": "coffee"]
+        let ad = try metricVideo("paid", media)
+        let override = try metricVideo("organic", media.merging(["adOverride": false]) { _, new in new })
+        let mediaPosts = [ad, override].map {
+            NichePost.catalogResult($0, term: "coffee", window: .youtubeLong, scope: .anonymous).updating(likes: 3)
+        }
+        let classified = NicheSearchResponse(query: "coffee", posts: mediaPosts, totalIndexed: 2, fetchedAt: Date(timeIntervalSince1970: 90_000))
+        try expectEqual(mediaPosts.map(\.displayTitle), ["coffee", "coffee"])
+        try expectEqual(NicheAnalyzer.synthesisPayload(classified, scope: .all).posts.map(\.caption), ["", ""])
+        try expectEqual(NicheAnalyzer.synthesisPayload(classified, scope: .sponsored).posts.map(\.creator), ["@paid"])
+        try expectEqual(NicheAnalyzer.synthesisPayload(classified, scope: .organic).posts.map(\.creator), ["@organic"])
+        let posts = try ["d", "b", "a", "c", "youtube_creator"].flatMap { handle in
+            try (0..<2).map { index in
+                let video = try metricVideo(handle + String(index), ["handle": handle, "platform": "youtube", "views": 1000,
+                                                                     "likes": 0, "publishedAt": 86_399, "topic": "coffee"])
+                return NichePost.catalogResult(video, term: "coffee", window: .youtubeLong, scope: .anonymous)
+            }
+        }
+        for ordered in [posts, Array(posts.reversed())] {
+            let response = NicheSearchResponse(query: "coffee", posts: ordered, totalIndexed: 10, fetchedAt: Date(timeIntervalSince1970: 90_000))
+            let payload = NicheAnalyzer.synthesisPayload(response, scope: .organic)
+            try expectEqual(payload.posts.count, 10)
+            try expect(payload.posts.allSatisfy { $0.platform == .youtube && !$0.likelyAd && $0.publishedDate == "1970-01-01" }, "Platform, day or ad classification changed during synthesis")
+            let insights = NicheAnalyzer.deterministicFallback(response, scope: .all)
+            try expect(!insights.dataGaps.contains("Oriane"), "Local catalog results were attributed to the search index")
+            let repeated = try require(insights.commonPatterns.first { $0.contains("Repeat creators") })
+            try expectEqual(repeated, "Repeat creators in this view: @a (2 posts), @b (2 posts), @c (2 posts).")
+        }
+    }
+}

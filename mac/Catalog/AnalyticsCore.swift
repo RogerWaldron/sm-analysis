@@ -397,7 +397,7 @@ enum AnalyticsCore {
             let left = effectiveViewsPerDay(for: lhs, now: now) ?? -1
             let right = effectiveViewsPerDay(for: rhs, now: now) ?? -1
             if left != right { return left > right }
-            return (lhs.views ?? -1) > (rhs.views ?? -1)
+            return Video.byViewsThenKey(lhs, rhs)
         }
     }
 
@@ -407,7 +407,7 @@ enum AnalyticsCore {
             case let (left?, right?) where left != right: return left > right
             case (.some, .none): return true
             case (.none, .some): return false
-            default: return (lhs.views ?? -1) > (rhs.views ?? -1)
+            default: return Video.byViewsThenKey(lhs, rhs)
             }
         }
     }

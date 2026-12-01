@@ -6,6 +6,11 @@ struct WindowPartition: Sendable {
     let hiddenTop100Count: Int
     let droppedFavorites: [Video]
 
+    func listedVideos(favoritesOnly: Bool) -> [Video] {
+        guard favoritesOnly else { return visibleTop50 }
+        return (visibleTop50 + droppedFavorites).filter(\.favorite).uniqued(by: \.postKey)
+    }
+
     func combined(with other: Self) -> Self {
         WindowPartition(visibleTop50: (visibleTop50 + other.visibleTop50).uniqued(by: \.postKey),
                         hiddenTop100Count: hiddenTop100Count + other.hiddenTop100Count,
@@ -199,7 +204,8 @@ struct Library: Decodable, Sendable {
         var hiddenCount = 0
         var droppedFavs: [Video] = []
 
-        for video in videos {
+        for var video in videos where video.platform == window.platform {
+            video.listedWindow = window
             let membership = video.membership(forTerm: normalized, window: window, scope: scope)
             if membership?.status == .top50 || video.hasVisibleLegacyObservation(forTerm: normalized, window: window, scope: scope) {
                 visible.append(video)
@@ -223,7 +229,7 @@ struct Library: Decodable, Sendable {
             case (.none, .none):
                 break
             }
-            return (lhs.views ?? -1) > (rhs.views ?? -1)
+            return Video.byViewsThenKey(lhs, rhs)
         }
 
         return WindowPartition(
@@ -444,11 +450,11 @@ struct WindowMembership: Decodable, Equatable, Identifiable, Sendable {
         func position(_ key: CodingKeys) throws -> Int? {
             try c.decodeIfPresent(Int.self, forKey: key).flatMap { RankingWindow.positions.contains($0) ? $0 : nil }
         }
-        currentRank = try position(.currentRank)
+        currentRank = status == .dropped ? nil : try position(.currentRank)
         previousRank = try position(.previousRank)
         bestRank = try position(.bestRank)
         let maxChange = RankingWindow.trackedLimit - 1
-        rankDelta = try c.decodeIfPresent(Int.self, forKey: .rankDelta).flatMap { (-maxChange...maxChange).contains($0) ? $0 : nil }
+        rankDelta = status == .dropped ? nil : try c.decodeIfPresent(Int.self, forKey: .rankDelta).flatMap { (-maxChange...maxChange).contains($0) ? $0 : nil }
         firstSeenAt = try c.decode(Double.self, forKey: .firstSeenAt)
         lastSeenAt = try c.decode(Double.self, forKey: .lastSeenAt)
         daysSeen = try c.decode(Int.self, forKey: .daysSeen)
@@ -713,6 +719,17 @@ struct Video: Decodable, Identifiable, Sendable {
             hashtags: hashtags,
             title: title
         )
+    }
+
+    // The same video can be listed in different windows for different terms.
+    fileprivate(set) var listedWindow: RankingWindow?
+    var resultWindow: RankingWindow { listedWindow ?? rankingWindow }
+
+    static func byViewsThenKey(_ lhs: Video, _ rhs: Video) -> Bool {
+        let left = lhs.views ?? -1
+        let right = rhs.views ?? -1
+        if left != right { return left > right }
+        return (lhs.platform.rawValue, lhs.postId) < (rhs.platform.rawValue, rhs.postId)
     }
 
     var rankingWindow: RankingWindow {

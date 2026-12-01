@@ -414,14 +414,15 @@ enum CatalogClient {
         case .youtubeShorts: "YouTube Short"
         case .youtubeLong: "YouTube Long-Form"
         }
-        let entries: [SyncWindowEntryPayload] = posts
+        let entries: [SyncWindowEntryPayload] = try posts
             .filter { $0.platform == window.platform }
             .prefix(RankingWindow.trackedLimit)
-            .enumerated()
-            .map { idx, post in
+            .map { post in
                 let pubTs = publicationTimestamp(post.publishedAt, observedAt: tsNow)
                 let thumb: String? = post.thumbnailUrl.flatMap { $0.hasPrefix("https://") ? $0 : nil }
-                let rankValue = (1...RankingWindow.trackedLimit).contains(post.rank) ? post.rank : (idx + 1)
+                guard let rankValue = post.rank, RankingWindow.positions.contains(rankValue) else {
+                    throw CocoaError(.coderInvalidValue, userInfo: [NSLocalizedDescriptionKey: "Window sync requires a rank from 1 through 100."])
+                }
                 let videoPayload = VideoCheckPayload(
                     postId: post.postId,
                     publishedAt: pubTs,

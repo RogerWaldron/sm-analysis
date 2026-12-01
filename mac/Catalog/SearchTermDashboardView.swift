@@ -71,12 +71,7 @@ struct DashboardVideoSelection {
     let favoritesOnly: Bool
 
     func videos(in split: WindowPartition, now: Date) -> [Video] {
-        let baseVideos: [Video] = if favoritesOnly {
-            (split.visibleTop50 + split.droppedFavorites).filter(\.favorite).uniqued(by: \.postKey)
-        } else {
-            split.visibleTop50
-        }
-        return baseVideos.filter {
+        split.listedVideos(favoritesOnly: favoritesOnly).filter {
             AnalyticsCore.isWithinRecency($0.publishedAt, maxAgeSeconds: recency.maxAgeSeconds, now: now)
         }
     }
@@ -86,8 +81,8 @@ struct DashboardVideoSelection {
         switch sort {
         case .windowRank:
             sorted = videos.sorted { lhs, rhs in
-                let lw = window ?? lhs.rankingWindow
-                let rw = window ?? rhs.rankingWindow
+                let lw = window ?? lhs.resultWindow
+                let rw = window ?? rhs.resultWindow
                 let lRank = lhs.membership(forTerm: term, window: lw)?.currentRank
                 let rRank = rhs.membership(forTerm: term, window: rw)?.currentRank
                 switch (lRank, rRank) {
@@ -96,14 +91,14 @@ struct DashboardVideoSelection {
                 case (.none, .some): return false
                 case (.none, .none): break
                 }
-                return (lhs.views ?? -1) > (rhs.views ?? -1)
+                return Video.byViewsThenKey(lhs, rhs)
             }
         case .outlier:
             sorted = videos.sorted { lhs, rhs in
                 let lMult = map[lhs.id]?.maxMultiplier ?? 0
                 let rMult = map[rhs.id]?.maxMultiplier ?? 0
                 if lMult != rMult { return lMult > rMult }
-                return (lhs.views ?? -1) > (rhs.views ?? -1)
+                return Video.byViewsThenKey(lhs, rhs)
             }
         case .rising:
             sorted = AnalyticsCore.rankedByMomentum(videos)
@@ -114,7 +109,7 @@ struct DashboardVideoSelection {
                 let lRatio = library.punchAboveWeight(views: lhs.views, platform: lhs.platform, handle: lhs.handle)?.ratio ?? -1
                 let rRatio = library.punchAboveWeight(views: rhs.views, platform: rhs.platform, handle: rhs.handle)?.ratio ?? -1
                 if lRatio != rRatio { return lRatio > rRatio }
-                return (lhs.views ?? -1) > (rhs.views ?? -1)
+                return Video.byViewsThenKey(lhs, rhs)
             }
         case .newest:
             sorted = videos.sorted { lhs, rhs in
@@ -122,10 +117,10 @@ struct DashboardVideoSelection {
                 let rDate = rhs.publishedAt ?? 0
                 if lDate != rDate { return lDate > rDate }
                 if lhs.checkedAt != rhs.checkedAt { return lhs.checkedAt > rhs.checkedAt }
-                return (lhs.views ?? -1) > (rhs.views ?? -1)
+                return Video.byViewsThenKey(lhs, rhs)
             }
         case .totalViews:
-            sorted = videos.sorted { ($0.views ?? -1) > ($1.views ?? -1) }
+            sorted = videos.sorted(by: Video.byViewsThenKey)
         }
         return Array(sorted.prefix(RankingWindow.visibleLimit))
     }
@@ -163,6 +158,44 @@ struct DashboardVideoSelection {
             topVideos: ranked, outliers: outliers, hashtags: organicHashtags(in: videos),
             comments: ResearchExporter.customerQuotes(from: ranked)
         )
+    }
+}
+
+struct DashboardBriefCandidates {
+    let platform: Platform
+    let selection: DashboardVideoSelection
+    let videos: [RankingWindow: [Video]]
+
+    init(platform: Platform, selection: DashboardVideoSelection, library: Library, topicVideos: [Video], scope: SessionDataScope, now: Date) {
+        self.platform = platform
+        self.selection = selection
+        var byWindow: [RankingWindow: [Video]] = [:]
+        for window in RankingWindow.allCases where window.platform == platform {
+            let split = library.windowPartition(forTerm: selection.term, window: window, videos: topicVideos, scope: scope)
+            byWindow[window] = selection.videos(in: split, now: now)
+        }
+        videos = byWindow
+    }
+
+    func references(format: BriefFormat, library: Library, now: Date) -> [BriefReferenceItem] {
+        func ranked(_ window: RankingWindow, limit: Int, excluding used: Set<String> = []) -> [BriefReferenceItem] {
+            let candidates = videos[window] ?? []
+            let outliers = DashboardVideoSelection.outliers(in: candidates)
+            let ordering = DashboardVideoSelection(term: selection.term, window: window,
+                sort: platform == .youtube ? .outlier : selection.sort, recency: selection.recency, favoritesOnly: selection.favoritesOnly)
+            let ordered = ordering.topVideos(in: candidates, outliers: outliers, library: library, now: now)
+            return ordered.lazy.filter { !used.contains($0.postKey.description) }.prefix(limit).map {
+                BriefReferenceItem(video: $0, outlierNote: outliers[$0.postKey]?.best?.badgeText)
+            }
+        }
+        if platform == .tiktok { return ranked(.tiktok, limit: 5) }
+        switch format {
+        case .longForm: return ranked(.youtubeLong, limit: 5)
+        case .shortForm: return ranked(.youtubeShorts, limit: 5)
+        case .mixed:
+            let long = ranked(.youtubeLong, limit: 3)
+            return long + ranked(.youtubeShorts, limit: 3, excluding: Set(long.map(\.id)))
+        }
     }
 }
 
@@ -229,23 +262,6 @@ struct SearchTermDashboardView: View {
         allTermVideos.filter { $0.platform == platformFilter }
     }
 
-    private var youtubeShortVideos: [Video] {
-        platformVideos.filter(\.isYouTubeShort)
-    }
-
-    private var youtubeLongVideos: [Video] {
-        platformVideos.filter { !$0.isYouTubeShort }
-    }
-
-    private var formatScopedVideos: [Video] {
-        guard platformFilter == .youtube else { return platformVideos }
-        switch youtubeFormatTab {
-        case .shorts: return youtubeShortVideos
-        case .longForm: return youtubeLongVideos
-        case .all: return platformVideos
-        }
-    }
-
     private var activeRankingWindow: RankingWindow? {
         switch platformFilter {
         case .tiktok: .tiktok
@@ -258,14 +274,14 @@ struct SearchTermDashboardView: View {
         }
     }
 
+    private func partition(_ window: RankingWindow, videos: [Video]) -> WindowPartition {
+        library.windowPartition(forTerm: term, window: window, videos: videos, scope: dataScope)
+    }
+
     private var windowSplit: WindowPartition {
-        let formatScoped = formatScopedVideos
-        if let win = activeRankingWindow {
-            return library.windowPartition(forTerm: term, window: win, videos: platformVideos, scope: dataScope)
-        }
-        let shorts = library.windowPartition(forTerm: term, window: .youtubeShorts, videos: formatScoped, scope: dataScope)
-        let long = library.windowPartition(forTerm: term, window: .youtubeLong, videos: formatScoped, scope: dataScope)
-        return shorts.combined(with: long)
+        let videos = platformVideos
+        if let window = activeRankingWindow { return partition(window, videos: videos) }
+        return partition(.youtubeShorts, videos: videos).combined(with: partition(.youtubeLong, videos: videos))
     }
 
     private var videoSelection: DashboardVideoSelection {
@@ -507,7 +523,9 @@ struct SearchTermDashboardView: View {
             set: { if !$0 { inspectingPost = nil } }
         )) {
             if let inspectingPost, let video = library.video(inspectingPost, in: dataScope) {
-                dashboardInspector(video)
+                let listed = windowSplit
+                let row = listed.visibleTop50.first { $0.postKey == inspectingPost } ?? listed.droppedFavorites.first { $0.postKey == inspectingPost }
+                dashboardInspector(row ?? video)
             } else {
                 Color.clear.onAppear { inspectingPost = nil }
             }
@@ -567,7 +585,7 @@ struct SearchTermDashboardView: View {
                         detail: video.metrics.engagementRate.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))% std" } ?? "1×L 3×C 5×S"
                     ),
                 ])
-                VideoRankHistoryCard(video: video, selection: (term, activeRankingWindow ?? video.rankingWindow))
+                VideoRankHistoryCard(video: video, selection: (term, activeRankingWindow ?? video.resultWindow))
                 SwissHairline()
                 VideoSnapshotTimelineCard(video: video)
                 SwissHairline()
@@ -716,40 +734,43 @@ struct SearchTermDashboardView: View {
 
     @ViewBuilder
     private var briefActionControl: some View {
+        let now = Date()
+        let candidates = DashboardBriefCandidates(platform: platformFilter, selection: videoSelection, library: library,
+                                                  topicVideos: platformVideos, scope: dataScope, now: now)
         if platformFilter == .youtube {
-            let longCount = platformVideos.filter { !$0.isYouTubeShort }.count
-            let shortCount = platformVideos.filter(\.isYouTubeShort).count
+            let longCount = candidates.videos[.youtubeLong]?.count ?? 0
+            let shortCount = candidates.videos[.youtubeShorts]?.count ?? 0
             Menu {
                 Button("YouTube Long-Form Brief (\(longCount))") {
-                    generateBrief(format: .longForm)
+                    generateBrief(candidates, now: now, format: .longForm)
                 }
                 .disabled(longCount == 0)
                 Button("YouTube Shorts Brief (\(shortCount))") {
-                    generateBrief(format: .shortForm)
+                    generateBrief(candidates, now: now, format: .shortForm)
                 }
                 .disabled(shortCount == 0)
                 Divider()
                 Button("Combined YouTube Brief") {
-                    generateBrief(format: .mixed)
+                    generateBrief(candidates, now: now, format: .mixed)
                 }
-                .disabled(platformVideos.isEmpty)
+                .disabled(longCount == 0 && shortCount == 0)
             } label: {
                 Text("Brief")
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(platformVideos.isEmpty ? SwissColor.inkTertiary : SwissColor.ink)
+                    .foregroundStyle((longCount == 0 && shortCount == 0) ? SwissColor.inkTertiary : SwissColor.ink)
                     .padding(.horizontal, 11)
                     .padding(.vertical, 6)
                     .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
-            .disabled(platformVideos.isEmpty)
+            .disabled(longCount == 0 && shortCount == 0)
         } else {
             Button("Brief") {
-                generateBrief(format: .shortForm)
+                generateBrief(candidates, now: now, format: .shortForm)
             }
             .buttonStyle(SwissOutlineButtonStyle())
-            .disabled(platformVideos.isEmpty)
+            .disabled(candidates.videos[.tiktok]?.isEmpty != false)
         }
     }
 
@@ -767,16 +788,27 @@ struct SearchTermDashboardView: View {
     private var dashboardFilterBar: some View {
         let unresolved = platformFilter == .youtube ? unresolvedYouTubeVideos : []
         let missingFollowers = handlesMissingFollowers
-        let datedCount = formatScopedVideos.filter { $0.publishedAt != nil }.count
+        let videos = platformVideos
+        let shorts = platformFilter == .youtube ? partition(.youtubeShorts, videos: videos) : .empty
+        let long = platformFilter == .youtube ? partition(.youtubeLong, videos: videos) : .empty
+        let combined = shorts.combined(with: long)
+        let split: WindowPartition = switch activeRankingWindow {
+        case .tiktok: partition(.tiktok, videos: videos)
+        case .youtubeShorts: shorts
+        case .youtubeLong: long
+        case nil: combined
+        }
+        let candidates = split.listedVideos(favoritesOnly: favoritesOnly)
+        let datedCount = candidates.filter { $0.publishedAt != nil }.count
 
         return VStack(alignment: .leading, spacing: 8) {
             SwissFlowLayout(horizontalSpacing: 14, verticalSpacing: 8) {
                 if platformFilter == .youtube {
                     SwissUnderlineTabs(
                         items: [
-                            SwissUnderlineTabItem(YouTubeFormatTab.longForm, label: "Long-Form", count: youtubeLongVideos.count),
-                            SwissUnderlineTabItem(YouTubeFormatTab.shorts, label: "Shorts", count: youtubeShortVideos.count),
-                            SwissUnderlineTabItem(YouTubeFormatTab.all, label: "All", count: platformVideos.count),
+                            SwissUnderlineTabItem(YouTubeFormatTab.longForm, label: "Long-Form", count: long.listedVideos(favoritesOnly: favoritesOnly).count),
+                            SwissUnderlineTabItem(YouTubeFormatTab.shorts, label: "Shorts", count: shorts.listedVideos(favoritesOnly: favoritesOnly).count),
+                            SwissUnderlineTabItem(YouTubeFormatTab.all, label: "All", count: combined.listedVideos(favoritesOnly: favoritesOnly).count),
                         ],
                         selection: $youtubeFormatTab,
                         compact: true
@@ -791,7 +823,7 @@ struct SearchTermDashboardView: View {
                     }
                 }
 
-                let favCount = (windowSplit.visibleTop50 + windowSplit.droppedFavorites).filter(\.favorite).uniqued(by: \.postKey).count
+                let favCount = split.listedVideos(favoritesOnly: true).count
                 Button("Favorites (\(favCount))") {
                     favoritesOnly.toggle()
                 }
@@ -845,7 +877,7 @@ struct SearchTermDashboardView: View {
             }
 
             if recencyFilter != .allTime && scopedVideos.isEmpty {
-                Text("No videos published within \(recencyFilter.rawValue) (\(datedCount)/\(formatScopedVideos.count) have publish dates). Switch to All or re-scrape.")
+                Text("No videos published within \(recencyFilter.rawValue) (\(datedCount)/\(candidates.count) have publish dates). Switch to All or re-scrape.")
                     .font(SwissFont.micro)
                     .foregroundStyle(SwissColor.caution)
             }
@@ -1009,18 +1041,18 @@ struct SearchTermDashboardView: View {
                     Text("").frame(width: 138, alignment: .trailing)
                 }
 
-                ForEach(Array(topBreakoutVideos.enumerated()), id: \.element.id) { idx, video in
+                ForEach(topBreakoutVideos) { video in
                     let outlier = outliers[video.id]
                     let tracking = library.trackingState(platform: video.platform, handle: video.handle)
                     let paw = library.punchAboveWeight(views: video.views, platform: video.platform, handle: video.handle)
                     let vpd = effectiveViewsPerDay(for: video)
-                    let win = activeRankingWindow ?? video.rankingWindow
+                    let win = activeRankingWindow ?? video.resultWindow
                     let membership = video.membership(forTerm: term, window: win)
                     let seenDays = video.daysSeen(forTerm: term, window: win)
 
                     HStack(alignment: .center, spacing: 12) {
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(membership?.currentRank.map { String(format: "%02d", $0) } ?? String(format: "%02d", idx + 1))
+                            Text(RankingWindow.rankLabel(membership?.currentRank))
                                 .font(SwissFont.microTabular)
                                 .foregroundStyle(membership?.status == .dropped ? SwissColor.caution : SwissColor.inkTertiary)
                             if let delta = membership?.rankDelta, delta != 0 {
@@ -1049,7 +1081,7 @@ struct SearchTermDashboardView: View {
                                     SwissTag("DROPPED · FROZEN", tone: .caution)
                                 }
                                 if platformFilter == .youtube && youtubeFormatTab == .all {
-                                    SwissTag(video.isYouTubeShort ? "SHORT" : "LONG")
+                                    SwissTag(win == .youtubeShorts ? "SHORT" : "LONG")
                                 }
                                 if video.isLikelyAd {
                                     SwissTag("AD", tone: .caution)
@@ -1733,15 +1765,6 @@ struct SearchTermDashboardView: View {
         }
     }
 
-    private func rankedVideos(_ videos: [Video], outliers map: [PostKey: PostOutlierSummary]) -> [Video] {
-        videos.sorted { lhs, rhs in
-            let lMult = map[lhs.postKey]?.maxMultiplier ?? 0
-            let rMult = map[rhs.postKey]?.maxMultiplier ?? 0
-            if lMult != rMult { return lMult > rMult }
-            return (lhs.views ?? -1) > (rhs.views ?? -1)
-        }
-    }
-
     private func addCustomTrigger() {
         let phrase = newTriggerPhrase.trimmingCharacters(in: .whitespacesAndNewlines)
         guard phrase.count >= 2, let onAddOpportunityKeyword else { return }
@@ -1808,36 +1831,16 @@ struct SearchTermDashboardView: View {
         deconstructionRunner.start(videos: topBreakoutVideos, limit: 5, dependencies: batchDeconstruction(dataScope))
     }
 
-    private func generateBrief(format: BriefFormat = .shortForm) {
-        let map = outliers
-        let source: [Video]
-        let effectiveFormat: BriefFormat
-        if platformFilter == .youtube {
-            let longVideos = rankedVideos(platformVideos.filter { !$0.isYouTubeShort }, outliers: map)
-            let shortVideos = rankedVideos(platformVideos.filter(\.isYouTubeShort), outliers: map)
-            switch format {
-            case .longForm:
-                source = Array(longVideos.prefix(5))
-                effectiveFormat = .longForm
-            case .shortForm:
-                source = Array(shortVideos.prefix(5))
-                effectiveFormat = .shortForm
-            case .mixed:
-                source = Array(longVideos.prefix(3)) + Array(shortVideos.prefix(3))
-                effectiveFormat = (!longVideos.isEmpty && !shortVideos.isEmpty) ? .mixed : (longVideos.isEmpty ? .shortForm : .longForm)
-            }
-        } else {
-            source = topBreakoutVideos.isEmpty ? Array(allTermVideos.prefix(5)) : Array(topBreakoutVideos.prefix(5))
-            effectiveFormat = .shortForm
-        }
-        guard !source.isEmpty else {
+    private func generateBrief(_ candidates: DashboardBriefCandidates, now: Date, format: BriefFormat) {
+        let refs = candidates.references(format: format, library: library, now: now)
+        guard !refs.isEmpty else {
             errorMessage = "No matching \(format.rawValue) videos saved for \"\(term)\" yet."
             return
         }
         errorMessage = nil
-        let refs = source.map { video in
-            BriefReferenceItem(video: video, outlierNote: map[video.postKey]?.best?.badgeText)
-        }
+        let windows = Set(refs.map(\.rankingWindow))
+        let effectiveFormat = format == .mixed && windows.count == 1
+            ? (windows.contains(.youtubeLong) ? BriefFormat.longForm : .shortForm) : format
         generatedBrief = CreativeBriefGenerator.instantBrief(
             topic: term,
             platform: platformFilter.displayName,

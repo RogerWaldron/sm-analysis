@@ -245,7 +245,7 @@ enum YouTubeLocalScraper {
                     let duration = player?.durationEvidence ?? .unknown
                     if player?.conflictsWithFormat(of: card) == true { break collect }
                     if card.knownYouTubeShort == nil, skipEnrichmentIDs.contains(card.postId),
-                       card.rank > RankingWindow.visibleLimit, duration == .unknown {
+                       !card.isInVisibleRanks, duration == .unknown {
                         break collect
                     }
                     if post.isYouTubeShort == wantShorts { posts.append(post.withRank(posts.count + 1)) }
@@ -382,7 +382,7 @@ enum YouTubeLocalScraper {
         guard !parsed.isEmpty else { return parsed }
 
         func frozen(_ post: NichePost) -> Bool {
-            skipEnrichmentIDs.contains(post.postId) && post.rank > RankingWindow.visibleLimit
+            skipEnrichmentIDs.contains(post.postId) && !post.isInVisibleRanks
         }
         let ids = parsed.filter { !frozen($0) || $0.knownYouTubeShort != false }.map(\.postId)
             .filter { cache.requestedPlayers.insert($0).inserted }
