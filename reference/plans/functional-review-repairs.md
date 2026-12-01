@@ -564,3 +564,16 @@ Run the Swift catalog suite, build the app and verify its code signature.
 | FP-490 | Use the trimmed selected niche when supplied. With All niches, use a common evidence topic when available and the generic label for mixed or missing evidence. Exercise mixed, single and explicitly selected topics. |
 
 Run the Swift catalog suite, build the macOS app and verify its code signature.
+
+## Video Creator script segmentation at ace48b6
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-491 | Keep a numbered marker attached to its sentence body when splitting a paragraph. Compare numbered and prefixed markers in paragraph and multiline scripts with ordinary sentence boundaries. |
+| FP-492 | Consume the full point prefix, including the spaced ordinal dash. Protect decimals, times and numeric ranges while retaining supported compact markers. Test beat numbers, headlines and disabled numbering. |
+| FP-493 | Match whole CTA cue words and recognize a final CTA after a single hook. Compare an explicit CTA with embedded cue strings, numbered instructions and a single-line opener. |
+| FP-494 | Tokenize Unicode words for keyword selection and split headline words on whitespace. Exercise accented, non-Latin and tab-separated text through the storyboard. |
+| FP-495 | Highlight the match in source text before escaping each piece for HTML. Inspect export and preview markup for an ampersand preceding a matching keyword and for literal special characters. |
+| FP-496 | Split a heading at a colon followed by whitespace. Test times, URLs and a genuine heading separator, including one after an embedded colon. |
+
+Run the Swift catalog suite, build the app and verify its code signature.

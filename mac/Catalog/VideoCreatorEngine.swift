@@ -756,12 +756,17 @@ enum HyperframesStoryboardGenerator {
         if rawLines.count >= 2 {
             units = rawLines
         } else {
-            let sentences = script
-                .replacingOccurrences(of: #"([.!?])\s+"#, with: "$1\n", options: .regularExpression)
-                .components(separatedBy: .newlines)
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-            units = sentences.isEmpty ? [script] : sentences
+            // Keep the period of a point marker with its body in a pasted paragraph.
+            var sentences: [String] = []
+            var start = script.startIndex
+            for boundary in script.matches(of: /[.!?]\s+/) {
+                let sentence = script[start...boundary.range.lowerBound]
+                if numericPointPrefix(in: sentence)?.end == sentence.endIndex { continue }
+                sentences.append(String(sentence))
+                start = boundary.range.upperBound
+            }
+            if start < script.endIndex { sentences.append(String(script[start...])) }
+            units = sentences
         }
 
         var segments: [ScriptSegment] = []
@@ -793,7 +798,7 @@ enum HyperframesStoryboardGenerator {
                         pointNumber: nil
                     )
                 )
-            } else if index == units.count - 1 && units.count >= 3 && looksLikeCTA(line) {
+            } else if index == units.count - 1 && looksLikeCTA(line) {
                 let (head, sub) = splitHeadlineAndSubtitle(line)
                 segments.append(
                     ScriptSegment(
@@ -844,41 +849,48 @@ enum HyperframesStoryboardGenerator {
         return Array(segments.prefix(8))
     }
 
+    private static func numericPointPrefix(in line: Substring) -> (number: Int, end: String.Index)? {
+        guard let marker = line.prefixMatch(of: /(?i)(?:point\s+|step\s+|#)?([0-9]{1,2})([.):\-])/),
+              let number = Int(marker.1), (1...20).contains(number) else { return nil }
+        let end = marker.range.upperBound
+        // An adjacent digit after a period, colon or hyphen also occurs in decimals, times and ranges.
+        if marker.2 != ")", line[end...].first?.isNumber == true { return nil }
+        return (number, end)
+    }
+
     private static func extractNumberedPoint(from line: String) -> (Int, String)? {
-        if let m = line.firstMatch(of: /(?i)^(?:point\s+|step\s+|#)?(\d{1,2})[.):\-]\s*(.+)$/),
-           let num = Int(m.1), num >= 1, num <= 20 {
-            return (num, String(m.2).trimmingCharacters(in: .whitespacesAndNewlines))
+        if let marker = numericPointPrefix(in: line[...]) {
+            let body = line[marker.end...].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !body.isEmpty { return (marker.number, body) }
         }
         let ordinals: [(String, Int)] = [
             ("first", 1), ("second", 2), ("third", 3), ("fourth", 4), ("fifth", 5),
             ("number one", 1), ("number two", 2), ("number three", 3), ("number four", 4),
         ]
         let lower = line.lowercased()
-        for (prefix, num) in ordinals {
-            if lower.hasPrefix("\(prefix):") || lower.hasPrefix("\(prefix),") || lower.hasPrefix("\(prefix) -") {
-                let rest = String(line.dropFirst(prefix.count + 1)).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !rest.isEmpty { return (num, rest) }
-            }
+        for (prefix, num) in ordinals where lower.hasPrefix(prefix) {
+            let suffix = line.dropFirst(prefix.count)
+            guard let delimiter = suffix.prefixMatch(of: /(?:[:,]|\s+-)\s*/) else { continue }
+            let body = suffix[delimiter.range.upperBound...]
+            if !body.isEmpty { return (num, String(body)) }
         }
         return nil
     }
 
     private static func looksLikeCTA(_ line: String) -> Bool {
-        let l = line.lowercased()
-        let cues = ["save ", "follow", "try ", "test ", "comment", "link", "download", "start ", "click", "join", "subscribe", "check out"]
-        return cues.contains { l.contains($0) }
+        line.firstMatch(of: /(?i)\b(?:save|follow|try|test|comment|link|download|start|click|join|subscribe|check\s+out)\b/) != nil
     }
 
     private static func splitHeadlineAndSubtitle(_ raw: String) -> (headline: String, subtitle: String) {
         let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let colon = clean.firstIndex(of: ":") {
-            let left = String(clean[..<colon]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let right = String(clean[clean.index(after: colon)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if let separator = clean.firstMatch(of: /:\s+/) {
+            let left = String(clean[..<separator.range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let right = String(clean[separator.range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
             if left.count >= 4 && left.count <= 48 && !right.isEmpty {
                 return (left, String(right.prefix(88)))
             }
         }
-        let words = clean.split(separator: " ").map(String.init)
+        let words = clean.split(whereSeparator: \.isWhitespace)
         if words.count <= 7 {
             return (clean, "")
         }
@@ -888,10 +900,7 @@ enum HyperframesStoryboardGenerator {
     }
 
     static func strongestKeyword(in text: String) -> String {
-        let cleaned = text
-            .replacingOccurrences(of: #"[^A-Za-z0-9'\-\s]"#, with: " ", options: .regularExpression)
-            .split(separator: " ")
-            .map(String.init)
+        let cleaned = text.matches(of: /[\p{L}\p{N}][\p{L}\p{M}\p{N}]*(?:['’-][\p{L}\p{N}][\p{L}\p{M}\p{N}]*)*/).map { String($0.output) }
         let candidates = cleaned.filter { word in
             let lower = word.lowercased()
             return word.count >= 3 && !keywordStopWords.contains(lower)
@@ -1753,15 +1762,13 @@ enum HyperframesHTMLCompiler {
     }
 
     private static func highlightKeyword(_ text: String, keyword: String) -> String {
-        let escapedText = escapeHTML(text)
         let cleanKeyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanKeyword.isEmpty else { return escapedText }
-        let escapedKeyword = escapeHTML(cleanKeyword)
-        if let range = escapedText.range(of: escapedKeyword, options: [.caseInsensitive]) {
-            let matched = String(escapedText[range])
-            return escapedText.replacingCharacters(in: range, with: "<span class=\"hf-kw\">\(matched)</span>")
-        }
-        return escapedText
+        guard !cleanKeyword.isEmpty,
+              let match = text.range(of: cleanKeyword, options: .caseInsensitive) else { return escapeHTML(text) }
+        let before = escapeHTML(String(text[..<match.lowerBound]))
+        let matched = escapeHTML(String(text[match]))
+        let after = escapeHTML(String(text[match.upperBound...]))
+        return "\(before)<span class=\"hf-kw\">\(matched)</span>\(after)"
     }
 
     private static func svgIcon(for symbol: PointGraphicSymbol, accent: String) -> String {

@@ -1847,3 +1847,32 @@ Scoped inspection is complete. The drawer uses visibleSnippets for search and pa
 | FP-490 | An explicit topic was trimmed and retained. All niches used a specific label for a common known topic and the generic label for mixed topics, an unknown source topic or an empty catalog. [Draft generation](../../../mac/Catalog/VideoCreatorEngine.swift#L334) · [Regression](../../../tests/CatalogMutationTests.swift#L3755) |
 
 All 232 Swift catalog tests passed, including five new regressions. The macOS app built and passed strict code-signature verification. Tests exercised the collector and script used by the drawer and Auto-Draft. Interactive editing and video rendering were outside this run. FP-486 through FP-490 are closed in the working tree.
+
+## Video Creator script segmentation at ace48b6
+
+Trace generated and manually entered scripts through segmentation to the deterministic storyboard. Inspect point recognition, source order, beat identity and the text delivered to production.
+
+FP-491 is open. The single-paragraph sentence splitter separates the period in “1. Grind the beans.” from the point body. Pasting the same list with spaces in place of line breaks produces standalone marker beats and loses the explicit number. Protect valid list markers during sentence splitting.
+
+FP-492 is open. The numeric point recognizer consumes the first digit and punctuation in measurements such as “2.5 grams” and “12:30 tomorrow”. The ordinal recognizer consumes only the space in “First - Grind beans”, leaving the hyphen in the displayed headline. Parse the entire delimiter and distinguish numeric continuations from list bodies.
+
+FP-493 is open. A two-line script ending in “Subscribe today” never gets a CTA card, while “The following chart shows demand” at the end of a longer script gets one because “following” contains “follow”. Use whole cue words and allow an explicit final CTA after one opening beat.
+
+FP-494 is open. strongestKeyword strips non-ASCII letters and splits on literal spaces. A Japanese headline can receive the unrelated fallback keyword “FOCUS”, and a tab can become part of a supposed single keyword. Use source words across scripts and whitespace in both keyword selection and headline word counts.
+
+FP-495 is open. HyperframesHTMLCompiler.highlightKeyword searches already escaped markup. In “Mix & amp”, selecting “amp” highlights letters from the encoded ampersand instead of the source word, changing the rendered headline. Match original text and escape each resulting fragment.
+
+FP-496 is open. splitHeadlineAndSubtitle interprets an embedded colon as a heading separator. “Meet at 12:30” loses the colon and splits the time into separate fields. Require a textual separator and retain embedded times and URL schemes.
+
+Scoped inspection is complete. The empty-script fallback, explicit graphics preference, eight-beat cutoff and positional beat IDs have independent responsibilities. This review covers text from the deterministic storyboard entry point through the beat fields and HTML highlight, using function composition to check where each transformation loses source meaning. It excludes live model refinement, timeline scheduling and video rendering.
+
+| ID | Verified outcome |
+| --- | --- |
+| FP-491 | Paragraph and newline versions of a punctuated script produced equal beats, including explicit point numbers 3, 7 and 9. A sentence ending in “step 2.” still ended at its period. [Regression](../../../tests/CatalogMutationTests.swift#L3775) |
+| FP-492 | A decimal quantity, a time and a numeric range each retained the entire opening headline. Spaced ordinal dashes, commas, colons and compact markers produced the expected point bodies with graphics enabled and disabled. [Prefix parser](../../../mac/Catalog/VideoCreatorEngine.swift#L852) · [Regression](../../../tests/CatalogMutationTests.swift#L3785) |
+| FP-493 | A two-beat script received its closing CTA card. “Following”, “blinking” and “contest” stayed ordinary prose. A sole opening CTA and an explicitly numbered instruction retained their original role priority. [Cue recognition](../../../mac/Catalog/VideoCreatorEngine.swift#L880) · [Regression](../../../tests/CatalogMutationTests.swift#L3799) |
+| FP-494 | Japanese and accented Latin headlines kept a keyword drawn from the source. A tab separated words for keyword selection and headline wrapping, and a hyphenated keyword stayed intact. [Regression](../../../tests/CatalogMutationTests.swift#L3808) |
+| FP-495 | Both compiled HTML variants highlighted the literal “AMP” after an ampersand. Selecting the ampersand or angle-bracketed text escaped it inside the highlight. A keyword present only inside an encoded entity left the source headline intact. [Renderer](../../../mac/Catalog/VideoCreatorEngine.swift#L1764) · [Regression](../../../tests/CatalogMutationTests.swift#L3819) |
+| FP-496 | An embedded time and an HTTPS URL each stayed in the headline. A time followed by a colon and whitespace split at that later separator and preserved the time. [Regression](../../../tests/CatalogMutationTests.swift#L3835) |
+
+All 238 Swift catalog tests passed, including six new regressions. The macOS app built and passed strict code-signature verification. FP-491 through FP-496 are closed in the working tree. The tests exercised deterministic beat generation and inspected the generated preview and export HTML. Live model refinement and rendered video playback were outside this run.

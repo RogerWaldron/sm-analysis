@@ -3765,3 +3765,81 @@ extension CatalogTests {
         }
     }
 }
+
+extension CatalogTests {
+    private static func scriptBoard(_ script: String, numbered: Bool = true) -> HyperframesStoryboard {
+        HyperframesStoryboardGenerator.deterministicStoryboard(script: script, prompt: numbered ? "numbered graphics" : "no numbered graphics",
+                                                               id: "script-segmentation")
+    }
+
+    static func testParagraphPointMarkers() throws {
+        let lines = ["Ready?", "3. Grind beans.", "Step 7. Pour slowly!", "#9. Wait.", "Save this recipe."]
+        let paragraph = scriptBoard(lines.joined(separator: " "))
+        let multiline = scriptBoard(lines.joined(separator: "\n"))
+        try expectEqual(paragraph.beats, multiline.beats)
+        try expectEqual(paragraph.beats.map(\.headline), ["Ready?", "Grind beans.", "Pour slowly!", "Wait.", "Save this recipe."])
+        try expectEqual(paragraph.beats.map(\.pointNumber), [nil, 3, 7, 9, nil])
+        try expectEqual(scriptBoard("We finished step 2. Ready?").beats.map(\.headline), ["We finished step 2.", "Ready?"])
+    }
+
+    static func testPointDelimiterText() throws {
+        for line in ["2.5 grams", "12:30 tomorrow", "3-5 days"] {
+            let beat = try require(scriptBoard(line).beats.first)
+            try expectEqual(beat.kind, .hookTitle)
+            try expectEqual(beat.headline, line)
+        }
+        let lines = ["First - Grind beans", "Second: Stir slowly", "NUMBER THREE, Pour", "4)2 cups", "Step 5:Wait"]
+        for numbered in [true, false] {
+            let beats = scriptBoard(lines.joined(separator: "\n"), numbered: numbered).beats
+            try expectEqual(beats.map(\.headline), ["Grind beans", "Stir slowly", "Pour", "2 cups", "Wait"])
+            try expectEqual(beats.compactMap(\.pointNumber), numbered ? [1, 2, 3, 4, 5] : [])
+        }
+    }
+
+    static func testClosingCTACues() throws {
+        try expectEqual(scriptBoard("Watch closely.\nSubscribe today!").beats.map(\.kind), [.hookTitle, .ctaCard])
+        for prose in ["The following chart shows demand.", "A blinking light appeared.", "The contest ends today."] {
+            try expectEqual(scriptBoard("Opening\nMiddle\n\(prose)", numbered: false).beats.last?.kind, .keywordTitle)
+        }
+        try expectEqual(scriptBoard("Subscribe today!").beats.first?.kind, .hookTitle)
+        try expectEqual(scriptBoard("Opening\n2. Click save").beats.last?.kind, .numberedPoint)
+    }
+
+    static func testSourceKeywordWords() throws {
+        for (line, word) in [("日本語", "日本語"), ("Voici le caféiné", "caféiné"), ("Try\tpiñatas", "piñatas"),
+                             ("Think long-term", "long-term")] {
+            let beat = try require(scriptBoard(line).beats.first)
+            try expectEqual(beat.keyword, word)
+        }
+        let beat = try require(scriptBoard("one\ttwo three four five six seven eight").beats.first)
+        try expectEqual(beat.headline, "one two three four five six")
+        try expectEqual(beat.subtitle, "seven eight")
+    }
+
+    static func testSourceKeywordHTML() throws {
+        var board = scriptBoard("Mix & AMP <now>")
+        for (word, expected) in [
+            ("amp", #"Mix &amp; <span class="hf-kw">AMP</span> &lt;now&gt;"#),
+            ("&", #"Mix <span class="hf-kw">&amp;</span> AMP &lt;now&gt;"#),
+            ("<now>", #"Mix &amp; AMP <span class="hf-kw">&lt;now&gt;</span>"#),
+            ("lt", "Mix &amp; AMP &lt;now&gt;"),
+        ] {
+            board.beats[0].keyword = word
+            let bundle = HyperframesHTMLCompiler.compile(board)
+            for html in [bundle.previewHTML, bundle.exportHTML] {
+                try expect(html.contains("<h1 class=\"hf-headline\">\(expected)</h1>"), "Incorrect highlight for \(word)")
+            }
+        }
+    }
+
+    static func testHeadlineColonContext() throws {
+        for line in ["Meet at 12:30", "Visit https://example.com"] {
+            let beat = try require(scriptBoard(line).beats.first)
+            try expectEqual(beat.headline, line)
+            try expectEqual(beat.subtitle, "")
+        }
+        let labeled = try require(scriptBoard("Meet at 12:30: Bring coffee").beats.first)
+        try expectEqual(labeled.headline, "Meet at 12:30")
+        try expectEqual(labeled.subtitle, "Bring coffee")
+    }
+}
