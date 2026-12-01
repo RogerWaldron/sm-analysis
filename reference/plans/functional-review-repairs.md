@@ -542,3 +542,13 @@ Run the Swift catalog tests, build the macOS app and verify its code signature.
 | FP-482 | Generate the brief and its opportunity report from the ranked cohorts for the requested windows at the captured date. Count shared posts once and retain eligible comments from beyond the reference limit. Check all three menu choices from different tabs, including topic keywords and excluded posts. |
 
 Run the Swift catalog suite, build the macOS app and verify its code signature.
+
+## Comment opportunity ranking at e69c45e
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-483 | Break quote ties by identity and build entity samples and display spelling from ranked mentions. Reverse equal-scoring inputs across both cutoffs, include a late higher-liked quote and compare reports and brief evidence. |
+| FP-484 | Supply extracted entities to mention classification and aggregate each mention from its classified row. Exercise plural and perfect-tense usage phrases, custom triggers, entity filtering and the generated brief. |
+| FP-485 | Recognize handles at token boundaries and exclude terminal sentence periods from extracted names. Exercise email addresses, a bare at-sign, dotted names and punctuation variants through the report. |
+
+Run the Swift catalog suite, build the app and verify its code signature.

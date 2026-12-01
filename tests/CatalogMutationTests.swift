@@ -3620,3 +3620,60 @@ extension CatalogTests {
         }
     }
 }
+
+extension CatalogTests {
+    static func testRankedOpportunityQuotes() throws {
+        func report(reversed: Bool) throws -> OpportunityAnalysisReport {
+            let rows = try ["a", "b"].map { post in
+                let comments: [[String: Any]] = (0..<4).map { index in
+                    let handle = index == 3 && post == "b" ? "@Tool" : "@tool"
+                    return ["commentId": "\(index)", "text": "Please add \(post)\(index) \(handle)",
+                            "likes": handle == "@Tool" ? 10 : 1, "scrapedAt": 1000]
+                }
+                return try metricVideo(post, ["savedComments": reversed ? Array(comments.reversed()) : comments])
+            }
+            return CommentOpportunityAnalyzer.analyze(videos: reversed ? Array(rows.reversed()) : rows)
+        }
+        let ranked = try report(reversed: false)
+        try expectEqual(try report(reversed: true), ranked)
+        let expected = ["Please add b3 @Tool", "Please add a0 @tool", "Please add a1 @tool",
+                        "Please add a2 @tool", "Please add a3 @tool"]
+        let entity = try require(ranked.mentionRollup.first)
+        try expectEqual(entity.sampleComments.map(\.commentText), expected)
+        try expectEqual(entity.displayName, "@Tool")
+        try expectEqual(entity.requestCount, 8)
+        try expectEqual(OpportunityBriefContext(report: ranked)?.requests, Array(expected.prefix(4)))
+    }
+
+    static func testUsageMentionEvidence() throws {
+        let comments = ["We use Notion daily", "I've been using Notion", "I’ve been using Notion",
+                        "We use the same setup"]
+        let video = try researchVideo(id: "team", topic: "coffee", comments: comments)
+        let keyword = CustomOpportunityKeyword(term: "coffee", category: .mention, phrase: "daily")
+        let report = CommentOpportunityAnalyzer.analyze(videos: [video], customKeywords: [keyword], selectedTopic: "coffee")
+        try expectEqual(report.totalSignals, 3)
+        let matches = report.filteredMatches(category: .mention, entity: "notion", search: "")
+        try expectEqual(matches.map(\.commentText).sorted(), Array(comments.prefix(3)).sorted())
+        try expectEqual(matches.first { $0.commentText == comments[0] }?.matchedTrigger, "daily")
+        let entity = try require(report.mentionRollup.first)
+        try expectEqual(entity.mentionCount, 3)
+        try expectEqual(entity.sampleComments, matches)
+        let brief = CreativeBriefGenerator.instantBrief(topic: "coffee", platform: "TikTok", items: [], opportunities: report)
+        try expectEqual(brief.opportunityContext?.mentions, ["Notion (3 mentions)"])
+    }
+
+    static func testMentionTokenBoundaries() throws {
+        let longest = String(repeating: "a", count: 40)
+        try expectEqual(CommentOpportunityAnalyzer.extractMentionedEntities(from: "See @\(longest)."), ["@\(longest)"])
+        try expectEqual(CommentOpportunityAnalyzer.extractMentionedEntities(from: "See @\(longest).team"), [])
+        let comments = ["Email help@example.com for details", "Meet me @ noon",
+                        "Ask @team.tools.", "Ask @team.tools for help", "I use Foo.Bar. Next question",
+                        "I use Foo.Bar", "I use Foo.Bar daily and follow @team.tools."]
+        let video = try researchVideo(id: "tools", topic: "coffee", comments: comments)
+        let report = CommentOpportunityAnalyzer.analyze(videos: [video])
+        try expectEqual(report.processedCommentCount, 7)
+        try expectEqual(report.mentions.map(\.commentText).sorted(), Array(comments.dropFirst(2)).sorted())
+        try expectEqual(report.mentionRollup.map(\.id), ["@team.tools", "foo.bar"])
+        try expectEqual(report.mentionRollup.map(\.mentionCount), [3, 3])
+    }
+}

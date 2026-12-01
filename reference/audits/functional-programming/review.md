@@ -1799,3 +1799,25 @@ Scoped inspection is complete. The dashboard captures a date and applies its ses
 All 224 Swift catalog tests passed, including three new regressions. The tests exercise the generation method called by the menu and inspect its output. Interactive menu and sheet behavior were outside this run.
 
 The macOS app built and passed strict code-signature verification. FP-481 and FP-482 are closed in the working tree.
+
+## Comment opportunity ranking at e69c45e
+
+Trace saved comments through the opportunity analyzer to the dashboard and the limited evidence shown in creative briefs. Check identity, counting and tie ordering.
+
+FP-483 is open. CommentOpportunityAnalyzer.analyze ranks quotes by likes and length only. Five equally liked, equally long requests in a different traversal order can change which four appear in OpportunityBriefContext. Entity samples likewise take the first five before ranking and display spelling comes from the first observation. Make equal evidence produce the same selected quotes, samples and entity labels while preserving the existing likes and length priorities.
+
+FP-484 is open. Entity extraction recognizes “we use Notion” and “I've been using Notion” but the mention classifier recognizes neither phrase. The report can count an entity with zero mention signals and no sample, and OpportunityBriefContext drops it because totalSignals is zero. Carry successful extraction into classification and keep existing custom-trigger precedence.
+
+FP-485 is open. An email address such as “help@example.com” creates a competitor named “@example.com”. A bare at-sign also qualifies as a mention. The handle and product patterns consume sentence-final periods, splitting “I use Notion.” and “I use Notion” into two competitors. Match a standalone handle and separate sentence punctuation from product and handle identity. Preserve dots inside names.
+
+The scoped review is complete. The dashboard reads saved comment rows from the chosen cohort. Hook Bank filters the same report by entity ID, and the brief keeps the first four requests and frustrations and five entities. FP-483 concerns collection ordering. FP-484 and FP-485 concern composition between extraction, classification, rollup and brief rendering. Scraping, persistence and live model generation are outside this pass.
+
+| ID | Verified outcome |
+| --- | --- |
+| FP-483 | Reversing both posts and their saved comments produced equal reports. Of eight matching requests, the final higher-liked comment ranked first, supplied the observed display spelling and appeared in both the five entity samples and the four brief quotes. Equal likes and length used stable match identity. [Ranking](../../../mac/Catalog/CommentMiner.swift#L312) · [Regression](../../../tests/CatalogMutationTests.swift#L3625) |
+| FP-484 | “We use” and both apostrophe spellings of “I've been using” produced three filterable mentions of one tool and three supporting samples. A custom keyword retained priority. The generated brief carried the same count. [Classification](../../../mac/Catalog/CommentMiner.swift#L289) · [Regression](../../../tests/CatalogMutationTests.swift#L3648) |
+| FP-485 | A bare at-sign and an email address supplied no mention. Dotted handles and products with and without terminal punctuation grouped together. A 40-character handle kept its identity, and an overlong dotted handle yielded no partial match. [Extraction](../../../mac/Catalog/CommentMiner.swift#L235) · [Regression](../../../tests/CatalogMutationTests.swift#L3665) |
+
+All 227 Swift catalog tests passed. Verification used saved comment fixtures, entity filters and the deterministic brief generator. It did not exercise interactive dashboard controls or live comment scraping.
+
+The macOS app built and passed strict code-signature verification. FP-483 through FP-485 are closed in the working tree.

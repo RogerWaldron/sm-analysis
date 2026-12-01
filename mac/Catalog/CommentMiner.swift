@@ -235,11 +235,11 @@ enum CommentOpportunityAnalyzer {
     static func extractMentionedEntities(from text: String) -> [String] {
         var found: [String] = []
 
-        for match in text.matches(of: /@([A-Za-z0-9._-]{2,40})/) {
+        for match in text.matches(of: /(?:^|[^\w@.%+-])@([A-Za-z0-9._-]*[A-Za-z0-9_-])/) where (2...40).contains(match.1.count) {
             found.append("@\(match.1)")
         }
 
-        for match in text.matches(of: /(?i:\b(?:i\s+use|i['’]?ve\s+been\s+using|we\s+use)\s+(?:the\s+)?)([A-Za-z][A-Za-z0-9._-]{1,28}(?:\s+[A-Z][A-Za-z0-9._-]{1,20})?)/) {
+        for match in text.matches(of: /(?i:\b(?:i\s+use|i['’]?ve\s+been\s+using|we\s+use)\s+(?:the\s+)?)([A-Za-z][A-Za-z0-9._-]{0,27}[A-Za-z0-9_-](?:\s+[A-Z][A-Za-z0-9._-]{0,19}[A-Za-z0-9_-])?)/) {
             let parts = String(match.1)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .split(separator: " ")
@@ -286,7 +286,7 @@ enum CommentOpportunityAnalyzer {
         return requestPhrases.first { lower.contains($0) }?.trimmingCharacters(in: .whitespaces)
     }
 
-    static func mentionTrigger(in text: String, customPhrases: [String] = []) -> String? {
+    private static func mentionTrigger(in text: String, entities: [String], customPhrases: [String]) -> String? {
         let lower = text.lowercased()
         for custom in customPhrases {
             let clean = custom.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -297,7 +297,7 @@ enum CommentOpportunityAnalyzer {
         if text.firstMatch(of: /(?i)\bi\s+use\b/) != nil {
             return "i use"
         }
-        if text.contains("@") {
+        if entities.contains(where: { $0.hasPrefix("@") }) {
             return "@"
         }
         if text.firstMatch(of: /(?i)\bwebsites?\b/) != nil {
@@ -306,7 +306,15 @@ enum CommentOpportunityAnalyzer {
         if text.firstMatch(of: /(?i)\bapps?\b/) != nil {
             return "app"
         }
-        return nil
+        return entities.first
+    }
+
+    private static func rankedBefore(_ lhs: OpportunityCommentMatch, _ rhs: OpportunityCommentMatch) -> Bool {
+        let leftLikes = lhs.likes ?? -1
+        let rightLikes = rhs.likes ?? -1
+        if leftLikes != rightLikes { return leftLikes > rightLikes }
+        if lhs.commentText.count != rhs.commentText.count { return lhs.commentText.count > rhs.commentText.count }
+        return lhs.id < rhs.id
     }
 
     static func analyze(
@@ -328,7 +336,7 @@ enum CommentOpportunityAnalyzer {
         var processed = 0
         var frustrations: [OpportunityCommentMatch] = []
         var requests: [OpportunityCommentMatch] = []
-        var mentions: [OpportunityCommentMatch] = []
+        var mentions: [(match: OpportunityCommentMatch, frustration: Bool, request: Bool)] = []
 
         struct EntityAccumulator {
             var displayName: String
@@ -362,9 +370,7 @@ enum CommentOpportunityAnalyzer {
                 let entities = extractMentionedEntities(from: clean)
                 let frust = frustrationTrigger(in: clean, customPhrases: custom[.frustration] ?? [])
                 let req = requestTrigger(in: clean, customPhrases: custom[.request] ?? [])
-                let ment = mentionTrigger(in: clean, customPhrases: custom[.mention] ?? [])
-
-                var firstMatchForEntity: OpportunityCommentMatch?
+                let ment = mentionTrigger(in: clean, entities: entities, customPhrases: custom[.mention] ?? [])
 
                 if let trigger = frust {
                     let match = OpportunityCommentMatch(
@@ -381,7 +387,6 @@ enum CommentOpportunityAnalyzer {
                         mentionedEntities: entities
                     )
                     frustrations.append(match)
-                    if firstMatchForEntity == nil { firstMatchForEntity = match }
                 }
                 if let trigger = req {
                     let match = OpportunityCommentMatch(
@@ -398,7 +403,6 @@ enum CommentOpportunityAnalyzer {
                         mentionedEntities: entities
                     )
                     requests.append(match)
-                    if firstMatchForEntity == nil { firstMatchForEntity = match }
                 }
                 if let trigger = ment {
                     let match = OpportunityCommentMatch(
@@ -414,30 +418,21 @@ enum CommentOpportunityAnalyzer {
                         videoTopic: selectedTopic ?? video.topic,
                         mentionedEntities: entities
                     )
-                    mentions.append(match)
-                    firstMatchForEntity = match
-                }
-
-                for entity in entities {
-                    let key = entity.lowercased()
-                    var acc = entityMap[key] ?? EntityAccumulator(displayName: entity)
-                    acc.mentionCount += 1
-                    if frust != nil { acc.frustrationCount += 1 }
-                    if req != nil { acc.requestCount += 1 }
-                    if let sample = firstMatchForEntity, acc.samples.count < 5 {
-                        acc.samples.append(sample)
-                    }
-                    entityMap[key] = acc
+                    mentions.append((match, frust != nil, req != nil))
                 }
             }
         }
 
-        let sortMatches: ([OpportunityCommentMatch]) -> [OpportunityCommentMatch] = { list in
-            list.sorted { lhs, rhs in
-                let lLikes = lhs.likes ?? -1
-                let rLikes = rhs.likes ?? -1
-                if lLikes != rLikes { return lLikes > rLikes }
-                return lhs.commentText.count > rhs.commentText.count
+        let rankedMentions = mentions.sorted { rankedBefore($0.match, $1.match) }
+        for mention in rankedMentions {
+            for entity in mention.match.mentionedEntities {
+                let key = entity.lowercased()
+                var acc = entityMap[key] ?? EntityAccumulator(displayName: entity)
+                acc.mentionCount += 1
+                if mention.frustration { acc.frustrationCount += 1 }
+                if mention.request { acc.requestCount += 1 }
+                if acc.samples.count < 5 { acc.samples.append(mention.match) }
+                entityMap[key] = acc
             }
         }
 
@@ -454,7 +449,7 @@ enum CommentOpportunityAnalyzer {
         .sorted { lhs, rhs in
             if lhs.mentionCount != rhs.mentionCount { return lhs.mentionCount > rhs.mentionCount }
             if lhs.frustrationCount != rhs.frustrationCount { return lhs.frustrationCount > rhs.frustrationCount }
-            return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+            return lhs.id < rhs.id
         }
 
         return OpportunityAnalysisReport(
@@ -463,9 +458,9 @@ enum CommentOpportunityAnalyzer {
             ignoredTooShortCount: ignoredShort,
             ignoredEmojiOnlyCount: ignoredEmoji,
             processedCommentCount: processed,
-            frustrations: sortMatches(frustrations),
-            requests: sortMatches(requests),
-            mentions: sortMatches(mentions),
+            frustrations: frustrations.sorted(by: rankedBefore),
+            requests: requests.sorted(by: rankedBefore),
+            mentions: rankedMentions.map(\.match),
             mentionRollup: rollup
         )
     }
