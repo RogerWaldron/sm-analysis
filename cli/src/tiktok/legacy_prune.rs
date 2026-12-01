@@ -42,7 +42,7 @@ pub(super) fn preserve_video(db: &Connection, post: &str) -> Result<()> {
                 FROM managed_media_file WHERE platform='youtube' AND post=?1),
             (SELECT json_group_array(json_array(path,identity)) FROM playback_identity WHERE platform='youtube' AND post=?1),
             (SELECT json_group_array(json_array(comment_id,author,text,likes,scraped_at))
-                FROM video_comment WHERE platform='youtube' AND post=?1)
+                FROM video_comment WHERE platform='youtube' AND post=?1), creative_style
         FROM video WHERE platform='youtube' AND post=?1 AND EXISTS(SELECT 1 FROM pruned_legacy_sample WHERE post=?1)", [post])?;
     Ok(())
 }
@@ -92,6 +92,7 @@ pub(super) fn is_archived_replay(
 
 fn restore_video(db: &Connection, post: &str) -> Result<()> {
     db.execute("UPDATE video AS v SET attached_movie=COALESCE(v.attached_movie,a.attached_movie),
+        creative_style=COALESCE(v.creative_style,a.creative_style),
         brand=COALESCE(v.brand,a.brand),hook_type=COALESCE(v.hook_type,a.hook_type),
         cta_text=COALESCE(v.cta_text,a.cta_text),deconstruction_json=COALESCE(v.deconstruction_json,a.deconstruction_json),
         ad_override=COALESCE(v.ad_override,a.ad_override),

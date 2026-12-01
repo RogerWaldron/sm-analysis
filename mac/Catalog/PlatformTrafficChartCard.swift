@@ -9,7 +9,7 @@ private enum TrafficChartViewMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-private enum TrafficCompareMetric: String, CaseIterable, Identifiable {
+enum TrafficCompareMetric: String, CaseIterable, Identifiable {
     case median = "Median"
     case totalSplit = "Organic vs Ads"
     case velocity = "Views/Day"
@@ -36,12 +36,13 @@ struct TrafficSeriesSummary: Identifiable {
     let totalViews: Double
     let organicViews: Double
     let sponsoredViews: Double
+    let velocityCount: Int
     let medianVelocity: Double
     let maxViews: Double
     let outlierCount: Int
 }
 
-private struct PlatformMetricBar: Identifiable {
+struct PlatformMetricBar: Identifiable {
     let id: String
     let series: String
     let category: String
@@ -139,33 +140,34 @@ struct PlatformTrafficChartCard: View {
                 totalViews: organicViews + sponsoredViews,
                 organicViews: organicViews,
                 sponsoredViews: sponsoredViews,
-                medianVelocity: AnalyticsCore.median(velocities) ?? 0,
+                velocityCount: velocities.count,
+                medianVelocity: AnalyticsCore.median(velocities, includingZero: true) ?? 0,
                 maxViews: Double(views.max() ?? 0),
                 outlierCount: outliers.count
             )
         }
     }
 
-    private var compareBars: [PlatformMetricBar] {
-        let summaries = seriesSummaries
-        switch compareMetric {
+    static func compareBars(_ summaries: [TrafficSeriesSummary], metric: TrafficCompareMetric) -> [PlatformMetricBar] {
+        let samples = summaries.filter { metric == .velocity ? $0.velocityCount > 0 : $0.sampledCount > 0 }
+        switch metric {
         case .median:
-            return summaries.map {
+            return samples.map {
                 PlatformMetricBar(id: "\($0.id)-med", series: $0.label, category: "Median", value: $0.medianViews, sampleCount: $0.sampledCount)
             }
         case .totalSplit:
-            return summaries.flatMap { s in
+            return samples.flatMap { s in
                 [
                     PlatformMetricBar(id: "\(s.id)-org", series: s.label, category: "Organic", value: s.organicViews, sampleCount: s.sampledCount),
                     PlatformMetricBar(id: "\(s.id)-ad", series: s.label, category: "Sponsored / Ad", value: s.sponsoredViews, sampleCount: s.sampledCount),
                 ]
             }
         case .velocity:
-            return summaries.map {
-                PlatformMetricBar(id: "\($0.id)-vel", series: $0.label, category: "Views/Day", value: $0.medianVelocity, sampleCount: $0.sampledCount)
+            return samples.map {
+                PlatformMetricBar(id: "\($0.id)-vel", series: $0.label, category: "Views/Day", value: $0.medianVelocity, sampleCount: $0.velocityCount)
             }
         case .ceiling:
-            return summaries.map {
+            return samples.map {
                 PlatformMetricBar(id: "\($0.id)-max", series: $0.label, category: "Top Views", value: $0.maxViews, sampleCount: $0.sampledCount)
             }
         }
@@ -382,13 +384,13 @@ struct PlatformTrafficChartCard: View {
 
     @ViewBuilder
     private func compareChartView(summaries: [TrafficSeriesSummary]) -> some View {
-        let bars = compareBars
+        let bars = Self.compareBars(summaries, metric: compareMetric)
         let maxVal = bars.map(\.value).max() ?? 0
         let domainMax = compareMetric == .totalSplit
             ? max(maxVal, summaries.map(\.totalViews).max() ?? 0)
             : maxVal
         let chartHeight: CGFloat = formatScope == .allThree ? 126 : 90
-        if domainMax <= 0 {
+        if bars.isEmpty {
             Text(compareMetric == .velocity
                 ? "Velocity requires publish timestamps or multiple observation checks over time."
                 : "No view counts recorded yet for \"\(term)\". Scrape TikTok or YouTube to populate traffic comparisons.")
@@ -405,7 +407,7 @@ struct PlatformTrafficChartCard: View {
                 .foregroundStyle(by: .value("Series", compareMetric == .totalSplit ? item.category : item.series))
                 .cornerRadius(0)
                 .annotation(position: .trailing, alignment: .leading, spacing: 8) {
-                    if compareMetric != .totalSplit && item.value > 0 {
+                    if compareMetric != .totalSplit {
                         HStack(spacing: 4) {
                             Text(SwissNumber.compact(item.value))
                                 .font(SwissFont.microTabular)
@@ -426,7 +428,7 @@ struct PlatformTrafficChartCard: View {
                         "YouTube Long-Form": SwissColor.seriesSecondary,
                     ]
             )
-            .chartXScale(domain: 0...(domainMax * (compareMetric == .totalSplit ? 1.12 : 1.24)))
+            .chartXScale(domain: 0...(max(1, domainMax) * (compareMetric == .totalSplit ? 1.12 : 1.24)))
             .chartYAxis {
                 AxisMarks(preset: .aligned, position: .leading) { value in
                     AxisValueLabel {

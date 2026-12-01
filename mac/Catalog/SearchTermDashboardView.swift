@@ -80,6 +80,7 @@ struct SearchTermDashboardView: View {
     let onFetchFollowers: (Platform, [CreatorHandle]) async throws -> Int
     let onDownloadVideo: (Video) async throws -> String
     let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> Void
+    let onReconcileLesson: @MainActor (PostKey) async throws -> Void
     let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
     var onAddOpportunityKeyword: ((String, OpportunityCategory, String) async throws -> Void)? = nil
     var onRemoveOpportunityKeyword: ((String, OpportunityCategory, String) async throws -> Void)? = nil
@@ -530,6 +531,7 @@ struct SearchTermDashboardView: View {
                         video: video,
                         onDownloadVideo: onDownloadVideo,
                         onTagVideo: onTagVideo,
+                        onReconcileLesson: onReconcileLesson,
                         onSaveComments: onSaveComments
                     )
                     if !video.hashtags.isEmpty {
@@ -897,11 +899,11 @@ struct SearchTermDashboardView: View {
                         .buttonStyle(SwissOutlineButtonStyle(destructive: true, compact: true))
                     } else {
                         let pendingCount = topBreakoutVideos.filter { $0.deconstruction == nil }.prefix(5).count
-                        Button(pendingCount > 0 ? "Deconstruct Top \(pendingCount)" : "Top 5 Deconstructed") {
+                        Button(pendingCount > 0 ? "Deconstruct Top \(pendingCount)" : "Sync Lesson Files") {
                             runBatchDeconstructTop5()
                         }
                         .buttonStyle(SwissOutlineButtonStyle(active: pendingCount == 0, compact: true))
-                        .disabled(pendingCount == 0 || scrapingTopComments)
+                        .disabled(scrapingTopComments)
                         .help("Download missing breakout videos and run 0–3s Vision OCR + Speech + AI hook deconstruction sequentially")
                     }
 
@@ -1274,9 +1276,9 @@ struct SearchTermDashboardView: View {
 
                         HStack(spacing: 5) {
                             if let brand = ad.brand { SwissTag(brand, tone: .ink) }
-                            if let format = ad.creativeFormat { SwissTag(format) }
+                            if let format = ad.marketingFormat { SwissTag(format) }
                             if let hook = ad.hookType { SwissTag(hook, tone: .accent) }
-                            if ad.brand == nil && ad.creativeFormat == nil && ad.hookType == nil {
+                            if ad.brand == nil && ad.marketingFormat == nil && ad.hookType == nil {
                                 Text("Untagged").font(SwissFont.micro).foregroundStyle(SwissColor.inkTertiary)
                             }
                         }
@@ -1617,27 +1619,14 @@ struct SearchTermDashboardView: View {
                 localBaseURL: baseURL,
                 authHeader: authHeader
             )
-            var totalSaved = 0
-            var videosSaved = 0
-            var saveError: String?
-
-            for video in targets {
-                guard let items = scrapedMap[video.postKey], !items.isEmpty else { continue }
-                do {
-                    let saved = try await onSaveComments(video, items)
-                    totalSaved += saved
-                    videosSaved += 1
-                } catch {
-                    saveError = error.localizedDescription
-                }
+            let report = await CommentMiner.saveBatch(videos: targets, results: scrapedMap, save: onSaveComments)
+            if report.savedComments > 0 {
+                statusMessage = "Scraped \(report.savedComments) processable comment(s) across \(report.savedPosts)/\(targets.count) Breakout & Top Video(s)."
             }
-
-            if totalSaved > 0 {
-                statusMessage = "Scraped \(totalSaved) processable comment(s) across \(videosSaved)/\(targets.count) Breakout & Top Video(s)."
-            } else if let saveError {
-                errorMessage = saveError
-            } else {
-                errorMessage = "No processable comments extracted from top \(targets.count) video(s). Check Firecrawl Local or research session."
+            if !report.failures.isEmpty {
+                errorMessage = report.failures.joined(separator: "\n")
+            } else if report.savedComments == 0 {
+                errorMessage = "No processable comments extracted from top \(targets.count) video(s)."
             }
         }
     }
@@ -1797,11 +1786,9 @@ struct SearchTermDashboardView: View {
             deconstruct: { video in
                 try await CreativeDeconstructor.deconstruct(video: video)
             },
-            persistLesson: { video, decon in
-                try? CreativeDeconstructor.persistIntoLessonJSON(for: video, deconstruction: decon)
-            },
+            reconcileLesson: onReconcileLesson,
             tagVideo: { video, decon in
-                try await onTagVideo(video, video.brand, decon.creativeFormat, decon.hookType, decon.cta, decon)
+                try await onTagVideo(video, nil, decon.creativeFormat, decon.hookType, decon.cta, decon)
             }
         )
         deconstructionRunner.start(videos: targets, limit: 5, dependencies: deps)

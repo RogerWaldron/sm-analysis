@@ -4,7 +4,7 @@ import FoundationModels
 import Speech
 import Vision
 
-struct CreativeDeconstruction: Codable, Sendable {
+struct CreativeDeconstruction: Codable, Equatable, Sendable {
     let hookType: String
     let hookSummary: String
     let creativeFormat: String
@@ -244,17 +244,35 @@ enum CreativeDeconstructor {
         )
     }
 
-    /// Explicitly merges a deconstruction into a video's sidecar `lesson.json` if one exists.
-    static func persistIntoLessonJSON(for video: Video, deconstruction: CreativeDeconstruction) throws {
-        guard let movieURL = video.localMedia.fileURL else { return }
-        let lessonURL = movieURL.deletingLastPathComponent().appending(path: "lesson.json")
-        guard FileManager.default.isReadableFile(atPath: lessonURL.path) else { return }
-        let data = try Data(contentsOf: lessonURL)
-        guard var json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+    private static func ownedLesson(for video: Video) throws -> (url: URL, json: [String: Any])? {
+        guard let movieURL = video.localMedia.fileURL else { return nil }
+        let url = movieURL.deletingLastPathComponent().appending(path: "lesson.json")
+        let data: Data
+        do { data = try Data(contentsOf: url) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
         guard json["recordingId"] as? String == "\(video.platform.rawValue):\(video.postId)",
               (json["postId"] as? String ?? video.postId) == video.postId,
               (json["platform"] as? String ?? video.platform.rawValue) == video.platform.rawValue,
-              (json["movie"] as? String ?? "source.mp4") == movieURL.lastPathComponent else { return }
+              (json["movie"] as? String ?? "source.mp4") == movieURL.lastPathComponent else { return nil }
+        return (url, json)
+    }
+
+    static func needsLessonPublication(_ video: Video) -> Bool {
+        guard let saved = video.deconstruction else { return false }
+        do {
+            guard let lesson = try ownedLesson(for: video) else { return false }
+            guard let value = lesson.json["deconstruction"] as? [String: Any] else { return true }
+            let data = try JSONSerialization.data(withJSONObject: value)
+            return try JSONDecoder().decode(CreativeDeconstruction.self, from: data) != saved
+        } catch { return true }
+    }
+
+    static func persistIntoLessonJSON(for video: Video, deconstruction: CreativeDeconstruction) throws {
+        guard let (lessonURL, original) = try ownedLesson(for: video) else { return }
+        var json = original
         let encoded = try JSONEncoder().encode(deconstruction)
         json["deconstruction"] = try JSONSerialization.jsonObject(with: encoded)
         let updated = try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys])
@@ -308,7 +326,7 @@ struct BatchDeconstructionDependencies {
     var downloadVideo: @MainActor (Video) async throws -> String
     var latestVideo: @MainActor (PostKey) -> Video?
     var deconstruct: @Sendable (Video) async throws -> CreativeDeconstruction
-    var persistLesson: @Sendable (Video, CreativeDeconstruction) -> Void
+    var reconcileLesson: @MainActor (PostKey) async throws -> Void
     var tagVideo: @MainActor (Video, CreativeDeconstruction) async throws -> Void
 }
 
@@ -326,7 +344,7 @@ final class BatchDeconstructionRunner {
         dependencies: BatchDeconstructionDependencies
     ) -> Task<Void, Never>? {
         guard !state.isRunning else { return nil }
-        let targets = Array(videos.filter { $0.deconstruction == nil }.prefix(max(1, limit)))
+        let targets = Array(videos.lazy.filter { $0.deconstruction == nil || CreativeDeconstructor.needsLessonPublication($0) }.prefix(max(1, limit)))
         guard !targets.isEmpty else {
             state = .finished(completed: 0, failed: 0, cancelled: false, summary: "All top breakout videos are already deconstructed.")
             return nil
@@ -356,6 +374,11 @@ final class BatchDeconstructionRunner {
                 )
                 do {
                     var currentVideo = dependencies.latestVideo(initialVideo.postKey) ?? initialVideo
+                    if currentVideo.deconstruction != nil {
+                        try await dependencies.reconcileLesson(currentVideo.postKey)
+                        completed += 1
+                        continue
+                    }
                     if !currentVideo.downloaded {
                         _ = try await dependencies.downloadVideo(currentVideo)
                         try Task.checkCancellation()
@@ -363,7 +386,6 @@ final class BatchDeconstructionRunner {
                     }
                     let decon = try await dependencies.deconstruct(currentVideo)
                     try Task.checkCancellation()
-                    dependencies.persistLesson(currentVideo, decon)
                     try await dependencies.tagVideo(currentVideo, decon)
                     completed += 1
                 } catch is CancellationError {

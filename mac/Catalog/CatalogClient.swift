@@ -305,7 +305,7 @@ enum CatalogClient {
     ) async throws {
         var args = ["tag-video", video.postId, "--platform", video.platform.rawValue]
         if let brand = brand?.trimmingCharacters(in: .whitespacesAndNewlines) { args += ["--brand", brand] }
-        if let format = format?.trimmingCharacters(in: .whitespacesAndNewlines) { args += ["--format", format] }
+        if let format = format?.trimmingCharacters(in: .whitespacesAndNewlines) { args += [video.platform == .youtube ? "--creative-style" : "--format", format] }
         if let hook = hook?.trimmingCharacters(in: .whitespacesAndNewlines) { args += ["--hook", hook] }
         if let cta = cta?.trimmingCharacters(in: .whitespacesAndNewlines) { args += ["--cta", cta] }
         if let deconstruction {

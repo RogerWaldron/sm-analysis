@@ -399,6 +399,8 @@ enum CatalogCommand {
         #[arg(long)]
         format: Option<String>,
         #[arg(long)]
+        creative_style: Option<String>,
+        #[arg(long)]
         hook: Option<String>,
         #[arg(long)]
         cta: Option<String>,
@@ -684,7 +686,7 @@ fn is_internal_comment_key(raw: &str) -> bool {
 }
 
 /// Older CLI clients supplied a subset of the fields written by the macOS editor.
-fn read_deconstruction(path: &Path) -> Result<String> {
+fn read_deconstruction(path: &Path) -> Result<serde_json::Value> {
     let mut value: serde_json::Value = crate::read(path)?;
     let fields = value.as_object_mut().context("deconstruction must be an object")?;
     let strings = ["hookType", "hookSummary", "creativeFormat", "marketingAngle", "appRevealTiming", "cta", "transcriptExcerpt"];
@@ -698,7 +700,7 @@ fn read_deconstruction(path: &Path) -> Result<String> {
         "onScreenHookText must contain strings");
     ensure!(fields.entry("generatedByModel").or_insert_with(|| serde_json::json!(false)).is_boolean(),
         "generatedByModel must be boolean");
-    Ok(value.to_string())
+    Ok(value)
 }
 
 fn save_comments(db: &mut Connection, file: &Path) -> Result<usize> {
@@ -2415,7 +2417,7 @@ fn connect(path: &Path) -> Result<Connection> {
         )?;
         ensure!(empty, "selected database already contains other tables");
         tx.execute_batch(include_str!("schema.sql"))?;
-    } else if app == CREATOR_DB_APP_ID && (1..=31).contains(&version) {
+    } else if app == CREATOR_DB_APP_ID && (1..=32).contains(&version) {
         if version < 2 {
             tx.execute_batch(
                 "ALTER TABLE account_check ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated'));
@@ -2668,7 +2670,7 @@ fn connect(path: &Path) -> Result<Connection> {
     }
     tx.commit()?;
     db.pragma_update(None, "foreign_keys", true)?;
-    if version < 31 {
+    if version < 32 {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prior: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if prior < 20 {
@@ -2744,6 +2746,14 @@ fn connect(path: &Path) -> Result<Connection> {
                 check_id INTEGER NOT NULL REFERENCES account_check(id) ON DELETE CASCADE, digest TEXT NOT NULL,
                 PRIMARY KEY(check_id,digest)) WITHOUT ROWID;
                 PRAGMA user_version=31;")?;
+        }
+        if prior < 32 {
+            for table in ["video", "pruned_video"] {
+                if !tx.prepare(&format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name='creative_style'"))?.exists([])? {
+                    tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN creative_style TEXT;"))?;
+                }
+            }
+            tx.execute_batch(include_str!("migrate_v32.sql"))?;
         }
         tx.commit()?;
     }
@@ -3097,12 +3107,28 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             hook,
             cta,
             deconstruction_file,
+            creative_style,
         } => {
             let deconstruction = deconstruction_file.as_deref().map(read_deconstruction).transpose()?;
             let clean = |v: Option<String>| {
                 v.as_deref()
                     .map(str::trim)
                     .map(str::to_owned)
+            };
+            // Older clients used --format for both the platform classification and the creative style.
+            let legacy_style = format.as_deref().is_some_and(|format| {
+                let format = format.trim();
+                if format.is_empty() || matches!(format, "YouTube Short" | "YouTube Long-Form") {
+                    return false;
+                }
+                let lower = format.to_ascii_lowercase();
+                let from_analysis = deconstruction.as_ref().and_then(|v| v["creativeFormat"].as_str()) == Some(format);
+                from_analysis || (!lower.contains("short") && !lower.contains("long"))
+            });
+            let (format, style) = match platform {
+                Platform::Youtube if legacy_style => (None, creative_style.or(format)),
+                Platform::Youtube => (format, creative_style),
+                Platform::Tiktok => (creative_style.or(format), None),
             };
             let updated = db.execute(
                 "UPDATE video
@@ -3111,16 +3137,18 @@ pub fn run(args: CatalogArgs) -> Result<()> {
                      format_observed_at = CASE WHEN ?2 IS NULL THEN format_observed_at END,
                      hook_type = NULLIF(COALESCE(?3, hook_type), ''),
                      cta_text = NULLIF(COALESCE(?4, cta_text), ''),
-                     deconstruction_json = COALESCE(?5, deconstruction_json)
+                     deconstruction_json = COALESCE(?5, deconstruction_json),
+                     creative_style = NULLIF(COALESCE(?8, creative_style), '')
                  WHERE platform=?6 AND post=?7",
                 params![
                     clean(brand),
                     clean(format),
                     clean(hook),
                     clean(cta),
-                    deconstruction,
+                    deconstruction.map(|analysis| analysis.to_string()),
                     platform.as_str(),
                     &post_id,
+                    clean(style),
                 ],
             )?;
             ensure!(updated == 1, "unknown post ID {post_id} on {}", platform.as_str());

@@ -479,7 +479,7 @@ enum CommentMiner {
             authHeader: authHeader,
             httpLoader: httpLoader
         )
-        return parseComments(from: page, platform: video.platform)
+        return parseComments(from: page, platform: video.platform, postID: video.postId)
     }
 
     static func scrapeCommentsForVideos(
@@ -488,18 +488,40 @@ enum CommentMiner {
         authHeader: String? = nil,
         maxConcurrency: Int = 3,
         httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
-    ) async -> [PostKey: [ScrapedCommentItem]] {
+    ) async -> [PostKey: Result<[ScrapedCommentItem], any Error>] {
         let byKey = Dictionary(videos.map { ($0.postKey, $0) }, uniquingKeysWith: { first, _ in first })
         return await concurrentCompactMapValues(videos.map(\.postKey), maxConcurrency: maxConcurrency) { key in
             guard let video = byKey[key] else { return nil }
-            let scraped = try? await scrapeComments(
-                for: video,
-                localBaseURL: localBaseURL,
-                authHeader: authHeader,
-                httpLoader: httpLoader
-            )
-            return scraped.flatMap { $0.isEmpty ? nil : $0 }
+            do {
+                return .success(try await scrapeComments(for: video, localBaseURL: localBaseURL,
+                                                        authHeader: authHeader, httpLoader: httpLoader))
+            } catch { return .failure(error) }
         }
+    }
+
+    struct BatchSaveReport {
+        var savedComments = 0
+        var savedPosts = 0
+        var failures: [String] = []
+    }
+
+    @MainActor static func saveBatch(
+        videos: [Video], results: [PostKey: Result<[ScrapedCommentItem], any Error>],
+        save: (Video, [ScrapedCommentItem]) async throws -> Int
+    ) async -> BatchSaveReport {
+        var report = BatchSaveReport()
+        for video in videos.uniqued(by: \.postKey) {
+            do {
+                guard let result = results[video.postKey] else { throw CancellationError() }
+                let items = try result.get()
+                guard !items.isEmpty else { continue }
+                report.savedComments += try await save(video, items)
+                report.savedPosts += 1
+            } catch {
+                report.failures.append("\(video.platformLabel) \(video.postId): \(error.localizedDescription)")
+            }
+        }
+        return report
     }
 
     private static let uiChromePhrases: Set<String> = [
@@ -520,10 +542,21 @@ enum CommentMiner {
             .replacingOccurrences(of: "&nbsp;", with: " ")
     }
 
-    static func parseComments(from page: FirecrawlLocalScraper.PageResult, platform: Platform) -> [ScrapedCommentItem] {
+    static func parseComments(from page: FirecrawlLocalScraper.PageResult, platform: Platform, postID: String) -> [ScrapedCommentItem] {
         var structured: [ScrapedCommentItem] = []
         var rendered: [String] = []
-        func decodeComment(_ item: [String: Any]) {
+        var foreignTexts = Set<String>()
+        func matchesPost(_ fields: [String: Any], isPostObject: Bool = false) -> Bool {
+            var keys = platform == .tiktok ? ["aweme_id", "awemeId", "itemId", "item_id"] : ["videoId"]
+            if platform == .tiktok, isPostObject || fields["video"] is [String: Any] { keys.append("id") }
+            for key in keys {
+                guard let value = fields[key] else { continue }
+                let id = value as? String ?? (value as? NSNumber)?.stringValue
+                if id != postID { return false }
+            }
+            return true
+        }
+        func decodeComment(_ item: [String: Any], matchingParent: Bool) {
             let text: String?
             let id: String?
             let author: String?
@@ -543,16 +576,25 @@ enum CommentMiner {
                 author = (item["authorText"] as? [String: Any])?["simpleText"] as? String
                 likes = item["likeCount"] as? Int
             }
-            if let text { structured.append(.init(commentID: id, author: author, text: text, likes: likes)) }
+            guard let text else { return }
+            if matchingParent && matchesPost(item) {
+                structured.append(.init(commentID: id, author: author, text: text, likes: likes))
+            } else {
+                foreignTexts.insert(clean(text))
+            }
         }
-        func walk(_ object: Any) {
-            if let list = object as? [Any] { list.forEach(walk); return }
+        func walk(_ object: Any, matchingParent: Bool = true, isPostObject: Bool = false) {
+            if let list = object as? [Any] {
+                for child in list { walk(child, matchingParent: matchingParent, isPostObject: isPostObject) }
+                return
+            }
             guard let fields = object as? [String: Any] else { return }
+            let matches = matchingParent && matchesPost(fields, isPostObject: isPostObject)
             for (key, value) in fields.sorted(by: { $0.key < $1.key }) {
                 if platform == .tiktok, ["comments", "replies", "reply_comment"].contains(key),
-                   let items = value as? [[String: Any]] { items.forEach(decodeComment) }
-                if platform == .youtube, key == "commentRenderer", let item = value as? [String: Any] { decodeComment(item) }
-                walk(value)
+                   let items = value as? [[String: Any]] { items.forEach { decodeComment($0, matchingParent: matches) } }
+                if platform == .youtube, key == "commentRenderer", let item = value as? [String: Any] { decodeComment(item, matchingParent: matches) }
+                walk(value, matchingParent: matches, isPostObject: ["itemStruct", "aweme_detail", "itemList"].contains(key))
             }
         }
         func parseJSON(_ text: Substring) {
@@ -587,10 +629,10 @@ enum CommentMiner {
             return false
         }
         if platform == .youtube {
-            YouTubeLocalScraper.scriptObjects(from: page.html, assignment: "ytInitialData").forEach(walk)
+            YouTubeLocalScraper.scriptObjects(from: page.html, assignment: "ytInitialData").forEach { walk($0) }
         }
         func clean(_ raw: String) -> String { raw.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
-        let knownTexts = Set(structured.map { clean($0.text) })
+        let knownTexts = foreignTexts.union(structured.map { clean($0.text) })
         let dom = rendered.filter { !knownTexts.contains(clean($0)) }.map { ScrapedCommentItem(author: nil, text: $0, likes: nil) }
         var ids = Set<String>()
         var anonymousTexts = Set<[String]>()

@@ -474,7 +474,7 @@ struct Video: Decodable, Identifiable, Sendable {
     private(set) var title, topic: String?
     let thumbnailPath, thumbnailUrl: String?
     let localMedia: LocalMedia
-    let brand, creativeFormat, hookType, ctaText: String?
+    let brand, creativeFormat, creativeStyle, hookType, ctaText: String?
     let deconstruction: CreativeDeconstruction?
     private(set) var checkedAt: Double
     private(set) var adDisclosedAt: Double?
@@ -547,7 +547,7 @@ struct Video: Decodable, Identifiable, Sendable {
         case platform, postId, creatorId, handle
         case sessionMode, sessionLabel
         case title, topic, thumbnailPath, thumbnailUrl, moviePath, downloaded
-        case brand, creativeFormat, hookType, ctaText, deconstructionJson
+        case brand, creativeFormat, creativeStyle, hookType, ctaText, deconstructionJson
         case checkedAt, adDisclosedAt, lastObservedAt, firstObservedAt, daysActive, observationCount, viewsPerDay
         case previousViews, previousViewsAt, viewsDelta, viewsDeltaPercent
         case adOverride, favorite, publishedAt, hashtags
@@ -575,6 +575,7 @@ struct Video: Decodable, Identifiable, Sendable {
 
         brand = try c.decodeIfPresent(String.self, forKey: .brand)
         creativeFormat = try c.decodeIfPresent(String.self, forKey: .creativeFormat)
+        creativeStyle = try c.decodeIfPresent(String.self, forKey: .creativeStyle)
         hookType = try c.decodeIfPresent(String.self, forKey: .hookType)
         ctaText = try c.decodeIfPresent(String.self, forKey: .ctaText)
         if let rawJson = try c.decodeIfPresent(String.self, forKey: .deconstructionJson),
@@ -655,6 +656,10 @@ struct Video: Decodable, Identifiable, Sendable {
     var platformLabel: String { platform.displayName }
     // Downloading a catalog entry must not turn an inferred format into URL evidence.
     var downloadURL: URL? { platform.postURL(postId: postId, handle: handle) }
+
+    var marketingFormat: String? {
+        platform == .youtube ? creativeStyle : creativeFormat
+    }
 
     var isYouTubeShort: Bool {
         ContentClassifier.isYouTubeShort(

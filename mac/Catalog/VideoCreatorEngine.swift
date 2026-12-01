@@ -2,7 +2,6 @@ import AVFoundation
 import Foundation
 import FoundationModels
 import Speech
-import UniformTypeIdentifiers
 
 // MARK: - Domain Types
 
@@ -2002,8 +2001,7 @@ enum VideoCreatorWorkspaceIO {
         let named = owner.sourceVideoPath.map(sourceAssetName)
         return try fileManager.contentsOfDirectory(atPath: assets.path).filter { name in
             let url = assets.appending(path: name)
-            return name == named || (url.deletingPathExtension().lastPathComponent == "source"
-                && UTType(filenameExtension: url.pathExtension)?.conforms(to: .movie) == true)
+            return name == named || url.deletingPathExtension().lastPathComponent.lowercased() == "source"
         }
     }
 
@@ -2020,26 +2018,38 @@ enum VideoCreatorWorkspaceIO {
         guard flock(fd, LOCK_EX) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
 
         let slug = HyperframesHTMLCompiler.slugify(storyboard.title)
-        var destination = parentDirectory.appending(path: slug)
+        let entries = try fileManager.contentsOfDirectory(atPath: parentDirectory.path)
+        let occupied = Set(entries)
+        var suffix = 1
+        func folderName(_ index: Int) -> String { index == 1 ? slug : "\(slug)-\(index)" }
+        while occupied.contains(folderName(suffix)) ||
+                fileManager.fileExists(atPath: parentDirectory.appending(path: folderName(suffix)).path) {
+            suffix += 1
+        }
+        var destination = parentDirectory.appending(path: folderName(suffix))
         var template: URL?
         var oldAssets: [String] = []
-        var suffix = 1
-        while fileManager.fileExists(atPath: destination.path) || (try? fileManager.destinationOfSymbolicLink(atPath: destination.path)) != nil {
-            if (try? destination.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true,
-               (try? fileManager.destinationOfSymbolicLink(atPath: destination.appending(path: "storyboard.json").path)) == nil,
-               let data = try? Data(contentsOf: destination.appending(path: "storyboard.json")),
+        let candidates = entries.compactMap { name -> Int? in
+            if name == slug { return 1 }
+            guard name.hasPrefix(slug + "-"), let index = Int(name.dropFirst(slug.count + 1)),
+                  index >= 2, folderName(index) == name else { return nil }
+            return index
+        }.sorted()
+        for index in candidates {
+            let candidate = parentDirectory.appending(path: folderName(index))
+            if (try? candidate.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true,
+               (try? fileManager.destinationOfSymbolicLink(atPath: candidate.appending(path: "storyboard.json").path)) == nil,
+               let data = try? Data(contentsOf: candidate.appending(path: "storyboard.json")),
                let owner = try? JSONDecoder().decode(HyperframesStoryboard.self, from: data), owner.id == storyboard.id {
-                let names = try exportAssets(in: destination, owner: owner, fileManager: fileManager)
+                let names = try exportAssets(in: candidate, owner: owner, fileManager: fileManager)
                 let recorded = owner.sourceVideoPath.map(sourceAssetName)
                 let canReplace = names.allSatisfy { $0 == recorded }
                 if template == nil || canReplace {
-                    template = destination
+                    template = candidate
                     oldAssets = names
                 }
-                if canReplace { break }
+                if canReplace { destination = candidate; break }
             }
-            suffix += 1
-            destination = parentDirectory.appending(path: "\(slug)-\(suffix)")
         }
         let projectDir = parentDirectory.appending(path: ".export-\(UUID().uuidString)")
         defer { try? fileManager.removeItem(at: projectDir) }

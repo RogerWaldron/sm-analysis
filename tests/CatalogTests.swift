@@ -134,6 +134,12 @@ private actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Export folder gaps and unknown source extensions", testExportAfterCollisionMoves),
+            ("Topic deletion follows older state writes", testOrderedTopicDeletion),
+            ("Measured zeros in traffic bars", testTrafficZeroMeasurements),
+            ("Creative tool results follow inspector selection", testCreativeToolSelection),
+            ("Partial comment batch outcomes", testCommentCollectionOutcomes),
+            ("Catalog and sidecar publication retry", testLessonPublicationRetry),
             ("Owned export destinations and obsolete assets", testExportOwnership),
             ("Export rollback and dangling preview links", testExportRollback),
             ("Topic writes and session health revisions", testCatalogRevisions),
@@ -1820,7 +1826,7 @@ struct CatalogTests {
         )
         let urls = await requestedURLs.snapshot()
         try expectEqual(urls.count, 1)
-        try expectEqual(scrapedMap[v1.postKey]?.map(\.text), ["I use Lingvano instead!"])
+        try expectEqual(try scrapedMap[v1.postKey]?.get().map(\.text), ["I use Lingvano instead!"])
     }
 
     private static func testOpportunitiesBriefsAndExporters() async throws {
@@ -1986,7 +1992,7 @@ struct CatalogTests {
                 },
                 latestVideo: { _ in risingVideo },
                 deconstruct: { _ in stubDecon },
-                persistLesson: { _, _ in },
+                reconcileLesson: { _ in },
                 tagVideo: { video, _ in
                     await taggedBox.append(video.postKey)
                 }

@@ -172,6 +172,24 @@ final class CatalogStore {
 
     @discardableResult
     func updateTopicState(_ term: String, to state: TopicWorkspaceState) -> Task<Void, Never>? {
+        enqueueTopicWrite(term) { store, key in
+            try await CatalogClient.setTopicState(term: key, state: state, runner: store.cliRunner)
+            try await store.reload()
+        }
+    }
+
+    @discardableResult
+    func deleteTopic(_ term: String, onReloaded: @escaping @MainActor () -> Void = {}) -> Task<Void, Never>? {
+        enqueueTopicWrite(term) { store, key in
+            let data = try await store.cliRunner(["delete-topic", key])
+            let warning = try CatalogClient.publicationWarning(data)
+            try await store.reload()
+            onReloaded()
+            if let warning { store.error = "Catalog change saved. " + warning }
+        }
+    }
+
+    private func enqueueTopicWrite(_ term: String, write: @escaping @MainActor (CatalogStore, String) async throws -> Void) -> Task<Void, Never>? {
         let key = AnalyticsCore.normalizedTerm(term)
         guard !key.isEmpty else { return nil }
         let previous = topicWrites[key]?.task
@@ -183,8 +201,7 @@ final class CatalogStore {
                 if self.topicWrites[key]?.id == id { self.topicWrites[key] = nil }
             }
             do {
-                try await CatalogClient.setTopicState(term: key, state: state, runner: self.cliRunner)
-                try await self.reload()
+                try await write(self, key)
             } catch {
                 self.error = error.localizedDescription
             }
@@ -646,6 +663,22 @@ final class CatalogStore {
                 deconstruction: deconstruction,
                 runner: cliRunner
             )
+        }
+        if deconstruction != nil { try publishSavedLesson(for: video.postKey) }
+    }
+
+    func reconcileLesson(for post: PostKey) async throws {
+        try await reload()
+        try publishSavedLesson(for: post)
+    }
+
+    private func publishSavedLesson(for post: PostKey) throws {
+        if let current = library.videos.first(where: { $0.postKey == post }), let saved = current.deconstruction {
+            do { try CreativeDeconstructor.persistIntoLessonJSON(for: current, deconstruction: saved) }
+            catch {
+                throw NSError(domain: "SMAnalysis", code: 1, userInfo: [NSLocalizedDescriptionKey:
+                    "Analysis saved to the catalog. Could not update lesson.json: " + error.localizedDescription])
+            }
         }
     }
 

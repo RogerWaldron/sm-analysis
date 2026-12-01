@@ -1492,7 +1492,7 @@ fn upgrading_v11_preserves_scope_and_recovers_chronological_rank() {
     assert_eq!(db.json(&["library"])["nicheCreators"].as_array().unwrap().len(), 2);
     let conn = rusqlite::Connection::open(path).unwrap();
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 31);
+    assert_eq!(version, 32);
 }
 
 #[test]
@@ -4687,4 +4687,35 @@ fn clearing_tags_preserves_unedited_fields_and_rejected_deconstruction_preserves
     assert_eq!(retained["hookType"], analysis["hookType"]);
     assert_eq!(retained["cta"], analysis["cta"]);
     assert_eq!(retained["onScreenHookText"], json!([]));
+}
+
+#[test]
+fn analysis_style_survives_classification_updates_and_legacy_upgrade() {
+    let db = Catalog::new();
+    let observe = |at, format: &str| db.save(&json!({"platform":"youtube","creator":"alice","checkedAt":at,
+        "source":"test","status":"complete","singlePost":true,"videos":[{"postId":"clip","creativeFormat":format,"formatConfirmed":true}]}));
+    observe(1000, "YouTube Short");
+    let file = db.0.path().join("analysis.json");
+    fs::write(&file, r#"{"creativeFormat":"Tutorial"}"#).unwrap();
+    db.ok(&["tag-video","clip","--platform","youtube","--format","Tutorial","--deconstruction-file",file.to_str().unwrap()]);
+    let assert_fields = |expected: &str| {
+        let lib = db.json(&["library"]);
+        assert_eq!(lib["videos"][0]["creativeFormat"], expected);
+        assert_eq!(lib["videos"][0]["creativeStyle"], "Tutorial");
+    };
+    assert_fields("YouTube Short");
+    {
+        let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+        conn.execute_batch("ALTER TABLE video DROP COLUMN creative_style;
+            ALTER TABLE pruned_video DROP COLUMN creative_style;
+            UPDATE video SET creative_format='Tutorial', format_observed_at=NULL;
+            PRAGMA user_version=31;").unwrap();
+    }
+    assert_fields("YouTube Short");
+    observe(2000,"YouTube Long-Form");
+    assert_fields("YouTube Long-Form");
+    db.ok(&["tag-video","clip","--platform","youtube","--creative-style",""]);
+    let lib = db.json(&["library"]);
+    assert_eq!(lib["videos"][0]["creativeFormat"], "YouTube Long-Form");
+    assert!(lib["videos"][0]["creativeStyle"].is_null());
 }

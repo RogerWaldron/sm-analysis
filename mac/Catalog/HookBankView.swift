@@ -244,7 +244,7 @@ struct HookBankView: View {
                                         if let hookLabel {
                                             SwissTag(hookLabel, tone: .accent)
                                         }
-                                        if let fmt = video.creativeFormat ?? decon?.creativeFormat {
+                                        if let fmt = video.marketingFormat ?? decon?.creativeFormat {
                                             Text(fmt).font(SwissFont.micro).foregroundStyle(SwissColor.inkSecondary)
                                         }
                                     }

@@ -309,6 +309,7 @@ pub(super) struct Video {
     topic: Option<String>,
     brand: Option<String>,
     creative_format: Option<String>,
+    creative_style: Option<String>,
     hook_type: Option<String>,
     cta_text: Option<String>,
     deconstruction_json: Option<String>,
@@ -520,7 +521,7 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
             (SELECT views FROM observed_video WHERE platform=v.platform AND post=v.post AND views IS NOT NULL ORDER BY checked DESC, check_id DESC LIMIT 1 OFFSET 1),
             (SELECT checked FROM observed_video WHERE platform=v.platform AND post=v.post AND views IS NOT NULL ORDER BY checked DESC, check_id DESC LIMIT 1 OFFSET 1),
             v.ad_override,
-            v.favorite
+            v.favorite,v.creative_style
          FROM video v
          JOIN creator_account a ON a.platform=v.platform AND a.handle=v.handle
          JOIN observed_video o ON o.platform=v.platform AND o.post=v.post
@@ -603,6 +604,7 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
                 topic: r.get(7)?,
                 brand: r.get(18)?,
                 creative_format: r.get(19)?,
+                creative_style: r.get(31)?,
                 hook_type: r.get(20)?,
                 cta_text: r.get(21)?,
                 deconstruction_json: r.get(22)?,

@@ -236,7 +236,7 @@ extension CatalogTests {
             let post = NichePost(rank: 1, platform: .tiktok, postId: "123", handle: CreatorHandle("alice"), session: .anonymous, caption: "coffee", postUrl: "", thumbnailUrl: nil, publishedAt: nil, hashtags: [], views: 42, likes: nil, comments: nil, shares: nil)
             _ = try await CatalogClient.recordChecks(posts: [post], topic: "coffee", source: "test", session: .anonymous, runner: runner)
             let video = try require(try await CatalogClient.fetchLibrary(runner: runner).videos.first)
-            let html = #"<script type="application/json">{"banner":{"text":"Please add banner copy"},"comments":[{"cid":"one","text":"Please add offline mode","user":{"unique_id":"viewer"},"digg_count":10},{"cid":"two","text":"Please add offline mode","user":{"unique_id":"other"},"digg_count":5}]}</script>"#
+            let html = #"<script type="application/json">{"banner":{"text":"Please add banner copy"},"related":{"aweme_id":"other","replies":[{"cid":"nested","text":"Please add foreign analytics"}]},"comments":[{"cid":"wrong","aweme_id":"999","text":"Please add foreign filters"},{"aweme_id":"123","cid":"one","text":"Please add offline mode","user":{"unique_id":"viewer"},"digg_count":10},{"cid":"two","text":"Please add offline mode","user":{"unique_id":"other"},"digg_count":5}]}</script>"#
             let comments = try await CommentMiner.scrapeComments(for: video, localBaseURL: "http://fixture.invalid", httpLoader: fixtureLoader(search: html))
             for _ in 0..<2 { _ = try await CatalogClient.saveComments(video: video, comments: comments, runner: runner) }
             let refreshed = try require(try await CatalogClient.fetchLibrary(runner: runner).videos.first)
@@ -249,7 +249,7 @@ extension CatalogTests {
             try expectEqual(Set(saved.map(\.text)), ["Please add offline mode"])
         }
         let yt = #"<script>var ytInitialData={"commentRenderer":{"commentId":"three","contentText":{"runs":[{"text":"I wish "},{"text":"this \"app\" worked offline"}]}}};</script>"#
-        let comments = CommentMiner.parseComments(from: .init(markdown: "", html: yt, links: []), platform: .youtube)
+        let comments = CommentMiner.parseComments(from: .init(markdown: "", html: yt, links: []), platform: .youtube, postID: "requested")
         try expectEqual(comments.map(\.text), [#"I wish this "app" worked offline"#])
     }
 
@@ -271,12 +271,10 @@ extension CatalogTests {
         let b = try decodeVideo(platform: "youtube", postId: "two", handle: "alice")
         var current = AdTagDraft(video: a)
         let old = current
-        var applied = false
         current = AdTagDraft(video: b)
-        old.publish(ifCurrent: current) { applied = true }
-        try expect(!applied, "A completed deconstruction changed the second ad")
+        try expectEqual(old.rebased(from: old, onto: current), current)
         current.brand = "Acme"
-        let edits = current.changes(from: b)
+        let edits = current.changes(from: AdTagDraft(video: b))
         try expectEqual(edits.brand, "Acme")
         try expectEqual(edits.format, nil)
         try await withCatalog { _, runner in
@@ -292,10 +290,18 @@ extension CatalogTests {
             let short = try require(try await CatalogClient.fetchLibrary(runner: runner).videos.first)
             var draft = AdTagDraft(video: short)
             draft.brand = "Acme"
-            let changes = draft.changes(from: short)
-            try await CatalogClient.tagVideo(short, brand: changes.brand, format: changes.format, hook: changes.hook, cta: changes.cta, deconstruction: nil, runner: runner)
+            let baseline = AdTagDraft(video: short)
+            _ = try await runner(["tag-video", "two", "--platform", "youtube", "--creative-style", "POV"])
             try await save("YouTube Long-Form", at: 2000)
-            try expectEqual(try await CatalogClient.fetchLibrary(runner: runner).videos.first?.creativeFormat, "YouTube Long-Form")
+            let refreshed = AdTagDraft(video: try require(try await CatalogClient.fetchLibrary(runner: runner).videos.first))
+            let rebased = draft.rebased(from: baseline, onto: refreshed)
+            try expectEqual(rebased.brand, "Acme")
+            try expectEqual(rebased.format, "POV")
+            let changes = rebased.changes(from: refreshed)
+            try await CatalogClient.tagVideo(short, brand: changes.brand, format: changes.format, hook: changes.hook, cta: changes.cta, deconstruction: nil, runner: runner)
+            let updated = try require(try await CatalogClient.fetchLibrary(runner: runner).videos.first)
+            try expectEqual(updated.creativeFormat, "YouTube Long-Form")
+            try expectEqual(updated.marketingFormat, "POV")
         }
     }
 
@@ -329,6 +335,166 @@ extension CatalogTests {
                 let result = try Data(contentsOf: sidecar)
                 try expectEqual(result != original, matches)
             }
+        }
+    }
+}
+
+extension CatalogTests {
+    static func testExportAfterCollisionMoves() throws {
+        try withDirectory { root in
+            var board = HyperframesStoryboardGenerator.deterministicStoryboard(script: "Coffee", prompt: "", sourceVideoPath: nil)
+            board.title = "Coffee"
+            let first = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: root)
+            board.id = UUID().uuidString
+            let second = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: root)
+            try Data([7]).write(to: second.appending(path: "music.txt"))
+            try FileManager.default.moveItem(at: first, to: root.appending(path: "moved"))
+            board.prompt = "Updated script"
+            let updated = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: root)
+            try expectEqual(updated, second)
+            try expectEqual(try String(contentsOf: updated.appending(path: "PROMPT.txt"), encoding: .utf8), board.prompt)
+            try expectEqual(try Data(contentsOf: updated.appending(path: "music.txt")), Data([7]))
+
+            let assets = updated.appending(path: "assets")
+            try FileManager.default.createDirectory(at: assets, withIntermediateDirectories: true)
+            try Data([9]).write(to: assets.appending(path: "source.unknown-codec"))
+            let clean = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: root)
+            try expect(clean != second, "A folder containing an unclaimed source was replaced")
+            try expectEqual(try Data(contentsOf: assets.appending(path: "source.unknown-codec")), Data([9]))
+            try expect(!FileManager.default.fileExists(atPath: clean.appending(path: "assets/source.unknown-codec").path), "Unexpected footage in clean export")
+            try expectEqual(try Data(contentsOf: clean.appending(path: "music.txt")), Data([7]))
+        }
+    }
+
+    @MainActor static func testOrderedTopicDeletion() async throws {
+        try await withCatalog { _, runner in
+            let suite = UUID().uuidString
+            let prefs = try require(UserDefaults(suiteName: suite))
+            defer { prefs.removePersistentDomain(forName: suite) }
+            let gate = AsyncGate()
+            let store = CatalogStore(cliRunner: { args in
+                if args.first == "set-topic-state" { try await gate.signalStartedAndWait() }
+                return try await runner(args)
+            }, defaults: prefs)
+            let archive = try require(store.updateTopicState("Coffee", to: .archived))
+            await gate.waitUntilStarted()
+            let delete = try require(store.deleteTopic("coffee"))
+            await gate.releaseAll()
+            await archive.value
+            await delete.value
+            try expectEqual(store.error, nil)
+            try expectEqual(try await CatalogClient.fetchLibrary(runner: runner).archivedTopics ?? [], [])
+        }
+    }
+
+    @MainActor static func testTrafficZeroMeasurements() throws {
+        func video(_ post: String, views: Int?, rate: Double?) throws -> Video {
+            var fields: [String: Any] = ["platform":"tiktok", "postId":post, "creatorId":"alice", "handle":"alice", "checkedAt":1000]
+            fields["views"] = views
+            fields["viewsPerDay"] = rate
+            return try JSONDecoder().decode(Video.self, from: JSONSerialization.data(withJSONObject: fields))
+        }
+        func bars(_ videos: [Video], _ metric: TrafficCompareMetric) -> [PlatformMetricBar] {
+            let chart = PlatformTrafficChartCard(term: "coffee", allTermVideos: videos, selectedPlatform: .constant(.tiktok),
+                                                selectedYouTubeTab: .constant(.all), onScrapePlatform: { _ in })
+            return PlatformTrafficChartCard.compareBars(chart.seriesSummaries, metric: metric)
+        }
+        let zero = try video("zero", views: 0, rate: 0)
+        let fast = try video("fast", views: 100, rate: 100)
+        let noRate = try video("unknown", views: 42, rate: nil)
+        let mixed = try require(bars([zero, fast, noRate], .velocity).first)
+        try expectEqual(mixed.value, 50)
+        try expectEqual(mixed.sampleCount, 2)
+        for metric: TrafficCompareMetric in [.median, .velocity, .ceiling, .totalSplit] {
+            let measured = try require(bars([zero], metric).first)
+            try expectEqual(measured.value, 0)
+            try expectEqual(measured.sampleCount, 1)
+            try expect(bars([try video("missing", views: nil, rate: nil)], metric).isEmpty, "Unknown metric appeared measured")
+        }
+    }
+
+    @MainActor static func testCreativeToolSelection() throws {
+        var activity = CreativeToolActivity()
+        let a = try require(activity.start("Mining A"))
+        activity = CreativeToolActivity()
+        let b = try require(activity.start("Mining B"))
+        let old = VoCInsights(objections: ["A"], featureRequests: [], verbatimPhrases: [], generatedByModel: false)
+        activity.finish(a, with: .init(status: .succeeded("A"), insights: old))
+        try expectEqual(activity.status, .busy("Mining B"))
+        try expect(activity.insights == nil, "Old customer quotes appeared on B")
+        let own = VoCInsights(objections: ["B"], featureRequests: [], verbatimPhrases: [], generatedByModel: false)
+        activity.finish(b, with: .init(status: .succeeded("B"), insights: own))
+        try expectEqual(activity.insights?.objections, ["B"])
+        try expectEqual(activity.status, .succeeded("B"))
+    }
+
+    @MainActor static func testCommentCollectionOutcomes() async throws {
+        let targets = try (1...4).map { try decodeVideo(platform: "tiktok", postId: String($0), handle: "alice") }
+        let mixed = await CommentMiner.scrapeCommentsForVideos(targets, localBaseURL: "http://fixture.invalid", httpLoader: { request in
+            let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+            let id = URL(string: body["url"] as! String)!.lastPathComponent
+            if id == "1" { throw URLError(.notConnectedToInternet) }
+            let html = id == "2" ? "{}" : #"{"comments":[{"text":"Please add offline mode"}]}"#
+            let data = try JSONSerialization.data(withJSONObject: ["data":["html":html, "markdown":"", "links":[]]])
+            return (data, makeHTTPResponse(url: request.url!))
+        })
+        let saved = await CommentMiner.saveBatch(videos: targets, results: mixed) { video, items in
+            if video.postId == "3" { throw CocoaError(.fileWriteUnknown) }
+            return items.count
+        }
+        try expectEqual(saved.savedComments, 1)
+        try expectEqual(saved.savedPosts, 1)
+        try expectEqual(saved.failures.count, 2)
+        try expect(saved.failures[0].contains("TikTok 1") && saved.failures[1].contains("TikTok 3"), "Missing per-post failure")
+        for (target, expected) in [(targets[0], 1), (targets[1], 0)] {
+            let report = await CommentMiner.saveBatch(videos: [target], results: mixed) { _, _ in throw TestFailure(description: "unexpected save") }
+            try expectEqual(report.savedPosts, 0)
+            try expectEqual(report.failures.count, expected)
+        }
+    }
+
+    @MainActor static func testLessonPublicationRetry() async throws {
+        try await withCatalog { store, runner in
+            let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let movie = root.appending(path: "clip.mov")
+            try Data([7]).write(to: movie)
+            let check = root.appending(path: "check.json")
+            let payload: [String: Any] = ["platform":"tiktok", "creator":"alice", "checkedAt":1000, "source":"fixture",
+                "status":"complete", "videos":[["postId":"42", "moviePath":movie.path, "views":42]]]
+            try JSONSerialization.data(withJSONObject: payload).write(to: check)
+            _ = try await runner(["record-check", check.path])
+            let video = try require(try await CatalogClient.fetchLibrary(runner: runner).videos.first)
+            let analysis = CreativeDeconstruction(hookType:"demo", hookSummary:"Intro", creativeFormat:"Tutorial", marketingAngle:"demo",
+                appRevealTiming:"start", cta:"Try", onScreenHookText:[], transcriptExcerpt:"sample", generatedByModel:false)
+            let sidecar = root.appending(path: "lesson.json")
+            let original = try JSONSerialization.data(withJSONObject: ["recordingId":"tiktok:42", "movie":"clip.mov"])
+            try original.write(to: sidecar)
+            let failing = CatalogStore(cliRunner: { _ in throw CocoaError(.fileWriteUnknown) })
+            do {
+                try await failing.tagVideo(video, brand:nil, format:nil, hook:nil, cta:nil, deconstruction:analysis)
+                throw TestFailure(description: "Catalog rejection was hidden")
+            } catch is CocoaError {}
+            try expectEqual(try Data(contentsOf: sidecar), original)
+            try Data("{".utf8).write(to: sidecar)
+            do {
+                try await store.tagVideo(video, brand:nil, format:nil, hook:nil, cta:nil, deconstruction:analysis)
+                throw TestFailure(description: "Sidecar failure was hidden")
+            } catch let error as NSError where error.localizedDescription.contains("saved to the catalog") {}
+            let saved = try require(try await CatalogClient.fetchLibrary(runner: runner).videos.first)
+            try expectEqual(saved.deconstruction, analysis)
+            try original.write(to: sidecar)
+            let batch = BatchDeconstructionRunner()
+            let deps = BatchDeconstructionDependencies(downloadVideo: { _ in throw TestFailure(description:"unexpected download") },
+                latestVideo: { _ in saved }, deconstruct: { _ in throw TestFailure(description:"unexpected regeneration") },
+                reconcileLesson: { try await store.reconcileLesson(for: $0) },
+                tagVideo: { _, _ in throw TestFailure(description:"unexpected catalog rewrite") })
+            await batch.start(videos:[saved], dependencies:deps)?.value
+            try expect(!CreativeDeconstructor.needsLessonPublication(saved), "Retry left a stale lesson")
+            let json = try JSONSerialization.jsonObject(with: Data(contentsOf: sidecar)) as? [String: Any]
+            try expectEqual((json?["deconstruction"] as? [String: Any])?["transcriptExcerpt"] as? String, "sample")
+            try expect(batch.start(videos:[saved], dependencies:deps) == nil, "Already published lesson was retried")
         }
     }
 }

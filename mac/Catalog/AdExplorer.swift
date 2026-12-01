@@ -109,6 +109,7 @@ struct AdExplorerView: View {
     let onDownloadAd: (String, String?, String?, CreatorHandle?) async throws -> String
     let onAttachMovie: (PostKey, URL) -> Void
     let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> Void
+    let onReconcileLesson: @MainActor (PostKey) async throws -> Void
     let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
     let onSetTracking: (CreatorHandle, Platform, Bool, Bool) async throws -> Void
     let onSetAdOverride: (Video, AdOverrideState) async throws -> Void
@@ -165,7 +166,7 @@ struct AdExplorerView: View {
     }
 
     private var formats: [String] {
-        Array(Set(platformAds.compactMap(\.creativeFormat).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })).sorted()
+        Array(Set(platformAds.compactMap(\.marketingFormat).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })).sorted()
     }
 
     private var topicScopedAds: [Video] {
@@ -187,7 +188,7 @@ struct AdExplorerView: View {
                 video.brand?.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(brand) == .orderedSame
             } ?? true
             let formatMatches = selectedFormat.map { format in
-                video.creativeFormat?.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(format) == .orderedSame
+                video.marketingFormat?.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(format) == .orderedSame
             } ?? true
             return downloadMatches && outlierMatches && brandMatches && formatMatches
         }
@@ -278,6 +279,7 @@ struct AdExplorerView: View {
                     download: { downloadSingle(ad) },
                     attach: { chooseMovie(for: ad) },
                     onTagVideo: onTagVideo,
+                    onReconcileLesson: onReconcileLesson,
                     onSaveComments: onSaveComments,
                     onSetTracking: { content, ads in
                         try await onSetTracking(ad.handle, ad.platform, content, ads)
@@ -738,7 +740,7 @@ struct AdExplorerView: View {
                 views: ad.views,
                 likes: ad.likes,
                 hookType: ad.hookType ?? ad.parsedDeconstruction?.hookType,
-                creativeFormat: ad.creativeFormat ?? ad.parsedDeconstruction?.creativeFormat,
+                creativeFormat: ad.marketingFormat ?? ad.parsedDeconstruction?.creativeFormat,
                 cta: ad.ctaText ?? ad.parsedDeconstruction?.cta,
                 outlierNote: outliers[ad.id]?.best?.badgeText,
                 sampleComments: ad.usableComments.map(\.text)
@@ -763,20 +765,26 @@ struct AdTagDraft: Equatable {
     init(video: Video) {
         post = video.postKey
         brand = video.brand ?? ""
-        format = video.creativeFormat ?? ""
+        format = video.marketingFormat ?? ""
         hook = video.hookType ?? ""
         cta = video.ctaText ?? ""
     }
 
-    func changes(from video: Video) -> (brand: String?, format: String?, hook: String?, cta: String?) {
-        let saved = Self(video: video)
+    func changes(from saved: Self) -> (brand: String?, format: String?, hook: String?, cta: String?) {
         return (brand == saved.brand ? nil : brand, format == saved.format ? nil : format,
                 hook == saved.hook ? nil : hook, cta == saved.cta ? nil : cta)
     }
 
-    func publish(ifCurrent current: Self?, _ apply: () -> Void) {
-        if current == self { apply() }
+    func rebased(from original: Self, onto saved: Self) -> Self {
+        guard post == original.post, post == saved.post else { return saved }
+        var result = saved
+        if brand != original.brand { result.brand = brand }
+        if format != original.format { result.format = format }
+        if hook != original.hook { result.hook = hook }
+        if cta != original.cta { result.cta = cta }
+        return result
     }
+
 }
 
 private struct AdInspector: View {
@@ -790,10 +798,12 @@ private struct AdInspector: View {
     let download: () -> Void
     let attach: () -> Void
     let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> Void
+    let onReconcileLesson: @MainActor (PostKey) async throws -> Void
     let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
     let onSetTracking: (Bool, Bool) async throws -> Void
     let onSetAdOverride: (AdOverrideState) async throws -> Void
 
+    @State private var baseline: AdTagDraft?
     @State private var brandDraft = ""
     @State private var formatDraft = ""
     @State private var hookDraft = ""
@@ -1064,6 +1074,12 @@ private struct AdInspector: View {
         }
         .background(SwissColor.surface)
         .onAppear { syncDrafts() }
+        .onChange(of: AdTagDraft(video: video)) { _, saved in
+            guard let original = baseline, original.post == saved.post else { syncDrafts(); return }
+            let draft = editedTags.rebased(from: original, onto: saved)
+            baseline = saved
+            display(draft)
+        }
         .onChange(of: video.id) { _, _ in
             syncDrafts()
             vocInsights = nil
@@ -1095,20 +1111,28 @@ private struct AdInspector: View {
     }
 
     private func syncDrafts() {
-        brandDraft = video.brand ?? ""
-        formatDraft = video.creativeFormat ?? ""
-        hookDraft = video.hookType ?? ""
-        ctaDraft = video.ctaText ?? ""
+        let saved = AdTagDraft(video: video)
+        baseline = saved
+        display(saved)
+    }
+
+    private func display(_ draft: AdTagDraft) {
+        brandDraft = draft.brand
+        formatDraft = draft.format
+        hookDraft = draft.hook
+        ctaDraft = draft.cta
     }
 
     private func saveTags() {
+        guard let baseline else { return }
+        let submitted = editedTags
+        let changes = submitted.changes(from: baseline)
         localBusy = true
         inspectorMessage = nil
         inspectorError = nil
         Task {
             defer { localBusy = false }
             do {
-                let changes = editedTags.changes(from: video)
                 try await onTagVideo(video, changes.brand, changes.format, changes.hook, changes.cta, nil)
                 inspectorMessage = "Saved tags."
             } catch {
@@ -1122,25 +1146,25 @@ private struct AdInspector: View {
         inspectorMessage = nil
         inspectorError = nil
         let input = editedTags
+        let brand = baseline.flatMap { input.changes(from: $0).brand }
         Task {
             defer { localBusy = false }
             do {
+                if CreativeDeconstructor.needsLessonPublication(video) {
+                    try await onReconcileLesson(video.postKey)
+                    inspectorMessage = "Saved the existing analysis to lesson.json."
+                    return
+                }
                 let decon = try await CreativeDeconstructor.deconstruct(video: video)
                 guard input == editedTags else { return }
-                try? CreativeDeconstructor.persistIntoLessonJSON(for: video, deconstruction: decon)
                 try await onTagVideo(
                     video,
-                    brandDraft.isEmpty ? nil : brandDraft,
+                    brand,
                     decon.creativeFormat,
                     decon.hookType,
                     decon.cta,
                     decon
                 )
-                input.publish(ifCurrent: editedTags) {
-                    formatDraft = decon.creativeFormat
-                    hookDraft = decon.hookType
-                    ctaDraft = decon.cta
-                }
                 inspectorMessage = decon.generatedByModel ? "Deconstructed with Apple Intelligence." : "Deconstructed locally."
             } catch {
                 inspectorError = error.localizedDescription

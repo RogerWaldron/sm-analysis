@@ -291,16 +291,44 @@ struct VideoSnapshotTimelineCard: View {
     }
 }
 
+struct CreativeToolResult {
+    let status: CreativeToolStatus
+    var insights: VoCInsights? = nil
+}
+
+struct CreativeToolActivity {
+    private var operation: UUID?
+    private(set) var status: CreativeToolStatus = .idle
+    private(set) var insights: VoCInsights?
+
+    mutating func start(_ activity: String) -> UUID? {
+        guard operation == nil else { return nil }
+        let id = UUID()
+        operation = id
+        status = .busy(activity)
+        return id
+    }
+
+    mutating func finish(_ id: UUID, with result: CreativeToolResult) {
+        guard operation == id else { return }
+        operation = nil
+        status = result.status
+        if let value = result.insights { insights = value }
+    }
+}
+
 /// Shared Download + 0-3s OCR/AI Deconstruction + VoC Comment Mining section for ANY organic or ad video.
 struct VideoCreativeToolsSection: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let video: Video
     let onDownloadVideo: (Video) async throws -> String
     let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> Void
+    let onReconcileLesson: @MainActor (PostKey) async throws -> Void
     let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
 
-    @State private var status: CreativeToolStatus = .idle
-    @State private var vocInsights: VoCInsights?
+    @State private var activity = CreativeToolActivity()
+    private var status: CreativeToolStatus { activity.status }
+    private var vocInsights: VoCInsights? { activity.insights }
 
     private var busy: Bool { status.isBusy }
 
@@ -424,19 +452,18 @@ struct VideoCreativeToolsSection: View {
             }
         }
         .onChange(of: video.id) { _, _ in
-            status = .idle
-            vocInsights = nil
+            activity = CreativeToolActivity()
         }
     }
 
-    private func runAction(activity: String, work: @escaping () async throws -> CreativeToolStatus) {
-        guard !status.isBusy else { return }
-        status = .busy(activity)
+    private func runAction(activity: String, work: @escaping () async throws -> CreativeToolResult) {
+        guard let operation = self.activity.start(activity) else { return }
         Task {
             do {
-                status = try await work()
+                let result = try await work()
+                self.activity.finish(operation, with: result)
             } catch {
-                status = .failed(error.localizedDescription)
+                self.activity.finish(operation, with: .init(status: .failed(error.localizedDescription)))
             }
         }
     }
@@ -444,27 +471,30 @@ struct VideoCreativeToolsSection: View {
     private func runDownload() {
         runAction(activity: "Downloading \(video.platformLabel) video…") {
             let path = try await onDownloadVideo(video)
-            return .succeeded("Saved to \(URL(fileURLWithPath: path).lastPathComponent).")
+            return .init(status: .succeeded("Saved to \(URL(fileURLWithPath: path).lastPathComponent)."))
         }
     }
 
     private func runDeconstruction() {
         runAction(activity: "Running 0–3s OCR & transcript analysis…") {
+            if CreativeDeconstructor.needsLessonPublication(video) {
+                try await onReconcileLesson(video.postKey)
+                return .init(status: .succeeded("Saved the existing analysis to lesson.json."))
+            }
             let decon = try await CreativeDeconstructor.deconstruct(video: video)
-            try? CreativeDeconstructor.persistIntoLessonJSON(for: video, deconstruction: decon)
             try await onTagVideo(
                 video,
-                video.brand,
+                nil,
                 decon.creativeFormat,
                 decon.hookType,
                 decon.cta,
                 decon
             )
-            return .succeeded(
+            return .init(status: .succeeded(
                 decon.generatedByModel
                     ? "Deconstructed with Apple Intelligence."
                     : "Deconstructed locally."
-            )
+            ))
         }
     }
 
@@ -490,13 +520,13 @@ struct VideoCreativeToolsSection: View {
                 }
             }
             if texts.isEmpty {
-                return .failed("No comments extracted. Try a logged-in session or verify Firecrawl Local is running.")
+                return .init(status: .failed("No comments extracted. Try a logged-in session or verify Firecrawl Local is running."))
             }
-            vocInsights = await CommentMiner.analyzeVoC(comments: texts, topic: video.topic)
+            let insights = await CommentMiner.analyzeVoC(comments: texts, topic: video.topic)
             if let savedCount {
-                return .succeeded("Saved \(savedCount) comment(s) and extracted VoC.")
+                return .init(status: .succeeded("Saved \(savedCount) comment(s) and extracted VoC."), insights: insights)
             }
-            return .succeeded("Extracted VoC from \(texts.count) saved comment(s).")
+            return .init(status: .succeeded("Extracted VoC from \(texts.count) saved comment(s)."), insights: insights)
         }
     }
 }

@@ -555,6 +555,7 @@ struct CatalogView: View {
                 onTagVideo: { video, brand, format, hook, cta, deconstruction in
                     try await tagVideo(video, brand: brand, format: format, hook: hook, cta: cta, deconstruction: deconstruction)
                 },
+                onReconcileLesson: { key in try await store.reconcileLesson(for: key) },
                 onSaveComments: { video, comments in
                     try await saveVideoComments(video, comments: comments)
                 },
@@ -609,6 +610,7 @@ struct CatalogView: View {
                 onTagVideo: { video, brand, format, hook, cta, deconstruction in
                     try await tagVideo(video, brand: brand, format: format, hook: hook, cta: cta, deconstruction: deconstruction)
                 },
+                onReconcileLesson: { try await store.reconcileLesson(for: $0) },
                 onSaveComments: { video, comments in
                     try await saveVideoComments(video, comments: comments)
                 },
@@ -770,6 +772,7 @@ struct CatalogView: View {
                           onTagVideo: { v, brand, format, hook, cta, decon in
                               try await tagVideo(v, brand: brand, format: format, hook: hook, cta: cta, deconstruction: decon)
                           },
+                          onReconcileLesson: { try await store.reconcileLesson(for: $0) },
                           onSaveComments: { v, comments in
                               try await saveVideoComments(v, comments: comments)
                           },
@@ -881,7 +884,7 @@ struct CatalogView: View {
         }
         if nicheQuery.caseInsensitiveCompare(term) == .orderedSame { nicheQuery = "" }
         if adTopic.map(AnalyticsCore.normalizedTerm) == AnalyticsCore.normalizedTerm(term) { adTopic = nil }
-        run(["delete-topic", term])
+        store.deleteTopic(term) { pruneStaleFilters() }
     }
 
     private func downloadAd(url: String, topic: String?, cookieFile: String?, handle: CreatorHandle? = nil) async throws -> String {
@@ -1015,6 +1018,7 @@ private struct Inspector: View {
     let toggleAd: (AdOverrideState) -> Void
     let onDownloadVideo: (Video) async throws -> String
     let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> Void
+    let onReconcileLesson: @MainActor (PostKey) async throws -> Void
     let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
     var onToggleFavorite: ((Video, Bool) async throws -> Void)? = nil
 
@@ -1094,6 +1098,7 @@ private struct Inspector: View {
                     video: video,
                     onDownloadVideo: onDownloadVideo,
                     onTagVideo: onTagVideo,
+                    onReconcileLesson: onReconcileLesson,
                     onSaveComments: onSaveComments
                 )
 
