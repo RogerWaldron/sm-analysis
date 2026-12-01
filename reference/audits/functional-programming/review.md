@@ -1749,3 +1749,34 @@ FP-474 surfaced while checking field equality for FP-471. CreatorHandle compares
 All four regressions passed in the 215-test Swift catalog suite. The tests used decoded catalog rows, fixture provider responses and controlled async operations. Interactive SwiftUI rendering, live provider requests and on-device generation were outside this run.
 
 The macOS app built and passed strict code-signature verification. FP-471 through FP-474 are closed for this scope.
+
+## Explorer creative briefs at f21fdb1
+
+Starting on clean local main, trace the Brief action from visible or selected results through format filtering, evidence selection, generation and display. Check how those decisions handle mixed sources, missing observations and empty selections.
+
+FP-475 is open. CreativeBriefGenerator.enhanceWithAI encodes unknown view and like counts as zero. A reference with unobserved views becomes indistinguishable from a measured zero. Preserve absence in the model input and exercise both values through its JSON encoder.
+
+FP-476 is open. The model receives the first eight references. Selecting eight long-form videos followed by one Short produces a mixed brief whose model input contains no Shorts. Preserve both represented windows within the existing eight-reference limit, with deterministic order. Keep all selected references in the brief.
+
+FP-477 is open. Explorer reference construction reads only the top-level hook and CTA on the matching catalog video. The dashboard also reads the saved deconstruction as a fallback. A clip with a hook and CTA only in that deconstruction therefore loses both in an Explorer brief. Share the catalog annotation decision and test both routes.
+
+FP-478 is open in the shared generator's Ad Explorer caller. Ad Explorer passes references and platform but omits format. A YouTube long-form ad therefore produces a 15–45 second short-form brief, and mixed ads also lose the pillar outline. Derive the default format from reference windows and preserve explicit format requests.
+
+FP-479 is open at the Explorer action. When a creator, hashtag or outlier filter removes every visible post, the unfiltered response can still be nonempty. The plain Brief button and the Combined YouTube Brief action remain enabled and report an error when clicked. Bind brief availability to the visible candidates while retaining analysis of the response.
+
+FP-480 is open. CreativeDeconstructor uses “None detected” when there is no observed CTA. The brief currently prints this marker as a proven reference CTA and sends it to the model as a CTA. Interpret that documented marker at the reference boundary, preserving real CTA text and the precedence of an explicit catalog annotation.
+
+Scoped inspection is complete. The existing result list preserves the visible order and intersects explicit selections with visible post IDs. The dashboard already carries the ranking window independently of creative style. Copy and export both read the displayed brief's Markdown. The applicable checks were function composition for missing evidence and action eligibility, and collection ordering for the bounded model sample.
+
+| ID | Verified outcome |
+| --- | --- |
+| FP-475 | The production prompt encodes an unknown count as JSON null, a measured zero as zero, and positive counts at their measured values. [Encoder](../../../mac/Catalog/CreativeBriefGenerator.swift#L242) · [Regression](../../../tests/CatalogMutationTests.swift#L3425) |
+| FP-476 | For eight references of one window followed by two of the other, the prompt contains the first seven plus the first reference of the other window. Both window orders passed. A prefix already containing both formats kept its order. The full selection remained in Markdown. [Regression](../../../tests/CatalogMutationTests.swift#L3437) |
+| FP-477 | Explorer and dashboard both used the saved deconstruction when annotations were blank and used manual annotations when supplied. Explorer retained the selected ranking window. Results with no catalog match retained their own identity. [Reference construction](../../../mac/Catalog/CreativeBriefGenerator.swift#L37) · [Regression](../../../tests/CatalogMutationTests.swift#L3456) |
+| FP-478 | The generator inferred short-form, long-form or mixed from the supplied windows. Both mixed orders, empty input and an explicit format override passed. The generated Markdown identified the expected format. [Inference](../../../mac/Catalog/CreativeBriefGenerator.swift#L209) · [Regression](../../../tests/CatalogMutationTests.swift#L3478) |
+| FP-479 | A hashtag filter hiding the only result made the brief unavailable, including when that row was checked. A matching filter restored eligibility and returned the reference. [Selection](../../../mac/Catalog/NicheExplorer.swift#L851) · [View binding](../../../mac/Catalog/NicheExplorer.swift#L1728) · [Regression](../../../tests/CatalogMutationTests.swift#L3492) |
+| FP-480 | The missing CTA marker supplied no reference CTA to the prompt. The structured brief quoted the next reference's real CTA and its Markdown omitted the marker. [Regression](../../../tests/CatalogMutationTests.swift#L3507) |
+
+All 221 Swift catalog tests passed, including six new regressions. The tests exercised reference construction, prompt serialization, structured generation, Markdown and the selection decision used by the view. Live Apple Intelligence output and interactive sheet actions were outside this run.
+
+The macOS app built and passed strict code-signature verification. FP-475 through FP-480 are closed in the working tree.

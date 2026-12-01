@@ -520,3 +520,16 @@ Extend the FP-464 counting repair to the CLI export using distinct validated tag
 Run the Swift catalog suite, build the macOS app and verify its signature.
 
 For FP-474, use the display handle in analysis evidence. Exercise a casing-only catalog correction, verify that it invalidates ready insights and confirm that the corrected spelling reaches the model payload.
+
+## Explorer creative briefs at f21fdb1
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-475 | Extract the prompt encoder from the model call. Inspect the serialized references for missing, zero and positive engagement counts. |
+| FP-476 | For mixed briefs, reserve a place for a missing YouTube window when truncating the model sample. Test either window appearing late, input order, the eight-item limit and the full reference list in Markdown. |
+| FP-477 | Give Explorer and dashboard references the same hook, style, CTA and comment lookup. Exercise saved deconstruction, manual precedence and absent catalog metadata while preserving the selected post's identity and window. |
+| FP-478 | Infer format from the chosen reference windows for callers that omit it. Verify TikTok, Shorts, long-form, mixed YouTube, empty inputs and explicit format requests through brief generation. |
+| FP-479 | Drive brief availability from the visible rows and use the same eligible rows in generation. Exercise a nonempty response filtered down to no references and the result after clearing the filter. |
+| FP-480 | Treat the deconstructor's missing CTA marker as absent. Test the structured brief and model input, including a real CTA on another reference. |
+
+Run the Swift catalog tests, build the macOS app and verify its code signature.

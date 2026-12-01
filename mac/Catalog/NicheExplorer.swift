@@ -848,6 +848,21 @@ struct NicheResultList {
         visible.filter { ids.contains($0.id) }
     }
 
+    var canGenerateBrief: Bool { !visible.isEmpty }
+
+    func briefPosts(selectedIDs: Set<PostKey>, platform: Platform, format: BriefFormat?) -> [NichePost] {
+        let selected = self.selected(selectedIDs)
+        if !selected.isEmpty { return selected }
+        guard platform == .youtube else { return Array(visible.prefix(5)) }
+        let long = visible.lazy.filter { $0.resultWindow == .youtubeLong }
+        let shorts = visible.lazy.filter { $0.resultWindow == .youtubeShorts }
+        switch format ?? .mixed {
+        case .longForm: return Array(long.prefix(5))
+        case .shortForm: return Array(shorts.prefix(5))
+        case .mixed: return Array(long.prefix(3)) + Array(shorts.prefix(3))
+        }
+    }
+
     private static func sorted(_ filtered: [NichePost], by localSort: NicheLocalSort, outliers: [PostKey: PostOutlierSummary],
                                library: Library, now: Date) -> [NichePost] {
         switch localSort {
@@ -1710,17 +1725,17 @@ struct NicheExplorerView: View {
                         .disabled(status.isBusy)
                     }
 
-                    if !current.posts.isEmpty {
+                    if list.canGenerateBrief {
                         if platformFilter == .youtube && selected.isEmpty {
                             let longCount = list.visible.filter { $0.resultWindow == .youtubeLong }.count
                             let shortCount = list.visible.filter { $0.resultWindow == .youtubeShorts }.count
                             Menu {
-                                Button("YouTube Long-Form Brief (\(longCount))") { generateBriefForSelection(list, selected: selected, format: .longForm) }
+                                Button("YouTube Long-Form Brief (\(longCount))") { generateBriefForSelection(list, format: .longForm) }
                                     .disabled(longCount == 0)
-                                Button("YouTube Shorts Brief (\(shortCount))") { generateBriefForSelection(list, selected: selected, format: .shortForm) }
+                                Button("YouTube Shorts Brief (\(shortCount))") { generateBriefForSelection(list, format: .shortForm) }
                                     .disabled(shortCount == 0)
                                 Divider()
-                                Button("Combined YouTube Brief") { generateBriefForSelection(list, selected: selected, format: .mixed) }
+                                Button("Combined YouTube Brief") { generateBriefForSelection(list, format: .mixed) }
                             } label: {
                                 Text("Brief")
                                     .font(.system(size: 11.5, weight: .medium))
@@ -1732,9 +1747,11 @@ struct NicheExplorerView: View {
                             .menuStyle(.borderlessButton)
                             .fixedSize()
                         } else {
-                            Button("Brief") { generateBriefForSelection(list, selected: selected, format: nil) }
+                            Button("Brief") { generateBriefForSelection(list, format: nil) }
                                 .buttonStyle(SwissOutlineButtonStyle(compact: true))
                         }
+                    }
+                    if !current.posts.isEmpty {
                         Button(analysisState.isAnalyzing ? "Analyzing…" : "Analyze") {
                             runAnalysis(current, scope: contentFilter)
                         }
@@ -2447,36 +2464,8 @@ struct NicheExplorerView: View {
         }
     }
 
-    private func generateBriefForSelection(_ list: NicheResultList, selected: [NichePost], format requestedFormat: BriefFormat?) {
-        let chosen: [NichePost]
-        let effectiveFormat: BriefFormat
-        if !selected.isEmpty {
-            chosen = selected
-            if platformFilter == .youtube {
-                let hasLong = chosen.contains { $0.resultWindow == .youtubeLong }
-                let hasShort = chosen.contains { $0.resultWindow == .youtubeShorts }
-                effectiveFormat = (hasLong && hasShort) ? .mixed : (hasLong ? .longForm : .shortForm)
-            } else {
-                effectiveFormat = .shortForm
-            }
-        } else if platformFilter == .youtube {
-            let longPosts = list.visible.filter { $0.resultWindow == .youtubeLong }
-            let shortPosts = list.visible.filter { $0.resultWindow == .youtubeShorts }
-            switch requestedFormat ?? .mixed {
-            case .longForm:
-                chosen = Array(longPosts.prefix(5))
-                effectiveFormat = .longForm
-            case .shortForm:
-                chosen = Array(shortPosts.prefix(5))
-                effectiveFormat = .shortForm
-            case .mixed:
-                chosen = Array(longPosts.prefix(3)) + Array(shortPosts.prefix(3))
-                effectiveFormat = (!longPosts.isEmpty && !shortPosts.isEmpty) ? .mixed : (longPosts.isEmpty ? .shortForm : .longForm)
-            }
-        } else {
-            chosen = Array(list.visible.prefix(5))
-            effectiveFormat = .shortForm
-        }
+    private func generateBriefForSelection(_ list: NicheResultList, format requestedFormat: BriefFormat?) {
+        let chosen = list.briefPosts(selectedIDs: coordinator.selectedIDs, platform: platformFilter, format: requestedFormat)
         guard !chosen.isEmpty else {
             coordinator.feedbackError = "No matching videos to include in a brief."
             return
@@ -2485,27 +2474,12 @@ struct NicheExplorerView: View {
         let outliers = list.outliers
         let items = chosen.map { post in
             let matchingVideo = library.videos.first { $0.postKey == post.postKey }
-            return BriefReferenceItem(
-                id: post.postKey.description,
-                platformLabel: post.platformLabel,
-                handle: post.handle.rawValue,
-                title: post.displayTitle,
-                url: post.postUrl,
-                views: post.views,
-                likes: post.likes,
-                hookType: matchingVideo?.hookType,
-                rankingWindow: post.resultWindow,
-                creativeFormat: matchingVideo?.marketingFormat ?? matchingVideo?.parsedDeconstruction?.creativeFormat,
-                cta: matchingVideo?.ctaText,
-                outlierNote: outliers[post.postKey]?.best?.badgeText,
-                sampleComments: matchingVideo?.usableComments.map(\.text) ?? []
-            )
+            return BriefReferenceItem(post: post, catalog: matchingVideo, outlierNote: outliers[post.id]?.best?.badgeText)
         }
         let topicName = list.response.query
         generatedBrief = CreativeBriefGenerator.instantBrief(
             topic: topicName,
             platform: platformFilter.displayName,
-            format: effectiveFormat,
             items: items
         )
     }

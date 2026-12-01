@@ -3414,3 +3414,103 @@ extension CatalogTests {
         try expectEqual(NicheAnalyzer.synthesisPayload(corrected, scope: .all).posts.first?.creator, "@TEALAB")
     }
 }
+
+extension CatalogTests {
+    private static func promptReferences(_ brief: CreativeBrief) throws -> [[String: Any]] {
+        let prompt = try CreativeBriefGenerator.modelPrompt(for: brief)
+        let object = try JSONSerialization.jsonObject(with: Data(prompt.utf8)) as? [String: Any]
+        return try require(object?["references"] as? [[String: Any]])
+    }
+
+    static func testBriefCountEvidence() throws {
+        let videos = try [metricVideo("a", ["likes": 0]), metricVideo("b", ["views": 0]), metricVideo("c", ["views": 12, "likes": 3])]
+        let refs = videos.map { BriefReferenceItem(video: $0, outlierNote: nil) }
+        let rows = try promptReferences(CreativeBriefGenerator.instantBrief(topic: "coffee", platform: "TikTok", items: refs))
+        try expectEqual(rows.count, 3)
+        try expect(rows[0]["views"] is NSNull && rows[1]["likes"] is NSNull, "Missing counts became measurements")
+        try expectEqual(rows[0]["likes"] as? Int, 0)
+        try expectEqual(rows[1]["views"] as? Int, 0)
+        try expectEqual(rows[2]["views"] as? Int, 12)
+        try expectEqual(rows[2]["likes"] as? Int, 3)
+    }
+
+    static func testMixedBriefPrompt() throws {
+        for firstIsShort in [true, false] {
+            let refs = try (0..<10).map { index in
+                let short = index < 8 ? firstIsShort : !firstIsShort
+                let video = try metricVideo("v\(index)", ["platform": "youtube", "title": short ? "Tea #shorts" : "Tea guide"])
+                return BriefReferenceItem(video: video, outlierNote: nil)
+            }
+            let brief = CreativeBriefGenerator.instantBrief(topic: "tea", platform: "YouTube", format: .mixed, items: refs)
+            let rows = try promptReferences(brief)
+            try expectEqual(rows.compactMap { $0["creator"] as? String }, ["@v0", "@v1", "@v2", "@v3", "@v4", "@v5", "@v6", "@v8"])
+            try expectEqual(Set(rows.compactMap { $0["rankingWindow"] as? String }), [RankingWindow.youtubeShorts.rawValue, RankingWindow.youtubeLong.rawValue])
+            try expectEqual(brief.references.map(\.id), refs.map(\.id))
+            try expect(brief.markdown.contains("@v9"), "Sampling removed a selected reference from export")
+            let interleaved = [refs[8]] + refs.prefix(8)
+            let balanced = CreativeBriefGenerator.instantBrief(topic: "tea", platform: "YouTube", format: .mixed, items: interleaved)
+            try expectEqual(try promptReferences(balanced).compactMap { $0["creator"] as? String }, interleaved.prefix(8).map { "@" + $0.handle })
+        }
+    }
+
+    static func testBriefAnnotations() throws {
+        let analysis = CreativeDeconstruction(hookType: "Demo", hookSummary: "Intro", creativeFormat: "Tutorial", marketingAngle: "tea",
+            appRevealTiming: "start", cta: "Join", onScreenHookText: [], transcriptExcerpt: "", generatedByModel: false)
+        let encoded = String(decoding: try JSONEncoder().encode(analysis), as: UTF8.self)
+        for manual in [false, true] {
+            let video = try metricVideo("clip", ["platform": "youtube", "title": "Tea", "deconstructionJson": encoded,
+                "hookType": manual ? "POV" : " ", "ctaText": manual ? "Subscribe" : ""])
+            let post = NichePost.catalogResult(video, term: "tea", window: .youtubeShorts, scope: .anonymous)
+            let explorer = BriefReferenceItem(post: post, catalog: video, outlierNote: nil)
+            let dashboard = BriefReferenceItem(video: video, outlierNote: nil)
+            for ref in [explorer, dashboard] {
+                try expectEqual(ref.hookType, manual ? "POV" : "Demo")
+                try expectEqual(ref.cta, manual ? "Subscribe" : "Join")
+                try expectEqual(ref.creativeFormat, "Tutorial")
+            }
+            try expectEqual(explorer.rankingWindow, .youtubeShorts)
+            let external = BriefReferenceItem(post: post, catalog: nil, outlierNote: nil)
+            try expectEqual(external.id, post.postKey.description)
+            try expectEqual(external.hookType, nil)
+        }
+    }
+
+    static func testBriefFormatInference() throws {
+        let long = BriefReferenceItem(video: try metricVideo("long", ["platform": "youtube"]), outlierNote: nil)
+        let short = BriefReferenceItem(video: try metricVideo("short", ["platform": "youtube", "title": "#shorts"]), outlierNote: nil)
+        let tiktok = BriefReferenceItem(video: try metricVideo("clip", [:]), outlierNote: nil)
+        let cases: [([BriefReferenceItem], BriefFormat)] = [([long], .longForm), ([short], .shortForm), ([tiktok], .shortForm),
+            ([long, short], .mixed), ([short, long], .mixed), ([], .shortForm)]
+        for (refs, expected) in cases {
+            let brief = CreativeBriefGenerator.instantBrief(topic: "tea", platform: refs.first?.platformLabel ?? "YouTube", items: refs)
+            try expectEqual(brief.format, expected)
+            try expect(brief.markdown.contains("**Format:** " + expected.rawValue), "Exported outline has the wrong format")
+        }
+        try expectEqual(CreativeBriefGenerator.instantBrief(topic: "tea", platform: "YouTube", format: .shortForm, items: [long]).format, .shortForm)
+    }
+
+    static func testVisibleBriefCandidates() throws {
+        let video = try metricVideo("tea", ["platform": "youtube", "hashtags": ["leaf"]])
+        let post = NichePost.catalogResult(video, term: "tea", window: .youtubeLong, scope: .anonymous)
+        let response = NicheSearchResponse(query: "tea", posts: [post], totalIndexed: 1, fetchedAt: Date())
+        for tag in ["missing", "leaf"] {
+            let list = NicheResultList(response: response, scope: .all, creator: nil, tag: tag, outliersOnly: false,
+                                       sort: .apiOrder, library: Library(videos: [video]), now: response.fetchedAt)
+            try expectEqual(list.canGenerateBrief, tag == "leaf")
+            for selected: Set<PostKey> in [[], [post.id]] {
+                try expectEqual(list.briefPosts(selectedIDs: selected, platform: .youtube, format: .mixed).map(\.id),
+                                tag == "leaf" ? [post.id] : [])
+            }
+        }
+    }
+
+    static func testMissingBriefCTA() throws {
+        let absent = try metricVideo("a", ["ctaText": " None detected "])
+        let real = try metricVideo("b", ["ctaText": "Join the workshop"])
+        let refs = [absent, real].map { BriefReferenceItem(video: $0, outlierNote: nil) }
+        let brief = CreativeBriefGenerator.instantBrief(topic: "tea", platform: "TikTok", items: refs)
+        try expect(brief.ctaOptions.first?.contains("Join the workshop") == true, "Missing CTA masked an observed CTA")
+        try expect(!brief.markdown.localizedCaseInsensitiveContains("None detected"), "Missing CTA quoted in exported copy")
+        try expectEqual(try promptReferences(brief).compactMap { $0["cta"] as? String }, ["", "Join the workshop"])
+    }
+}

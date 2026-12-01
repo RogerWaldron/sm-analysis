@@ -28,19 +28,32 @@ struct BriefReferenceItem: Identifiable, Sendable {
 
 extension BriefReferenceItem {
     init(video: Video, outlierNote: String?) {
-        self.init(
-            id: video.postKey.description,
-            platformLabel: video.platformLabel,
-            handle: video.handle.rawValue,
-            title: video.name,
-            url: AnalyticsCore.postURL(for: video)?.absoluteString ?? "https://www.tiktok.com/@\(video.handle)/video/\(video.postId)",
-            views: video.views, likes: video.likes,
-            hookType: video.hookType ?? video.parsedDeconstruction?.hookType,
-            rankingWindow: video.resultWindow,
-            creativeFormat: video.marketingFormat ?? video.parsedDeconstruction?.creativeFormat,
-            cta: video.ctaText ?? video.parsedDeconstruction?.cta,
-            outlierNote: outlierNote, sampleComments: video.usableComments.map(\.text)
-        )
+        self.init(key: video.postKey, handle: video.handle, title: video.name,
+                  url: AnalyticsCore.postURL(for: video)?.absoluteString ?? "https://www.tiktok.com/@\(video.handle)/video/\(video.postId)",
+                  views: video.views, likes: video.likes, window: video.resultWindow,
+                  catalog: video, outlierNote: outlierNote)
+    }
+
+    init(post: NichePost, catalog: Video?, outlierNote: String?) {
+        self.init(key: post.postKey, handle: post.handle, title: post.displayTitle, url: post.postUrl,
+                  views: post.views, likes: post.likes, window: post.resultWindow,
+                  catalog: catalog, outlierNote: outlierNote)
+    }
+
+    private init(key: PostKey, handle: CreatorHandle, title: String, url: String, views: Int?, likes: Int?,
+                 window: RankingWindow, catalog: Video?, outlierNote: String?) {
+        func text(_ value: String?) -> String? {
+            guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+            return value
+        }
+        let analysis = catalog?.parsedDeconstruction
+        let cta = text(catalog?.ctaText) ?? text(analysis?.cta)
+        self.init(id: key.description, platformLabel: key.platform.displayName, handle: handle.rawValue,
+                  title: title, url: url, views: views, likes: likes,
+                  hookType: text(catalog?.hookType) ?? text(analysis?.hookType), rankingWindow: window,
+                  creativeFormat: text(catalog?.marketingFormat) ?? text(analysis?.creativeFormat),
+                  cta: cta?.lowercased() == "none detected" ? nil : cta,
+                  outlierNote: outlierNote, sampleComments: catalog?.usableComments.map(\.text) ?? [])
     }
 }
 
@@ -193,17 +206,22 @@ private struct GeneratedCreativeBrief {
 }
 
 enum CreativeBriefGenerator {
+    private static func inferredFormat(for items: [BriefReferenceItem]) -> BriefFormat {
+        guard items.contains(where: { $0.rankingWindow == .youtubeLong }) else { return .shortForm }
+        return items.contains(where: { $0.rankingWindow == .youtubeShorts }) ? .mixed : .longForm
+    }
+
     static func instantBrief(
         topic: String,
         platform: String,
-        format: BriefFormat = .shortForm,
+        format: BriefFormat? = nil,
         items: [BriefReferenceItem],
         opportunities: OpportunityAnalysisReport? = nil
     ) -> CreativeBrief {
         deterministicFallback(
             topic: topic,
             platform: platform,
-            format: format,
+            format: format ?? inferredFormat(for: items),
             items: items,
             opportunityContext: OpportunityBriefContext(report: opportunities)
         )
@@ -212,39 +230,29 @@ enum CreativeBriefGenerator {
     static func generate(
         topic: String,
         platform: String,
-        format: BriefFormat = .shortForm,
+        format: BriefFormat? = nil,
         items: [BriefReferenceItem],
         opportunities: OpportunityAnalysisReport? = nil
     ) async -> CreativeBrief {
-        let fallback = deterministicFallback(
-            topic: topic,
-            platform: platform,
-            format: format,
-            items: items,
-            opportunityContext: OpportunityBriefContext(report: opportunities)
-        )
+        let fallback = instantBrief(topic: topic, platform: platform, format: format, items: items, opportunities: opportunities)
         let (enhanced, _) = await enhanceWithAI(base: fallback, timeoutSeconds: 12)
         return enhanced ?? fallback
     }
 
-    static func enhanceWithAI(
-        base: CreativeBrief,
-        timeoutSeconds: Double = 12
-    ) async -> (brief: CreativeBrief?, note: String?) {
-        let model = SystemLanguageModel.default
-        guard case .available = model.availability else {
-            return (nil, "Apple Intelligence unavailable on this Mac — showing structured brief.")
+    static func modelPrompt(for base: CreativeBrief) throws -> String {
+        var sample = Array(base.references.prefix(8))
+        if base.format == .mixed, sample.count < base.references.count {
+            let represented = Set(sample.map(\.rankingWindow))
+            if let missing = base.references.dropFirst(sample.count).first(where: { !represented.contains($0.rankingWindow) }) {
+                sample[sample.count - 1] = missing
+            }
         }
-        guard !base.references.isEmpty else {
-            return (nil, nil)
-        }
-
-        let encodedItems = base.references.prefix(8).map { item -> [String: Any] in
+        let encodedItems = sample.map { item -> [String: Any] in
             [
                 "creator": "@\(item.handle)",
                 "title": String(item.title.prefix(160)),
-                "views": item.views ?? 0,
-                "likes": item.likes ?? 0,
+                "views": item.views as Any,
+                "likes": item.likes as Any,
                 "hookType": item.hookType ?? "",
                 "rankingWindow": item.rankingWindow.rawValue,
                 "format": item.creativeFormat ?? "",
@@ -266,6 +274,22 @@ enum CreativeBriefGenerator {
                 "competitorMentions": opp.mentions,
             ]
         }
+        let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    static func enhanceWithAI(
+        base: CreativeBrief,
+        timeoutSeconds: Double = 12
+    ) async -> (brief: CreativeBrief?, note: String?) {
+        let model = SystemLanguageModel.default
+        guard case .available = model.availability else {
+            return (nil, "Apple Intelligence unavailable on this Mac — showing structured brief.")
+        }
+        guard !base.references.isEmpty else {
+            return (nil, nil)
+        }
+
         let formatGuidance: String = switch base.format {
         case .longForm:
             """
@@ -295,10 +319,9 @@ enum CreativeBriefGenerator {
             Ground every hook, outline beat, and CTA in the supplied reference items and user comments.
             """
 
-        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else {
+        guard let prompt = try? modelPrompt(for: base) else {
             return (nil, "Could not serialize reference data.")
         }
-        let prompt = String(decoding: data, as: UTF8.self)
         let topic = base.topic
         let platform = base.platform
         let format = base.format
