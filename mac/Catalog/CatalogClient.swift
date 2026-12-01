@@ -161,8 +161,7 @@ enum CreatorOutreachEdit {
 enum CatalogClient {
     static func observationTimestamp(_ date: Date) throws -> Int64 {
         // Both catalog commands store Unix seconds through 9999-12-31 23:59:59 UTC.
-        guard let seconds = Int64(exactly: date.timeIntervalSince1970.rounded(.towardZero)),
-              (1...253_402_300_799).contains(seconds) else {
+        guard let seconds = ObservationTime.unixSeconds(date.timeIntervalSince1970) else {
             throw CocoaError(.coderInvalidValue, userInfo: [NSLocalizedDescriptionKey: "Invalid observation time."])
         }
         return seconds

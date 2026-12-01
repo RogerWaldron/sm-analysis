@@ -391,7 +391,25 @@ struct RankSnapshot: Decodable, Equatable, Identifiable, Sendable {
         rank = try c.decode(Int.self, forKey: .rank)
     }
 
-    var id: String { "\(term):\(window.rawValue):\(session.modeKey):\(session.label ?? ""):\(Int(scrapedAt)):\(rank)" }
+    struct ID: Hashable {
+        let term: String
+        let window: RankingWindow
+        let scope: SessionDataScope
+        let scrapedAt: Double
+    }
+
+    var id: ID {
+        ID(term: AnalyticsCore.normalizedTerm(term), window: window, scope: SessionDataScope(session: session), scrapedAt: scrapedAt)
+    }
+
+    static func dayCount(in points: [RankSnapshot]) -> Int {
+        Set(points.map { ($0.scrapedAt / 86_400).rounded(.down) }).count
+    }
+
+    var isValid: Bool {
+        RankingWindow.positions.contains(rank) && ObservationTime.unixSeconds(scrapedAt) != nil
+    }
+
     var date: Date { Date(timeIntervalSince1970: scrapedAt) }
 }
 
@@ -423,10 +441,14 @@ struct WindowMembership: Decodable, Equatable, Identifiable, Sendable {
             label: try c.decodeIfPresent(String.self, forKey: .sessionLabel)
         )
         status = try c.decode(WindowMembershipStatus.self, forKey: .status)
-        currentRank = try c.decodeIfPresent(Int.self, forKey: .currentRank)
-        previousRank = try c.decodeIfPresent(Int.self, forKey: .previousRank)
-        rankDelta = try c.decodeIfPresent(Int.self, forKey: .rankDelta)
-        bestRank = try c.decodeIfPresent(Int.self, forKey: .bestRank)
+        func position(_ key: CodingKeys) throws -> Int? {
+            try c.decodeIfPresent(Int.self, forKey: key).flatMap { RankingWindow.positions.contains($0) ? $0 : nil }
+        }
+        currentRank = try position(.currentRank)
+        previousRank = try position(.previousRank)
+        bestRank = try position(.bestRank)
+        let maxChange = RankingWindow.trackedLimit - 1
+        rankDelta = try c.decodeIfPresent(Int.self, forKey: .rankDelta).flatMap { (-maxChange...maxChange).contains($0) ? $0 : nil }
         firstSeenAt = try c.decode(Double.self, forKey: .firstSeenAt)
         lastSeenAt = try c.decode(Double.self, forKey: .lastSeenAt)
         daysSeen = try c.decode(Int.self, forKey: .daysSeen)
@@ -642,7 +664,8 @@ struct Video: Decodable, Identifiable, Sendable {
         observedSessions = decodedSessions.isEmpty ? [session] : decodedSessions
         windowMemberships = try c.decodeIfPresent([WindowMembership].self, forKey: .windowMemberships) ?? []
         windowRemovals = try c.decodeIfPresent([WindowRemoval].self, forKey: .windowRemovals) ?? []
-        rankHistory = try c.decodeIfPresent([RankSnapshot].self, forKey: .rankHistory) ?? []
+        let ranks = try c.decodeIfPresent([RankSnapshot].self, forKey: .rankHistory) ?? []
+        rankHistory = ranks.filter(\.isValid).uniqued(by: \.id)
     }
 
     var postKey: PostKey { PostKey(platform: platform, postId: postId) }
@@ -833,7 +856,7 @@ struct Video: Decodable, Identifiable, Sendable {
         if let m = membership(forTerm: term, window: window, scope: scope) {
             return max(1, m.daysSeen)
         }
-        return max(1, Set(rankHistory(forTerm: term, window: window, scope: scope).map { Int($0.scrapedAt / 86_400) }).count)
+        return max(1, RankSnapshot.dayCount(in: rankHistory(forTerm: term, window: window, scope: scope)))
     }
 
     func isDroppedFavorite(forTerm term: String? = nil, window: RankingWindow? = nil) -> Bool {

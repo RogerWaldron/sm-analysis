@@ -1407,7 +1407,7 @@ struct NicheExplorerView: View {
                         detail: video.metrics.engagementRate.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))% std" } ?? "1×L 3×C 5×S"
                     ),
                 ])
-                VideoRankHistoryCard(video: video, term: query, window: selectedWindow)
+                VideoRankHistoryCard(video: video, selection: (query, selectedWindow))
                 SwissHairline()
                 VideoSnapshotTimelineCard(video: video)
             }

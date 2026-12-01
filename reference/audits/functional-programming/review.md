@@ -1510,3 +1510,31 @@ The [repair plan](../../plans/functional-review-repairs.md#session-projection-re
 | FP-425 | Own DB retained stored ranks 8 and 24 after filtering out a YouTube result. The Alexandria response numbered the same two rows 1 and 2. The analyzer reads each post's resulting rank. [Platform response](../../../mac/Catalog/NicheExplorer.swift#L146) · [Analyzer](../../../mac/Catalog/NicheExplorer.swift#L692) · [Regression](../../../tests/CatalogMutationTests.swift#L2287) |
 
 All seven findings are closed in the working tree based on `0012971`. The final `make check app` run passed the playlist probe, 122 Rust integration tests and 167 Swift catalog test groups. The app built and passed strict signature verification. The tests exercised the values passed to SwiftUI and the coordinator's cancellation path. Interactive picker and sheet behavior was checked by source inspection only.
+
+## Rank history inspection at 0efba1a
+
+The starting tree was clean. This pass follows ranking observations from the catalog payload into the Swift inspector. It covers identity, chronology, rank changes and empty or partial history.
+
+| ID | Finding and evidence on the reviewed revision | Specialist |
+| --- | --- | --- |
+| FP-426 | Opening a coffee result with a tea membership but no coffee membership shows tea's ranks under the coffee inspector. A matching coffee history without a membership summary is also inaccessible. The card falls back to the first membership and only reads points through that membership. Select a single matching term, window and account series and identify it on the card. Preserve general catalog browsing. [Inspector selection](../../../mac/Catalog/VideoIntelligencePanels.swift#L81) | Function composition |
+| FP-427 | An active Top 50 membership with no retained chart points displays “Currently paused outside Top 100.” A favorite with an absent current rank gets a frozen badge even when its status is active. Drive status text and badges from the membership status and describe missing history separately. [Card header and empty state](../../../mac/Catalog/VideoIntelligencePanels.swift#L100) | Function composition |
+| FP-428 | Two rank observations at 100.25 and 100.75 with the same rank share a chart ID. An out-of-range decoded timestamp can trap in the ID or the fallback day count. Ranks outside 1 through 100 also reach the chart from older or malformed payloads. Filter observations against the ranking contract, retain usable fractional seconds, and use the series and instant as identity. [Decoder and identity](../../../mac/Catalog/Library.swift#L371) · [Rank constraint](../../../cli/src/tiktok/schema.sql#L166) | Total functions and collection semantics |
+| FP-429 | The inspector and both ranking lists call abs on a decoded rank delta. Int.min traps, and a delta of 100 already claims a movement impossible within the tracked Top 100. Validate the optional delta once at the Swift read boundary. [Membership decoder](../../../mac/Catalog/Library.swift#L428) | Total functions |
+
+The CLI validates new scrape times and bounds history per series. The Swift decoder also reads partial catalog payloads. The chart repeatedly selected and sorted its series inside one body evaluation. The proposed repairs compute one presentation value for that evaluation. SQLite writes, scrape scheduling and unrelated charts are outside this pass. All four findings were open at the end of inspection.
+
+FP-429 also applies to the summary's current, previous and best positions. Each optional field accepts 0 or 101 while the underlying ranking window tracks positions 1 through 100.
+
+### Repair evidence
+
+The [repair plan](../../plans/functional-review-repairs.md#rank-history-repairs-for-0efba1a) was saved before editing the implementation. The generic catalog inspector retains its membership preference. A topic inspector requires a match on both term and window. If only history is available, the card selects the account with the latest matching observation and labels that series with its term and account. The first valid row at a repeated series and timestamp supplies its rank, consistent with the database's unique observation key.
+
+| ID | Repair and regression |
+| --- | --- |
+| FP-426 | A coffee lookup with only a tea membership can use the retained Work coffee observations, sorted by time. A missing term or different window yields no card. The general inspector still selects tea. [Series selection](../../../mac/Catalog/VideoIntelligencePanels.swift#L80) · [Regression](../../../tests/CatalogMutationTests.swift#L2319) |
+| FP-427 | Active memberships with no rank points report missing observations. Dropped memberships show their status, with the frozen badge reserved for favorites. [Card](../../../mac/Catalog/VideoIntelligencePanels.swift#L128) · [Regression](../../../tests/CatalogMutationTests.swift#L2338) |
+| FP-428 | Two fractional instants in one second have distinct identities. The decoded video retains each valid observation once, including positions 1 and 100, and discards out-of-range ranks and times before charting or day counting. [Identity](../../../mac/Catalog/Library.swift#L394) · [Decoder](../../../mac/Catalog/Library.swift#L667) · [Regression](../../../tests/CatalogMutationTests.swift#L2352) |
+| FP-429 | A partial membership retains its valid positions. Deltas from −99 through 99 are representable by the two endpoints of the tracked window. Out-of-range fields become absent. [Summary decoder](../../../mac/Catalog/Library.swift#L444) · [Regression](../../../tests/CatalogMutationTests.swift#L2366) |
+
+FP-426 through FP-429 are verified in the working tree based on `0efba1a`. The playlist probe, 122 Rust integration tests and 171 Swift catalog tests passed in `make check app`. The macOS app built and passed strict signature verification. The Swift regressions exercised decoded payloads and the values and text consumed by the inspector. Interactive chart rendering was outside this verification.

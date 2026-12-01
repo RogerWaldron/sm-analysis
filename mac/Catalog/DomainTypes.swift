@@ -81,6 +81,14 @@ enum Platform: String, CaseIterable, Codable, Hashable, Identifiable, Sendable {
     }
 }
 
+enum ObservationTime {
+    static func unixSeconds(_ time: Double) -> Int64? {
+        guard let seconds = Int64(exactly: time.rounded(.towardZero)),
+              (1...253_402_300_799).contains(seconds) else { return nil }
+        return seconds
+    }
+}
+
 /// Independent Top-50 visible / Top-100 tracked ranking window per content format.
 enum RankingWindow: String, CaseIterable, Codable, Hashable, Identifiable, Sendable {
     case tiktok = "tiktok"
@@ -89,6 +97,7 @@ enum RankingWindow: String, CaseIterable, Codable, Hashable, Identifiable, Senda
 
     static let visibleLimit = 50
     static let trackedLimit = 100
+    static let positions = 1...trackedLimit
 
     var id: String { rawValue }
 

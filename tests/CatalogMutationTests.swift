@@ -2301,3 +2301,81 @@ extension CatalogTests {
         try expectEqual(base.posts.map(\.rank), [8, 17, 24])
     }
 }
+
+extension CatalogTests {
+    private static func rankPoint(_ term: String, _ time: Double, rank: Int, account: String? = nil) -> [String: Any] {
+        var point: [String: Any] = ["term": term, "window": "tiktok", "scrapedAt": time, "rank": rank]
+        if let account {
+            point["sessionMode"] = "authenticated"
+            point["sessionLabel"] = account
+        }
+        return point
+    }
+
+    private static func rankMembership(_ term: String, status: String = "top50") -> [String: Any] {
+        ["term": term, "window": "tiktok", "status": status, "firstSeenAt": 10, "lastSeenAt": 20, "daysSeen": 2]
+    }
+
+    static func testRankInspectorSelection() throws {
+        let points = [rankPoint("coffee", 86_405, rank: 5, account: "Work"),
+                      rankPoint("coffee", 20, rank: 9), rankPoint("coffee", 10, rank: 12, account: "Work"),
+                      rankPoint("tea", 40, rank: 3)]
+        for rows in [points, Array(points.reversed())] {
+            let video = try metricVideo("series", ["topic": "tea", "windowMemberships": [rankMembership("tea")], "rankHistory": rows])
+            try expect(RankHistoryPresentation(video: video, selection: ("citrus", .tiktok)) == nil, "Unrelated membership in a topic inspector")
+            try expect(RankHistoryPresentation(video: video, selection: ("coffee", .youtubeLong)) == nil, "Unrelated window in a topic inspector")
+            let coffee = try require(RankHistoryPresentation(video: video, selection: (" COFFEE ", .tiktok)))
+            try expectEqual(coffee.session, .authenticated(label: "Work"))
+            try expectEqual(coffee.points.map(\.rank), [12, 5])
+            try expectEqual(coffee.daysSeen, 2)
+            try expect(coffee.membership == nil && coffee.droppedLabel == nil, "Historical ranks invented a membership")
+            let general = try require(RankHistoryPresentation(video: video))
+            try expectEqual(general.term, "tea")
+            try expectEqual(general.points.map(\.rank), [3])
+        }
+    }
+
+    static func testRankInspectorStatus() throws {
+        for (status, favorite, badge): (String, Bool, String?) in [
+            ("top50", true, nil), ("top100", false, nil), ("dropped", false, "DROPPED"), ("dropped", true, "DROPPED · FROZEN")
+        ] {
+            for rows in [[], [rankPoint("tea", 10, rank: 47)]] {
+                let video = try metricVideo("status", ["favorite": favorite, "windowMemberships": [rankMembership("tea", status: status)], "rankHistory": rows])
+                let result = try require(RankHistoryPresentation(video: video, selection: ("tea", .tiktok)))
+                try expectEqual(result.droppedLabel, badge)
+                try expectEqual(result.emptyHistoryMessage, rows.isEmpty ? "No rank observations recorded for this series." : nil)
+                try expectEqual(result.daysSeen, 2)
+            }
+        }
+    }
+
+    static func testRankObservationBoundaries() throws {
+        let rows = [rankPoint("tea", 100.25, rank: 20), rankPoint("tea", 100.75, rank: 20),
+                    rankPoint("TEA", 100.25, rank: 20), rankPoint("tea", 1, rank: 1),
+                    rankPoint("tea", 253_402_300_799, rank: 100), rankPoint("tea", 1e100, rank: 8),
+                    rankPoint("tea", 253_402_300_800, rank: 1), rankPoint("tea", 0, rank: 1),
+                    rankPoint("tea", 2, rank: 0), rankPoint("tea", 3, rank: 101)]
+        let video = try metricVideo("bounds", ["rankHistory": rows])
+        let result = try require(RankHistoryPresentation(video: video, selection: ("tea", .tiktok)))
+        try expectEqual(result.points.map(\.scrapedAt), [1, 100.25, 100.75, 253_402_300_799])
+        try expectEqual(Set(result.points.map(\.id)).count, 4)
+        try expectEqual(result.daysSeen, 2)
+        try expectEqual(video.daysSeen(forTerm: "tea", window: .tiktok), 2)
+    }
+
+    static func testRankSummaryBoundaries() throws {
+        for delta: Int? in [Int.min, -100, -99, 0, 99, 100, Int.max, nil] {
+            var row = rankMembership("coffee")
+            row["rankDelta"] = delta
+            row["currentRank"] = 0
+            row["previousRank"] = 100
+            row["bestRank"] = 101
+            let video = try metricVideo("summary", ["windowMemberships": [row]])
+            let membership = try require(RankHistoryPresentation(video: video)?.membership)
+            try expectEqual(membership.rankDelta, delta.flatMap { [-99, 0, 99].contains($0) ? $0 : nil })
+            try expectEqual(membership.currentRank, nil)
+            try expectEqual(membership.bestRank, nil)
+            try expectEqual(membership.previousRank, 100)
+        }
+    }
+}

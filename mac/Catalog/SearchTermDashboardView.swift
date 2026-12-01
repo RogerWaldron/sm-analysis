@@ -567,7 +567,7 @@ struct SearchTermDashboardView: View {
                         detail: video.metrics.engagementRate.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))% std" } ?? "1×L 3×C 5×S"
                     ),
                 ])
-                VideoRankHistoryCard(video: video, term: term, window: activeRankingWindow ?? video.rankingWindow)
+                VideoRankHistoryCard(video: video, selection: (term, activeRankingWindow ?? video.rankingWindow))
                 SwissHairline()
                 VideoSnapshotTimelineCard(video: video)
                 SwissHairline()

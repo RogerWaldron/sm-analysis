@@ -410,3 +410,14 @@ Check rank provenance and creator agreement before writing a TikTok window. Veri
 | FP-423 | Supply Own DB consumers with a library projected for the selected source, keeping a full library for source discovery and live catalog lookups. Verify rank, history, inspector counts, disappearance on reload, follower evidence and refresh candidates. |
 | FP-424 | Invalidate analysis and local selection/filter state when the source or window changes. Test cancellation with a suspended generator followed by a fresh analysis. |
 | FP-425 | Preserve stored ranks through the Own DB response and retain per-platform numbering for external search. Send non-contiguous ranks through both paths. |
+
+## Rank history repairs for 0efba1a
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-426 | Resolve an explicitly requested term and window exactly. For older payloads select a matching observation series when its summary is absent. Exercise a foreign membership, two accounts, chronological order, a missing series and the general catalog inspector. |
+| FP-427 | Show frozen status only for a dropped favorite and describe absence of retained measurements independently. Compare active and dropped memberships with and without points. |
+| FP-428 | Keep snapshots with a supported observation time and tracked rank. Use structured series and timestamp identity, resolve repeated observations at one instant for the chart, and reuse the selected points. Exercise fractions, duplicates, both timestamp limits, extreme times, invalid ranks, and fallback days. |
+| FP-429 | Retain only rank changes possible between two tracked positions. Check both directions, zero, absence, and integer extremes through decoded memberships. |
+
+For FP-429, validate each optional summary position against 1 through 100 and keep the rest of a partial membership when a field falls outside that interval.

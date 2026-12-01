@@ -1085,7 +1085,7 @@ private struct Inspector: View {
 
                 SwissHairline()
 
-                VideoRankHistoryCard(video: video, term: video.topic, window: video.rankingWindow)
+                VideoRankHistoryCard(video: video)
 
                 SwissHairline()
 

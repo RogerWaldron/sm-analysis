@@ -77,52 +77,89 @@ enum MediaDownloadAuthHelper {
     }
 }
 
-/// Persistent rank-position movement timeline & days-seen badge rendered from SQLite `rank_snapshot` & `window_membership`.
+struct RankHistoryPresentation {
+    let membership: WindowMembership?
+    let term: String
+    let window: RankingWindow
+    let session: SessionContext
+    let points: [RankSnapshot]
+    let daysSeen: Int
+    let droppedLabel: String?
+
+    init?(video: Video, selection: (term: String, window: RankingWindow)? = nil) {
+        if let selection {
+            membership = video.membership(forTerm: selection.term, window: selection.window)
+        } else {
+            membership = video.topic.flatMap { video.membership(forTerm: $0, window: video.rankingWindow) }
+                ?? video.windowMemberships.first
+        }
+
+        if let membership {
+            term = membership.term
+            window = membership.window
+            session = membership.session
+            points = video.rankHistory(for: membership)
+            daysSeen = max(1, membership.daysSeen)
+        } else {
+            // Older payloads can carry observations without a membership summary.
+            let termKey = selection.map { AnalyticsCore.normalizedTerm($0.term) }
+            let latest = video.rankHistory.lazy.filter { point in
+                guard let selection else { return true }
+                return point.window == selection.window && AnalyticsCore.normalizedTerm(point.term) == termKey
+            }.max { lhs, rhs in
+                (lhs.scrapedAt, lhs.term, lhs.window.rawValue, lhs.session.modeKey, lhs.session.label ?? "") <
+                (rhs.scrapedAt, rhs.term, rhs.window.rawValue, rhs.session.modeKey, rhs.session.label ?? "")
+            }
+            guard let latest else { return nil }
+            term = latest.term
+            window = latest.window
+            session = latest.session
+            points = video.rankHistory(forTerm: term, window: window, scope: SessionDataScope(session: session))
+            daysSeen = RankSnapshot.dayCount(in: points)
+        }
+        droppedLabel = membership?.status == .dropped ? (video.favorite ? "DROPPED · FROZEN" : "DROPPED") : nil
+    }
+
+    var emptyHistoryMessage: String? {
+        points.isEmpty ? "No rank observations recorded for this series." : nil
+    }
+}
+
 struct VideoRankHistoryCard: View {
     let video: Video
-    var term: String? = nil
-    var window: RankingWindow? = nil
-
-    private var activeMembership: WindowMembership? {
-        if let term, let window, let m = video.membership(forTerm: term, window: window) {
-            return m
-        }
-        return video.windowMemberships.first
-    }
-
-    private var points: [RankSnapshot] {
-        if let m = activeMembership {
-            return video.rankHistory(for: m)
-        }
-        return []
-    }
+    var selection: (term: String, window: RankingWindow)? = nil
 
     var body: some View {
-        if let m = activeMembership {
+        if let history = RankHistoryPresentation(video: video, selection: selection) {
+            let points = history.points
             let maxRank = max(RankingWindow.visibleLimit, points.map(\.rank).max() ?? RankingWindow.visibleLimit)
-            let days = max(1, m.daysSeen)
+            let days = history.daysSeen
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
-                    SwissKicker("Rank Movement · \(m.window.shortLabel)")
+                    SwissKicker("Rank Movement · \(history.window.shortLabel)")
                     SwissTag("\(days)d seen", tone: .ink)
-                    if let current = m.currentRank {
+                    if let dropped = history.droppedLabel {
+                        SwissTag(dropped, tone: .caution)
+                    } else if let current = history.membership?.currentRank {
                         SwissTag("#\(current)", tone: current <= RankingWindow.visibleLimit ? .positive : .neutral)
-                    } else if video.favorite {
-                        SwissTag("DROPPED · FROZEN", tone: .caution)
                     }
                     Spacer()
-                    if let best = m.bestRank {
+                    if let best = history.membership?.bestRank {
                         Text("Best #\(best)")
                             .font(SwissFont.microTabular)
                             .foregroundStyle(SwissColor.inkSecondary)
                     }
-                    if let delta = m.rankDelta, delta != 0 {
+                    if let delta = history.membership?.rankDelta, delta != 0 {
                         Text(delta > 0 ? "↑\(delta)" : "↓\(abs(delta))")
                             .font(SwissFont.microTabular)
                             .foregroundStyle(delta > 0 ? SwissColor.positive : SwissColor.accent)
                     }
                 }
+
+                Text("\(history.term) · \(history.session.badgeLabel)")
+                    .font(SwissFont.micro)
+                    .foregroundStyle(SwissColor.inkSecondary)
 
                 if points.count >= 2 {
                     Chart {
@@ -168,7 +205,7 @@ struct VideoRankHistoryCard: View {
                     .frame(height: 118)
 
                     VStack(spacing: 3) {
-                        ForEach(Array(points.suffix(4).reversed().enumerated()), id: \.offset) { _, pt in
+                        ForEach(points.suffix(4).reversed()) { pt in
                             HStack {
                                 Text(pt.date.formatted(date: .abbreviated, time: .shortened))
                                     .font(SwissFont.microTabular)
@@ -184,8 +221,8 @@ struct VideoRankHistoryCard: View {
                     Text("Ranked #\(only.rank) on \(only.date.formatted(date: .abbreviated, time: .shortened)) (\(days)d seen). Run another scrape to graph rank movement over time.")
                         .font(SwissFont.micro)
                         .foregroundStyle(SwissColor.inkTertiary)
-                } else {
-                    Text("Seen for \(days)d in \(m.window.displayName). Currently paused outside Top 100.")
+                } else if let message = history.emptyHistoryMessage {
+                    Text(message)
                         .font(SwissFont.micro)
                         .foregroundStyle(SwissColor.inkTertiary)
                 }
