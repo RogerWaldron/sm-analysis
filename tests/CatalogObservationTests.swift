@@ -892,3 +892,190 @@ extension CatalogTests {
         }
     }
 }
+
+extension CatalogTests {
+    static func testTikTokDetailResponseIdentity() async throws {
+        let id = "10000000001"
+        let posts = tikMarkdown("[Search](/@author/video/10000000001)")
+        let ownURL = URL(string: try require(posts.first?.postUrl))!
+        let direct = #"{"desc":"A \"quoted\" caption","playCount":"42"}"#
+        let foreignURL = URL(string: "https://www.tiktok.com/@other/video/20000000002")!
+        let hidden = #"<template><script type="application/json">{"desc":"Wrong #ad"}</script></template>"#
+        let related = try tikHTML(["recommendation": ["stats": ["playCount": 999]]])
+        let matched = try tikHTML(["id": id, "desc": "Wrong #ad", "playCount": 999])
+        let foreignHost = URL(string: "https://example.org/@author/video/10000000001")!
+        for (html, url, accepted) in [(direct, foreignURL, false), (direct, ownURL, true),
+            (matched, foreignURL, false), (matched, foreignHost, false),
+            (hidden + related, ownURL, false), (related + hidden, ownURL, false),
+            (#"{"statusCode":1,"stats":{"playCount":999}}"#, ownURL, false)] {
+            let refreshed = await FirecrawlLocalScraper.enrichTikTokPosts(posts) { _ in
+                (Data(html.utf8), makeHTTPResponse(url: url))
+            }
+            try expectEqual(refreshed.first?.views, accepted ? 42 : nil)
+            try expectEqual(refreshed.first?.caption, accepted ? "A \"quoted\" caption" : "Search")
+        }
+        let own = ["id": id, "desc": "Own"], other = ["id": "20000000002", "desc": "Other"]
+        for rows in [[own, other], [other, own]] {
+            let html = try tikHTML(["items": rows])
+            try expectEqual(FirecrawlLocalScraper.parseTikTokVideoStats(html: html).hasAnyValue, false)
+            try expectEqual(FirecrawlLocalScraper.parseTikTokVideoStats(html: html, expectedID: id).caption, "Own")
+        }
+    }
+
+    static func testTikTokDiscreteProviderNumbers() async throws {
+        let id = "9007199254740992"
+        let wrong = #"{"id":9007199254740993.0,"desc":"Wrong"}"#
+        let own = #"{"id":9007199254740992,"desc":"Own","statsV2":{"playCount":9007199254740993.0,"diggCount":1e-400},"stats":{"playCount":"42","commentCount":0,"shareCount":9223372036854775807}}"#
+        let html = "[" + wrong + "," + own + "]"
+        let stats = FirecrawlLocalScraper.parseTikTokVideoStats(html: html, expectedID: id)
+        try expectEqual(stats.caption, "Own")
+        try expectEqual([stats.views, stats.likes, stats.comments, stats.shares], [42, nil, 0, Int.max])
+        let failed = #"{"status_code":1e-400,"item":"# + own + "}"
+        try expectEqual(FirecrawlLocalScraper.parseTikTokVideoStats(html: failed, expectedID: id).hasAnyValue, false)
+
+        let ranked = #"{"itemList":[{"id":9007199254740993.0,"author":{"uniqueId":"owner"},"video":{},"stats":{"playCount":42}}]}"#
+        try expectEqual(FirecrawlLocalScraper.parseTopicVideos(from: .init(markdown: "", html: ranked, links: []),
+                                                            primaryOnly: true).count, 0)
+        let raw = #"{"alexandria":[{"metadata":{"pagination":{"totalCount":1e-400}},"results":[{"postId":9007199254740993.0,"caption":"Wrong"},{"postId":"9007199254740992","caption":"Own","viewsCount":9007199254740993.0,"playCount":42}]}]}"#
+        let result = try await FirecrawlAlexandriaClient.searchTikTokNiche(query: "tea", sort: .views, limit: 20,
+            backend: .local, localBaseURL: "http://localhost:3002", apiKey: nil, httpLoader: { request in
+                (Data(raw.utf8), makeHTTPResponse(url: try require(request.url)))
+            })
+        try expectEqual(result.posts.map(\.caption), ["Own"])
+        try expectEqual(result.posts.map(\.views), [42])
+        try expectEqual(result.totalIndexed, nil)
+    }
+
+    static func testTikTokSparseIdentifiedDetails() async throws {
+        for id in ["123456", "10000000001"] {
+            let date: [String: Any] = ["id": id, "createTime": 100]
+            let tags: [String: Any] = ["id": id, "challenges": [["title": "Tea"]]]
+            let views: [String: Any] = ["id": id, "playCount": 42]
+            let other: [String: Any] = ["id": "20000000002", "createTime": 200, "playCount": 99]
+            let card = tikMarkdown("[Search](/@author/video/\(id))")
+            for rows in [[date, tags, views, other], [other, views, tags, date]] {
+                let posts = await FirecrawlLocalScraper.enrichTikTokPosts(card, httpLoader: try tikDetailLoader(rows))
+                let post = try require(posts.first)
+                try expectEqual(post.publishedAt, Date(timeIntervalSince1970: 100))
+                try expectEqual(post.hashtags, ["tea"])
+                try expectEqual(post.views, 42)
+            }
+        }
+    }
+
+    @MainActor static func testTikTokStructuredHashtagObservations() async throws {
+        let id = "10000000001"
+        let old: [String: Any] = ["id": id, "author": ["uniqueId": "author"], "video": [:] as [String: Any],
+                                  "challenges": [["title": "ad"]]]
+        let seed = tikRendered(try tikHTML(["itemList": [old]]))
+        let empty: [String: Any] = ["id": id, "stats": [:] as [String: Any], "challenges": [] as [Any]]
+        let malformed: [String: Any] = ["id": id, "challenges": [["title": "#"]]]
+        let measured: [String: Any] = ["id": id, "stats": ["playCount": 7]]
+        let tagged: [String: Any] = ["id": id, "challenges": [["title": "tea"]]]
+        try expectEqual(seed.first?.observedHashtags, ["ad"])
+        for rows in [[measured], [malformed], [empty, tagged], [tagged, empty]] {
+            let detail = FirecrawlLocalScraper.parseTikTokVideoStats(html: try tikHTML(["itemList": rows]), expectedID: id)
+            try expectEqual(detail.observedHashtags, nil)
+            let posts = await FirecrawlLocalScraper.enrichTikTokPosts(seed, httpLoader: try tikDetailLoader(rows))
+            try expectEqual(posts.first?.observedHashtags, ["ad"])
+        }
+        let cleared = await FirecrawlLocalScraper.enrichTikTokPosts(seed, httpLoader: try tikDetailLoader([empty]))
+        try expectEqual(cleared.first?.withRank(2).observedHashtags, [])
+        let supplemental = await FirecrawlLocalScraper.enrichTikTokPosts(seed, httpLoader: try tikDetailLoader([tagged]))
+        try expectEqual(supplemental.first?.observedHashtags, ["ad", "tea"])
+        let disputed = [empty, tagged, ["id": id, "textExtra": [] as [Any]]]
+        let uncertain = FirecrawlLocalScraper.parseTikTokVideoStats(html: try tikHTML(["items": disputed]), expectedID: id)
+        try expectEqual(uncertain.observedHashtags, nil)
+        let captioned = tikMarkdown("[Search #tea](/@author/video/10000000001)")
+        let retained = await FirecrawlLocalScraper.enrichTikTokPosts(captioned, httpLoader: try tikDetailLoader([empty]))
+        try expectEqual(retained.first?.observedHashtags, ["tea"])
+        let ranked = old.merging(empty) { _, new in new }
+        try expectEqual(tikRendered(try tikHTML(["itemList": [ranked]])).first?.observedHashtags, [])
+
+        try await withCatalog { _, runner in
+            try await saveTikRanks(seed, time: 1000, runner: runner)
+            let suite = UUID().uuidString, defaults = UserDefaults(suiteName: suite)!
+            defer { defaults.removePersistentDomain(forName: suite) }
+            for (rows, time, expected, saved) in [([malformed], 2000.0, ["ad"], 0), ([empty], 3000, [], 1),
+                                                  ([measured], 4000, [], 1)] {
+                let store = CatalogStore(cliRunner: runner, httpLoader: try tikDetailLoader(rows), defaults: defaults,
+                                         now: { Date(timeIntervalSince1970: time) })
+                try await store.reload()
+                let report = try await store.enrichVideoStats(videos: store.library.videos, topic: searchTopic)
+                try expectEqual(report.videosUpdated, saved)
+                try expectEqual(store.library.videos.first?.hashtags, expected)
+            }
+            try await saveTikRanks(seed, time: 5000, runner: runner)
+            try await saveTikRanks(cleared, time: 6000, runner: runner)
+            let library = try await CatalogClient.fetchLibrary(runner: runner)
+            try expectEqual(library.videos.first?.hashtags, [])
+        }
+    }
+
+    @MainActor static func testTikTokCompleteDetailTransport() async throws {
+        let posts = tikMarkdown("[Seed](/@author/video/10000000001) **7**")
+        let html = try tikHTML(["id": "10000000001", "desc": "Fresh", "stats": ["playCount": 42]])
+        let complete = Data(html.utf8)
+        let invalid = Data(html.replacingOccurrences(of: "Fresh", with: "X").utf8.map { $0 == 88 ? 0xff : $0 })
+        try await withCatalog { _, runner in
+            try await saveTikRanks(posts, time: 1000, runner: runner)
+            let suite = UUID().uuidString, defaults = UserDefaults(suiteName: suite)!
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let cases = [(206, complete, false), (202, complete, false), (200, invalid, false),
+                         (200, complete, true), (203, complete, false)]
+            for (i, entry) in cases.enumerated() {
+                let (status, bytes, hasRange) = entry
+                let loader: HTTPDataLoader = { request in
+                    let response = HTTPURLResponse(url: try require(request.url), statusCode: status, httpVersion: nil,
+                        headerFields: hasRange ? ["Content-Range": "bytes 0-9/100"] : nil)!
+                    return (bytes, response)
+                }
+                let now = Date(timeIntervalSince1970: Double(2000 + i))
+                let store = CatalogStore(cliRunner: runner, httpLoader: loader, defaults: defaults, now: { now })
+                try await store.reload()
+                let saved = try await store.enrichVideoStats(videos: store.library.videos, topic: searchTopic)
+                let accepted = status == 203
+                try expectEqual(saved.videosUpdated, accepted ? 1 : 0)
+                try expectEqual(store.library.videos.first?.title, accepted ? "Fresh" : "Seed")
+                try expectEqual(store.library.videos.first?.views, accepted ? 42 : 7)
+            }
+        }
+    }
+}
+
+extension CatalogTests {
+    @MainActor static func testTikTokDetailPublicationTime() async throws {
+        let id = "10000000001"
+        let seed = tikMarkdown("[Seed](/@author/video/10000000001)").map {
+            $0.updating(publishedAt: Date(timeIntervalSince1970: 100))
+        }
+        let invalid: [String: Any] = ["id": id, "stats": [:] as [String: Any], "createTime": Int.max]
+        let search = await FirecrawlLocalScraper.enrichTikTokPosts(seed, httpLoader: try tikDetailLoader([invalid]))
+        try expectEqual(search.first?.publishedAt, Date(timeIntervalSince1970: 100))
+
+        try await withCatalog { _, runner in
+            try await saveTikRanks(seed, time: 1000, runner: runner)
+            let suite = UUID().uuidString, defaults = UserDefaults(suiteName: suite)!
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let cases: [(time: Int, dates: [Int], views: Int?, saved: Int, published: Int)] = [
+                (2000, [2001], nil, 0, 100),
+                (3000, [3001], 42, 1, 100),
+                (4000, [4001, 4000], nil, 1, 4000),
+                (5000, [4999, 5001], nil, 1, 4999),
+                (6000, [5999, 6000], nil, 0, 4999)
+            ]
+            for entry in cases {
+                let rows: [[String: Any]] = entry.dates.map { seconds in
+                    ["id": id, "stats": entry.views.map { ["playCount": $0] } ?? [:], "createTime": seconds]
+                }
+                let store = CatalogStore(cliRunner: runner, httpLoader: try tikDetailLoader(rows), defaults: defaults,
+                                         now: { Date(timeIntervalSince1970: Double(entry.time)) })
+                try await store.reload()
+                let saved = try await store.enrichVideoStats(videos: store.library.videos, topic: searchTopic)
+                try expectEqual(saved.videosUpdated, entry.saved)
+                try expectEqual(store.library.videos.first?.publishedAt, Double(entry.published))
+                if let views = entry.views { try expectEqual(store.library.videos.first?.views, views) }
+            }
+        }
+    }
+}

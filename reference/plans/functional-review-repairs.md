@@ -812,3 +812,17 @@ Use literal JSON responses with the production helper and local URL transport. C
 | FP-586 | Share caption tokenization with explicit Unicode scalar semantics. Preserve order and first-seen spelling for playlists and the classifier's canonical lowercase keys. Check actual listing, catalog classification and offline export for a joiner after a disclosure tag, a prepend before the hash and ordinary international hashtags. |
 
 Build both Swift targets, run the public playlist probe and the repository tests, and record the observed outcomes.
+
+## TikTok detail attribution and measurements at 8c02b32
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-587 | Decode one selected identity across active JSON items. Permit direct, ID-less measurements on the requested final TikTok permalink and standalone JSON fragments in the unbound parser. Exercise unrelated and inert sources, redirection, conflicting identities in both orders, and compatible direct records. |
+| FP-588 | Validate the Foundation number representation before deriving identifiers, counts or successful status. Use literal JSON to check a colliding rounded ID, a rounded metric with a fallback, an underflowed status, exact zero and a large integer. Check shared consumers. |
+| FP-589 | Recognize a matching post's date, tags, flat counts and versioned counts independently of caption or video metadata. Exercise split rows in both orders, shorter requested IDs and foreign siblings. |
+| FP-590 | Represent unobserved hashtags separately from an observed empty collection through decoding, discovery updates and both writers. Seed a structured disclosure. Verify empty, missing, malformed and conflicting evidence and check the saved result after reload. |
+| FP-591 | Admit complete 200 and 203 detail responses with valid UTF-8. Exercise partial, pending and malformed responses with otherwise recognizable data. Verify rejected responses produce no catalog measurement. |
+
+Use local transport and a temporary catalog for the entry-point checks. Run the repository checks after repair.
+
+For FP-592, use the discovery operation's start instant and the saved-video refresh's captured check instant. Filter each candidate publication second to the catalog's supported interval through the observation second, inclusive, before checking agreement. Exercise past, equal, future-only, mixed and disputed valid times. Verify a future-only refresh produces zero saved checks and a mixed response still records its views.

@@ -565,12 +565,13 @@ final class CatalogStore {
         // Frozen rule: dropped favorite videos outside Top 50 must not have stats updated.
         let eligible = videos.filter { !$0.isDroppedFavorite() }
         guard !eligible.isEmpty else { return (0, 0) }
+        let observedAt = now()
         var checks: [AccountCheckPayload] = []
         var resolvedOwners: [String: CreatorHandle] = [:]
         let ttResolved = ResearchSessionStore.resolveSession(forPlatform: .tiktok, term: topic, defaults: defaults)
         func appendMeasurement(_ video: Video, handle: CreatorHandle, session: SessionContext, title: String?,
                                published: Date?, tags: [String]?, views: Int?, likes: Int?, comments: Int?, shares: Int?) throws {
-            let at = try CatalogClient.observationTimestamp(now())
+            let at = try CatalogClient.observationTimestamp(observedAt)
             let publishedAt = CatalogClient.publicationTimestamp(published, observedAt: at)
             let measured = VideoCheckPayload(postId: video.postId, publishedAt: publishedAt, title: title,
                 topic: nil, creativeFormat: nil, thumbnailUrl: nil, hashtags: tags,
@@ -591,7 +592,8 @@ final class CatalogStore {
                               tags: nil, views: d.views, likes: d.likes, comments: nil, shares: nil)
         }
         let ttVideos = eligible.filter { $0.platform == .tiktok }
-        let stats = await FirecrawlLocalScraper.enrichTikTokVideoStats(for: ttVideos, authHeader: ttResolved.authHeader, httpLoader: httpLoader)
+        let stats = await FirecrawlLocalScraper.enrichTikTokVideoStats(for: ttVideos, authHeader: ttResolved.authHeader,
+                                                                    observedAt: observedAt, httpLoader: httpLoader)
         for video in ttVideos {
             guard let d = stats[video.postKey], d.hasAnyValue else { continue }
             let requestURL = AnalyticsCore.postURL(for: video)
