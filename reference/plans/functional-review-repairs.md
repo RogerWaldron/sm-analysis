@@ -780,3 +780,15 @@ FP-571 extends the round-trip cases. Split the slug at the last ASCII hyphen usi
 | FP-576 | Let list own its continuation and whole-list checks. Let prepare search the selected page while retaining status, row identity and offer validation. Compare the two entry points on malformed siblings, missing continuation and failed provider status. |
 
 Run the playlist probe, the CLI tests and the production helper build.
+
+## Playlist pagination and catalog import at 7c0e9b5
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-577 | Validate all supplied status spellings and require at least one. Drive list and prepare through mixed and malformed statuses, a rejected continuation and successful single-field or agreeing envelopes. |
+| FP-578 | Enqueue hashtag exports for imported observations in the membership transaction. Run the existing index and export publishers independently after commit, preserving the report and legacy CLI contracts. Seed a real topic and creator export, import newer measurements, induce publication failures, then retry and check both files and the pending queue. |
+| FP-579 | Accept whole-document GET responses for playlist JSON and WebVTT. Exercise partial and pending page responses with otherwise usable bodies, a complete transformed response, and fallback from a partial caption to a complete track. |
+
+Run the playlist probe and Rust regression against the original behavior, then verify the production helper and repository checks after repair.
+
+FP-580 extends the page-boundary checks. Preserve discrete Boolean, integer and string encodings according to each field's contract. Reject floating-point controls that Foundation may already have rounded. Exercise underflow in status and continuation, a rounded page cursor, and successful integer and textual continuations. Keep the selected-post operation independent of unused continuation evidence.

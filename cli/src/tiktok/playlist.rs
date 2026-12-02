@@ -245,12 +245,15 @@ fn save_listing(
     tx.execute("INSERT INTO playlist(platform,id,handle,name,url,checked) VALUES ('tiktok',?,?,?,?,?) ON CONFLICT(platform,id) DO UPDATE SET handle=excluded.handle,name=excluded.name,url=excluded.url,checked=excluded.checked",
         params![listing.id,listing.channel,listing.name,listing.url,checked_at])?;
     tx.execute("DELETE FROM playlist_entry WHERE platform='tiktok' AND playlist=?", [&listing.id])?;
-    for (i, (post, cursor, available)) in positions.iter().enumerate() {
+    let mut observed_posts = Vec::with_capacity(positions.len());
+    for (i, (post, cursor, available)) in positions.into_iter().enumerate() {
         tx.execute(
             "INSERT INTO playlist_entry(platform,playlist,position,post,cursor,save_available) VALUES ('tiktok',?,?,?,?,?)",
             params![listing.id, i as i64, post, cursor, available],
         )?;
+        observed_posts.push(post);
     }
+    super::queue_post_exports(&tx, "tiktok", &observed_posts)?;
     tx.commit()?;
     Ok(listing.id)
 }

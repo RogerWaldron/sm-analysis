@@ -11,7 +11,7 @@ private enum CaptionScenario: String, CaseIterable {
     switch self {
     case .fallback:
       return [track("wrong-language", "enm"), "malformed", track("request-failure"),
-              track("invalid-signature"), track("empty"), track("timed", "EN-us"), track("unused")]
+              track("invalid-signature"), track("empty"), track("partial"), track("timed", "EN-us"), track("unused")]
     case .onlyEmpty: return [track("empty", "eng_US"), track("second-empty")]
     case .invalid: return [track("invalid-signature"), track("invalid-encoding")]
     case .cancellation: return [track("held"), track("after-cancellation")]
@@ -20,6 +20,62 @@ private enum CaptionScenario: String, CaseIterable {
 }
 
 private let emptyVTT = Data("WEBVTT\n\nNOTE Empty track\n".utf8)
+
+private enum PageScenario: String {
+  case failedContinuation = "137", failedCamel = "138", unreadable = "139", missing = "140"
+  case snakeOnly = "141", agreeing = "142", partial = "143", pending = "144", transformed = "145"
+  case roundedStatus = "146", roundedFlag = "147", roundedCursor = "148", exactCursors = "149"
+
+  func response(cursor: String) throws -> (Int, Data) {
+    let row: [String: Any] = ["id": cursor == "0" ? "1" : "2", "author": ["uniqueId": "example"]]
+    var page: [String: Any] = ["statusCode": 0, "hasMore": false, "itemList": [row]]
+    var status = 200
+    switch self {
+    case .failedContinuation:
+      if cursor == "0" {
+        page["hasMore"] = true
+        page["cursor"] = "20"
+      } else {
+        precondition(cursor == "20")
+        page["status_code"] = 1
+      }
+    case .failedCamel:
+      page["statusCode"] = 1
+      page["status_code"] = 0
+    case .unreadable: page["status_code"] = NSNull()
+    case .missing: page.removeValue(forKey: "statusCode")
+    case .snakeOnly:
+      page.removeValue(forKey: "statusCode")
+      page["status_code"] = "0"
+    case .agreeing: page["status_code"] = "0"
+    case .partial: status = 206
+    case .pending: status = 202
+    case .transformed: status = 203
+    case .roundedStatus:
+      return (200, Data(#"{"statusCode":1e-400,"hasMore":false,"itemList":[]}"#.utf8))
+    case .roundedFlag:
+      return (200, Data(#"{"statusCode":0,"hasMore":1e-400,"itemList":[]}"#.utf8))
+    case .roundedCursor:
+      if cursor == "0" {
+        return (200, Data(#"{"statusCode":0,"hasMore":true,"cursor":9007199254740993.0,"itemList":[]}"#.utf8))
+      }
+    case .exactCursors:
+      switch cursor {
+      case "0":
+        return (200, Data(#"{"statusCode":0,"hasMore":1,"cursor":18446744073709551615,"itemList":[]}"#.utf8))
+      case "18446744073709551615":
+        page["hasMore"] = 1
+        page["cursor"] = "00018446744073709551616"
+      case "00018446744073709551616":
+        page["hasMore"] = 0
+        page["itemList"] = [["id": "3", "author": ["uniqueId": "example"]] as [String: Any]]
+      default: preconditionFailure("Unexpected cursor \(cursor)")
+      }
+    }
+    return (status, try JSONSerialization.data(withJSONObject: page))
+  }
+}
+
 private let timedVTT = Data("""
   \u{FEFF}WEBVTT\tEnglish
 
@@ -83,10 +139,18 @@ private final class Transport: URLProtocol, @unchecked Sendable {
     do {
       let url = request.url!
       let data: Data
+      var status = 200
       switch url.path {
       case "/api/mix/item_list", "/api/mix/item_list/":
         let query = URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!
         let mix = query.first { $0.name == "mixId" }!.value!
+        if let scenario = PageScenario(rawValue: mix) {
+          let cursor = query.first { $0.name == "cursor" }!.value!
+          let (code, body) = try scenario.response(cursor: cursor)
+          status = code
+          data = body
+          break
+        }
         if let page = availabilityPage(mix) {
           data = try JSONSerialization.data(withJSONObject: page)
           break
@@ -148,6 +212,9 @@ private final class Transport: URLProtocol, @unchecked Sendable {
         data = Data("WEBVTT\n\nintro\n00:01.250 --> 00:02.500 align:start\nHello there\n".utf8)
       case "/empty": data = emptyVTT
       case "/second-empty": data = Data("WEBVTT\n\n".utf8)
+      case "/partial":
+        status = 206
+        data = Data("WEBVTT\n\n00:00.000 --> 00:01.000\nOnly the first cue\n".utf8)
       case "/timed": data = timedVTT
       case "/invalid-signature":
         data = Data("WEBVTTjunk\n\n00:10.000 --> 00:11.000\nWrong document".utf8)
@@ -158,9 +225,9 @@ private final class Transport: URLProtocol, @unchecked Sendable {
         return
       default: preconditionFailure("Unselected or unrelated URL: " + url.path)
       }
-      let response = HTTPURLResponse(
-        url: url, statusCode: 200, httpVersion: "HTTP/1.1",
-        headerFields: ["Content-Length": String(data.count)])!
+      var headers = ["Content-Length": String(data.count)]
+      if status == 206 { headers["Content-Range"] = "bytes 0-\(data.count - 1)/\(data.count + 60)" }
+      let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
       client!.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
       client!.urlProtocol(self, didLoad: data)
       client!.urlProtocolDidFinishLoading(self)
@@ -244,6 +311,41 @@ private func checkSaveAvailability(configuration: URLSessionConfiguration, direc
       _ = try await client(mix, creator: creator).prepare(post: post, cursor: "0", directory: directory)
       preconditionFailure("Invalid selection prepared")
     } catch let error as PlaylistError { precondition(error.message.contains(errorText)) }
+  }
+}
+
+private func checkPageResponses(configuration: URLSessionConfiguration, directory: URL) async throws {
+  func client(_ scenario: PageScenario) throws -> TikTokPlaylist {
+    try TikTokPlaylist("https://www.tiktok.com/@example/playlist/Example-" + scenario.rawValue, configuration: configuration)
+  }
+  for scenario in [PageScenario.snakeOnly, .agreeing, .transformed] {
+    let listing = try await client(scenario).list()
+    precondition(listing.entries.map(\.post.postId) == ["1"])
+  }
+  let exact = try await client(.exactCursors).list()
+  precondition(exact.entries.map(\.cursor) == ["18446744073709551615", "00018446744073709551616"])
+  for (scenario, reason) in [(PageScenario.roundedFlag, "pagination flag"), (.roundedCursor, "next playlist page")] {
+    do {
+      _ = try await client(scenario).list()
+      preconditionFailure("Listing accepted \(scenario)")
+    } catch let error as PlaylistError { precondition(error.message.contains(reason)) }
+  }
+  let failed: [(PageScenario, String)] = [
+    (.failedContinuation, "public playlist listing"), (.failedCamel, "public playlist listing"),
+    (.unreadable, "public playlist listing"), (.missing, "public playlist listing"),
+    (.partial, "HTTP 206"), (.pending, "HTTP 202"), (.roundedStatus, "public playlist listing"),
+  ]
+  for (scenario, reason) in failed {
+    let playlist = try client(scenario)
+    do {
+      _ = try await playlist.list()
+      preconditionFailure("Listing accepted \(scenario)")
+    } catch let error as PlaylistError { precondition(error.message.contains(reason)) }
+    let continuation = scenario == .failedContinuation
+    do {
+      _ = try await playlist.prepare(post: continuation ? "2" : "1", cursor: continuation ? "20" : "0", directory: directory)
+      preconditionFailure("Preparation accepted \(scenario)")
+    } catch let error as PlaylistError { precondition(error.message.contains(reason)) }
   }
 }
 
@@ -361,6 +463,7 @@ private func checkCaptionPreparation(configuration: URLSessionConfiguration, roo
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: dir) }
     try await checkSaveAvailability(configuration: cfg, directory: dir)
+    try await checkPageResponses(configuration: cfg, directory: dir)
     try checkCueParsing()
     try await checkCaptionPreparation(configuration: cfg, root: dir)
     let blocked = try await client.prepare(post: "30", cursor: "0", directory: dir)

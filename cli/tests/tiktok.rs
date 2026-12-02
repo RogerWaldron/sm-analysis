@@ -168,6 +168,80 @@ fn manual_channel_check_and_movie_link_update_the_gallery() {
 }
 
 #[test]
+fn playlist_import_refreshes_hashtag_exports_and_retries_failed_publications() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let db = Catalog::new();
+    let dir = db.0.path();
+    let root = dir.join("media");
+    fs::create_dir(&root).unwrap();
+    db.ok(&["media-folder", root.to_str().unwrap()]);
+    db.save(&check(1000, json!([{"postId":"42","topic":"lesson","hashtags":["old"],"views":10}])));
+
+    let bin = dir.join("sm-analysis");
+    fs::copy(env!("CARGO_BIN_EXE_sm-analysis"), &bin).unwrap();
+    let helper = dir.join("sm-analysis-playlist");
+    fs::write(&helper, "#!/bin/sh\nset -eu\ntest \"$1\" = list\ncat \"$INPUT_LISTING\"\n").unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+    let import = |id: &str, views: i64| {
+        let url = format!("https://www.tiktok.com/@asl/playlist/Examples-{id}");
+        let input = dir.join("listing.json");
+        fs::write(&input, json!({"id":id,"channel":"asl","name":"Examples","url":url,"entries":[
+            {"post":{"postId":"42","hashtags":["new"],"views":views},"cursor":"0","saveAvailable":false}
+        ]}).to_string()).unwrap();
+        let result = Command::new(&bin).args(["creator", "--database"]).arg(dir.join("creators.sqlite3"))
+            .args(["import-playlist", &url, "--report"]).env("INPUT_LISTING", input).output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["id"], id);
+        report["publicationError"].clone()
+    };
+    let check_exports = |tag: &str, views: i64| {
+        for creator in ["", "asl"] {
+            let bytes = fs::read(root.join("lesson").join(creator).join("tiktok/hashtags.json")).unwrap();
+            let doc: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(doc["hashtags"][0]["tag"], tag);
+            assert_eq!(doc["hashtags"][0]["totalViews"], views);
+        }
+    };
+    check_exports("old", 10);
+    assert!(import("123", 20).is_null());
+    check_exports("new", 20);
+
+    let index = root.join("124/index.json");
+    fs::create_dir(index.parent().unwrap()).unwrap();
+    fs::write(&index, r#"{"playlistId":"another"}"#).unwrap();
+    let export = root.join("lesson/tiktok/hashtags.json");
+    fs::remove_file(&export).unwrap();
+    fs::create_dir(&export).unwrap();
+    let warning = import("124", 30);
+    let warning = warning.as_str().unwrap();
+    assert!(warning.contains("offline index") && warning.contains("hashtag exports"), "{warning}");
+    assert_eq!(db.json(&["library"])["videos"][0]["views"], 30);
+    let conn = rusqlite::Connection::open(dir.join("creators.sqlite3")).unwrap();
+    let pending = || conn.prepare("SELECT 1 FROM pending_hashtag_export WHERE term='lesson' AND platform='tiktok'")
+        .unwrap().exists([]).unwrap();
+    assert!(pending());
+
+    fs::remove_file(&index).unwrap();
+    let warning = import("124", 30);
+    let warning = warning.as_str().unwrap();
+    assert!(warning.contains("hashtag exports") && !warning.contains("offline index"), "{warning}");
+    let published: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+    assert_eq!(published["entries"][0]["postId"], "42");
+
+    fs::write(&index, r#"{"playlistId":"another"}"#).unwrap();
+    fs::remove_dir(&export).unwrap();
+    let warning = import("124", 30);
+    let warning = warning.as_str().unwrap();
+    assert!(warning.contains("offline index") && !warning.contains("hashtag exports"), "{warning}");
+    check_exports("new", 30);
+    assert!(!pending());
+    fs::remove_file(index).unwrap();
+    assert!(import("124", 30).is_null());
+}
+
+#[test]
 fn playlist_import_and_download_publish_only_the_selected_lesson() {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;

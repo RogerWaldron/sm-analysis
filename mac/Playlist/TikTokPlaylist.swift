@@ -113,6 +113,18 @@ private func stringValue(_ value: Any?) -> String? {
   return number.stringValue
 }
 
+// JSONSerialization can round a floating-point token before it reaches the page controls.
+private func discretePageControl(_ value: Any?) -> Any? {
+  if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+    CFNumberIsFloatType(number) { return nil }
+  return value
+}
+
+private func hasSuccessfulListingStatus(_ object: Fields) -> Bool {
+  let statuses = ["statusCode", "status_code"].compactMap { object[$0] }
+  return !statuses.isEmpty && statuses.allSatisfy { stringValue(discretePageControl($0)) == "0" }
+}
+
 private func nonnegativeInteger(_ raw: Any?) -> Int64? {
   if let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
     let value = Int64(exactly: number), value >= 0 { return value }
@@ -223,8 +235,8 @@ struct TikTokPlaylist {
     return req
   }
 
-  private func requireSuccess(_ response: URLResponse) throws {
-    guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+  private func requireCompleteDocument(_ response: URLResponse) throws {
+    guard let http = response as? HTTPURLResponse, http.statusCode == 200 || http.statusCode == 203 else {
       throw PlaylistError(
         "TikTok returned HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0).")
     }
@@ -237,14 +249,15 @@ struct TikTokPlaylist {
       URLQueryItem(name: "cursor", value: cursor), URLQueryItem(name: "aid", value: "1988"),
     ]
     let (data, response) = try await session.data(for: request(components.url!))
-    try requireSuccess(response)
+    try requireCompleteDocument(response)
     guard let object = (try? JSONSerialization.jsonObject(with: data)) as? Fields,
-      stringValue(object["statusCode"] ?? object["status_code"]) == "0",
+      hasSuccessfulListingStatus(object),
       let items = object["itemList"] as? [Any]
     else {
       throw PlaylistError("TikTok did not return a public playlist listing for @\(link.channel).")
     }
-    return PlaylistPage(items: items, hasMore: object["hasMore"] as? Bool, cursor: stringValue(object["cursor"]))
+    return PlaylistPage(items: items, hasMore: discretePageControl(object["hasMore"]) as? Bool,
+                        cursor: stringValue(discretePageControl(object["cursor"])))
   }
 
   private func downloadURL(_ item: Fields) -> URL? {
@@ -346,7 +359,7 @@ struct TikTokPlaylist {
       do {
         let (data, response) = try await session.data(for: request(address))
         try Task.checkCancellation()
-        try requireSuccess(response)
+        try requireCompleteDocument(response)
         let source = track["Source"] as? String ?? "track"
         guard let cues = SubtitleCue.read(data, source: source) else { continue }
         let candidate = CaptionTrack(bytes: data, language: language, source: source, cues: cues)
