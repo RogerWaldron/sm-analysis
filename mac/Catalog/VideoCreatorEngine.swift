@@ -334,15 +334,9 @@ enum DiscoveredCopyCollector {
             case .hook:
                 let hookVideos = scopedVideos.filter { $0.parsedDeconstruction != nil || $0.resolvedHookType != nil || $0.resolvedCTA != nil }
                 appendMatches(from: hookVideos.sorted(by: Video.byViewsThenKey), limit: 25) { video in
-                    let analysis = video.parsedDeconstruction
-                    let ocr = (analysis?.onScreenHookText ?? []).lazy.compactMap(CreativeDeconstruction.nonblank).prefix(3).joined(separator: " ")
-                    let summary = CreativeDeconstruction.nonblank(analysis?.hookSummary)
-                    let description = summary == CreativeDeconstruction.metadataOnlySummary ? nil : summary
-                    var lines = [CreativeDeconstruction.nonblank(ocr), description ?? CreativeDeconstruction.nonblank(video.title)].compactMap { $0 }
-                    if includeHookCTA, let cta = video.resolvedCTA { lines.append("CTA: \(cta)") }
-                    guard !lines.isEmpty else { return nil }
+                    guard let copy = video.hookCopy(includingCTA: includeHookCTA) else { return nil }
                     return DiscoveredCopySnippet(id: "hook:\(video.postKey)", kind: .hook, title: video.resolvedHookType ?? "Hook",
-                        body: lines.joined(separator: "\n"), sourceLabel: "@\(video.handle)", topic: selectedTopic ?? video.topic,
+                        body: copy, sourceLabel: "@\(video.handle)", topic: selectedTopic ?? video.topic,
                         metricBadge: video.views.map { "\(SwissNumber.compact($0)) views" })
                 }
             case .opportunity:
@@ -355,18 +349,11 @@ enum DiscoveredCopyCollector {
                         metricBadge: match.likes.flatMap { $0 > 0 ? "\(SwissNumber.compact($0)) likes" : nil })
                 }
             case .voc:
-                let entries = scopedVideos.flatMap { video in video.usableComments.map { (video: video, comment: $0) } }
-                let ranked = entries.sorted { lhs, rhs in
-                    let leftLikes = lhs.comment.likes ?? -1
-                    let rightLikes = rhs.comment.likes ?? -1
-                    if leftLikes != rightLikes { return leftLikes > rightLikes }
-                    return (lhs.video.platform.rawValue, lhs.video.postId, lhs.comment.id)
-                        < (rhs.video.platform.rawValue, rhs.video.postId, rhs.comment.id)
-                }
+                let ranked = CatalogQuote.ranked(in: scopedVideos, topic: selectedTopic)
                 appendMatches(from: ranked, limit: 30) { entry in
                     DiscoveredCopySnippet(id: "voc:\(entry.video.postKey):\(entry.comment.id)", kind: .voc,
                         title: "Verbatim Comment", body: entry.comment.text, sourceLabel: "@\(entry.video.handle)",
-                        topic: selectedTopic ?? entry.video.topic,
+                        topic: entry.topic,
                         metricBadge: entry.comment.likes.flatMap { $0 > 0 ? "\(SwissNumber.compact($0)) likes" : nil })
                 }
             case .caption:

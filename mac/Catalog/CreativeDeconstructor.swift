@@ -21,6 +21,13 @@ struct CreativeDeconstruction: Codable, Equatable, Sendable {
     let onScreenHookText: [String]
     let transcriptExcerpt: String
     let generatedByModel: Bool
+
+    var openingText: some Sequence<String> { onScreenHookText.lazy.compactMap(Self.nonblank) }
+
+    var summaryForCopy: String? {
+        let summary = Self.nonblank(hookSummary)
+        return summary == Self.metadataOnlySummary ? nil : summary
+    }
 }
 
 extension Video {
@@ -31,6 +38,17 @@ extension Video {
     var resolvedCTA: String? {
         let text = CreativeDeconstruction.nonblank(ctaText) ?? CreativeDeconstruction.nonblank(parsedDeconstruction?.cta)
         return text?.lowercased() == "none detected" ? nil : text
+    }
+
+    var hookSummaryOrTitle: String? {
+        parsedDeconstruction?.summaryForCopy ?? CreativeDeconstruction.nonblank(title)
+    }
+
+    func hookCopy(includingCTA: Bool) -> String? {
+        let opening = parsedDeconstruction?.openingText.prefix(3).joined(separator: " ")
+        var lines = [CreativeDeconstruction.nonblank(opening), hookSummaryOrTitle].compactMap { $0 }
+        if includingCTA, let cta = resolvedCTA { lines.append("CTA: \(cta)") }
+        return lines.isEmpty ? nil : lines.joined(separator: "\n")
     }
 }
 

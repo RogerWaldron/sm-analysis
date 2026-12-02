@@ -933,3 +933,16 @@ Verify the repaired paths with local provider fixtures, temporary SQLite catalog
 | FP-642 | Give copy and export feedback independent receipt identities and expire only the current receipt. Include the post in raw-comment copy identity. Simulate repeated actions and cross-post ID reuse. |
 | FP-643 | Use the pasteboard acknowledgement to choose the row feedback. Exercise success, failed repeat and retry. |
 | FP-644 | Count categories after entity and search filtering and before category selection. Test switching categories and check that CSV still contains the full topic. |
+
+## Hook Bank hook and customer-quote rows at 9e5fafe
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-645 | Derive unique, stable hook-type choices from topic-scoped rows. Resolve the stored selection against those choices before filtering. Pass padded, blank and duplicate tags through the picker model and replace the selected type during refresh. |
+| FP-646 | Use the video's resolved type, CTA, brand and marketing format for row eligibility and search. Display the indexed angle under its column header. Test analyzed fallbacks, manual overrides, angle search, format-only tagging and an ordinary YouTube Short. |
+| FP-647 | Reuse the Discovered Copy rules for usable summary, OCR and optional CTA. Verify the Hook Bank seed with blank and diagnostic summaries, blank OCR slots and suppressed CTAs, alongside the existing collector tests. Keep a tag-only row browsable with Teaser disabled when it has no copy. |
+| FP-648 | Carry the resolved source topic into hook and quote badges and seeds. Exercise the seed-to-draft handoff with retained membership, current topic and original media path. |
+| FP-649 | Use Video.byViewsThenKey for hooks and share a ranked quote representation with Discovered Copy. Key each quote by its post and comment. Reverse input order at the 100-row cutoff, check repeated comment IDs across posts and search for an item outside the initial hundred. |
+| FP-650 | Reflect whether the current empty result is scoped by a topic, type or search. Test both tabs with active and inactive filters, including whitespace-only search. |
+
+Run the catalog test suite, build the macOS app and verify its signature after the six repairs.

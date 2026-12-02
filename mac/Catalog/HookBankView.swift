@@ -87,57 +87,11 @@ struct HookBankView: View {
     @State private var copyFeedback = HookBankFeedback<HookBankCopyResult>()
     @State private var exportFeedback = HookBankFeedback<String>()
 
-    private var hookVideos: [Video] {
-        library.videos.filter {
-            $0.hookType != nil || $0.parsedDeconstruction != nil || $0.ctaText != nil || $0.brand != nil
-        }
-    }
-
-    private var allHookTypes: [String] {
-        let types = hookVideos.compactMap { $0.hookType ?? $0.parsedDeconstruction?.hookType }
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        return Array(Set(types)).sorted()
-    }
-
-    private func filteredHookVideos(for topic: String?) -> [Video] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return hookVideos.filter { v in
-            if let topic, !v.hasSearchTerm(topic) { return false }
-            let hType = v.hookType ?? v.parsedDeconstruction?.hookType
-            if let selectedHookType, hType?.caseInsensitiveCompare(selectedHookType) != .orderedSame { return false }
-            if q.isEmpty { return true }
-            let haystack = [
-                v.name, v.handle.display, v.brand ?? "", hType ?? "", v.ctaText ?? "",
-                v.parsedDeconstruction?.hookSummary ?? "",
-                v.parsedDeconstruction?.marketingAngle ?? "",
-                v.parsedDeconstruction?.onScreenHookText.joined(separator: " ") ?? "",
-            ].joined(separator: " ").lowercased()
-            return haystack.contains(q)
-        }
-        .sorted { ($0.views ?? -1) > ($1.views ?? -1) }
-    }
-
-    private func filteredComments(for topic: String?) -> [(video: Video, comment: SavedComment)] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        var results: [(video: Video, comment: SavedComment)] = []
-        for video in library.researchVideos(for: topic) {
-            for comment in video.usableComments {
-                if !q.isEmpty && !comment.text.lowercased().contains(q) && !video.handle.display.lowercased().contains(q) {
-                    continue
-                }
-                results.append((video: video, comment: comment))
-            }
-        }
-        return results.sorted { ($0.comment.likes ?? -1) > ($1.comment.likes ?? -1) }
-    }
-
     var body: some View {
         let opportunities = HookBankOpportunities(library: library, selectedTopic: selectedTopic,
             selectedEntity: selectedEntityFilter, category: selectedOpportunityCategory, search: searchText)
         let report = opportunities.report
-        let hooks = filteredHookVideos(for: opportunities.topic)
-        let comments = filteredComments(for: opportunities.topic)
+        let rows = HookBankRows(library: library, topic: opportunities.topic, selectedHookType: selectedHookType, search: searchText)
         return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(alignment: .bottom, spacing: 12) {
@@ -185,9 +139,9 @@ struct HookBankView: View {
                 HStack(alignment: .bottom, spacing: 16) {
                     SwissUnderlineTabs(
                         items: [
-                            SwissUnderlineTabItem(HookBankTab.hooks, label: "Deconstructed Hooks", count: hooks.count),
+                            SwissUnderlineTabItem(HookBankTab.hooks, label: "Deconstructed Hooks", count: rows.hooks.count),
                             SwissUnderlineTabItem(HookBankTab.opportunities, label: "Opportunities", count: opportunities.matches.count),
-                            SwissUnderlineTabItem(HookBankTab.voc, label: "Voice of Customer", count: comments.count),
+                            SwissUnderlineTabItem(HookBankTab.voc, label: "Voice of Customer", count: rows.quotes.count),
                         ],
                         selection: $activeTab
                     )
@@ -209,10 +163,10 @@ struct HookBankView: View {
                             .controlSize(.small)
                             .frame(width: 145)
                         }
-                        if activeTab == .hooks && !allHookTypes.isEmpty {
-                            Picker("Hook Type", selection: $selectedHookType) {
+                        if activeTab == .hooks && !rows.hookTypes.isEmpty {
+                            Picker("Hook Type", selection: Binding(get: { rows.hookType }, set: { selectedHookType = $0 })) {
                                 Text("All hook types").tag(String?.none)
-                                ForEach(allHookTypes, id: \.self) { Text($0).tag(Optional($0)) }
+                                ForEach(rows.hookTypes, id: \.self) { Text($0).tag(Optional($0)) }
                             }
                             .labelsHidden()
                             .controlSize(.small)
@@ -229,7 +183,10 @@ struct HookBankView: View {
             SwissHairline()
 
             if activeTab == .hooks {
-                if hooks.isEmpty {
+                if rows.hooksHiddenByFilters {
+                    emptyState(kicker: "NO MATCHES", title: "No hooks match the active filters",
+                               detail: "Change the topic, hook type or search to see more hooks.")
+                } else if rows.hooks.isEmpty {
                     emptyState(
                         kicker: "NO HOOKS YET",
                         title: "No deconstructed or tagged hooks yet",
@@ -246,29 +203,32 @@ struct HookBankView: View {
                                 Text("").frame(width: 54, alignment: .trailing)
                             }
 
-                            ForEach(hooks) { video in
-                                let decon = video.parsedDeconstruction
-                                let hookLabel = video.hookType ?? decon?.hookType
-                                let cta = video.ctaText ?? decon?.cta
+                            ForEach(rows.hooks) { hook in
+                                let video = hook.video
 
                                 HStack(alignment: .top, spacing: 12) {
                                     VStack(alignment: .leading, spacing: 4) {
-                                        Text(decon?.hookSummary ?? video.name)
+                                        Text(hook.headline)
                                             .font(SwissFont.bodyStrong)
                                             .foregroundStyle(SwissColor.ink)
                                         HStack(spacing: 6) {
                                             Text("@\(video.handle)")
                                                 .font(SwissFont.micro)
                                                 .foregroundStyle(SwissColor.inkSecondary)
-                                            if let brand = video.brand {
+                                            if let brand = hook.brand {
                                                 SwissTag(brand, tone: .ink)
                                             }
-                                            if let topic = video.topic {
+                                            if let topic = hook.topic {
                                                 SwissTag(topic)
                                             }
                                         }
-                                        if let ocr = decon?.onScreenHookText, !ocr.isEmpty {
-                                            Text("0–3s OCR: \(ocr.prefix(4).joined(separator: " · "))")
+                                        if let ocr = hook.openingText, !ocr.isEmpty {
+                                            Text("0–3s OCR: \(ocr)")
+                                                .font(SwissFont.micro)
+                                                .foregroundStyle(SwissColor.inkSecondary)
+                                        }
+                                        if let angle = hook.angle {
+                                            Text(angle)
                                                 .font(SwissFont.micro)
                                                 .foregroundStyle(SwissColor.inkSecondary)
                                         }
@@ -276,18 +236,18 @@ struct HookBankView: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
 
                                     VStack(alignment: .leading, spacing: 4) {
-                                        if let hookLabel {
+                                        if let hookLabel = hook.type {
                                             SwissTag(hookLabel, tone: .accent)
                                         }
-                                        if let fmt = video.marketingFormat ?? decon?.creativeFormat {
+                                        if let fmt = hook.format {
                                             Text(fmt).font(SwissFont.micro).foregroundStyle(SwissColor.inkSecondary)
                                         }
                                     }
                                     .frame(width: 165, alignment: .leading)
 
-                                    Text(cta?.isEmpty == false ? cta! : "—")
+                                    Text(hook.cta ?? "—")
                                         .font(SwissFont.micro)
-                                        .foregroundStyle(cta != nil ? SwissColor.ink : SwissColor.inkTertiary)
+                                        .foregroundStyle(hook.cta != nil ? SwissColor.ink : SwissColor.inkTertiary)
                                         .lineLimit(2)
                                         .frame(width: 160, alignment: .leading)
 
@@ -299,22 +259,10 @@ struct HookBankView: View {
                                     HStack(spacing: 6) {
                                         if let onSendToVideoCreator {
                                             Button("Teaser") {
-                                                let copy = [
-                                                    decon?.onScreenHookText.prefix(3).joined(separator: " "),
-                                                    decon?.hookSummary ?? video.title,
-                                                    cta.map { "CTA: \($0)" },
-                                                ].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-                                                 .filter { !$0.isEmpty }
-                                                 .joined(separator: "\n")
-                                                onSendToVideoCreator(
-                                                    VideoCreatorSeed(
-                                                        copy: copy.isEmpty ? video.name : copy,
-                                                        topic: video.topic,
-                                                        sourceVideoPath: video.moviePath
-                                                    )
-                                                )
+                                                if let seed = hook.teaserSeed { onSendToVideoCreator(seed) }
                                             }
                                             .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                                            .disabled(hook.teaserCopy == nil)
                                         }
                                         Button("View") { onOpenVideo(video) }
                                             .buttonStyle(SwissOutlineButtonStyle(compact: true))
@@ -333,7 +281,10 @@ struct HookBankView: View {
             } else if activeTab == .opportunities {
                 opportunitiesTabBody(opportunities)
             } else {
-                if comments.isEmpty {
+                if rows.quotesHiddenByFilters {
+                    emptyState(kicker: "NO MATCHES", title: "No customer quotes match the active filters",
+                               detail: "Change the topic or search to see more quotes.")
+                } else if rows.quotes.isEmpty {
                     emptyState(
                         kicker: "NO COMMENTS YET",
                         title: "No mined comments yet",
@@ -342,7 +293,12 @@ struct HookBankView: View {
                 } else {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 12) {
-                            ForEach(Array(comments.prefix(100).enumerated()), id: \.offset) { _, entry in
+                            if rows.quotes.count > rows.visibleQuotes.count {
+                                Text("Showing the top \(rows.visibleQuotes.count) of \(rows.quotes.count) quotes. Search to narrow the list.")
+                                    .font(SwissFont.micro)
+                                    .foregroundStyle(SwissColor.inkSecondary)
+                            }
+                            ForEach(rows.visibleQuotes) { entry in
                                 HStack(alignment: .top, spacing: 12) {
                                     Rectangle()
                                         .fill(SwissColor.hairline)
@@ -356,7 +312,7 @@ struct HookBankView: View {
                                             Text("on @\(entry.video.handle)")
                                                 .font(SwissFont.micro)
                                                 .foregroundStyle(SwissColor.inkSecondary)
-                                            if let topic = entry.video.topic {
+                                            if let topic = entry.topic {
                                                 SwissTag(topic)
                                             }
                                             if let likes = entry.comment.likes, likes > 0 {
@@ -369,13 +325,7 @@ struct HookBankView: View {
                                     Spacer()
                                     if let onSendToVideoCreator {
                                         Button("Teaser") {
-                                            onSendToVideoCreator(
-                                                VideoCreatorSeed(
-                                                    copy: entry.comment.text,
-                                                    topic: entry.video.topic,
-                                                    sourceVideoPath: entry.video.moviePath
-                                                )
-                                            )
+                                            onSendToVideoCreator(entry.teaserSeed)
                                         }
                                         .buttonStyle(SwissOutlineButtonStyle(compact: true))
                                     }
@@ -398,6 +348,7 @@ struct HookBankView: View {
         .background(SwissColor.canvas)
         .navigationTitle("Hook & Opportunity Bank")
         .onChange(of: opportunities.topic, initial: true) { _, topic in selectedTopic = topic }
+        .onChange(of: rows.hookType, initial: true) { _, type in selectedHookType = type }
         .onChange(of: opportunities.entity, initial: true) { _, entity in selectedEntityFilter = entity }
         .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: exportFeedback.id)
         .task(id: exportFeedback.id) { [receipt = exportFeedback.id] in

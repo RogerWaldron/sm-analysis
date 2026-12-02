@@ -399,6 +399,35 @@ struct SavedComment: Decodable, Identifiable, Sendable {
     var id: String { commentId }
 }
 
+struct CatalogQuote: Identifiable {
+    struct ID: Hashable {
+        let post: PostKey
+        let comment: String
+    }
+
+    let video: Video
+    let comment: SavedComment
+    let topic: String?
+    var id: ID { ID(post: video.postKey, comment: comment.id) }
+
+    static func ranked(in videos: [Video], topic: String?, matching: (CatalogQuote) -> Bool = { _ in true }) -> [Self] {
+        var quotes: [Self] = []
+        for video in videos {
+            for comment in video.usableComments {
+                let quote = Self(video: video, comment: comment, topic: topic ?? video.topic)
+                if matching(quote) { quotes.append(quote) }
+            }
+        }
+        return quotes.sorted { lhs, rhs in
+            let left = lhs.comment.likes ?? -1
+            let right = rhs.comment.likes ?? -1
+            if left != right { return left > right }
+            return (lhs.video.platform.rawValue, lhs.video.postId, lhs.comment.id)
+                < (rhs.video.platform.rawValue, rhs.video.postId, rhs.comment.id)
+        }
+    }
+}
+
 struct VideoSnapshot: Decodable, Equatable, Identifiable, Sendable {
     let checkedAt: Double
     let views: Int?

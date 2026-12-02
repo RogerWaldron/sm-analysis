@@ -5796,3 +5796,142 @@ extension CatalogTests {
                    "Topic export dropped a quote hidden by the search and entity filters")
     }
 }
+
+extension CatalogTests {
+    private static func hookAnalysis(summary: String = "Opening summary", ocr: [String] = []) throws -> String {
+        let analysis = CreativeDeconstruction(hookType: "Tutorial", hookSummary: summary, creativeFormat: "Split-screen",
+            marketingAngle: " Save time ", appRevealTiming: "Opening", cta: "Try the sample",
+            onScreenHookText: ocr, transcriptExcerpt: "", generatedByModel: false)
+        return String(decoding: try JSONEncoder().encode(analysis), as: UTF8.self)
+    }
+
+    static func testHookBankTypeSelection() throws {
+        let tagged = try metricVideo("a", ["topic": "Tea", "hookType": " Demo "])
+        let lower = try metricVideo("b", ["topic": "Tea", "hookType": "demo"])
+        let analyzed = try metricVideo("c", ["topic": "Tea", "hookType": " ", "deconstructionJson": hookAnalysis()])
+        let other = try metricVideo("d", ["topic": "Coffee", "hookType": "POV"])
+        for videos in [[lower, tagged, analyzed, other], [other, analyzed, tagged, lower]] {
+            let library = Library(videos: videos)
+            let demo = HookBankRows(library: library, topic: "Tea", selectedHookType: " DEMO\n", search: "")
+            try expectEqual(demo.hookTypes, ["Demo", "Tutorial"])
+            try expectEqual(demo.hookType, "Demo")
+            try expectEqual(demo.hooks.map(\.id), [tagged.id, lower.id])
+            let tutorial = HookBankRows(library: library, topic: "Tea", selectedHookType: "Tutorial", search: "")
+            try expectEqual(tutorial.hooks.map(\.id), [analyzed.id])
+            let switched = HookBankRows(library: library, topic: "Coffee", selectedHookType: demo.hookType, search: "")
+            try expectEqual(switched.hookType, nil)
+            try expectEqual(switched.hooks.map(\.id), [other.id])
+        }
+        let refreshed = HookBankRows(library: Library(videos: [analyzed]), topic: "Tea", selectedHookType: "Demo", search: "")
+        try expectEqual(refreshed.hookType, nil)
+        try expectEqual(refreshed.hooks.map(\.id), [analyzed.id])
+    }
+
+    static func testHookBankRowEvidence() throws {
+        let analysis = try hookAnalysis()
+        let inferred = try metricVideo("inferred", ["deconstructionJson": analysis, "ctaText": "  ", "creativeFormat": " "])
+        let manual = try metricVideo("manual", ["deconstructionJson": analysis, "ctaText": " Visit today ",
+                                                "creativeFormat": " Green screen ", "brand": " Acme "])
+        let style = try metricVideo("style", ["platform": "youtube", "creativeStyle": " App screen demo "])
+        let plain = try metricVideo("short", ["platform": "youtube", "creativeFormat": "YouTube Short"])
+        let empty = try metricVideo("empty", ["hookType": " ", "brand": "  ", "ctaText": " None detected "])
+        let library = Library(videos: [inferred, manual, style, plain, empty])
+        func rows(_ search: String) -> [HookBankHook] {
+            HookBankRows(library: library, topic: nil, selectedHookType: nil, search: search).hooks
+        }
+        try expectEqual(rows("").map(\.id), [inferred.id, manual.id, style.id])
+        for query in ["Try the sample", "split-screen"] { try expectEqual(rows(query).map(\.id), [inferred.id]) }
+        for query in ["Visit today", "Green screen", "acme"] { try expectEqual(rows(query).map(\.id), [manual.id]) }
+        let analyzed = try require(rows("try the sample").first)
+        try expectEqual(analyzed.cta, "Try the sample")
+        try expectEqual(analyzed.format, "Split-screen")
+        try expectEqual(rows("save time").map(\.angle), ["Save time", "Save time"])
+        try expectEqual(rows("app screen").map(\.id), [style.id])
+    }
+
+    static func testHookBankTeaserCopy() throws {
+        for summary in ["  ", CreativeDeconstruction.metadataOnlySummary, " Actual hook "] {
+            let analysis = try hookAnalysis(summary: summary, ocr: [" ", " First ", "", "Second", "Third", "Fourth", "Fifth"])
+            for manualCTA in ["  ", " None detected "] {
+                let video = try metricVideo("hook", ["deconstructionJson": analysis, "title": " Caption ", "ctaText": manualCTA])
+                let rows = HookBankRows(library: Library(videos: [video]), topic: nil, selectedHookType: nil, search: "")
+                let hook = try require(rows.hooks.first)
+                let caption = summary == " Actual hook " ? "Actual hook" : "Caption"
+                let expected = "First Second Third\n" + caption + (manualCTA == "  " ? "\nCTA: Try the sample" : "")
+                try expectEqual(hook.headline, caption)
+                try expectEqual(hook.openingText, "First · Second · Third · Fourth")
+                try expectEqual(hook.teaserSeed?.copy, expected)
+            }
+        }
+        let tagOnly = try metricVideo("label", ["brand": "Product", "title": " "])
+        let label = try require(HookBankRows(library: Library(videos: [tagOnly]), topic: nil, selectedHookType: nil, search: "").hooks.first)
+        try expectEqual(label.headline, "Post label")
+        try expectEqual(label.teaserSeed, nil)
+        let ctaOnly = try metricVideo("cta", ["ctaText": "Join today"])
+        try expectEqual(HookBankHook(ctaOnly, topic: nil)?.teaserSeed?.copy, "CTA: Join today")
+    }
+
+    static func testHookBankTeaserTopic() throws {
+        let path = "/tmp/tea.mov"
+        let shared = try metricVideo("shared", ["topic": "Coffee", "hookType": "Demo", "title": "Steep slowly",
+            "downloaded": true, "moviePath": path, "savedComments": [["commentId": "1", "text": "Please add tea", "scrapedAt": 2]],
+            "windowMemberships": [["term": "Tea", "window": "tiktok", "status": "top50", "currentRank": 1,
+                                    "firstSeenAt": 1, "lastSeenAt": 2, "daysSeen": 1]]])
+        for topic: String? in ["Tea", nil] {
+            let rows = HookBankRows(library: Library(videos: [shared]), topic: topic, selectedHookType: nil, search: "")
+            let hook = try require(rows.hooks.first)
+            let quote = try require(rows.quotes.first)
+            let expected = topic ?? "Coffee"
+            try expectEqual(hook.topic, expected)
+            try expectEqual(quote.topic, expected)
+            for (seed, copy) in [(try require(hook.teaserSeed), "Steep slowly"), (quote.teaserSeed, "Please add tea")] {
+                let draft = seed.draft(replacing: priorTeaserDraft())
+                try expectEqual(draft.topic, expected)
+                try expectEqual(draft.storyboard?.topic, expected)
+                try expectEqual(draft.script, copy)
+                try expectEqual(draft.sourceVideoPath, path)
+            }
+        }
+    }
+
+    static func testHookBankRowRanking() throws {
+        func comment(_ id: String, likes: Int) -> [String: Any] {
+            ["commentId": id, "likes": likes, "text": "Please show sample \(id)", "scrapedAt": 2]
+        }
+        let comments = (0...100).map { comment(String(format: "%03d", $0), likes: 1) }
+        let other = try metricVideo("a", ["platform": "youtube", "hookType": "Demo", "views": 2,
+                                          "savedComments": [comment("000", likes: 9)]])
+        let leader = try metricVideo("z", ["hookType": "Demo", "views": 3])
+        for reverse in [false, true] {
+            let first = try metricVideo("a", ["hookType": "Demo", "views": 2,
+                "savedComments": reverse ? Array(comments.reversed()) : comments])
+            let library = Library(videos: reverse ? [leader, first, other] : [other, first, leader])
+            let rows = HookBankRows(library: library, topic: nil, selectedHookType: nil, search: "")
+            try expectEqual(rows.hooks.map(\.id), [leader.id, first.id, other.id])
+            try expectEqual(rows.quotes.count, 102)
+            try expectEqual(rows.visibleQuotes.first?.id, CatalogQuote.ID(post: other.id, comment: "000"))
+            try expectEqual(rows.visibleQuotes.dropFirst().map(\.id), (0..<99).map {
+                CatalogQuote.ID(post: first.id, comment: String(format: "%03d", $0))
+            })
+            let searched = HookBankRows(library: library, topic: nil, selectedHookType: nil, search: "sample 100")
+            try expectEqual(searched.visibleQuotes.map(\.id), [CatalogQuote.ID(post: first.id, comment: "100")])
+        }
+    }
+
+    static func testHookBankEmptyResults() throws {
+        let source = try metricVideo("source", ["topic": "Tea", "brand": "Leaves",
+            "savedComments": [["commentId": "1", "text": "Which tea is this?", "scrapedAt": 2]]])
+        let other = try metricVideo("empty", ["topic": "Coffee"])
+        let library = Library(videos: [source, other])
+        for (topic, query, hidden) in [(nil as String?, "missing", true), ("Coffee", "", true), ("Tea", " \n ", false)] {
+            let rows = HookBankRows(library: library, topic: topic, selectedHookType: nil, search: query)
+            try expectEqual(rows.hooksHiddenByFilters, hidden)
+            try expectEqual(rows.quotesHiddenByFilters, hidden)
+            try expectEqual(rows.hooks.isEmpty, hidden)
+            try expectEqual(rows.quotes.isEmpty, hidden)
+        }
+        let empty = HookBankRows(library: Library(videos: [other]), topic: "Coffee", selectedHookType: nil, search: "missing")
+        try expect(empty.hooks.isEmpty && !empty.hooksHiddenByFilters, "A library without hooks should show collection guidance")
+        try expect(empty.quotes.isEmpty && !empty.quotesHiddenByFilters, "A library without usable quotes should show mining guidance")
+    }
+}
