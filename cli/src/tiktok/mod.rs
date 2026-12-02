@@ -2450,7 +2450,7 @@ fn connect(path: &Path) -> Result<Connection> {
         )?;
         ensure!(empty, "selected database already contains other tables");
         tx.execute_batch(include_str!("schema.sql"))?;
-    } else if app == CREATOR_DB_APP_ID && (1..=34).contains(&version) {
+    } else if app == CREATOR_DB_APP_ID && (1..=35).contains(&version) {
         if version < 2 {
             tx.execute_batch(
                 "ALTER TABLE account_check ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated'));
@@ -2703,7 +2703,7 @@ fn connect(path: &Path) -> Result<Connection> {
     }
     tx.commit()?;
     db.pragma_update(None, "foreign_keys", true)?;
-    if version < 34 {
+    if version < 35 {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prior: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if prior < 20 {
@@ -2790,6 +2790,7 @@ fn connect(path: &Path) -> Result<Connection> {
         }
         if prior < 33 { tx.execute_batch(include_str!("migrate_v33.sql"))?; }
         if prior < 34 { tx.execute_batch(include_str!("migrate_v34.sql"))?; }
+        if prior < 35 { tx.execute_batch(include_str!("migrate_v35.sql"))?; }
         tx.commit()?;
     }
     if media::configured(&db)?.is_none() {
@@ -2992,7 +2993,7 @@ pub fn run(args: CatalogArgs) -> Result<()> {
                     )?;
                 }
                 TopicStateArg::Active => {
-                    tx.execute("DELETE FROM topic_state WHERE term = ?1", [&clean])?;
+                    tx.execute("UPDATE topic_state SET status='active', updated_at=unixepoch() WHERE term=?1 AND status<>'active'", [&clean])?;
                 }
             }
             tx.commit()?;

@@ -1492,7 +1492,7 @@ fn upgrading_v11_preserves_scope_and_recovers_chronological_rank() {
     assert_eq!(db.json(&["library"])["nicheCreators"].as_array().unwrap().len(), 2);
     let conn = rusqlite::Connection::open(path).unwrap();
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 34);
+    assert_eq!(version, 35);
 }
 
 #[test]
@@ -4821,9 +4821,22 @@ fn upgrading_topic_revision_trigger_preserves_current_refresh() {
     let set = |state| db.ok(&["set-topic-state", "coffee", "--state", state]);
     let revision = || db.json(&["library"])["savedTopicRevisions"]["coffee"].clone();
     set("saved");
+    db.ok(&["set-topic-state", "tea", "--state", "archived"]);
     let original = revision();
     assert!(original.is_string());
     let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+    let states = || {
+        let mut query = conn.prepare(
+            "SELECT term, status, updated_at, revision FROM topic_state
+             JOIN topic_refresh_revision USING(term) ORDER BY term",
+        ).unwrap();
+        query.query_map([], |row| Ok((
+            row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?, row.get::<_, String>(3)?,
+        ))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    };
+    let before = states();
+    assert_eq!(before.len(), 2);
     conn.execute_batch(
         "DROP TRIGGER change_topic_revision;
          CREATE TRIGGER change_topic_revision AFTER UPDATE OF status ON topic_state
@@ -4832,9 +4845,10 @@ fn upgrading_topic_revision_trigger_preserves_current_refresh() {
          END;
          PRAGMA user_version=33;",
     ).unwrap();
-    drop(conn);
-
     assert_eq!(revision(), original);
+    assert_eq!(states(), before);
+    db.ok(&["set-topic-state", "tea", "--state", "active"]);
+    assert_eq!(db.json(&["library"])["activeTopics"], json!(["tea"]));
     set("saved");
     assert_eq!(revision(), original);
     set("archived");

@@ -392,6 +392,7 @@ pub(super) struct Library {
     outliers: Vec<Outlier>,
     niche_suggestions: Vec<NicheSuggestion>,
     niche_creators: Vec<NicheCreator>,
+    active_topics: Vec<String>,
     saved_niches: Vec<String>,
     saved_topic_revisions: BTreeMap<String, String>,
     archived_topics: Vec<String>,
@@ -927,6 +928,7 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
     let mut topic_state_stmt = db.prepare(
         "SELECT term, status, revision FROM topic_state JOIN topic_refresh_revision USING(term) ORDER BY term",
     )?;
+    let mut active_topics = Vec::new();
     let mut saved_niches = Vec::new();
     let mut saved_topic_revisions = BTreeMap::new();
     let mut archived_topics = Vec::new();
@@ -939,6 +941,8 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
             saved_niches.push(term);
         } else if status == "archived" {
             archived_topics.push(term);
+        } else if status == "active" {
+            active_topics.push(term);
         }
     }
 
@@ -967,6 +971,7 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
         outliers,
         niche_suggestions,
         niche_creators,
+        active_topics,
         saved_niches,
         saved_topic_revisions,
         archived_topics,

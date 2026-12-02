@@ -697,3 +697,16 @@ Run the Swift catalog suite, build the macOS app and verify its signature.
 Run the Swift catalog suite, build the macOS app and check its signature.
 
 FP-542 extends the plan following the first SQLite regression run. Add a version 34 migration replacing the status-change trigger. Exercise upgrade from the version 33 trigger, unchanged revision on reopening and repeated save, a new revision after archive and re-save, and stale refresh rejection. Run the CLI integration suite alongside the Swift suite.
+
+## Topic action navigation at 48097f2
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-543 | Apply navigation and deletion cleanup through the store's successful reload callback. Invalidate pending navigation when the user navigates or starts a newer routing action. Test write failure, reload failure, delayed success and navigation away and back. |
+| FP-544 | Match deleted topic references by normalized catalog key, including live explorer filters. Test Unicode aliases and independently addressable spellings. Use normal gallery navigation to clear prior creator and playlist constraints on return to All Videos. |
+| FP-545 | Extend durable topic status to include active for existing topics. Preserve v34 state and revisions during migration and expose explicitly active choices through library decoding and scoped copies. Verify restore, reopen, archive, resave, clear of unknown input and deletion. |
+| FP-546 | Separate the acknowledged-write and reload phases. Preserve deletion warnings alongside reload errors. Verify that a rejected write and a committed write with a failed refresh report different outcomes and run no successful-reload navigation. |
+
+Run the Swift catalog and Rust integration suites, build the macOS app and verify its signature.
+
+FP-547 extends the plan after inspection of the shared navigation function used in FP-543 and FP-544. Pass an optional initial topic into explorer navigation so the route and filter change together. Exercise a specific topic and the default sidebar entry for each explorer, and compile the Hook Bank, dashboard and palette callers.

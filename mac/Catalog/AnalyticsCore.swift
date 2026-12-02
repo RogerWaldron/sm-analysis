@@ -17,6 +17,66 @@ enum WorkspaceRoute: Hashable, Sendable {
     case creator(String)
 }
 
+struct WorkspaceNavigation {
+    enum TopicAction { case archive, restore, delete }
+
+    struct Request {
+        let action: TopicAction
+        let term: String
+        fileprivate let visitID: UUID
+        fileprivate let id = UUID()
+    }
+
+    private(set) var route: WorkspaceRoute = .allVideos
+    var nicheQuery = ""
+    var adTopic: String?
+    private var visitID = UUID()
+    private var pending: UUID?
+
+    mutating func visit(_ destination: WorkspaceRoute, explorerTopic: String? = nil) {
+        visitID = UUID()
+        cancelPendingNavigation()
+        route = destination
+        switch destination {
+        case .adExplorer: adTopic = explorerTopic
+        case .nicheExplorer: nicheQuery = explorerTopic ?? ""
+        default: break
+        }
+    }
+
+    mutating func cancelPendingNavigation() { pending = nil }
+
+    mutating func begin(_ action: TopicAction, term: String) -> Request {
+        let request = Request(action: action, term: term, visitID: visitID)
+        pending = request.id
+        return request
+    }
+
+    mutating func finish(_ request: Request) -> WorkspaceRoute? {
+        guard visitID == request.visitID else { return nil }
+        let key = AnalyticsCore.normalizedTerm(request.term)
+        func matches(_ term: String?) -> Bool {
+            term.map(AnalyticsCore.normalizedTerm) == key
+        }
+
+        if case .delete = request.action {
+            if matches(nicheQuery) { nicheQuery = "" }
+            if matches(adTopic) { adTopic = nil }
+        }
+        guard pending == request.id else { return nil }
+        pending = nil
+        switch request.action {
+        case .restore:
+            return .topic(request.term)
+        case .archive:
+            if case .topic(let term) = route, matches(term) { return .archive }
+        case .delete:
+            if case .topic(let term) = route, matches(term) { return .allVideos }
+        }
+        return nil
+    }
+}
+
 enum AdOverrideState: String, Sendable {
     case auto
     case ad

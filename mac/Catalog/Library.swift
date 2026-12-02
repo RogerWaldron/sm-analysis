@@ -36,6 +36,7 @@ struct Library: Decodable, Sendable {
     let outliers: [Outlier]
     let nicheSuggestions: [SavedNicheSuggestion]
     let nicheCreators: [SavedNicheCreator]
+    let activeTopics: [String]
     let savedNiches: [String]?
     let savedTopicRevisions: [String: String]
     let archivedTopics: [String]?
@@ -46,7 +47,7 @@ struct Library: Decodable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case mediaFolder, playlists, creators, videos, outliers
-        case nicheSuggestions, nicheCreators, savedNiches, savedTopicRevisions, archivedTopics
+        case nicheSuggestions, nicheCreators, activeTopics, savedNiches, savedTopicRevisions, archivedTopics
         case opportunityKeywords
     }
 
@@ -58,6 +59,7 @@ struct Library: Decodable, Sendable {
         outliers: [Outlier] = [],
         nicheSuggestions: [SavedNicheSuggestion] = [],
         nicheCreators: [SavedNicheCreator] = [],
+        activeTopics: [String] = [],
         savedNiches: [String]? = nil,
         savedTopicRevisions: [String: String] = [:],
         archivedTopics: [String]? = nil,
@@ -70,6 +72,7 @@ struct Library: Decodable, Sendable {
         self.outliers = outliers
         self.nicheSuggestions = nicheSuggestions
         self.nicheCreators = nicheCreators
+        self.activeTopics = activeTopics
         self.savedNiches = savedNiches
         self.savedTopicRevisions = savedTopicRevisions
         self.archivedTopics = archivedTopics
@@ -89,6 +92,7 @@ struct Library: Decodable, Sendable {
             outliers: try c.decodeIfPresent([Outlier].self, forKey: .outliers) ?? [],
             nicheSuggestions: try c.decodeIfPresent([SavedNicheSuggestion].self, forKey: .nicheSuggestions) ?? [],
             nicheCreators: try c.decodeIfPresent([SavedNicheCreator].self, forKey: .nicheCreators) ?? [],
+            activeTopics: try c.decodeIfPresent([String].self, forKey: .activeTopics) ?? [],
             savedNiches: try c.decodeIfPresent([String].self, forKey: .savedNiches),
             savedTopicRevisions: try c.decodeIfPresent([String: String].self, forKey: .savedTopicRevisions) ?? [:],
             archivedTopics: try c.decodeIfPresent([String].self, forKey: .archivedTopics),
@@ -248,6 +252,7 @@ struct Library: Decodable, Sendable {
             outliers: [], // Global cohort outliers are invalid for a scoped population.
             nicheSuggestions: nicheSuggestions.filter { scope.matches($0.session) },
             nicheCreators: nicheCreators.filter { scope.matches($0.session) },
+            activeTopics: activeTopics,
             savedNiches: savedNiches,
             savedTopicRevisions: savedTopicRevisions,
             archivedTopics: archivedTopics,

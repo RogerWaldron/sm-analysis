@@ -60,7 +60,7 @@ struct CatalogTopics {
         let evidence = library.videos.flatMap(\.searchTerms)
             + library.nicheSuggestions.map(\.query)
             + library.nicheCreators.map(\.query)
-        let all = (evidence + saved + archived)
+        let all = (evidence + library.activeTopics + saved + archived)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
             .uniqued(by: AnalyticsCore.normalizedTerm)
@@ -190,10 +190,11 @@ final class CatalogStore {
     }
 
     @discardableResult
-    func updateTopicState(_ term: String, to state: TopicWorkspaceState) -> Task<Void, Never>? {
+    func updateTopicState(_ term: String, to state: TopicWorkspaceState,
+                          onReloaded: @escaping @MainActor () -> Void = {}) -> Task<Void, Never>? {
         enqueueTopicWrite(term) { store, key in
             try await CatalogClient.setTopicState(term: key, state: state, runner: store.cliRunner)
-            try await store.reload()
+            await store.reloadAfterTopicWrite(onReloaded: onReloaded)
         }
     }
 
@@ -201,11 +202,25 @@ final class CatalogStore {
     func deleteTopic(_ term: String, onReloaded: @escaping @MainActor () -> Void = {}) -> Task<Void, Never>? {
         enqueueTopicWrite(term) { store, key in
             let data = try await store.cliRunner(["delete-topic", key])
-            let warning = try CatalogClient.publicationWarning(data)
-            try await store.reload()
-            onReloaded()
-            if let warning { store.error = "Catalog change saved. " + warning }
+            let warning: String?
+            do {
+                warning = try CatalogClient.publicationWarning(data)
+            } catch {
+                warning = "Could not read the media cleanup result. " + error.localizedDescription
+            }
+            await store.reloadAfterTopicWrite(warning: warning, onReloaded: onReloaded)
         }
+    }
+
+    private func reloadAfterTopicWrite(warning: String? = nil, onReloaded: @MainActor () -> Void) async {
+        var issues = [warning].compactMap { $0 }
+        do {
+            try await reload()
+            onReloaded()
+        } catch {
+            issues.append("Could not reload the catalog. " + error.localizedDescription)
+        }
+        if !issues.isEmpty { error = "Catalog change saved. " + issues.joined(separator: "\n") }
     }
 
     private func enqueueTopicWrite(_ term: String, write: @escaping @MainActor (CatalogStore, String) async throws -> Void) -> Task<Void, Never>? {

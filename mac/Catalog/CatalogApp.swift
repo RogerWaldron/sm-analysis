@@ -36,7 +36,7 @@ struct CatalogView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(FirecrawlKeyStore.localURLDefaultsKey) private var savedLocalURL: String?
     @State private var store = CatalogStore()
-    @State private var route: WorkspaceRoute = .allVideos
+    @State private var navigation = WorkspaceNavigation()
     @State private var filter = GalleryFilter()
     @State private var selected: PostKey?
     @State private var activeSheet: ActiveSheet?
@@ -45,10 +45,8 @@ struct CatalogView: View {
     @State private var playlistLink = ""
     @State private var chosen = Set<PostKey>()
 
-    @State private var nicheQuery = ""
     @State private var nichePlatform: Platform = .tiktok
     @State private var adPlatform: Platform = .tiktok
-    @State private var adTopic: String?
     @State private var linkHandle = ""
     @State private var linkPlatform: Platform = .youtube
     @State private var risingReads = RisingFeedReadState()
@@ -82,7 +80,7 @@ struct CatalogView: View {
         let scope = risingScope ?? .anonymous
         let feed = RisingFeedSnapshot(library: library, scope: scope, lastSeenAt: risingReads.lastSeenAt(in: scope), now: now)
         return NavigationSplitView {
-            List(selection: Binding(get: { route }, set: { navigate(to: $0 ?? .allVideos) })) {
+            List(selection: Binding(get: { navigation.route }, set: { navigate(to: $0 ?? .allVideos) })) {
                 Section {
                     Label("All Videos", systemImage: "square.grid.2x2").tag(WorkspaceRoute.allVideos)
                     HStack {
@@ -427,8 +425,7 @@ struct CatalogView: View {
                 case .creator(let id, _, _, _):
                     navigate(to: .creator(id))
                 case .scrapeQuery(let term):
-                    navigate(to: .nicheExplorer)
-                    nicheQuery = term
+                    navigate(to: .nicheExplorer, explorerTopic: term)
                 case .batchRefresh:
                     pendingSheet = .batchRefresh
                 }
@@ -455,7 +452,7 @@ struct CatalogView: View {
     }
 
     @ViewBuilder private func detailContent(feed: RisingFeedSnapshot) -> some View {
-        switch route {
+        switch navigation.route {
         case .help:
             HelpView(mediaFolder: library.mediaFolder)
         case .analyticsHelp:
@@ -489,8 +486,7 @@ struct CatalogView: View {
                 onOpenVideo: { video in
                     if video.isLikelyAd {
                         adPlatform = video.platform
-                        adTopic = video.topic
-                        navigate(to: .adExplorer)
+                        navigate(to: .adExplorer, explorerTopic: video.topic)
                     } else {
                         navigate(to: .allVideos)
                         filter = GalleryFilter(searchTerm: video.topic)
@@ -537,15 +533,11 @@ struct CatalogView: View {
                 onDelete: { deleteTopic(term) },
                 onOpenNicheExplorer: { queryTerm, platform in
                     nichePlatform = platform
-                    nicheQuery = queryTerm
-                    route = .nicheExplorer
-                    selected = nil
+                    navigate(to: .nicheExplorer, explorerTopic: queryTerm)
                 },
                 onOpenAdExplorer: { queryTerm, platform in
                     adPlatform = platform
-                    adTopic = queryTerm
-                    route = .adExplorer
-                    selected = nil
+                    navigate(to: .adExplorer, explorerTopic: queryTerm)
                 },
                 onSetTracking: { handle, platform, content, ads in
                     try await setTrackingAsync(handle: handle, platform: platform, content: content, ads: ads)
@@ -585,7 +577,7 @@ struct CatalogView: View {
                 NicheExplorerView(
                     library: results, sourceLibrary: library, savedQueries: store.topics.active,
                     sourceMode: mode, dataScope: scope,
-                    query: $nicheQuery,
+                    query: $navigation.nicheQuery,
                     catalogPlatform: $nichePlatform,
                     onImport: { posts, topic, source, session in
                         try await importNichePosts(posts, topic: topic, source: source, session: session)
@@ -611,7 +603,7 @@ struct CatalogView: View {
             AdExplorerView(
                 library: library,
                 platformFilter: $adPlatform,
-                selectedTopic: $adTopic,
+                selectedTopic: $navigation.adTopic,
                 onDownloadAd: { url, topic, cookiePath, handle in
                     try await downloadAd(url: url, topic: topic, cookieFile: cookiePath, handle: handle)
                 },
@@ -830,15 +822,11 @@ struct CatalogView: View {
         }
     }
 
-    private func navigate(to target: WorkspaceRoute) {
-        route = target
+    private func navigate(to target: WorkspaceRoute, explorerTopic: String? = nil) {
+        navigation.visit(target, explorerTopic: explorerTopic)
         selected = nil
         chosen.removeAll()
         switch target {
-        case .nicheExplorer:
-            nicheQuery = ""
-        case .adExplorer:
-            adTopic = nil
         case .playlist(let id):
             filter.playlistID = id
             filter.creatorID = nil
@@ -857,38 +845,33 @@ struct CatalogView: View {
         if let tag = filter.hashtag, !tags.contains(tag) { filter.hashtag = nil }
     }
 
-    private func updateTopicState(_ term: String, to state: TopicWorkspaceState, thenRoute: WorkspaceRoute? = nil) {
-        if let thenRoute { route = thenRoute }
-        store.updateTopicState(term, to: state)
-    }
-
     private func toggleSavedNiche(_ term: String) {
+        navigation.cancelPendingNavigation()
         let key = AnalyticsCore.normalizedTerm(term)
         let next: TopicWorkspaceState = savedNiches.contains(key) ? .active : .saved
-        updateTopicState(term, to: next)
+        store.updateTopicState(term, to: next)
+    }
+
+    private func finishTopicAction(_ request: WorkspaceNavigation.Request) {
+        if let destination = navigation.finish(request) { navigate(to: destination) }
     }
 
     private func archiveTopic(_ term: String) {
-        let nextRoute: WorkspaceRoute? = {
-            if case .topic(let current) = route, current.caseInsensitiveCompare(term) == .orderedSame {
-                return .archive
-            }
-            return nil
-        }()
-        updateTopicState(term, to: .archived, thenRoute: nextRoute)
+        let request = navigation.begin(.archive, term: term)
+        store.updateTopicState(term, to: .archived) { finishTopicAction(request) }
     }
 
     private func restoreTopic(_ term: String) {
-        updateTopicState(term, to: .active, thenRoute: .topic(term))
+        let request = navigation.begin(.restore, term: term)
+        store.updateTopicState(term, to: .active) { finishTopicAction(request) }
     }
 
     private func deleteTopic(_ term: String) {
-        if case .topic(let current) = route, current.caseInsensitiveCompare(term) == .orderedSame {
-            route = .allVideos
+        let request = navigation.begin(.delete, term: term)
+        store.deleteTopic(term) {
+            finishTopicAction(request)
+            pruneStaleFilters()
         }
-        if nicheQuery.caseInsensitiveCompare(term) == .orderedSame { nicheQuery = "" }
-        if adTopic.map(AnalyticsCore.normalizedTerm) == AnalyticsCore.normalizedTerm(term) { adTopic = nil }
-        store.deleteTopic(term) { pruneStaleFilters() }
     }
 
     private func downloadAd(url: String, topic: String?, cookieFile: String?, handle: CreatorHandle? = nil) async throws -> String {

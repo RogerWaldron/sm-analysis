@@ -1748,6 +1748,135 @@ extension CatalogTests {
         try expectEqual(rebuilt.results(for: "Topic 1").items.first?.detail, "3 videos")
     }
 
+    static func testExplorerNavigationTopic() throws {
+        var navigation = WorkspaceNavigation()
+        navigation.visit(.adExplorer, explorerTopic: "Tea")
+        try expectEqual(navigation.route, .adExplorer)
+        try expectEqual(navigation.adTopic, "Tea")
+        navigation.visit(.adExplorer)
+        try expectEqual(navigation.adTopic, nil)
+        navigation.visit(.nicheExplorer, explorerTopic: "Cocoa")
+        try expectEqual(navigation.route, .nicheExplorer)
+        try expectEqual(navigation.nicheQuery, "Cocoa")
+        navigation.visit(.nicheExplorer)
+        try expectEqual(navigation.nicheQuery, "")
+    }
+
+    @MainActor static func testDelayedTopicNavigation() async throws {
+        try await withCatalog { _, runner in
+            let gate = AsyncGate()
+            let suite = UUID().uuidString
+            let defaults = try require(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let store = CatalogStore(cliRunner: { args in
+                if args == ["library"] { try await gate.signalStartedAndWait() }
+                return try await runner(args)
+            }, defaults: defaults)
+            var navigation = WorkspaceNavigation()
+            navigation.visit(.topic("Tea"))
+            let archive = navigation.begin(.archive, term: "Tea")
+            var callbacks = 0
+            let task = try require(store.updateTopicState("Tea", to: .archived) {
+                callbacks += 1
+                if let route = navigation.finish(archive) { navigation.visit(route) }
+            })
+            await gate.waitUntilStarted()
+            try expectEqual(navigation.route, .topic("Tea"))
+            try expectEqual(callbacks, 0)
+            navigation.visit(.help)
+            navigation.visit(.topic("Tea"))
+            await gate.releaseAll()
+            await task.value
+            try expectEqual(callbacks, 1)
+            try expectEqual(store.archivedSearchTerms, ["tea"])
+            try expectEqual(navigation.route, .topic("Tea"))
+
+            let current = navigation.begin(.archive, term: "TEA")
+            try expectEqual(navigation.finish(current), .archive)
+            navigation.visit(.archive)
+            let first = navigation.begin(.restore, term: "tea")
+            let last = navigation.begin(.restore, term: "coffee")
+            try expectEqual(navigation.finish(first), nil)
+            try expectEqual(navigation.finish(last), .topic("coffee"))
+        }
+    }
+
+    static func testTopicDeletionReferences() throws {
+        var navigation = WorkspaceNavigation()
+        navigation.visit(.topic("Maße"))
+        navigation.nicheQuery = "Maße"
+        navigation.adTopic = "  MASSE "
+        let deletion = navigation.begin(.delete, term: "Masse")
+        try expectEqual(navigation.finish(deletion), nil)
+        try expectEqual(navigation.nicheQuery, "Maße")
+        try expectEqual(navigation.adTopic, nil)
+        navigation.visit(.topic("Café"))
+        navigation.nicheQuery = " CAFE\u{301} "
+        let matching = navigation.begin(.delete, term: "café")
+        try expectEqual(navigation.finish(matching), .allVideos)
+        try expectEqual(navigation.nicheQuery, "")
+
+        navigation.visit(.archive)
+        navigation.nicheQuery = "Tea"
+        let tea = navigation.begin(.delete, term: "tea")
+        let coffee = navigation.begin(.delete, term: "coffee")
+        try expectEqual(navigation.finish(tea), nil)
+        try expectEqual(navigation.nicheQuery, "")
+        navigation.visit(.nicheExplorer)
+        navigation.nicheQuery = "coffee"
+        try expectEqual(navigation.finish(coffee), nil)
+        try expectEqual(navigation.nicheQuery, "coffee")
+    }
+
+    @MainActor static func testTopicWriteFailureOutcomes() async throws {
+        try await withCatalog { _, runner in
+            let suite = UUID().uuidString
+            let defaults = try require(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            var callbacks = 0
+            let rejected = CatalogStore(cliRunner: { _ in throw CocoaError(.fileWriteNoPermission) }, defaults: defaults)
+            await rejected.updateTopicState("Tea", to: .archived) { callbacks += 1 }?.value
+            try expectEqual(rejected.error, CocoaError(.fileWriteNoPermission).localizedDescription)
+            await rejected.deleteTopic("Tea") { callbacks += 1 }?.value
+            try expectEqual(rejected.error, CocoaError(.fileWriteNoPermission).localizedDescription)
+            let stale = CatalogStore(cliRunner: { args in
+                if args == ["library"] { throw CocoaError(.fileReadUnknown) }
+                let data = try await runner(args)
+                if args.first == "delete-topic" { return Data(#"{"publicationError":"Media cleanup is pending."}"#.utf8) }
+                return data
+            }, defaults: defaults)
+            await stale.updateTopicState("Tea", to: .archived) { callbacks += 1 }?.value
+            try expectEqual(try await CatalogClient.fetchLibrary(runner: runner).archivedTopics, ["tea"])
+            try expect(stale.error?.contains("Catalog change saved.") == true, "Acknowledge the committed archive")
+            await stale.deleteTopic("Tea") { callbacks += 1 }?.value
+            try expectEqual(try await CatalogClient.fetchLibrary(runner: runner).archivedTopics, [])
+            try expect(stale.error?.contains("Media cleanup is pending.") == true, "Keep the cleanup warning")
+            try expect(stale.error?.contains("Could not reload the catalog.") == true, "Identify the failed read")
+            try expectEqual(callbacks, 0)
+        }
+    }
+
+    @MainActor static func testRestoredEmptyTopic() async throws {
+        try await withCatalog { store, runner in
+            await store.updateTopicState("missing", to: .active)?.value
+            try expectEqual(store.allSearchTerms, [])
+            await store.updateTopicState("Tea", to: .saved)?.value
+            let firstRevision = try require(store.library.savedTopicRevisions["tea"])
+            await store.updateTopicState("Tea", to: .archived)?.value
+            await store.updateTopicState("Tea", to: .active)?.value
+            let reopened = try await CatalogClient.fetchLibrary(runner: runner)
+            try expectEqual(CatalogTopics(library: reopened.scoped(to: .anonymous)).research, ["tea"])
+            try expectEqual(store.topics.active, ["tea"])
+            try expectEqual(store.library.savedTopicRevisions, [:])
+            await store.updateTopicState("tea", to: .saved)?.value
+            try expect(try require(store.library.savedTopicRevisions["tea"]) != firstRevision, "Reject pre-archive refreshes")
+            await store.updateTopicState("tea", to: .active)?.value
+            await store.deleteTopic("tea")?.value
+            try expectEqual(store.allSearchTerms, [])
+            try expectEqual(store.error, nil)
+        }
+    }
+
     @MainActor static func testPalettePersistedTopics() async throws {
         try await withCatalog { store, runner in
             try await CatalogClient.setTopicState(term: "Cocoa", state: .saved, runner: runner)
