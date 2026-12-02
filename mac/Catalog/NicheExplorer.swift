@@ -16,13 +16,13 @@ func markdownDestinations(_ line: String) -> [(label: String?, url: String, end:
 }
 
 // JSONSerialization can round floating-point tokens before NSNumber exposes their value.
-private func integerNumber(_ value: Any?) -> NSNumber? {
+func integerNumber(_ value: Any?) -> NSNumber? {
     guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
           !CFNumberIsFloatType(number) else { return nil }
     return number
 }
 
-private func exactCount(_ value: Any?) -> Int? {
+func exactCount(_ value: Any?) -> Int? {
     if let n = integerNumber(value),
        let count = Int(exactly: n), count >= 0 { return count }
     if let s = value as? String, let count = Int(s.trimmingCharacters(in: .whitespacesAndNewlines)), count >= 0 { return count }

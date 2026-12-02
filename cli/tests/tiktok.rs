@@ -5014,3 +5014,37 @@ fn quiet_import_requires_the_original_saved_topic_revision() {
     assert!(db.json(&["library"])["videos"].as_array().unwrap().is_empty());
     assert_eq!(write(&rev())["saved"], 1);
 }
+
+#[test]
+fn anonymous_comment_replays_preserve_colons_and_legacy_ids() {
+    use sha2::{Digest, Sha256};
+
+    let a = json!({"author":"a:b","text":"sample quote","likes":9});
+    let b = json!({"author":"a","text":"b:sample quote","likes":4});
+    let legacy_id = format!("{:x}", Sha256::digest("a:b:sample quote"))[..16].to_owned();
+    for comments in [[&a, &b], [&b, &a]] {
+        for seed_legacy in [true, false] {
+            let db = Catalog::new();
+            db.save(&check(1000, json!([{"postId":"42"}])));
+            if seed_legacy {
+                let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+                conn.execute(
+                    "INSERT INTO video_comment(platform,post,comment_id,author,text,likes,scraped_at)
+                     VALUES ('tiktok','42',?1,'a:b','sample quote',2,1000)", [&legacy_id],
+                ).unwrap();
+            }
+            for _ in 0..2 {
+                db.submit_json("save-comments", &json!({"postId":"42", "comments":comments}));
+                let library = db.json(&["library"]);
+                let rows = library["videos"][0]["savedComments"].as_array().unwrap();
+                assert_eq!(rows.len(), 2);
+                for (row, expected) in rows.iter().zip([&a, &b]) {
+                    for field in ["author", "text", "likes"] {
+                        assert_eq!(row[field], expected[field]);
+                    }
+                }
+                if seed_legacy { assert_eq!(rows[0]["commentId"], legacy_id); }
+            }
+        }
+    }
+}

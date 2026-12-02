@@ -156,6 +156,20 @@ struct DashboardVideoSelection {
     }
 }
 
+struct DashboardCommentBatch {
+    let videos: [Video]
+
+    @MainActor func collect(
+        localBaseURL: String, authHeader: String?,
+        httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader,
+        save: (Video, [ScrapedCommentItem]) async throws -> Int
+    ) async -> CommentMiner.BatchSaveReport {
+        let results = await CommentMiner.scrapeCommentsForVideos(videos, localBaseURL: localBaseURL,
+            authHeader: authHeader, httpLoader: httpLoader)
+        return await CommentMiner.saveBatch(videos: videos, results: results, save: save)
+    }
+}
+
 struct DashboardBriefCandidates {
     private let platform: Platform
     private let selection: DashboardVideoSelection
@@ -452,14 +466,6 @@ struct SearchTermDashboardView: View {
 
     private var customKeywordsForTerm: [CustomOpportunityKeyword] {
         library.customKeywords(forTerm: term)
-    }
-
-    private var opportunityReport: OpportunityAnalysisReport {
-        CommentOpportunityAnalyzer.analyze(
-            videos: topBreakoutVideos,
-            customKeywords: customKeywordsForTerm,
-            selectedTopic: term
-        )
     }
 
     private var trackedCreatorCount: Int {
@@ -1024,7 +1030,7 @@ struct SearchTermDashboardView: View {
                     }
 
                     Button {
-                        scrapeTopBreakoutComments()
+                        scrapeTopBreakoutComments(DashboardCommentBatch(videos: ranked))
                     } label: {
                         if scrapingTopComments {
                             HStack(spacing: 5) {
@@ -1036,7 +1042,7 @@ struct SearchTermDashboardView: View {
                         }
                     }
                     .buttonStyle(SwissOutlineButtonStyle(compact: true))
-                    .disabled(scrapingTopComments || deconstructionRunner.state.isRunning)
+                    .disabled(ranked.isEmpty || scrapingTopComments || deconstructionRunner.state.isRunning)
                     .help("Scrape comment sections ONLY for these Breakout & Top Videos to mine frustration, request, and mention opportunities")
 
                     Button("Explore all \(slice.count) →") {
@@ -1469,7 +1475,8 @@ struct SearchTermDashboardView: View {
     }
 
     private var vocSection: some View {
-        let report = opportunityReport
+        let ranked = topBreakoutVideos
+        let report = CommentOpportunityAnalyzer.analyze(videos: ranked, customKeywords: customKeywordsForTerm, selectedTopic: term)
         let customKWs = customKeywordsForTerm
         let tabMatches = report.matches(for: selectedOpportunityTab)
         let activeMatches: [OpportunityCommentMatch] = selectedMentionEntity.map { entityID in
@@ -1495,7 +1502,7 @@ struct SearchTermDashboardView: View {
                     }
 
                     Button {
-                        scrapeTopBreakoutComments()
+                        scrapeTopBreakoutComments(DashboardCommentBatch(videos: ranked))
                     } label: {
                         if scrapingTopComments {
                             HStack(spacing: 5) {
@@ -1507,7 +1514,7 @@ struct SearchTermDashboardView: View {
                         }
                     }
                     .buttonStyle(SwissOutlineButtonStyle(compact: true))
-                    .disabled(scrapingTopComments || topBreakoutVideos.isEmpty)
+                    .disabled(scrapingTopComments || ranked.isEmpty)
 
                     Button("Ad Explorer →") {
                         onOpenAdExplorer(term, platformFilter)
@@ -1576,7 +1583,7 @@ struct SearchTermDashboardView: View {
             }
 
             if report.totalRawComments == 0 {
-                Text("No comments collected yet for the \(topBreakoutVideos.count) Breakout & Top Video(s) above. Click Scrape Top Comments to extract frustration, request, and mention opportunities (ignoring short comments, emoji-only comments and internal keys).")
+                Text("No comments collected yet for the \(ranked.count) Breakout & Top Video(s) above. Click Scrape Top Comments to extract frustration, request, and mention opportunities (ignoring short comments, emoji-only comments and internal keys).")
                     .font(SwissFont.micro)
                     .foregroundStyle(SwissColor.inkSecondary)
             } else {
@@ -1662,7 +1669,7 @@ struct SearchTermDashboardView: View {
                                     HStack(spacing: 8) {
                                         SwissTag(match.matchedTrigger, tone: match.category == .frustration ? .accent : .neutral)
                                         Button {
-                                            if let target = topBreakoutVideos.first(where: { $0.postKey == match.videoPostKey }) {
+                                            if let target = ranked.first(where: { $0.postKey == match.videoPostKey }) {
                                                 inspectingPost = target.postKey
                                             }
                                         } label: {
@@ -1717,9 +1724,8 @@ struct SearchTermDashboardView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func scrapeTopBreakoutComments() {
-        let targets = topBreakoutVideos
-        guard !targets.isEmpty, !scrapingTopComments else { return }
+    private func scrapeTopBreakoutComments(_ batch: DashboardCommentBatch) {
+        guard !batch.videos.isEmpty, !scrapingTopComments else { return }
         scrapingTopComments = true
         statusMessage = nil
         errorMessage = nil
@@ -1731,19 +1737,13 @@ struct SearchTermDashboardView: View {
 
         Task {
             defer { scrapingTopComments = false }
-            let scrapedMap = await CommentMiner.scrapeCommentsForVideos(
-                targets,
-                localBaseURL: baseURL,
-                authHeader: authHeader
-            )
-            let report = await CommentMiner.saveBatch(videos: targets, results: scrapedMap, save: onSaveComments)
-            if report.savedComments > 0 {
-                statusMessage = "Scraped \(report.savedComments) processable comment(s) across \(report.savedPosts)/\(targets.count) Breakout & Top Video(s)."
-            }
+            let report = await batch.collect(localBaseURL: baseURL, authHeader: authHeader, save: onSaveComments)
+            let summary = report.summary(targetCount: batch.videos.count)
+            if report.extractedComments > 0 { statusMessage = summary }
             if !report.failures.isEmpty {
                 errorMessage = report.failures.joined(separator: "\n")
-            } else if report.savedComments == 0 {
-                errorMessage = "No processable comments extracted from top \(targets.count) video(s)."
+            } else if report.extractedComments == 0 {
+                errorMessage = summary
             }
         }
     }

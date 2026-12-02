@@ -490,13 +490,28 @@ enum CommentMiner {
         authHeader: String? = nil,
         httpLoader: HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async throws -> [ScrapedCommentItem] {
-        guard let targetURL = AnalyticsCore.postURL(for: video)?.absoluteString else { return [] }
+        func identifiesPost(_ url: URL?) -> Bool {
+            guard let url, !video.postId.isEmpty else { return false }
+            if video.platform == .youtube { return YouTubeLocalScraper.identifiesVideo(url, id: video.postId) }
+            guard let route = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                  route.scheme?.lowercased() == "https", route.user == nil, route.password == nil,
+                  route.port == nil || route.port == 443, let host = route.host?.lowercased(),
+                  ["tiktok.com", "www.tiktok.com", "m.tiktok.com"].contains(host),
+                  let match = route.percentEncodedPath.wholeMatch(of: /\/@[A-Za-z0-9._-]+\/(?:video|photo)\/([A-Za-z0-9_-]+)\/?/) else { return false }
+            return match.1 == video.postId
+        }
+        guard let targetURL = AnalyticsCore.postURL(for: video), identifiesPost(targetURL) else {
+            throw FirecrawlError.invalidResponse("Could not identify the requested comment page.")
+        }
         let page = try await FirecrawlLocalScraper.scrapePage(
-            url: targetURL,
+            url: targetURL.absoluteString,
             localBaseURL: localBaseURL,
             authHeader: authHeader,
             httpLoader: httpLoader
         )
+        guard page.reportedURLs.allSatisfy(identifiesPost) else {
+            throw FirecrawlError.invalidResponse("The scraped comment page did not match the requested post.")
+        }
         return parseComments(from: page, platform: video.platform, postID: video.postId)
     }
 
@@ -520,7 +535,16 @@ enum CommentMiner {
     struct BatchSaveReport {
         var savedComments = 0
         var savedPosts = 0
+        var extractedComments = 0
         var failures: [String] = []
+
+        func summary(targetCount: Int) -> String {
+            if savedComments > 0 {
+                return "Saved \(savedComments) processable comment(s) across \(savedPosts)/\(targetCount) Breakout & Top Video(s)."
+            }
+            if extractedComments > 0 { return "Extracted \(extractedComments) processable comment(s). None were saved." }
+            return "No processable comments extracted from top \(targetCount) video(s)."
+        }
     }
 
     @MainActor static func saveBatch(
@@ -533,8 +557,10 @@ enum CommentMiner {
                 guard let result = results[video.postKey] else { throw CancellationError() }
                 let items = try result.get()
                 guard !items.isEmpty else { continue }
-                report.savedComments += try await save(video, items)
-                report.savedPosts += 1
+                report.extractedComments += items.count
+                let saved = try await save(video, items)
+                report.savedComments += saved
+                if saved > 0 { report.savedPosts += 1 }
             } catch {
                 report.failures.append("\(video.platformLabel) \(video.postId): \(error.localizedDescription)")
             }
@@ -550,27 +576,38 @@ enum CommentMiner {
         "copyright", "help center", "contact us", "advertise", "developers",
     ]
 
-    private static func decodeBasicHTMLEntities(_ text: String) -> String {
-        text.replacingOccurrences(of: "&amp;", with: "&")
-            .replacingOccurrences(of: "&quot;", with: "\"")
-            .replacingOccurrences(of: "&#39;", with: "'")
-            .replacingOccurrences(of: "&#x27;", with: "'")
-            .replacingOccurrences(of: "&lt;", with: "<")
-            .replacingOccurrences(of: "&gt;", with: ">")
-            .replacingOccurrences(of: "&nbsp;", with: " ")
+    private static func renderedText(_ text: Substring) -> String {
+        let named = ["amp": "&", "quot": "\"", "apos": "'", "lt": "<", "gt": ">", "nbsp": " "]
+        return String(text).replacing(/&(?:([A-Za-z]+)|#([0-9]+)|#[xX]([A-Fa-f0-9]+));/) { match in
+            if let name = match.1 { return named[String(name)] ?? String(match.0) }
+            let number = match.2.flatMap { UInt32($0) } ?? match.3.flatMap { UInt32($0, radix: 16) }
+            return number.flatMap(Unicode.Scalar.init).map(String.init) ?? String(match.0)
+        }
     }
 
     static func parseComments(from page: FirecrawlLocalScraper.PageResult, platform: Platform, postID: String) -> [ScrapedCommentItem] {
         var structured: [ScrapedCommentItem] = []
         var rendered: [String] = []
         var foreignTexts = Set<String>()
+        func sourceID(_ raw: Any?) -> String? {
+            if let string = raw as? String {
+                let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+            guard let number = integerNumber(raw), number.compare(0) != .orderedAscending else { return nil }
+            return number.stringValue
+        }
         func matchesPost(_ fields: [String: Any], isPostObject: Bool = false) -> Bool {
             var keys = platform == .tiktok ? ["aweme_id", "awemeId", "itemId", "item_id"] : ["videoId"]
             if platform == .tiktok, isPostObject || fields["video"] is [String: Any] { keys.append("id") }
             for key in keys {
                 guard let value = fields[key] else { continue }
-                let id = value as? String ?? (value as? NSNumber)?.stringValue
-                if id != postID { return false }
+                if sourceID(value) != postID { return false }
+            }
+            if platform == .youtube, let endpoint = fields["currentVideoEndpoint"] as? [String: Any] {
+                for key in ["watchEndpoint", "reelWatchEndpoint"] where endpoint[key] != nil {
+                    guard let owner = endpoint[key] as? [String: Any], owner["videoId"] as? String == postID else { return false }
+                }
             }
             return true
         }
@@ -582,17 +619,21 @@ enum CommentMiner {
             switch platform {
             case .tiktok:
                 text = item["text"] as? String
-                id = item["cid"] as? String
+                id = sourceID(item["cid"])
                 let user = item["user"] as? [String: Any]
                 author = user?["unique_id"] as? String ?? user?["uniqueId"] as? String ?? user?["nickname"] as? String
-                likes = item["digg_count"] as? Int
+                likes = exactCount(item["digg_count"])
             case .youtube:
                 let content = item["contentText"] as? [String: Any]
-                let runs = content?["runs"] as? [[String: Any]]
-                text = runs?.compactMap { $0["text"] as? String }.joined() ?? content?["simpleText"] as? String
-                id = item["commentId"] as? String
+                if let runs = content?["runs"] as? [[String: Any]], !runs.isEmpty,
+                   runs.allSatisfy({ $0["text"] is String }) {
+                    text = runs.compactMap { $0["text"] as? String }.joined()
+                } else {
+                    text = content?["simpleText"] as? String
+                }
+                id = sourceID(item["commentId"])
                 author = (item["authorText"] as? [String: Any])?["simpleText"] as? String
-                likes = item["likeCount"] as? Int
+                likes = exactCount(item["likeCount"])
             }
             guard let text else { return }
             if matchingParent && matchesPost(item) {
@@ -610,27 +651,40 @@ enum CommentMiner {
             let matches = matchingParent && matchesPost(fields, isPostObject: isPostObject)
             for (key, value) in fields.sorted(by: { $0.key < $1.key }) {
                 if platform == .tiktok, ["comments", "replies", "reply_comment"].contains(key),
-                   let items = value as? [[String: Any]] { items.forEach { decodeComment($0, matchingParent: matches) } }
+                   let items = value as? [Any] {
+                    for case let item as [String: Any] in items { decodeComment(item, matchingParent: matches) }
+                }
                 if platform == .youtube, key == "commentRenderer", let item = value as? [String: Any] { decodeComment(item, matchingParent: matches) }
                 walk(value, matchingParent: matches, isPostObject: ["itemStruct", "aweme_detail", "itemList"].contains(key))
             }
         }
-        func parseJSON(_ text: Substring) {
-            guard let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) else { return }
+        @discardableResult func parseJSON(_ text: Substring) -> Bool {
+            guard let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) else { return false }
             walk(object)
+            return true
         }
         var commentTag: String?
         var depth = 0
         var text = ""
-        CatalogHTML.visitPageElements(in: page.html) { element in
+        func scanElement(_ element: CatalogHTML.PageElement) -> Bool {
             switch element {
-            case .script(_, let body): parseJSON(body)
+            case .script(let attrs, let body):
+                let fields = CatalogHTML.attributes(in: attrs)
+                let type = fields["type"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+                if fields["src"] == nil, ["", "application/json"].contains(type) { parseJSON(body) }
             case .tag(let name, let attrs, _):
                 if let tag = commentTag {
+                    if name == "br" { text += " " }
                     if name == tag { depth += 1 }
                     if name == "/" + tag {
                         depth -= 1
-                        if depth == 0 { rendered.append(decodeBasicHTMLEntities(text)); commentTag = nil }
+                        if depth == 0 {
+                            rendered.append(text)
+                            commentTag = nil
+                            // Legacy mixed pages can end with a complete JSON payload after the rendered list.
+                            let suffix = page.html[page.html.index(after: attrs.endIndex)...].drop(while: \.isWhitespace)
+                            if suffix.first == "{" || suffix.first == "[", parseJSON(suffix) { return true }
+                        }
                     }
                 } else if platform == .tiktok,
                           let role = CatalogHTML.attributes(in: attrs)["data-e2e"],
@@ -640,14 +694,19 @@ enum CommentMiner {
                     text = ""
                 }
             case .text(let body):
-                if commentTag != nil { text += body }
-                else if body.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") { parseJSON(body) }
+                if commentTag != nil { text += renderedText(body) }
             default: break
             }
             return false
         }
-        if platform == .youtube {
-            YouTubeLocalScraper.scriptObjects(from: page.html, assignment: "ytInitialData").forEach { walk($0) }
+        let document = page.html.trimmingCharacters(in: .whitespacesAndNewlines)
+        if document.hasPrefix("{") || document.hasPrefix("[") {
+            parseJSON(document[...])
+        } else {
+            CatalogHTML.visitPageElements(in: page.html, until: scanElement)
+            if platform == .youtube {
+                YouTubeLocalScraper.scriptObjects(from: page.html, assignment: "ytInitialData").forEach { walk($0) }
+            }
         }
         func clean(_ raw: String) -> String { raw.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
         let knownTexts = foreignTexts.union(structured.map { clean($0.text) })

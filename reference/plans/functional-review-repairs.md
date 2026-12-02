@@ -897,3 +897,18 @@ Verify the repaired paths with local provider fixtures, temporary SQLite catalog
 | FP-621 | Read the owner from a complete YouTube profile route. Verify a nested route cannot replace a placeholder and a valid profile does. |
 | FP-622 | Verify the final oEmbed route and its single nested video URL, and require a complete response and valid author profile. Test partial and wrong-video responses and a valid resolution through the real lookup. |
 | FP-623 | Reject invalid UTF-8 from direct follower measurements on both platforms and verify a valid TikTok fallback can recover. |
+
+## Dashboard comment scraping at f406552
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-624 | Validate the constructed request and supplied Firecrawl locations before accepting a page. Exercise a wrong video, conflicting URLs, invalid location and valid aliases on both platforms through batch fetch and save. |
+| FP-625 | Carry YouTube currentVideoEndpoint identity through its initial-data payload. Compare matching, absent and contradictory watch and reel endpoints with the same sibling comments. |
+| FP-626 | Parse a complete JSON document before scanning HTML. Restrict embedded payloads to inline data scripts and the supported top-level fragment. Exercise markup inside a quote, visible examples, inert scripts and genuine inline data. |
+| FP-627 | Decode each TikTok comment independently, and compose YouTube text only when every run is readable. Test malformed siblings, incomplete runs and simpleText fallback. |
+| FP-628 | Trim source IDs, treat blanks as absent, and decode TikTok integer IDs without rounding. Save and replay anonymous and identified comments and check their exact catalog IDs and texts. |
+| FP-629 | Share exact nonnegative count decoding with both platforms. Exercise measured zero, string counts, booleans, fractions, negative numbers and overflow through a seeded write. |
+| FP-630 | Decode rendered numeric and supported named references in one pass and retain breaks. Compare rendered and structured copies, literal escaped markup and Unicode in extracted quotes. |
+| FP-631 | Use an unambiguous author/text representation for new anonymous keys and match the exact stored tuple before reusing a legacy key. Test both insertion orders, a pre-existing legacy row and retries against SQLite. |
+| FP-632 | Count a post as saved only on positive acknowledgement and display an explicit zero-write outcome when processable comments were returned. Exercise mixed, all-zero and empty batches. |
+| FP-633 | Capture each rendered ranking once and submit it to the action. Use a fixed clock to place one post on the recency boundary and verify the requested keys and order. |

@@ -719,6 +719,22 @@ fn read_deconstruction(path: &Path) -> Result<serde_json::Value> {
     Ok(value)
 }
 
+fn anonymous_comment_id(db: &Connection, platform: &str, post: &str, author: Option<&str>, text: &str) -> Result<String> {
+    let author = author.unwrap_or("");
+    let old_hash = Sha256::digest(format!("{author}:{text}"));
+    let old_id = &format!("{old_hash:x}")[..16];
+    let has_original: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM video_comment WHERE platform=?1 AND post=?2
+         AND comment_id=?3 AND COALESCE(author,'')=?4 AND text=?5)",
+        params![platform, post, old_id, author, text], |row| row.get(0),
+    )?;
+    if has_original {
+        return Ok(old_id.to_owned());
+    }
+    let digest = Sha256::digest(serde_json::to_vec(&(author, text))?);
+    Ok(format!("anon:{digest:x}"))
+}
+
 fn save_comments(db: &mut Connection, file: &Path) -> Result<usize> {
     let file = fs::canonicalize(file).context("opening comments file")?;
     let input: SaveCommentsInput = crate::read(&file)?;
@@ -737,16 +753,10 @@ fn save_comments(db: &mut Connection, file: &Path) -> Result<usize> {
         if text.is_empty() || is_internal_comment_key(text) {
             continue;
         }
-        let cid = item
-            .comment_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                let hash = Sha256::digest(format!("{}:{text}", item.author.as_deref().unwrap_or("")));
-                format!("{:x}", hash)[..16].to_owned()
-            });
+        let cid = match item.comment_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => id.to_owned(),
+            None => anonymous_comment_id(&tx, platform, &input.post_id, item.author.as_deref(), text)?,
+        };
         let likes = item.likes.filter(|&n| n >= 0);
         tx.execute(
             "INSERT INTO video_comment(platform,post,comment_id,author,text,likes,scraped_at) VALUES (?1,?2,?3,?4,?5,?6,?7)

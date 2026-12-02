@@ -5452,3 +5452,159 @@ extension CatalogTests {
         try expectEqual(full.incompleteCount, 0)
     }
 }
+
+extension CatalogTests {
+    private static func commentItems(_ html: String, platform: Platform = .tiktok) -> [ScrapedCommentItem] {
+        CommentMiner.parseComments(from: .init(markdown: "", html: html, links: []), platform: platform, postID: "123")
+    }
+
+    @MainActor static func testCommentPageIdentity() async throws {
+        try await withCatalog { store, runner in
+            for platform in Platform.allCases {
+                let post = NichePost(rank: 1, platform: platform, postId: "123", handle: CreatorHandle("alice"),
+                    session: .anonymous, caption: "Coffee", postUrl: "", thumbnailUrl: nil, publishedAt: nil,
+                    hashtags: [], views: 7, likes: nil, comments: nil, shares: nil)
+                _ = try await CatalogClient.recordChecks(posts: [post], topic: "coffee", source: "test", session: .anonymous, runner: runner)
+                try await store.reload()
+                let video = try require(store.library.videos.first { $0.platform == platform })
+                let url = try require(AnalyticsCore.postURL(for: video)).absoluteString
+                let alias = platform == .tiktok ? "https://m.tiktok.com/@renamed/photo/123/" : "https://m.youtube.com/shorts/123/"
+                let foreign = url.replacingOccurrences(of: "123", with: "456")
+                let html = platform == .tiktok ? #"<p data-e2e="comment-level-1">Please add offline mode</p>"#
+                    : #"{"commentRenderer":{"contentText":{"simpleText":"Please add offline mode"}}}"#
+                let locations: [Any] = [foreign, "https://example.org/watch?v=123", NSNull(),
+                    platform == .tiktok ? "https://www.tiktok.com/unrelated/@alice/video/123" : url + "&v=456", alias]
+                for (index, location) in locations.enumerated() {
+                    let data = try JSONSerialization.data(withJSONObject: ["data": ["html": html,
+                        "metadata": ["sourceURL": url, "url": location]]])
+                    let batch = DashboardCommentBatch(videos: [video])
+                    let report = await batch.collect(localBaseURL: "http://fixture.invalid", authHeader: nil,
+                        httpLoader: { request in (data, makeHTTPResponse(url: request.url!)) }, save: store.saveVideoComments)
+                    let accepted = index == locations.count - 1
+                    try expectEqual(report.failures.count, accepted ? 0 : 1)
+                    let reloaded = try require(try await CatalogClient.fetchLibrary(runner: runner).videos.first { $0.platform == platform })
+                    try expectEqual(reloaded.usableComments.map(\.text), accepted ? ["Please add offline mode"] : [])
+                }
+            }
+        }
+    }
+
+    static func testCommentEndpointOwnership() throws {
+        let renderer = #""contents":{"commentRenderer":{"contentText":{"simpleText":"Please add offline mode"}}}"#
+        for (endpoints, accepted) in [
+            ("", true), (#""watchEndpoint":{"videoId":"123"}"#, true), (#""reelWatchEndpoint":{"videoId":"123"}"#, true),
+            (#""watchEndpoint":{"videoId":"other"}"#, false), (#""reelWatchEndpoint":{}"#, false),
+            (#""watchEndpoint":{"videoId":"123"},"reelWatchEndpoint":{"videoId":"456"}"#, false),
+        ] {
+            let header = endpoints.isEmpty ? "" : #""currentVideoEndpoint":{\#(endpoints)},"#
+            let html = "<script>var ytInitialData={" + header + renderer + "};</script>"
+            try expectEqual(commentItems(html, platform: .youtube).map(\.text), accepted ? ["Please add offline mode"] : [])
+        }
+    }
+
+    static func testCommentDocumentSources() throws {
+        let example = #"{"comments":[{"text":"Please add the sample quote"}]}"#
+        let json = #"[{"comments":[{"text":"Please keep the <b> characters"}]}]"#
+        let html = "<pre>" + example + "</pre><script type='text/plain'>" + example
+            + "</script><script src='/other.js'>" + example + "</script><script type='application/json'>" + json + "</script>"
+        for input in [json, html] {
+            try expectEqual(commentItems(input).map(\.text), ["Please keep the <b> characters"])
+        }
+    }
+
+    static func testCommentMalformedSiblings() throws {
+        let tiktok = #"{"comments":[null,{"text":"Please keep this comment"},{"replies":[false,{"text":"Please keep this reply"}]}]}"#
+        try expectEqual(commentItems(tiktok).map(\.text), ["Please keep this comment", "Please keep this reply"])
+        let youtube = #"[{"commentRenderer":{"contentText":{"runs":[{"text":"Please "},{},{"text":"remove offline mode"}]}}},{"commentRenderer":{"contentText":{"runs":[{},{"text":"Incomplete"}],"simpleText":"The complete quote"}}},{"commentRenderer":{"contentText":{"runs":[{"text":"Another "},{"text":"complete quote"}]}}}]"#
+        try expectEqual(commentItems(youtube, platform: .youtube).map(\.text), ["The complete quote", "Another complete quote"])
+    }
+
+    @MainActor static func testNormalizedCommentIdentity() async throws {
+        let html = #"{"comments":[{"cid":" ","text":"First anonymous quote"},{"cid":" ","text":"Second anonymous quote"},{"cid":9007199254740993,"text":"Same comment text"},{"cid":18446744073709551615,"text":"Same comment text"},{"cid":" padded ","text":"Original padded quote"},{"cid":"padded","text":"Repeated padded quote"}]}"#
+        let items = commentItems(html)
+        try expectEqual(items.map(\.commentID), [nil, nil, "9007199254740993", "18446744073709551615", "padded"])
+        try await withCatalog { store, runner in
+            let post = NichePost(rank: 1, platform: .tiktok, postId: "123", handle: CreatorHandle("alice"),
+                session: .anonymous, caption: "Coffee", postUrl: "", thumbnailUrl: nil, publishedAt: nil,
+                hashtags: [], views: 1, likes: nil, comments: nil, shares: nil)
+            _ = try await CatalogClient.recordChecks(posts: [post], topic: "coffee", source: "test", session: .anonymous, runner: runner)
+            try await store.reload()
+            let video = try require(store.library.videos.first)
+            for _ in 0..<2 { try expectEqual(try await store.saveVideoComments(video, comments: items), 5) }
+            let saved = try require(store.library.videos.first).usableComments
+            try expectEqual(saved.count, 5)
+            try expectEqual(saved.filter { $0.text == "Same comment text" }.map(\.commentId).sorted(), ["18446744073709551615", "9007199254740993"])
+            try expectEqual(saved.first { $0.commentId == "padded" }?.text, "Original padded quote")
+        }
+    }
+
+    @MainActor static func testExactCommentLikes() async throws {
+        try await withCatalog { store, runner in
+            for platform in Platform.allCases {
+                let post = NichePost(rank: 1, platform: platform, postId: "123", handle: CreatorHandle("alice"),
+                    session: .anonymous, caption: "Coffee", postUrl: "", thumbnailUrl: nil, publishedAt: nil,
+                    hashtags: [], views: 1, likes: nil, comments: nil, shares: nil)
+                _ = try await CatalogClient.recordChecks(posts: [post], topic: "coffee", source: "test", session: .anonymous, runner: runner)
+                try await store.reload()
+                let video = try require(store.library.videos.first { $0.platform == platform })
+                for (raw, expected) in [("7", 7), ("true", 7), ("false", 7), ("-3", 7), ("1.5", 7),
+                                         ("9007199254740992.5", 7), ("9223372036854775808", 7), (#""42""#, 42), ("0", 0)] {
+                    let html = platform == .tiktok
+                        ? #"{"comments":[{"cid":"one","text":"A real comment","digg_count":\#(raw)}]}"#
+                        : #"{"commentRenderer":{"commentId":"one","contentText":{"simpleText":"A real comment"},"likeCount":\#(raw)}}"#
+                    _ = try await store.saveVideoComments(video, comments: commentItems(html, platform: platform))
+                    let saved = try require(store.library.videos.first { $0.platform == platform }).usableComments
+                    try expectEqual(saved.map(\.likes), [expected], "\(platform) count \(raw)")
+                }
+            }
+        }
+    }
+
+    static func testRenderedCommentText() throws {
+        let html = #"<p data-e2e="comment-level-1">Please<br>add &#x1F600; &amp;lt; and &#233;</p><script type="application/json">{"comments":[{"cid":"one","text":"Please add 😀 &lt; and é"}]}</script>"#
+        let items = commentItems(html)
+        try expectEqual(items.map(\.text), ["Please add 😀 &lt; and é"])
+        try expectEqual(items.map(\.commentID), ["one"])
+    }
+
+    @MainActor static func testAcknowledgedCommentPosts() async throws {
+        let videos = try ["101", "102"].map { try decodeVideo(platform: "tiktok", postId: $0, handle: "alice") }
+        let item = ScrapedCommentItem(author: nil, text: "Please keep this", likes: nil)
+        for counts in [[0, 1], [0, 0]] {
+            let results = Dictionary(uniqueKeysWithValues: videos.map { ($0.postKey, Result<[ScrapedCommentItem], any Error>.success([item])) })
+            let report = await CommentMiner.saveBatch(videos: videos, results: results) { video, _ in
+                video.postId == "101" ? counts[0] : counts[1]
+            }
+            try expectEqual(report.savedPosts, counts[1])
+            try expectEqual(report.extractedComments, 2)
+            try expectEqual(report.savedComments, counts[1])
+            try expect(report.summary(targetCount: 2).contains(counts[1] == 0 ? "None were saved" : "1/2"), "Unexpected write summary")
+        }
+        let empty = await CommentMiner.saveBatch(videos: [videos[0]], results: [videos[0].postKey: .success([])]) { _, _ in
+            throw TestFailure(description: "An empty scrape reached the writer")
+        }
+        try expectEqual(empty.failures, [])
+        try expect(empty.summary(targetCount: 1).contains("No processable comments"), "Empty scrape appeared extracted")
+    }
+
+    @MainActor static func testCapturedCommentSelection() async throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let oldest = try decodeVideo(platform: "tiktok", postId: "101", handle: "alice", views: 10,
+            publishedAt: now.timeIntervalSince1970 - 30 * 86_400)
+        let newer = try decodeVideo(platform: "tiktok", postId: "102", handle: "alice", views: 7, publishedAt: now.timeIntervalSince1970)
+        let split = WindowPartition(visibleTop50: [newer, oldest], hiddenTop100Count: 0, droppedFavorites: [])
+        let selection = DashboardVideoSelection(term: "coffee", window: .tiktok, sort: .totalViews, recency: .last30Days, favoritesOnly: false)
+        let library = try JSONDecoder().decode(Library.self, from: Data(#"{"creators":[],"videos":[],"outliers":[]}"#.utf8))
+        let ranked = selection.topVideos(in: selection.videos(in: split, now: now), outliers: [:], library: library, now: now)
+        let batch = DashboardCommentBatch(videos: ranked)
+        try expectEqual(selection.videos(in: split, now: now.addingTimeInterval(1)).map(\.postId), ["102"])
+        var saved: [String] = []
+        let report = await batch.collect(localBaseURL: "http://fixture.invalid", authHeader: nil,
+            httpLoader: try fixtureLoader(search: #"{"comments":[{"text":"A comment from the page"}]}"#)) { video, items in
+            saved.append(video.postId)
+            return items.count
+        }
+        try expectEqual(report.failures, [])
+        try expectEqual(saved, ["101", "102"])
+    }
+}

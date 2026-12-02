@@ -851,7 +851,7 @@ enum YouTubeLocalScraper {
         return fields?.count == 1 ? fields?.first?.value : nil
     }
 
-    private static func identifiesVideo(_ url: URL, id: String) -> Bool {
+    static func identifiesVideo(_ url: URL, id: String) -> Bool {
         guard let route = youtubeRoute(url) else { return false }
         if route.percentEncodedPath == "/watch" { return singleQueryValue("v", in: route) == id }
         guard let short = route.percentEncodedPath.wholeMatch(of: /\/shorts\/([A-Za-z0-9_-]+)\/?/) else { return false }
