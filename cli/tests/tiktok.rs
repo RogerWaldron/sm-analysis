@@ -188,7 +188,8 @@ prepare)
     exit 0
   fi
   test "$3" = 81
-  printf '{"downloadURL":"%s","timedSubtitles":[],"subtitleTracks":[]}' "$OFFERED_URL" ;;
+  printf 'WEBVTT\n\n00:01.250 --> 00:02.500\nHello\n' > "$5/subtitles.vtt"
+  printf '{"downloadURL":"%s","timedSubtitles":[{"text":"Hello","source":"ASR","startSeconds":1.25,"endSeconds":2.5}],"subtitleTracks":[{"file":"subtitles.vtt","source":"ASR","language":"en-US"}]}' "$OFFERED_URL" ;;
 verify)
   cmp "$INPUT_MOVIE" "$2" >&2
   echo null ;;
@@ -365,6 +366,18 @@ esac
     let lesson = root.join("81/lesson.json");
     let mut metadata: Value = serde_json::from_slice(&fs::read(&lesson).unwrap()).unwrap();
     assert_eq!(metadata["recordingId"], "tiktok:81");
+    assert_eq!(
+        metadata["subtitleTracks"],
+        json!([{"file":"subtitles.vtt","source":"ASR","language":"en-US"}])
+    );
+    assert_eq!(
+        metadata["timedSubtitles"],
+        json!([{"text":"Hello","source":"ASR","startSeconds":1.25,"endSeconds":2.5}])
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("81/subtitles.vtt")).unwrap(),
+        "WEBVTT\n\n00:01.250 --> 00:02.500\nHello\n"
+    );
     metadata["lessonLabels"] = json!(["reviewed label"]);
     fs::write(&lesson, metadata.to_string()).unwrap();
     ok(&["download", "123", "81"]);

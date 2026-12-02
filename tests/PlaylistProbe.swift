@@ -1,7 +1,40 @@
 import Foundation
 
+private enum CaptionScenario: String, CaseIterable {
+  case fallback = "126", onlyEmpty = "127", invalid = "128", cancellation = "129"
+
+  var tracks: [Any] {
+    func track(_ path: String, _ language: String = "en") -> [String: String] {
+      ["LanguageCodeName": language, "Format": "webvtt", "Source": path,
+       "Url": "https://media.tiktok.com/" + path]
+    }
+    switch self {
+    case .fallback:
+      return [track("wrong-language", "enm"), "malformed", track("request-failure"),
+              track("invalid-signature"), track("empty"), track("timed", "EN-us"), track("unused")]
+    case .onlyEmpty: return [track("empty", "eng_US"), track("second-empty")]
+    case .invalid: return [track("invalid-signature"), track("invalid-encoding")]
+    case .cancellation: return [track("held"), track("after-cancellation")]
+    }
+  }
+}
+
+private let emptyVTT = Data("WEBVTT\n\nNOTE Empty track\n".utf8)
+private let timedVTT = Data("""
+  \u{FEFF}WEBVTT\tEnglish
+
+  00:00.000 --> 1e308:00.000
+  discarded
+
+  NOTEBOOK
+  00:01.250\t-->\t00:02.500 align:start
+  First line
+  second line
+  """.utf8)
+
 // Exercise metadata and caption requests. The Rust transfer owns movie bytes.
 private final class Transport: URLProtocol, @unchecked Sendable {
+  static let heldRequest = AsyncStream<Void>.makeStream()
   override class func canInit(with request: URLRequest) -> Bool { true }
   override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
   override func stopLoading() {}
@@ -49,7 +82,12 @@ private final class Transport: URLProtocol, @unchecked Sendable {
         case "123": break
         case "124": first["id"] = true; first["playlistId"] = mix
         case "125": first["playlistId"] = ["invalid"]
-        default: preconditionFailure("Unexpected playlist")
+        default:
+          guard let scenario = CaptionScenario(rawValue: mix),
+            var video = first["video"] as? [String: Any] else { preconditionFailure("Unexpected playlist") }
+          first["playlistId"] = mix
+          video["subtitleInfos"] = scenario.tracks
+          first["video"] = video
         }
         data = try JSONSerialization.data(withJSONObject: [
           "statusCode": 0, "cursor": next ? 40 : 20, "hasMore": !next && mix == "123",
@@ -57,6 +95,16 @@ private final class Transport: URLProtocol, @unchecked Sendable {
         ])
       case "/cues":
         data = Data("WEBVTT\n\nintro\n00:01.250 --> 00:02.500 align:start\nHello there\n".utf8)
+      case "/empty": data = emptyVTT
+      case "/second-empty": data = Data("WEBVTT\n\n".utf8)
+      case "/timed": data = timedVTT
+      case "/invalid-signature":
+        data = Data("WEBVTTjunk\n\n00:10.000 --> 00:11.000\nWrong document".utf8)
+      case "/invalid-encoding": data = Data("WEBVTT\n\n".utf8) + Data([0xff])
+      case "/request-failure": throw URLError(.networkConnectionLost)
+      case "/held":
+        Self.heldRequest.continuation.yield(())
+        return
       default: preconditionFailure("Unselected or unrelated URL: " + url.path)
       }
       let response = HTTPURLResponse(
@@ -69,13 +117,96 @@ private final class Transport: URLProtocol, @unchecked Sendable {
   }
 }
 
+private func checkCueParsing() throws {
+  let invalid = [
+    "01::02.000", "00:60.000", "60:00.000", "00:60:00.000", "-01:00.000",
+    "01:1.000", "00:01.12", "00:01.1234", "1e308:00.000",
+    String(repeating: "9", count: 308) + ":00:00.000",
+  ]
+  for separator in ["\n", "\r\n", "\r"] {
+    var lines = ["WEBVTT", "", "", "NOTE\tA comment", "ignored", "", "",
+                 "NOTEBOOK", "00:59.999\t--> 01:00.000 align:start", "first", "line", ""]
+    for end in invalid + ["00:00.000"] {
+      lines += ["00:00.000 --> " + end, "bad interval", ""]
+    }
+    lines += ["", "010:01:02.000 --> 010:01:03.500", "last"]
+    let data = Data(lines.joined(separator: separator).utf8)
+    guard let cues = SubtitleCue.read(data, source: "test") else { preconditionFailure("Missing document") }
+    precondition(cues.map(\.text) == ["first\nline", "last"])
+    precondition(cues.map(\.startSeconds) == [59.999, 36_062])
+    precondition(cues.map(\.endSeconds) == [60, 36_063.5])
+    _ = try JSONEncoder().encode(cues)
+  }
+}
+
+private func checkCaptionPreparation(configuration: URLSessionConfiguration, root: URL) async throws {
+  for scenario in CaptionScenario.allCases {
+    let directory = root.appending(path: scenario.rawValue)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let file = directory.appending(path: "subtitles.vtt")
+    let link = "https://www.tiktok.com/@example/playlist/Example-" + scenario.rawValue
+    let client = try TikTokPlaylist(link, configuration: configuration)
+    let expectedBytes: Data?
+    let expectedTracks: [[String: String]]
+    let expectedText: [String]
+    switch scenario {
+    case .fallback:
+      expectedBytes = timedVTT
+      expectedTracks = [["file": "subtitles.vtt", "source": "timed", "language": "EN-us"]]
+      expectedText = ["First line\nsecond line"]
+    case .onlyEmpty:
+      expectedBytes = emptyVTT
+      expectedTracks = [["file": "subtitles.vtt", "source": "empty", "language": "eng_US"]]
+      expectedText = []
+    case .invalid:
+      expectedBytes = nil
+      expectedTracks = []
+      expectedText = []
+    case .cancellation:
+      let work = Task {
+        defer { Transport.heldRequest.continuation.finish() }
+        return try await client.prepare(post: "88", cursor: "0", directory: directory)
+      }
+      let started: Void? = await Transport.heldRequest.stream.first { _ in true }
+      precondition(started != nil, "The task ended before the subtitle request")
+      work.cancel()
+      do {
+        _ = try await work.value
+        preconditionFailure("A cancelled download returned success")
+      } catch {
+        precondition(error is CancellationError || (error as? URLError)?.code == .cancelled)
+      }
+      precondition(!FileManager.default.fileExists(atPath: file.path))
+      continue
+    }
+    let saved = try await client.prepare(post: "88", cursor: "0", directory: directory)
+    precondition(saved.downloadURL?.absoluteString == "https://media.tiktok.com/selected/88")
+    _ = try JSONEncoder().encode(saved)
+    precondition(saved.subtitleTracks == expectedTracks && saved.timedSubtitles.map(\.text) == expectedText)
+    precondition(saved.timedSubtitles.allSatisfy { $0.source == expectedTracks.first?["source"] })
+    if let expectedBytes {
+      let bytes = try Data(contentsOf: file)
+      precondition(bytes == expectedBytes)
+    } else {
+      precondition(!FileManager.default.fileExists(atPath: file.path))
+    }
+  }
+}
+
 @main struct Probe {
   static func main() async throws {
     let cfg = URLSessionConfiguration.ephemeral
     cfg.protocolClasses = [Transport.self]
+    let cache = URLCache(memoryCapacity: 1024, diskCapacity: 0)
+    cfg.urlCache = cache
+    cfg.httpShouldSetCookies = true
+    cfg.timeoutIntervalForRequest = 71
+    cfg.timeoutIntervalForResource = 211
     let client = try TikTokPlaylist(
       "https://www.tiktok.com/@example/playlist/Sign%20of%20the%20Day-123?lang=en",
       configuration: cfg)
+    precondition(cfg.urlCache === cache && cfg.httpShouldSetCookies)
+    precondition(cfg.timeoutIntervalForRequest == 71 && cfg.timeoutIntervalForResource == 211)
     precondition((try? PlaylistLink("https://www.tiktok.com/@example")) == nil)
     precondition(
       (try? PlaylistLink("https://www.tiktok.com.fake/@example/playlist/example-1")) == nil)
@@ -98,6 +229,8 @@ private final class Transport: URLProtocol, @unchecked Sendable {
     let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: dir) }
+    try checkCueParsing()
+    try await checkCaptionPreparation(configuration: cfg, root: dir)
     let blocked = try await client.prepare(post: "30", cursor: "0", directory: dir)
     precondition(blocked.downloadURL == nil && blocked.timedSubtitles.isEmpty)
     let saved = try await client.prepare(post: "88", cursor: "0", directory: dir)

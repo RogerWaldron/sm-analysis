@@ -112,28 +112,34 @@ struct SubtitleCue: Encodable {
   let source: String
   let startSeconds, endSeconds: Double
 
-  static func read(_ data: Data, source: String) -> [Self] {
-    let text = String(decoding: data, as: UTF8.self)
-      .replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-    func seconds(_ token: Substring) -> Double? {
-      let parts = token.split(separator: ":")
-      guard (2...3).contains(parts.count) else { return nil }
-      let values = parts.compactMap { Double($0) }
-      guard values.count == parts.count, values.allSatisfy({ $0.isFinite && $0 >= 0 }) else {
-        return nil
-      }
-      return values.reduce(0) { $0 * 60 + $1 }
-    }
-    return text.components(separatedBy: "\n\n").compactMap { block in
-      let lines = block.components(separatedBy: "\n")
-      guard let index = lines.firstIndex(where: { $0.contains(" --> ") }),
-        index <= 1, lines.indices.contains(index + 1), !lines[0].hasPrefix("NOTE")
+  private static func seconds(_ token: Substring) -> Double? {
+    guard let fields = token.wholeMatch(of: /(?:([0-9]{2,}):)?([0-5][0-9]):([0-5][0-9]\.[0-9]{3})/),
+      let hours = Double(fields.1 ?? "0"), let minutes = Double(fields.2),
+      let seconds = Double(fields.3)
+    else { return nil }
+    let value = hours * 3600 + minutes * 60 + seconds
+    return value.isFinite ? value : nil
+  }
+
+  static func read(_ data: Data, source: String) -> [Self]? {
+    guard var text = String(data: data, encoding: .utf8) else { return nil }
+    if text.first == "\u{FEFF}" { text.removeFirst() }
+    let lines = text.replacingOccurrences(of: "\r\n", with: "\n")
+      .replacingOccurrences(of: "\r", with: "\n")
+      .split(separator: "\n", omittingEmptySubsequences: false)
+    guard let header = lines.first,
+      header == "WEBVTT" || header.hasPrefix("WEBVTT ") || header.hasPrefix("WEBVTT\t")
+    else { return nil }
+    return lines.dropFirst().split(whereSeparator: \.isEmpty).compactMap { block in
+      guard let first = block.first,
+        first != "NOTE", !first.hasPrefix("NOTE "), !first.hasPrefix("NOTE\t"),
+        let index = block.prefix(2).firstIndex(where: { $0.contains("-->") })
       else { return nil }
-      let bounds = lines[index].split(whereSeparator: \.isWhitespace)
+      let bounds = block[index].split(whereSeparator: { $0 == " " || $0 == "\t" })
       guard bounds.count >= 3, bounds[1] == "-->", let start = seconds(bounds[0]),
         let end = seconds(bounds[2]), end > start
       else { return nil }
-      let content = lines[(index + 1)...].joined(separator: "\n").trimmingCharacters(in: .newlines)
+      let content = block.suffix(from: block.index(after: index)).joined(separator: "\n")
       return content.isEmpty
         ? nil : SubtitleCue(text: content, source: source, startSeconds: start, endSeconds: end)
     }
@@ -146,12 +152,29 @@ struct PreparedDownload: Encodable {
   var timedSubtitles: [SubtitleCue] = []
 }
 
+private struct CaptionTrack {
+  let bytes: Data
+  let language, source: String
+  let cues: [SubtitleCue]
+
+  func stage(in directory: URL, movieURL: URL) throws -> PreparedDownload {
+    try bytes.write(to: directory.appending(path: "subtitles.vtt"), options: .atomic)
+    return PreparedDownload(
+      downloadURL: movieURL,
+      subtitleTracks: [["file": "subtitles.vtt", "source": source, "language": language]],
+      timedSubtitles: cues)
+  }
+}
+
 struct TikTokPlaylist {
   let link: PlaylistLink
   private let session: URLSession
 
   init(_ input: String, configuration: URLSessionConfiguration = .ephemeral) throws {
     link = try PlaylistLink(input)
+    guard let configuration = configuration.copy() as? URLSessionConfiguration else {
+      throw PlaylistError("Could not copy the playlist session configuration.")
+    }
     configuration.urlCache = nil
     configuration.httpShouldSetCookies = false
     configuration.timeoutIntervalForRequest = 30
@@ -264,34 +287,39 @@ struct TikTokPlaylist {
 
   func prepare(post: String, cursor: String, directory: URL) async throws -> PreparedDownload {
     guard digits(post), digits(cursor) else { throw PlaylistError("Invalid playlist position.") }
+    try Task.checkCancellation()
     let page = try await page(cursor)
+    try Task.checkCancellation()
     guard let item = page.items.first(where: { stringValue($0["id"]) == post }) else {
       throw PlaylistError("The playlist order changed. Import the playlist again and retry.")
     }
     _ = try entry(item, cursor: cursor)
     guard let url = downloadURL(item) else { return PreparedDownload() }
-    let tracks = ((item["video"] as? Fields)?["subtitleInfos"] as? [Fields]) ?? []
-    for track in tracks {
-      guard let language = track["LanguageCodeName"] as? String,
-        language.lowercased().hasPrefix("en"),
+    let tracks = ((item["video"] as? Fields)?["subtitleInfos"] as? [Any]) ?? []
+    var emptyTrack: CaptionTrack?
+    for case let track as Fields in tracks {
+      try Task.checkCancellation()
+      guard let language = track["LanguageCodeName"] as? String else { continue }
+      let primary = language.prefix(while: { $0 != "-" && $0 != "_" }).lowercased()
+      guard primary == "en" || primary == "eng",
         (track["Format"] as? String)?.lowercased() == "webvtt", let address = mediaURL(track["Url"])
       else { continue }
       do {
         let (data, response) = try await session.data(for: request(address))
+        try Task.checkCancellation()
         try requireSuccess(response)
-        guard
-          String(decoding: data.prefix(12), as: UTF8.self).trimmingCharacters(
-            in: CharacterSet(charactersIn: "\u{FEFF}")
-          ).hasPrefix("WEBVTT")
-        else { continue }
-        try data.write(to: directory.appending(path: "subtitles.vtt"), options: .atomic)
         let source = track["Source"] as? String ?? "track"
-        return PreparedDownload(
-          downloadURL: url,
-          subtitleTracks: [["file": "subtitles.vtt", "source": source, "language": language]],
-          timedSubtitles: SubtitleCue.read(data, source: source))
-      } catch { continue }
+        guard let cues = SubtitleCue.read(data, source: source) else { continue }
+        let candidate = CaptionTrack(bytes: data, language: language, source: source, cues: cues)
+        try Task.checkCancellation()
+        if !cues.isEmpty { return try candidate.stage(in: directory, movieURL: url) }
+        if emptyTrack == nil { emptyTrack = candidate }
+      } catch {
+        if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
+      }
     }
+    try Task.checkCancellation()
+    if let emptyTrack, let result = try? emptyTrack.stage(in: directory, movieURL: url) { return result }
     return PreparedDownload(downloadURL: url)
   }
 }

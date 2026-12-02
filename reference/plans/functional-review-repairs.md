@@ -740,3 +740,18 @@ FP-547 extends the plan after inspection of the shared navigation function used 
 | FP-560 | Compare same-second membership and metadata under the writer transaction before accepting a retry. Exercise competing equal-time listings and a strictly newer update using injected observation times. |
 
 For FP-558, apply the same exact nonnegative integer parser to createTime and emit only positive seconds. Cover zero and a valid timestamp through the listing probe.
+
+## Playlist subtitle preparation at a6e8509
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-561 | Parse the two supported WebVTT timestamp forms, check component ranges and the final finite value, and require a strictly increasing interval. Test invalid and overflowing inputs with neighboring valid cues and encode the result using the command's encoder. |
+| FP-562 | Parse blocks separated by one or more empty lines and accept horizontal whitespace around the arrow. Recognize the NOTE keyword boundary. Check LF, CRLF and CR documents with optional identifiers, repeated separators, settings and multiline text. |
+| FP-563 | Check each track's language, format and offered address independently. Exercise a mixed array, a non-English language beginning with en, English variants, and untouched candidates after success. |
+| FP-564 | Validate the WebVTT signature in the reader before a track can be staged. Prefer a track with timed content and retain the first signed empty track as fallback. Check actual sidecar bytes, cue metadata and absence of a sidecar when all responses are invalid. |
+| FP-565 | Keep cancellation distinct from recoverable download errors. Cancel a task after its caption request starts and verify its outcome and filesystem effects. Exercise ordinary failure followed by success. |
+| FP-566 | Apply playlist policies to a private copy of the supplied configuration. Verify the original cache, cookie and timeout settings and use the supplied transport for listing and preparation. |
+
+Run the playlist probe, the repository checks and the bundled helper build.
+
+For FP-564, extend the existing CLI publication test to provide a prepared caption file and nonempty track and cue arrays. Read the published lesson from disk to verify the consumer preserves all three.
