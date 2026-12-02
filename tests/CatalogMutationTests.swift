@@ -2875,7 +2875,7 @@ extension CatalogTests {
         let handoff = Task {
             try? await gate.signalStartedAndWait()
             let result = FirecrawlLocalScraper.TikTokScrapeOutcome(posts: [], sessionHealth: .expired, observedAt: response.fetchedAt,
-                                                                    collectionSucceeded: true, primaryRankCount: 0)
+                                                                    collectionSucceeded: true, primaryRankCount: 0, confirmedEmptyRanking: true)
             _ = try result.windowForExplorer { _ in operations += 1 }
             operations += 1
         }

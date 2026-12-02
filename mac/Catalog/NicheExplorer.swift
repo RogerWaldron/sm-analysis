@@ -2977,12 +2977,20 @@ enum FirecrawlLocalScraper {
             throw FirecrawlError.apiError(message)
         }
 
-        guard let root, root["success"] as? Bool != false, root["error"] == nil || root["error"] is NSNull else {
+        guard [200, 201, 203].contains(http.statusCode), http.value(forHTTPHeaderField: "Content-Range") == nil,
+              let root, root["error"] == nil || root["error"] is NSNull else {
             throw FirecrawlError.invalidResponse("Firecrawl did not return a successful scrape.")
         }
+        if let raw = root["success"] {
+            guard let flag = raw as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID(), flag.boolValue else {
+                throw FirecrawlError.invalidResponse("Firecrawl did not confirm the scrape.")
+            }
+        }
         let body = root["data"] as? [String: Any] ?? root
-        if let metadata = body["metadata"] as? [String: Any], let status = metadata["statusCode"] as? Int,
-           !(200...299).contains(status) { throw FirecrawlError.apiError("Scraped page returned HTTP \(status).") }
+        if let raw = (body["metadata"] as? [String: Any])?["statusCode"] {
+            guard let status = exactCount(raw) else { throw FirecrawlError.invalidResponse("Invalid scraped page status.") }
+            guard status == 200 || status == 203 else { throw FirecrawlError.apiError("Scraped page returned HTTP \(status).") }
+        }
         let markdown = (body["markdown"] as? String) ?? ""
         let rawHtml = (body["rawHtml"] as? String) ?? ""
         let cleanedHtml = (body["html"] as? String) ?? ""
@@ -3278,6 +3286,7 @@ enum FirecrawlLocalScraper {
         let observedAt: Date
         let collectionSucceeded: Bool
         let primaryRankCount: Int
+        let confirmedEmptyRanking: Bool
 
         func windowForExplorer(recordHealth: (TikTokSessionHealth) -> Void) throws -> RankingWindowScrape {
             try Task.checkCancellation()
@@ -3287,7 +3296,7 @@ enum FirecrawlLocalScraper {
 
         var windowScrape: RankingWindowScrape {
             get throws {
-                guard primaryRankCount > 0 || collectionSucceeded else {
+                guard primaryRankCount > 0 || confirmedEmptyRanking else {
                     throw FirecrawlError.invalidResponse("Could not verify the TikTok ranking.")
                 }
                 return RankingWindowScrape(posts: Array(posts.prefix(primaryRankCount)), window: .tiktok,
@@ -3400,7 +3409,11 @@ enum FirecrawlLocalScraper {
             }
         }()
 
+        func isOriginalQuery(_ url: String) -> Bool {
+            URLComponents(string: url)?.queryItems?.first { $0.name == "q" }?.value == trimmed
+        }
         var confirmedEmptyPrimaryPages = 0
+        var confirmedEmptyOriginalPages = 0
         var primaryRankCount = 0
         var primarySearchYield = 0
         for candidate in primaryURLs {
@@ -3413,17 +3426,19 @@ enum FirecrawlLocalScraper {
                     scrollPasses: candidate.scrollPasses,
                     httpLoader: httpLoader
                 )
-                let ranked = parseTopicVideos(from: page, primaryOnly: true, observedAt: observedAt)
-                let parsed = includeRelated ? parseTopicVideos(from: page, observedAt: observedAt) : ranked
-                if parsed.isEmpty && (page.showsNoResults || page.hasEmptyList(keys: ["itemList", "item_list"])) {
+                let roots = videoRoots(from: page)
+                let primary = primaryVideoRows(roots)
+                let ranked = parseTopicVideos(from: page, source: .ranking(primary.rows), observedAt: observedAt)
+                let parsed = includeRelated ? parseTopicVideos(from: page, source: .discovery(roots), observedAt: observedAt) : ranked
+                if primary.confirmsEmpty(on: page) {
                     confirmedEmptyPrimaryPages += 1
+                    if isOriginalQuery(candidate.url) { confirmedEmptyOriginalPages += 1 }
                 }
                 primarySearchYield += parsed.count
                 if isAuthenticated && parsed.isEmpty && ResearchSessionStore.looksLikeExpiredTikTokSession(html: page.html, markdown: page.markdown) {
                     sawLoginWallWhileAuthenticated = true
                 }
-                let isOriginalQuery = URLComponents(string: candidate.url)?.queryItems?.first { $0.name == "q" }?.value == trimmed
-                let startsRanking = collected.isEmpty && isOriginalQuery
+                let startsRanking = collected.isEmpty && isOriginalQuery(candidate.url)
                 if startsRanking { primaryRankCount = merge(ranked) }
                 let added = collected.count < targetCount ? merge(parsed) : 0
                 if !includeRelated && (primaryRankCount > 0 || added > 0) { break }
@@ -3495,9 +3510,11 @@ enum FirecrawlLocalScraper {
         if collected.isEmpty, let lastError {
             throw lastError
         }
+        let emptyRanking = !sawLoginWallWhileAuthenticated && confirmedEmptyOriginalPages == primaryURLs.filter { isOriginalQuery($0.url) }.count
         guard !collected.isEmpty else {
             let confirmedEmpty = confirmedEmptyPrimaryPages == primaryURLs.count && !missedDiscoverPage && !sawLoginWallWhileAuthenticated
-            return TikTokScrapeOutcome(posts: [], sessionHealth: sessionHealth, observedAt: observedAt, collectionSucceeded: confirmedEmpty, primaryRankCount: 0)
+            return TikTokScrapeOutcome(posts: [], sessionHealth: sessionHealth, observedAt: observedAt,
+                                      collectionSucceeded: confirmedEmpty, primaryRankCount: 0, confirmedEmptyRanking: emptyRanking)
         }
 
         let ranked = collected.prefix(targetCount).enumerated().map { idx, post in
@@ -3506,10 +3523,28 @@ enum FirecrawlLocalScraper {
         let enriched = await enrichTikTokPosts(ranked, authHeader: authHeader, skipEnrichmentIDs: skipEnrichmentIDs,
                                               observedAt: observedAt, httpLoader: httpLoader)
         try Task.checkCancellation()
-        return TikTokScrapeOutcome(posts: enriched, sessionHealth: sessionHealth, observedAt: observedAt, collectionSucceeded: lastError == nil && !missedDiscoverPage && !sawLoginWallWhileAuthenticated, primaryRankCount: primaryRankCount)
+        let succeeded = lastError == nil && !missedDiscoverPage && !sawLoginWallWhileAuthenticated
+        return TikTokScrapeOutcome(posts: enriched, sessionHealth: sessionHealth, observedAt: observedAt,
+                                  collectionSucceeded: succeeded, primaryRankCount: primaryRankCount, confirmedEmptyRanking: emptyRanking)
     }
 
     static func parseTopicVideos(from page: PageResult, primaryOnly: Bool = false, observedAt: Date = Date()) -> [NichePost] {
+        let roots = videoRoots(from: page)
+        let source: VideoSource = primaryOnly ? .ranking(primaryVideoRows(roots).rows) : .discovery(roots)
+        return parseTopicVideos(from: page, source: source, observedAt: observedAt)
+    }
+
+    private enum VideoSource {
+        case ranking([Any]), discovery([Any])
+    }
+
+    private static func videoRoots(from page: PageResult) -> [Any] {
+        extractEmbeddedJSONBlobs(from: page.html).compactMap {
+            try? JSONSerialization.jsonObject(with: Data($0.utf8))
+        }
+    }
+
+    private static func parseTopicVideos(from page: PageResult, source: VideoSource, observedAt: Date) -> [NichePost] {
         var posts: [NichePost] = []
         var seen = Set<String>()
         var disputed = Set<String>()
@@ -3557,17 +3592,17 @@ enum FirecrawlLocalScraper {
             ))
         }
 
-        let roots = extractEmbeddedJSONBlobs(from: page.html).compactMap {
-            try? JSONSerialization.jsonObject(with: Data($0.utf8))
-        }
+        let primaryOnly: Bool
         var items: [[String: Any]] = []
-        if primaryOnly {
-            guard let rows = primaryVideoRows(roots) else { return [] }
+        switch source {
+        case .ranking(let rows):
+            primaryOnly = true
             items = rows.map { row in
                 let entry = row as? [String: Any] ?? [:]
                 return (entry["item"] as? [String: Any]) ?? entry
             }
-        } else {
+        case .discovery(let roots):
+            primaryOnly = false
             for root in roots { collectVideoItems(in: root, into: &items) }
         }
         var itemsByID: [String: [[String: Any]]] = [:]
@@ -3770,29 +3805,108 @@ enum FirecrawlLocalScraper {
         }
     }
 
-    private static func primaryVideoRows(_ roots: [Any]) -> [Any]? {
-        func list(_ object: [String: Any]) -> [Any]? {
-            guard successfulEnvelope(object) else { return nil }
-            return (object["itemList"] ?? object["item_list"]) as? [Any]
+    private enum PrimaryList {
+        case absent, rejected, selected([Any])
+
+        var rows: [Any] {
+            if case let .selected(rows) = self { return rows }
+            return []
+        }
+
+        func confirmsEmpty(on page: PageResult) -> Bool {
+            switch self {
+            case .selected(let rows): return rows.isEmpty
+            case .rejected: return false
+            case .absent:
+                // Firecrawl can return a JSON endpoint as Markdown when it has no HTML.
+                if page.html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   page.markdown.drop(while: { $0.isWhitespace }).first == "{",
+                   let root = try? JSONSerialization.jsonObject(with: Data(page.markdown.utf8)) {
+                    if case let .selected(rows) = primaryVideoRows([root]) { return rows.isEmpty }
+                    return false
+                }
+                func linksToPost(_ link: String) -> Bool {
+                    guard let url = URL(string: link, relativeTo: URL(string: "https://www.tiktok.com")) else { return false }
+                    return tikTokPermalink(url.absoluteURL) != nil
+                }
+                guard !page.links.contains(where: linksToPost) else { return false }
+                var visible: [String] = []
+                var hasPostLink = false
+                CatalogHTML.visitPageElements(in: page.html) { element in
+                    switch element {
+                    case let .text(text): visible.append(String(text))
+                    case let .tag(name, attributes, _) where name == "a":
+                        hasPostLink = CatalogHTML.attributes(in: attributes)["href"].map(linksToPost) == true
+                    default: break
+                    }
+                    return hasPostLink
+                }
+                guard !hasPostLink else { return false }
+                let texts = [page.markdown, visible.joined(separator: " ")].map {
+                    $0.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                        .trimmingCharacters(in: CharacterSet(charactersIn: ".!")).lowercased()
+                }.filter { !$0.isEmpty }
+                return !texts.isEmpty && texts.allSatisfy { ["no results", "no results found", "no videos found"].contains($0) }
+            }
+        }
+    }
+
+    // Foundation collection equality equates false, 0 and 0.0. Only one supplies an integer measurement.
+    private static func sameJSON(_ left: Any, _ right: Any) -> Bool {
+        switch (left, right) {
+        case let (a as NSNumber, b as NSNumber):
+            guard CFGetTypeID(a) == CFGetTypeID(b) else { return false }
+            if CFGetTypeID(a) == CFBooleanGetTypeID() { return a.boolValue == b.boolValue }
+            return CFNumberIsFloatType(a) == CFNumberIsFloatType(b) && a == b
+        case let (a as String, b as String): return a.utf8.elementsEqual(b.utf8)
+        case let (a as [Any], b as [Any]): return a.elementsEqual(b, by: sameJSON)
+        case let (a as [String: Any], b as [String: Any]):
+            return a.count == b.count && a.allSatisfy { key, value in b[key].map { sameJSON(value, $0) } == true }
+        case (is NSNull, is NSNull): return true
+        default: return false
+        }
+    }
+
+    private static func primaryVideoRows(_ roots: [Any]) -> PrimaryList {
+        let keys = ["itemList", "item_list"]
+        func isSearchContainer(_ object: [String: Any]) -> Bool {
+            object["type"] == nil || object["type"] as? String == "search"
+        }
+        func declaresSearchList(_ object: [String: Any]) -> Bool {
+            isSearchContainer(object) && (object["type"] != nil || !successfulEnvelope(object) ||
+                keys.contains { object[$0] != nil })
+        }
+        func lists(_ object: [String: Any], acceptsDataArray: Bool) -> [[Any]] {
+            guard successfulEnvelope(object), isSearchContainer(object) else { return [] }
+            let nested = object["data"] as? [String: Any]
+            let containers = [object, nested].compactMap { $0 }.filter {
+                successfulEnvelope($0) && isSearchContainer($0)
+            }
+            let values = containers.flatMap { container in keys.compactMap { container[$0] } }
+            var lists = values.compactMap { $0 as? [Any] }
+            guard lists.count == values.count else { return [] }
+            if acceptsDataArray, let rows = object["data"] as? [Any] { lists.append(rows) }
+            return lists
         }
         var scoped: [[Any]] = [], generic: [[Any]] = []
-        var hasSearchScope = false
+        var hasSearchScope = false, hasGenericSource = false
         for case let object as [String: Any] in roots {
             if let scope = object["__DEFAULT_SCOPE__"] as? [String: Any] {
                 for key in ["webapp.search-video", "webapp.search-detail"] {
                     guard let value = scope[key] else { continue }
                     hasSearchScope = true
-                    guard successfulEnvelope(object), let search = value as? [String: Any], successfulEnvelope(search) else { continue }
-                    if let rows = list(search) ?? search["data"] as? [Any]
-                        ?? (search["data"] as? [String: Any]).flatMap(list) { scoped.append(rows) }
+                    guard successfulEnvelope(object), successfulEnvelope(scope), let search = value as? [String: Any] else { continue }
+                    scoped += lists(search, acceptsDataArray: true)
                 }
             }
-            guard successfulEnvelope(object), object["type"] == nil || object["type"] as? String == "search" else { continue }
-            if let rows = list(object) ?? (object["data"] as? [String: Any]).flatMap(list) { generic.append(rows) }
+            guard isSearchContainer(object) else { continue }
+            let data = object["data"] as? [String: Any]
+            if declaresSearchList(object) || data.map(declaresSearchList) == true { hasGenericSource = true }
+            generic += lists(object, acceptsDataArray: false)
         }
         let candidates = hasSearchScope ? scoped : generic
-        guard let rows = candidates.first, candidates.dropFirst().allSatisfy({ (rows as NSArray).isEqual(to: $0) }) else { return nil }
-        return rows
+        guard let rows = candidates.first else { return hasSearchScope || hasGenericSource ? .rejected : .absent }
+        return candidates.dropFirst().allSatisfy { sameJSON(rows, $0) } ? .selected(rows) : .rejected
     }
 
     private static let detailFields: Set<String> = [

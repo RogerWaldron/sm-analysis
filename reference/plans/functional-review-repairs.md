@@ -826,3 +826,16 @@ Build both Swift targets, run the public playlist probe and the repository tests
 Use local transport and a temporary catalog for the entry-point checks. Run the repository checks after repair.
 
 For FP-592, use the discovery operation's start instant and the saved-video refresh's captured check instant. Filter each candidate publication second to the catalog's supported interval through the observation second, inclusive, before checking agreement. Exercise past, equal, future-only, mixed and disputed valid times. Verify a future-only refresh produces zero saved checks and a mixed response still records its views.
+
+## TikTok empty ranking evidence at 78e6191
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-593 | Share the selected primary list between parsing and empty confirmation. Cover a scoped empty, a standalone notice, failed and malformed lists, conflicts and unrelated scripts. Exercise a partial empty write against a seeded catalog. |
+| FP-594 | Compare candidate JSON recursively with discrete numbers, booleans and floating-point numbers distinguished. Check both script orders, matching lists, measured zero and a conflicting identity. |
+| FP-595 | Carry confirmed emptiness of the original query to the ranked projection separately from discovery success. Verify related posts remain usable for both missing and explicitly empty original searches. |
+| FP-596 | Validate synchronous scrape completion, supplied success and target HTTP status before parsing. Exercise explicit failure, malformed controls, incomplete responses and successful legacy and transformed responses through the ranking entry point. |
+
+Run the catalog regressions and repository checks. Record observed outcomes in the audit.
+
+For FP-597, apply the generic type check at the list's own container. Use a seeded 100-post window to check rejected nested recommendations and a genuine nested search replay. Verify the original members and pruning count.

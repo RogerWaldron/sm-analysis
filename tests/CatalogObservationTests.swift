@@ -1079,3 +1079,148 @@ extension CatalogTests {
         }
     }
 }
+
+extension CatalogTests {
+    @MainActor static func testTikTokEmptyRankingProvenance() async throws {
+        let empty = try tikHTML(["itemList": [] as [Any]])
+        let scoped = try tikHTML(["__DEFAULT_SCOPE__": ["webapp.search-video": ["data": ["item_list": [] as [Any]]]]])
+        let other = try tikHTML(["type": "recommendation", "itemList": [] as [Any]])
+        let failed = try tikHTML(["statusCode": 1, "itemList": [] as [Any]])
+        let malformed = try tikHTML(["itemList": [42]])
+        let notice = "<p>No videos found.</p>"
+        let ambiguous = try tikHTML(["itemList": [] as [Any], "item_list": [42]])
+        let valid = try tikHTML(["itemList": [tikItem(10_000_000_001)]])
+        let cases = [(empty, true), (scoped, true), (notice, true), (scoped + other, true),
+                     (other, false), ("<script>{\"itemList\":[]}</script>", false),
+                     (failed + notice, false), (malformed + notice, false), (ambiguous, false),
+                     (empty + valid, false), (valid + empty, false),
+                     ("<a href='/@owner/video/10000000001'><img></a>" + notice, false),
+                     ("<main>Try again later</main><aside>No results found</aside>", false)]
+        for (markdown, confirmed) in [(#"{"itemList":[]}"#, true),
+            (#"{"itemList":[{"id":"10000000001","author":{"uniqueId":"author"},"video":{}}]}"#, false)] {
+            let outcome = try await FirecrawlLocalScraper.scrapeTopicVideosResult(topic: searchTopic, includeRelated: false,
+                localBaseURL: "http://fixture.invalid") { request in
+                let data = try JSONSerialization.data(withJSONObject: ["data": ["markdown": markdown]])
+                return (data, makeHTTPResponse(url: try require(request.url)))
+            }
+            try expectEqual(outcome.primaryRankCount, 0)
+            try expectEqual((try? outcome.windowScrape)?.posts.count, confirmed ? 0 : nil)
+        }
+        try await withCatalog { _, runner in
+            let seed = try await tikRanking(valid).windowScrape
+            try await saveTikRanks(seed.posts, time: 1000, runner: runner)
+            for (page, accepted) in cases {
+                let outcome = try await tikRanking(page)
+                try expectEqual(outcome.collectionSucceeded, accepted)
+                if let window = try? outcome.windowScrape {
+                    try expect(accepted, "Unverified empty window reached the writer")
+                    try expectEqual(window.posts.count, 0)
+                    try expectEqual(window.isComplete, false)
+                    try await saveTikRanks(window.posts, complete: window.isComplete, runner: runner)
+                } else {
+                    try expect(!accepted, "Confirmed empty ranking failed")
+                }
+            }
+            let library = try await CatalogClient.fetchLibrary(runner: runner)
+            try expectEqual(library.videos.first?.membership(forTerm: searchTopic, window: .tiktok)?.currentRank, 1)
+        }
+    }
+
+    @MainActor static func testTikTokRankingListAgreement() async throws {
+        func page(_ count: String) -> String {
+            #"<script type="application/json">{"itemList":[{"id":"10000000001","author":{"uniqueId":"owner"},"video":{},"stats":{"playCount":\#(count)}}]}</script>"#
+        }
+        let measured = page("0")
+        for token in ["false", "0.0", "1e-400"] {
+            let sparse = page(token)
+            for html in [sparse + measured, measured + sparse] {
+                let outcome = try await tikRanking(html)
+                try expect((try? outcome.windowScrape) == nil, "Type-disputed count reached the ranked writer")
+            }
+        }
+        try await withCatalog { _, runner in
+            let window = try await tikRanking(measured + measured).windowScrape
+            try expectEqual(window.posts.map(\.views), [0])
+            try await saveTikRanks(window.posts, runner: runner)
+            let library = try await CatalogClient.fetchLibrary(runner: runner)
+            try expectEqual(library.videos.first?.views, 0)
+        }
+    }
+
+    static func testTikTokRelatedWindowEvidence() async throws {
+        let related = try tikHTML(["itemList": [tikItem(20_000_000_001)]])
+        let empty = try tikHTML(["itemList": [] as [Any]])
+        for (original, accepted, missDiscover) in [("<p>Search unavailable</p>", false, false), (empty, true, false),
+                                                   (empty, true, true)] {
+            let outcome = try await FirecrawlLocalScraper.scrapeTopicVideosResult(topic: searchTopic, targetCount: 21,
+                localBaseURL: "http://fixture.invalid") { request in
+                let url = try require(request.url)
+                guard url.path == "/v2/scrape", let payload = request.httpBody,
+                      let fields = try JSONSerialization.jsonObject(with: payload) as? [String: Any],
+                      let target = fields["url"] as? String else { return (Data(), makeHTTPResponse(url: url, status: 404)) }
+                let query = URLComponents(string: target)?.queryItems?.first { $0.name == "q" }?.value
+                if missDiscover && target.contains("/discover/") { return (Data(), makeHTTPResponse(url: url, status: 503)) }
+                let html = query == searchTopic ? original : related
+                let data = try JSONSerialization.data(withJSONObject: ["data": ["html": html]])
+                return (data, makeHTTPResponse(url: url))
+            }
+            try expectEqual(outcome.posts.map(\.postId), ["20000000001"])
+            try expectEqual(outcome.collectionSucceeded, !missDiscover)
+            try expectEqual((try? outcome.windowScrape)?.posts.count, accepted ? 0 : nil)
+        }
+    }
+
+    static func testTikTokScrapeCompletionControls() async throws {
+        let cases: [(Int, String, Bool)] = [
+            (200, #"{"data":{"markdown":"No results found"}}"#, true),
+            (201, #"{"success":true,"data":{"markdown":"No results found","metadata":{"statusCode":"203"}}}"#, true),
+            (200, #"{"success":"false","data":{"markdown":"No results found"}}"#, false),
+            (200, #"{"success":1,"data":{"markdown":"No results found"}}"#, false),
+            (200, #"{"data":{"markdown":"No results found","metadata":{"statusCode":"403"}}}"#, false),
+            (200, #"{"data":{"markdown":"No results found","metadata":{"statusCode":206}}}"#, false),
+            (200, #"{"data":{"markdown":"No results found","metadata":{"statusCode":200.0}}}"#, false),
+            (202, #"{"data":{"markdown":"No results found"}}"#, false),
+            (206, #"{"data":{"markdown":"No results found"}}"#, false)
+        ]
+        for (status, raw, accepted) in cases {
+            do {
+                let outcome = try await FirecrawlLocalScraper.scrapeTopicVideosResult(topic: searchTopic, includeRelated: false,
+                    localBaseURL: "http://fixture.invalid") { req in
+                    (Data(raw.utf8), makeHTTPResponse(url: try require(req.url), status: status))
+                }
+                try expect(accepted, "Incomplete scrape authorized an empty ranking")
+                try expectEqual(try outcome.windowScrape.posts.count, 0)
+            } catch is FirecrawlError { try expect(!accepted, "Complete scrape was rejected") }
+        }
+    }
+}
+
+extension CatalogTests {
+    @MainActor static func testTikTokNestedRankingOwnership() async throws {
+        let original = (0..<100).map { tikItem(10_000_000_000 + $0) }
+        let related = (0..<100).map { tikItem(20_000_000_000 + $0) }
+        let nestedSearch = try tikHTML(["data": ["type": "search", "itemList": original]])
+        try await withCatalog { _, runner in
+            let seed = try await tikRanking(nestedSearch).windowScrape
+            try expectEqual(seed.isComplete, true)
+            try await saveTikRanks(seed.posts, complete: true, time: 1000, runner: runner)
+            for rows in [related, []] {
+                let list: [String: Any] = ["type": "recommendation", "itemList": rows]
+                for object in [["data": list], ["__DEFAULT_SCOPE__": ["webapp.search-video": ["data": list]]]] as [[String: Any]] {
+                    let outcome = try await tikRanking(tikHTML(object))
+                    if let window = try? outcome.windowScrape {
+                        try await saveTikRanks(window.posts, complete: window.isComplete, runner: runner)
+                        throw TestFailure(description: "Nested recommendations authorized a ranking write")
+                    }
+                }
+            }
+            let mixed = try tikHTML(["type": "search", "itemList": original,
+                                     "data": ["type": "recommendation", "itemList": related]])
+            let retry = try await tikRanking(mixed).windowScrape
+            try expectEqual(retry.posts.map(\.postId), seed.posts.map(\.postId))
+            try await saveTikRanks(retry.posts, complete: retry.isComplete, runner: runner)
+            let library = try await CatalogClient.fetchLibrary(runner: runner)
+            try expectEqual(Set(library.videos.map(\.postId)), Set(seed.posts.map(\.postId)))
+        }
+    }
+}
