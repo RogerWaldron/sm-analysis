@@ -775,6 +775,7 @@ final class CatalogStore {
         )
     }
 
+    @discardableResult
     func tagVideo(
         _ video: Video,
         brand: String?,
@@ -782,19 +783,22 @@ final class CatalogStore {
         hook: String?,
         cta: String?,
         deconstruction: CreativeDeconstruction?
-    ) async throws {
-        try await mutateAndReload {
-            try await CatalogClient.tagVideo(
-                video,
-                brand: brand,
-                format: format,
-                hook: hook,
-                cta: cta,
-                deconstruction: deconstruction,
-                runner: cliRunner
-            )
+    ) async throws -> CreativeTagReceipt {
+        try await CatalogClient.tagVideo(video, brand: brand, format: format, hook: hook, cta: cta,
+                                         deconstruction: deconstruction, runner: cliRunner)
+        do {
+            try await Task { try await reload() }.value
+        } catch {
+            return CreativeTagReceipt(warning: "Library refresh failed. " + error.localizedDescription)
         }
-        if deconstruction != nil { _ = try publishSavedLesson(for: video.postKey) }
+        if deconstruction != nil {
+            do {
+                _ = try publishSavedLesson(for: video.postKey, expectedMovie: video.moviePath)
+            } catch {
+                return CreativeTagReceipt(warning: error.localizedDescription)
+            }
+        }
+        return CreativeTagReceipt()
     }
 
     func reconcileLesson(for post: PostKey) async throws {
@@ -804,14 +808,18 @@ final class CatalogStore {
         }
     }
 
-    private func publishSavedLesson(for post: PostKey) throws -> Bool {
+    private func publishSavedLesson(for post: PostKey, expectedMovie: String? = nil) throws -> Bool {
         guard let current = library.videos.first(where: { $0.postKey == post }), let saved = current.deconstruction else {
             throw NSError(domain: "SMAnalysis", code: 1, userInfo: [NSLocalizedDescriptionKey: "No saved analysis is available for this post."])
+        }
+        guard current.analysisForCurrentMovie != nil, expectedMovie == nil || expectedMovie == current.moviePath else {
+            throw NSError(domain: "SMAnalysis", code: 1, userInfo: [NSLocalizedDescriptionKey:
+                "The attachment changed. The lesson file was left untouched."])
         }
         do { return try CreativeDeconstructor.persistIntoLessonJSON(for: current, deconstruction: saved) }
         catch {
             throw NSError(domain: "SMAnalysis", code: 1, userInfo: [NSLocalizedDescriptionKey:
-                "Analysis saved to the catalog. Could not update lesson.json: " + error.localizedDescription])
+                "Could not update lesson.json: " + error.localizedDescription])
         }
     }
 

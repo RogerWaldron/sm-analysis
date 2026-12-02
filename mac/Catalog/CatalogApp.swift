@@ -904,7 +904,7 @@ struct CatalogView: View {
         hook: String?,
         cta: String?,
         deconstruction: CreativeDeconstruction?
-    ) async throws {
+    ) async throws -> CreativeTagReceipt {
         try await store.tagVideo(video, brand: brand, format: format, hook: hook, cta: cta, deconstruction: deconstruction)
     }
 
@@ -964,7 +964,7 @@ private struct Inspector: View {
     let attach: () -> Void
     let toggleAd: (AdOverrideState) -> Void
     let onDownloadVideo: (Video) async throws -> MediaDownloadReceipt
-    let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> Void
+    let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> CreativeTagReceipt
     let onReconcileLesson: @MainActor (PostKey) async throws -> Void
     let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
     var onToggleFavorite: ((Video, Bool) async throws -> Void)? = nil

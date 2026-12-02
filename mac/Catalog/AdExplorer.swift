@@ -27,7 +27,7 @@ struct AdExplorerView: View {
     @Binding var selectedTopic: String?
     let onDownloadAd: AdExplorerCoordinator.Download
     let onAttachMovie: (PostKey, URL) -> Void
-    let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> Void
+    let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> CreativeTagReceipt
     let onReconcileLesson: @MainActor (PostKey) async throws -> Void
     let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
     let onSetTracking: (CreatorHandle, Platform, Bool, Bool) async throws -> Void
@@ -577,7 +577,7 @@ private struct AdInspector: View {
     let authHeader: String?
     let download: () -> Void
     let attach: () -> Void
-    let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> Void
+    let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> CreativeTagReceipt
     let onReconcileLesson: @MainActor (PostKey) async throws -> Void
     let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
     let onSetTracking: (Bool, Bool) async throws -> Void
@@ -920,8 +920,9 @@ private struct AdInspector: View {
         Task {
             defer { localBusy = false }
             do {
-                try await onTagVideo(video, changes[\.brand], changes[\.format], changes[\.hook], changes[\.cta], nil)
+                let receipt = try await onTagVideo(video, changes[\.brand], changes[\.format], changes[\.hook], changes[\.cta], nil)
                 inspectorMessage = "Saved tags."
+                inspectorError = receipt.warning
             } catch {
                 pendingTags.removeAll()
                 inspectorError = error.localizedDescription
@@ -945,7 +946,7 @@ private struct AdInspector: View {
                 }
                 let decon = try await CreativeDeconstructor.deconstruct(video: video)
                 guard input == editedTags else { return }
-                try await onTagVideo(
+                let receipt = try await onTagVideo(
                     video,
                     brand,
                     decon.creativeFormat,
@@ -954,6 +955,7 @@ private struct AdInspector: View {
                     decon
                 )
                 inspectorMessage = decon.generatedByModel ? "Deconstructed with Apple Intelligence." : "Deconstructed locally."
+                inspectorError = receipt.warning
             } catch {
                 inspectorError = error.localizedDescription
             }

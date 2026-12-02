@@ -489,10 +489,8 @@ extension CatalogTests {
             } catch is CocoaError {}
             try expectEqual(try Data(contentsOf: sidecar), original)
             try Data("{".utf8).write(to: sidecar)
-            do {
-                try await store.tagVideo(video, brand:nil, format:nil, hook:nil, cta:nil, deconstruction:analysis)
-                throw TestFailure(description: "Sidecar failure was hidden")
-            } catch let error as NSError where error.localizedDescription.contains("saved to the catalog") {}
+            let receipt = try await store.tagVideo(video, brand:nil, format:nil, hook:nil, cta:nil, deconstruction:analysis)
+            try expect(receipt.warning?.contains("lesson.json") == true, "Sidecar failure was hidden")
             let saved = try require(try await CatalogClient.fetchLibrary(runner: runner).videos.first)
             try expectEqual(saved.deconstruction, analysis)
             try original.write(to: sidecar)
@@ -6618,7 +6616,7 @@ extension CatalogTests {
         let batch = BatchDeconstructionRunner()
         let deps = BatchDeconstructionDependencies(downloadVideo: download, latestVideo: { _ in post },
             deconstruct: { _ in throw TestFailure(description: "Unexpected analysis") },
-            reconcileLesson: { _ in }, tagVideo: { _, _ in })
+            reconcileLesson: { _ in }, tagVideo: { _, _ in CreativeTagReceipt() })
         await batch.start(videos: [post], dependencies: deps)?.value
         guard case .finished(0, 0, true, _) = batch.state else { throw TestFailure(description: "Picker dismissal counted as failure") }
         try expectEqual(selections, 2)
@@ -6643,7 +6641,7 @@ extension CatalogTests {
             default: throw URLError(.resourceUnavailable)
             }
         }, latestVideo: { library[$0] }, deconstruct: { post in await attempts.append(post.id); return analysis }, reconcileLesson: { _ in },
-        tagVideo: { post, _ in saved.append(post.id) })
+        tagVideo: { post, _ in saved.append(post.id); return CreativeTagReceipt() })
         await runner.start(videos: posts, dependencies: deps)?.value
         let analyzed = await attempts.snapshot()
         try expectEqual(analyzed, [posts[0].id])
@@ -6652,6 +6650,378 @@ extension CatalogTests {
         for detail in ["tiktok:101", "export unavailable", "/102/source.mp4", "reload unavailable", "no attachment",
                        "tiktok:103", URLError(.resourceUnavailable).localizedDescription] {
             try expect(summary.contains(detail), summary)
+        }
+    }
+}
+
+extension CatalogTests {
+    static func testCreativeOpeningFrames() async throws {
+        let asset = AVURLAsset(url: URL(fileURLWithPath: "fixtures/role-study.mp4"))
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        let late = try await generator.image(at: CMTime(seconds: 3.2, preferredTimescale: 600))
+        try expect(late.actualTime.seconds >= 3, "Fixture has no post-opening frame")
+        let early = try await generator.image(at: .zero)
+        var actual = [early.actualTime, CMTime(seconds: 2.99, preferredTimescale: 600),
+                      CMTime(seconds: 3, preferredTimescale: 600), late.actualTime]
+        var requests: [Double] = []
+        var recognized = 0
+        let lines = try await CreativeDeconstructor.openingOCR { requested in
+            requests.append(requested.seconds)
+            let time = actual.removeFirst()
+            return (time.seconds >= 3 ? late.image : early.image, time)
+        } recognize: { _ in
+            recognized += 1
+            return ["Shared", "line \(recognized)"]
+        }
+        try expectEqual(requests.count, 4)
+        try expect(requests.allSatisfy { $0 >= 0 && $0 < 3 }, "Out-of-window frame requested")
+        try expectEqual(lines, ["Shared", "line 1", "line 2"])
+        var frames = 0
+        let bounded = try await CreativeDeconstructor.openingOCR { _ in
+            frames += 1
+            return early
+        } recognize: { _ in (1...14).map { "Line \($0)" } }
+        try expectEqual(frames, 1)
+        try expectEqual(bounded, (1...12).map { "Line \($0)" })
+    }
+
+    static func testCreativeFallbackEvidence() throws {
+        for title in ["Happy pottery", "Country walks", "Poverty in Appalachia", "Demographics", ""] {
+            let video = try metricVideo("42", ["title": title])
+            let result = CreativeDeconstructor.deterministicFallback(video: video, ocrLines: [], speech: CreativeSpeech())
+            try expectEqual([result.hookType, result.creativeFormat, result.cta, result.appRevealTiming],
+                            ["Other", "Other", "None detected", "Not explicitly detected"], title)
+        }
+        let video = try metricVideo("42", ["title": "Link in"])
+        let split = CreativeDeconstructor.deterministicFallback(video: video, ocrLines: ["bio"], speech: CreativeSpeech())
+        try expectEqual(split.cta, "None detected")
+        for (line, hook, cta) in [("POV: Try it free!", "POV", "Try it free"),
+                                 ("Learn how to paint. Link in bio.", "Tutorial", "Link in bio"),
+                                 ("Struggling? Download the app.", "Problem / Agitation", "Download the app"),
+                                 ("App screen demo", "Demo-first", "None detected"),
+                                 ("Try it today", "Other", "Try it today"),
+                                 ("Try it for free", "Other", "Try it for free"),
+                                 ("DOWNLOAD NOW", "Other", "DOWNLOAD NOW")] {
+            let result = CreativeDeconstructor.deterministicFallback(video: video, ocrLines: [line], speech: CreativeSpeech())
+            try expectEqual([result.hookType, result.cta], [hook, cta])
+            if line == "App screen demo" {
+                try expectEqual(result.creativeFormat, "App screen demo")
+                try expectEqual(result.appRevealTiming, "Mentioned in opening")
+            }
+        }
+    }
+
+    static func testCreativeTimedSpeech() throws {
+        let video = try metricVideo("42", ["title": "Tea"])
+        let transcript = "First words. Download the app."
+        let speech = CreativeSpeech(transcript: transcript, segments: [
+            (-1, "invalid"), (0, "First"), (2.99, "words."), (3, "Download"), (12, "the app.")
+        ])
+        let early = CreativeDeconstructor.deterministicFallback(video: video, ocrLines: [], speech: speech)
+        try expectEqual(early.hookSummary, "Opening spoken line: \"First words.\"")
+        try expectEqual(early.transcriptExcerpt, transcript)
+        try expectEqual(early.cta, "Download the app")
+        try expectEqual(early.appRevealTiming, "Not explicitly detected")
+        let late = CreativeSpeech(transcript: "POV: Download the app", segments: [(12, "POV: Download the app")])
+        let result = CreativeDeconstructor.deterministicFallback(video: video, ocrLines: [], speech: late)
+        try expectEqual(result.hookSummary, CreativeDeconstruction.noOpeningSummary)
+        try expectEqual(result.summaryForCopy, nil)
+        try expectEqual(result.hookType, "Other")
+        try expectEqual(result.transcriptExcerpt, "POV: Download the app")
+    }
+
+    static func testCreativeMediaPrerequisites() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let text = root.appending(path: "clip.mov")
+        try Data("not a movie".utf8).write(to: text)
+        let audio = root.appending(path: "silence.caf")
+        do {
+            let format = try require(AVAudioFormat(standardFormatWithSampleRate: 8_000, channels: 1))
+            let file = try AVAudioFile(forWriting: audio, settings: format.settings)
+            let buffer = try require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 800))
+            buffer.frameLength = 800
+            try file.write(from: buffer)
+        }
+        let stages = RecordingBox<String>()
+        for url in [audio, text, URL(fileURLWithPath: "fixtures/role-study.mp4")] {
+            let video = try metricVideo("42", ["moviePath": url.path, "downloaded": true])
+            do {
+                let result = try await CreativeDeconstructor.deconstruct(video: video, openingText: { _ in
+                    await stages.append("OCR")
+                    return ["Intro"]
+                }, speech: { _ in await stages.append("Speech"); return CreativeSpeech() },
+                analysis: { video, lines, speech in
+                    await stages.append("Analysis")
+                    return CreativeDeconstructor.deterministicFallback(video: video, ocrLines: lines, speech: speech)
+                })
+                try expectEqual(url.lastPathComponent, "role-study.mp4")
+                try expectEqual(result.onScreenHookText, ["Intro"])
+            } catch let failure as TestFailure { throw failure }
+            catch { try expect([audio, text].contains(url), error.localizedDescription) }
+        }
+        try expectEqual(await stages.snapshot(), ["OCR", "Analysis"])
+    }
+
+    static func testCreativeCancellationBoundaries() async throws {
+        let video = try metricVideo("42", ["downloaded": true, "moviePath": URL(fileURLWithPath: "fixtures/role-study.mp4").path])
+        let effects = RecordingBox<String>()
+        let task = Task {
+            try await CreativeDeconstructor.deconstruct(video: video, openingText: { _ in
+                await effects.append("OCR")
+                withUnsafeCurrentTask { $0?.cancel() }
+                return ["partial"]
+            }, speech: { _ in await effects.append("Speech"); return CreativeSpeech() },
+            analysis: { video, lines, speech in
+                await effects.append("Analysis")
+                return CreativeDeconstructor.deterministicFallback(video: video, ocrLines: lines, speech: speech)
+            })
+        }
+        do { _ = try await task.value; throw TestFailure(description: "Cancelled analysis returned success") }
+        catch is CancellationError {}
+        try expectEqual(await effects.snapshot(), ["OCR"])
+
+        let notStarted = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await CreativeDeconstructor.deconstruct(video: metricVideo("missing", [:]))
+        }
+        do { _ = try await notStarted.value; throw TestFailure(description: "Cancelled task tried to open media") }
+        catch is CancellationError {}
+
+        let (callbacks, registered) = AsyncStream<@Sendable (CreativeSpeech) -> Void>.makeStream()
+        let (cancellations, cancelled) = AsyncStream<Bool>.makeStream()
+        let waiter = Task {
+            try await CreativeDeconstructor.recognizeSpeech { finish in
+                registered.yield(finish)
+                return { cancelled.yield(true); cancelled.finish() }
+            }
+        }
+        var iterator = callbacks.makeAsyncIterator()
+        let lateCompletion = try require(await iterator.next())
+        // Release even a broken waiter, so a regression reports a failure instead of hanging the suite.
+        let callbackNeeded = Task {
+            do { try await Task.sleep(for: .seconds(2)) } catch { return false }
+            lateCompletion(CreativeSpeech(transcript: "timeout"))
+            return true
+        }
+        defer { callbackNeeded.cancel() }
+        waiter.cancel()
+        do { _ = try await waiter.value; throw TestFailure(description: "Cancelled recognition returned speech") }
+        catch is CancellationError {}
+        callbackNeeded.cancel()
+        try expectEqual(await callbackNeeded.value, false, "Cancellation waited for a provider callback")
+        var stops = cancellations.makeAsyncIterator()
+        try expectEqual(await stops.next(), true)
+        lateCompletion(CreativeSpeech(transcript: "late"))
+        registered.finish()
+    }
+
+    static func testCreativeLessonOwnershipFields() throws {
+        try withDirectory { root in
+            let video = try metricVideo("42", ["moviePath": root.appending(path: "source.mp4").path, "downloaded": true])
+            let analysis = CreativeDeconstructor.deterministicFallback(video: video, ocrLines: ["Intro"], speech: CreativeSpeech())
+            let lesson = root.appending(path: "lesson.json")
+            for (field, expected) in [("movie", "source.mp4"), ("postId", "42"), ("platform", "tiktok")] {
+                for value: Any? in [nil, expected, "other", NSNull(), 42, ["other"]] {
+                    var object: [String: Any] = ["recordingId": "tiktok:42", "marker": "keep"]
+                    object[field] = value
+                    let initial = try JSONSerialization.data(withJSONObject: object)
+                    try initial.write(to: lesson)
+                    let admissible = value == nil || value as? String == expected
+                    let published = try CreativeDeconstructor.persistIntoLessonJSON(for: video, deconstruction: analysis)
+                    try expectEqual(published, admissible, field)
+                    try expectEqual(try Data(contentsOf: lesson) != initial, admissible, field)
+                }
+            }
+        }
+    }
+}
+
+extension CatalogTests {
+    @MainActor static func testCreativeBatchCurrentEvidence() async throws {
+        let waiting = try metricVideo("41", [:])
+        let downloading = try metricVideo("42", [:])
+        let analysis = CreativeDeconstructor.deterministicFallback(video: waiting, ocrLines: ["Intro"], speech: CreativeSpeech())
+        let raw = String(decoding: try JSONEncoder().encode(analysis), as: UTF8.self)
+        func saved(_ video: Video) throws -> Video {
+            try metricVideo(video.postId, ["moviePath": "/unused/\(video.postId).mov", "downloaded": true, "deconstructionJson": raw])
+        }
+        let savedFirst = try saved(waiting), savedSecond = try saved(downloading)
+        var current = [waiting.id: savedFirst, downloading.id: downloading]
+        var downloads: [PostKey] = []
+        let deps = BatchDeconstructionDependencies(downloadVideo: { video in
+            downloads.append(video.id)
+            current[video.id] = savedSecond
+            return MediaDownloadReceipt(savedPath: "/unused/42.mov")
+        }, latestVideo: { current[$0] }, deconstruct: { _ in throw TestFailure(description: "Regenerated current analysis") },
+        reconcileLesson: { _ in throw TestFailure(description: "Tried to publish a nonexistent lesson") },
+        tagVideo: { _, _ in throw TestFailure(description: "Rewrote saved analysis") })
+        let runner = BatchDeconstructionRunner()
+        await runner.start(videos: [waiting, downloading], dependencies: deps)?.value
+        guard case .finished(2, 0, false, _) = runner.state else { throw TestFailure(description: "\(runner.state)") }
+        try expectEqual(downloads, [downloading.id])
+    }
+
+    @MainActor static func testCreativeBatchCancellationBeforeSave() async throws {
+        let video = try metricVideo("42", ["downloaded": true, "moviePath": "/fixture/clip.mov"])
+        let gate = AsyncGate()
+        var writes = 0
+        let deps = BatchDeconstructionDependencies(downloadVideo: { _ in throw TestFailure(description: "Unexpected download") },
+            latestVideo: { _ in video }, deconstruct: { video in
+                try? await gate.signalStartedAndWait()
+                return CreativeDeconstructor.deterministicFallback(video: video, ocrLines: ["late"], speech: CreativeSpeech())
+            }, reconcileLesson: { _ in throw TestFailure(description: "Unexpected publication") },
+            tagVideo: { _, _ in writes += 1; return CreativeTagReceipt() })
+        let batch = BatchDeconstructionRunner()
+        let task = try require(batch.start(videos: [video], dependencies: deps))
+        await gate.waitUntilStarted()
+        batch.cancel()
+        await task.value
+        try expectEqual(writes, 0)
+        guard case .finished(0, 0, true, _) = batch.state else { throw TestFailure(description: "\(batch.state)") }
+    }
+
+    @MainActor static func testCreativeBatchRankingAndLimit() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = try metricVideo("40", [:])
+        let analysis = CreativeDeconstructor.deterministicFallback(video: first, ocrLines: ["Intro"], speech: CreativeSpeech())
+        let raw = String(decoding: try JSONEncoder().encode(analysis), as: UTF8.self)
+        var ranking: [Video] = []
+        for id in ["44", "42", "46", "41", "43", "45"] {
+            let folder = root.appending(path: id)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            var fields: [String: Any] = ["moviePath": folder.appending(path: "source.mp4").path, "downloaded": true]
+            if ranking.count < 5 {
+                fields["deconstructionJson"] = raw
+                try JSONSerialization.data(withJSONObject: ["recordingId": "tiktok:" + id]).write(to: folder.appending(path: "lesson.json"))
+            }
+            ranking.append(try metricVideo(id, fields))
+        }
+        let displayed = ranking
+        let latest = Dictionary(uniqueKeysWithValues: ranking.reversed().map { ($0.id, $0) })
+        var effects: [PostKey] = []
+        let deps = BatchDeconstructionDependencies(downloadVideo: { _ in throw TestFailure(description: "Unexpected download") },
+            latestVideo: { latest[$0] },
+            deconstruct: { _ in throw TestFailure(description: "Ran sixth item") },
+            reconcileLesson: { effects.append($0) }, tagVideo: { _, _ in throw TestFailure(description: "Unexpected write") })
+        let runner = BatchDeconstructionRunner()
+        try expect(runner.start(videos: displayed, limit: 0, dependencies: deps) == nil, "Zero-limit batch started")
+        let task = runner.start(videos: displayed, limit: 5, dependencies: deps)
+        await task?.value
+        guard case .finished(5, 0, false, _) = runner.state else { throw TestFailure(description: "\(runner.state)") }
+        try expectEqual(effects, displayed.prefix(5).map(\.id))
+    }
+
+    @MainActor static func testCreativeSaveReceipts() async throws {
+        try await withCatalog { store, runner in
+            let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let movie = root.appending(path: "source.mp4")
+            try Data([42]).write(to: movie)
+            let check: [String: Any] = ["platform": "tiktok", "creator": "alice", "source": "fixture", "checkedAt": 100,
+                "status": "complete", "videos": [["postId": "42", "moviePath": movie.path]]]
+            try await store.recordRawCheck(JSONSerialization.data(withJSONObject: check))
+            let video = try require(store.library.videos.first)
+            let analysis = CreativeDeconstructor.deterministicFallback(video: video, ocrLines: ["Intro"], speech: CreativeSpeech())
+            let suite = UUID().uuidString, defaults = try require(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let unavailable = CatalogStore(cliRunner: { args in
+                if args == ["library"] { throw CocoaError(.fileReadUnknown) }
+                return try await runner(args)
+            }, defaults: defaults)
+            let receipt = try await unavailable.tagVideo(video, brand: nil, format: nil, hook: nil, cta: nil, deconstruction: analysis)
+            guard case .savedWithWarnings(let message) = receipt.analysisStatus(generatedByModel: false) else {
+                throw TestFailure(description: "Inspector hid the saved analysis")
+            }
+            try expect(message.contains("Analysis saved to the catalog.") && message.contains("Library refresh failed"), message)
+            try expectEqual(try await CatalogClient.fetchLibrary(runner: runner).videos.first?.deconstruction, analysis)
+
+            let lesson = root.appending(path: "lesson.json")
+            try Data("{".utf8).write(to: lesson)
+            var deps = store.batchDeconstruction(in: .anonymous) { _ in throw TestFailure(description: "Unexpected download") }
+            deps.deconstruct = { _ in analysis }
+            let batch = BatchDeconstructionRunner()
+            await batch.start(videos: [video], dependencies: deps)?.value
+            guard case .finished(1, 0, false, let summary) = batch.state else { throw TestFailure(description: "\(batch.state)") }
+            try expect(summary.contains("tiktok:42 analysis saved") && summary.contains("lesson.json"), summary)
+            try expectEqual(try Data(contentsOf: lesson), Data("{".utf8))
+        }
+    }
+
+    @MainActor static func testCreativeAttachmentPreconditions() async throws {
+        try await withCatalog { store, runner in
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appending(path: UUID().uuidString)
+            try fm.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: root) }
+            let media = root.appending(path: "media")
+            try fm.createDirectory(at: media, withIntermediateDirectories: true)
+            let check: [String: Any] = ["platform": "tiktok", "creator": "alice", "source": "fixture", "checkedAt": 100,
+                "status": "complete", "videos": [["postId": "42"], ["postId": "43"]]]
+            _ = try await runner(["media-folder", media.path])
+            try await store.recordRawCheck(JSONSerialization.data(withJSONObject: check))
+            let original = root.appending(path: "clip.mov ")
+            let replacement = root.appending(path: "clip.mov")
+            try Data([42]).write(to: original)
+            try Data([7]).write(to: replacement)
+            func attach(_ url: URL) async throws {
+                _ = try await runner(["attach-movie", "42", url.path])
+            }
+            try await attach(original)
+            try await store.reload()
+            let video = try require(store.library.videos.first { $0.postId == "42" })
+            let actual = try require(video.localMedia.fileURL)
+            try expectEqual(actual.lastPathComponent, "clip.mov ")
+            try expectEqual(try Data(contentsOf: actual), Data([42]))
+            let analysis = CreativeDeconstructor.deterministicFallback(video: video, ocrLines: ["Original transcript"], speech: CreativeSpeech())
+            let lesson = root.appending(path: "lesson.json")
+            let initial = try JSONSerialization.data(withJSONObject: ["recordingId": "tiktok:42", "movie": "clip.mov"])
+            try initial.write(to: lesson)
+            try await attach(replacement)
+            do {
+                try await store.tagVideo(video, brand: nil, format: nil, hook: "Wrong tag", cta: nil, deconstruction: analysis)
+                throw TestFailure(description: "Saved analysis from the replaced attachment")
+            } catch let failure as TestFailure { throw failure }
+            catch { try expect(error.localizedDescription.contains("attachment changed"), error.localizedDescription) }
+            try await store.reload()
+            let rejected = try require(store.library.videos.first { $0.id == video.id })
+            try expectEqual(rejected.deconstruction, nil)
+            try expectEqual(rejected.hookType, nil)
+            try expectEqual(try Data(contentsOf: lesson), initial)
+
+            try await attach(original)
+            let suite = UUID().uuidString, defaults = try require(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let relinking = CatalogStore(cliRunner: { args in
+                let result = try await runner(args)
+                if args.first == "tag-video" { _ = try await runner(["attach-movie", "42", replacement.path]) }
+                return result
+            }, defaults: defaults)
+            let receipt = try await relinking.tagVideo(video, brand: nil, format: nil, hook: nil, cta: nil, deconstruction: analysis)
+            try expect(receipt.warning?.contains("attachment changed") == true, "Did not report relink after commit")
+            let changed = try require(relinking.library.videos.first { $0.id == video.id })
+            try expectEqual(changed.deconstruction, analysis)
+            try expect(!CreativeDeconstructor.needsLessonPublication(changed), "Offered old analysis to the replacement lesson")
+            do {
+                try await relinking.reconcileLesson(for: video.id)
+                throw TestFailure(description: "Published the old transcript on retry")
+            } catch let failure as TestFailure { throw failure }
+            catch { try expect(error.localizedDescription.contains("attachment changed"), error.localizedDescription) }
+            try expectEqual(try Data(contentsOf: lesson), initial)
+
+            try Data([43]).write(to: media.appending(path: "43.mp4"))
+            try await store.reload()
+            let discovered = try require(store.library.videos.first { $0.postId == "43" })
+            try expectEqual(discovered.localMedia.fileURL?.lastPathComponent, "43.mp4")
+            let accepted = try await store.tagVideo(discovered, brand: nil, format: nil, hook: "Demo", cta: nil, deconstruction: analysis)
+            try expectEqual(accepted.warning, nil)
+            try expectEqual(store.library.videos.first { $0.id == discovered.id }?.hookType, "Demo")
         }
     }
 }

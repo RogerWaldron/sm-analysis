@@ -271,7 +271,7 @@ struct SearchTermDashboardView: View {
     let onFetchFollowers: (Platform, [CreatorHandle]) async throws -> Int
     let batchDeconstruction: @MainActor (SessionDataScope) -> BatchDeconstructionDependencies
     let onDownloadVideo: (Video) async throws -> MediaDownloadReceipt
-    let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> Void
+    let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> CreativeTagReceipt
     let onReconcileLesson: @MainActor (PostKey) async throws -> Void
     let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
     var onAddOpportunityKeyword: ((String, OpportunityCategory, String) async throws -> Void)? = nil
@@ -1020,13 +1020,12 @@ struct SearchTermDashboardView: View {
                         }
                         .buttonStyle(SwissOutlineButtonStyle(destructive: true, compact: true))
                     } else {
-                        let pendingCount = ranked.filter { $0.deconstruction == nil }.prefix(5).count
-                        Button(pendingCount > 0 ? "Deconstruct Top \(pendingCount)" : "Sync Lesson Files") {
-                            runBatchDeconstructTop5()
+                        Button("Analyze or Sync up to 5") {
+                            deconstructionRunner.start(videos: ranked, limit: 5, dependencies: batchDeconstruction(dataScope))
                         }
-                        .buttonStyle(SwissOutlineButtonStyle(active: pendingCount == 0, compact: true))
-                        .disabled(scrapingTopComments)
-                        .help("Download missing breakout videos and run 0–3s Vision OCR + Speech + AI hook deconstruction sequentially")
+                        .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                        .disabled(ranked.isEmpty || scrapingTopComments)
+                        .help("In the displayed order, analyze videos or update their lesson files. Process up to five that need work.")
                     }
 
                     Button {
@@ -1875,10 +1874,6 @@ struct SearchTermDashboardView: View {
                 errorMessage = error.localizedDescription
             }
         }
-    }
-
-    private func runBatchDeconstructTop5() {
-        deconstructionRunner.start(videos: topBreakoutVideos, limit: 5, dependencies: batchDeconstruction(dataScope))
     }
 
     private func generateBrief(_ candidates: DashboardBriefCandidates, format: BriefFormat) {

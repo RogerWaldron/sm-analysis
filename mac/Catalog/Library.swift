@@ -590,6 +590,11 @@ struct Video: Decodable, Identifiable, Sendable {
     let localMedia: LocalMedia
     let brand, creativeFormat, creativeStyle, hookType, ctaText: String?
     let deconstruction: CreativeDeconstruction?
+    private let analysisMoviePath: String?
+    var analysisForCurrentMovie: CreativeDeconstruction? {
+        guard downloaded, let analysisMoviePath else { return deconstruction }
+        return analysisMoviePath == moviePath ? deconstruction : nil
+    }
     private(set) var checkedAt: Double
     private(set) var adDisclosedAt: Double?
     private(set) var lastObservedAt: Double
@@ -652,6 +657,18 @@ struct Video: Decodable, Identifiable, Sendable {
         return searchTerms.contains { AnalyticsCore.normalizedTerm($0) == key }
     }
 
+    private struct SavedAnalysis: Decodable {
+        let value: CreativeDeconstruction
+        let sourceMoviePath: String?
+
+        enum CodingKeys: CodingKey { case sourceMoviePath }
+
+        init(from decoder: any Decoder) throws {
+            value = try CreativeDeconstruction(from: decoder)
+            sourceMoviePath = try decoder.container(keyedBy: CodingKeys.self).decodeIfPresent(String.self, forKey: .sourceMoviePath)
+        }
+    }
+
     private struct WireObservedSession: Decodable {
         let sessionMode: String?
         let sessionLabel: String?
@@ -694,9 +711,12 @@ struct Video: Decodable, Identifiable, Sendable {
         ctaText = try c.decodeIfPresent(String.self, forKey: .ctaText)
         if let rawJson = try c.decodeIfPresent(String.self, forKey: .deconstructionJson),
            let data = rawJson.data(using: .utf8) {
-            deconstruction = try? JSONDecoder().decode(CreativeDeconstruction.self, from: data)
+            let saved = try? JSONDecoder().decode(SavedAnalysis.self, from: data)
+            deconstruction = saved?.value
+            analysisMoviePath = saved?.sourceMoviePath
         } else {
             deconstruction = nil
+            analysisMoviePath = nil
         }
 
         checkedAt = try c.decode(Double.self, forKey: .checkedAt)

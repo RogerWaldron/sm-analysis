@@ -305,9 +305,8 @@ enum LocalMedia: Equatable, Hashable, Sendable {
     case downloaded(URL)
 
     init(downloaded: Bool, moviePath: String?) {
-        let trimmed = moviePath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if downloaded, !trimmed.isEmpty {
-            self = .downloaded(URL(fileURLWithPath: trimmed))
+        if downloaded, let moviePath, !moviePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            self = .downloaded(URL(fileURLWithPath: moviePath))
         } else {
             self = .remote
         }

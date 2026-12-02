@@ -365,6 +365,7 @@ enum CatalogClient {
         if let cta { args.append("--cta=" + cta.trimmingCharacters(in: .whitespacesAndNewlines)) }
         let post = ["--", video.postId]
         if let deconstruction {
+            if let path = video.moviePath { args.append("--expected-movie=" + path) }
             try await withTempJSONFile(deconstruction) { file in
                 _ = try await runner(args + ["--deconstruction-file", file.path] + post)
             }

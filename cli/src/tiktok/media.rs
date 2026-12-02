@@ -364,6 +364,25 @@ pub(super) const LIBRARY_MOVIE: &str = "COALESCE(v.attached_movie,(
     SELECT movie FROM observed_video WHERE platform=v.platform AND post=v.post AND movie IS NOT NULL
     ORDER BY checked DESC,check_id DESC LIMIT 1))";
 
+/// Mirror the library's explicit/observed attachment and unique discovery precedence for one post.
+pub(super) fn matches_current_movie(db: &Connection, platform: &str, post: &str, expected: &Path) -> Result<bool> {
+    let key = (platform.to_owned(), post.to_owned());
+    let attached: Option<PathBuf> = db.query_row(
+        &format!("SELECT {LIBRARY_MOVIE} FROM video v WHERE platform=?1 AND post=?2"),
+        [platform, post], |r| r.get::<_, Option<String>>(0),
+    )?.map(PathBuf::from);
+    if let Some(path) = attached.filter(|path| path.is_file()) {
+        if playable_movie(db, &key, &path)? {
+            return Ok(path == expected);
+        }
+    }
+    let root = super::playlist::selected_root(db)?;
+    if !root.is_dir() { return Ok(false); }
+    let posts = HashSet::from([key.clone()]);
+    let mut found = discover_and_remember(db, &root, &posts, &posts)?;
+    Ok(found.remove(&key).flatten().as_deref() == Some(expected))
+}
+
 pub(super) fn remember_discoveries(
     db: &Connection,
     root: &Path,

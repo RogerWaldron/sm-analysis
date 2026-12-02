@@ -7,6 +7,8 @@ import Vision
 struct CreativeDeconstruction: Codable, Equatable, Sendable {
     static let metadataOnlySummary = "Analyzed from caption and metadata (no on-screen text or transcript detected)."
 
+    static let noOpeningSummary = "No on-screen text or speech detected in the opening three seconds."
+
     static func nonblank(_ raw: String?) -> String? {
         guard let text = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
         return text
@@ -26,7 +28,7 @@ struct CreativeDeconstruction: Codable, Equatable, Sendable {
 
     var summaryForCopy: String? {
         let summary = Self.nonblank(hookSummary)
-        return summary == Self.metadataOnlySummary ? nil : summary
+        return summary == Self.metadataOnlySummary || summary == Self.noOpeningSummary ? nil : summary
     }
 }
 
@@ -68,6 +70,17 @@ private struct GeneratedDeconstruction {
     var cta: String
 }
 
+struct CreativeSpeech: Equatable, Sendable {
+    let opening: String
+    let excerpt: String
+
+    init(transcript: String = "", segments: [(start: Double, text: String)] = []) {
+        opening = segments.filter { CreativeDeconstructor.openingSeconds.contains($0.start) }
+            .compactMap { CreativeDeconstruction.nonblank($0.text) }.joined(separator: " ")
+        excerpt = String(transcript.trimmingCharacters(in: .whitespacesAndNewlines).prefix(500))
+    }
+}
+
 enum CreativeDeconstructor {
     static let creativeFormats: [String] = [
         "UGC talking head",
@@ -90,39 +103,67 @@ enum CreativeDeconstructor {
         "Other",
     ]
 
-    /// Deconstructs a downloaded local video into a `CreativeDeconstruction` value without mutating disk files.
-    /// Call `persistIntoLessonJSON(for:deconstruction:)` explicitly in the imperative shell if needed.
+    static let openingSeconds = 0.0..<3.0
+
     static func deconstruct(
         video: Video,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        openingText: @Sendable (AVURLAsset) async throws -> [String] = extractOpeningOCR,
+        speech: @Sendable (URL) async throws -> CreativeSpeech = transcribeAudio,
+        analysis: @Sendable (Video, [String], CreativeSpeech) async throws -> CreativeDeconstruction = synthesize
     ) async throws -> CreativeDeconstruction {
+        try Task.checkCancellation()
         guard let movieURL = video.localMedia.fileURL,
               fileManager.isReadableFile(atPath: movieURL.path) else {
-            throw NSError(
-                domain: "CreativeDeconstructor",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Download or link the local video file before running deconstruction."]
-            )
+            throw NSError(domain: "CreativeDeconstructor", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "Download or link the local video file before running deconstruction."
+            ])
         }
-        let ocrLines = await extractOpeningOCR(from: movieURL)
-        let transcript = await transcribeAudio(from: movieURL)
-        return await synthesize(video: video, ocrLines: ocrLines, transcript: transcript)
+        let asset = AVURLAsset(url: movieURL)
+        guard try await !asset.loadTracks(withMediaType: .video).isEmpty else {
+            throw NSError(domain: "CreativeDeconstructor", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "The linked file has no video track."
+            ])
+        }
+        try Task.checkCancellation()
+        let lines = try await openingText(asset)
+        try Task.checkCancellation()
+        let hasAudio = try await !asset.loadTracks(withMediaType: .audio).isEmpty
+        try Task.checkCancellation()
+        let transcript = hasAudio ? try await speech(movieURL) : CreativeSpeech()
+        try Task.checkCancellation()
+        let result = try await analysis(video, lines, transcript)
+        try Task.checkCancellation()
+        return result
     }
 
-    private static func extractOpeningOCR(from url: URL) async -> [String] {
-        let asset = AVURLAsset(url: url)
+    static func extractOpeningOCR(from asset: AVURLAsset) async throws -> [String] {
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: 960, height: 960)
-        let sampleTimes = [0.2, 1.2, 2.2, 3.2].map { CMTime(seconds: $0, preferredTimescale: 600) }
+        generator.requestedTimeToleranceBefore = CMTime(seconds: 0.2, preferredTimescale: 600)
+        generator.requestedTimeToleranceAfter = CMTime(seconds: 0.2, preferredTimescale: 600)
+        return try await openingOCR(frame: { time in try await generator.image(at: time) }, recognize: recognizeText)
+    }
 
-        var allLines: [String] = []
-        for time in sampleTimes {
-            if Task.isCancelled { break }
-            guard let cgImage = try? await generator.image(at: time).image else { continue }
-            allLines.append(contentsOf: recognizeText(in: cgImage))
+    static func openingOCR(
+        frame: (CMTime) async throws -> (image: CGImage, actualTime: CMTime),
+        recognize: (CGImage) -> [String]
+    ) async throws -> [String] {
+        var lines: [String] = []
+        var seen = Set<String>()
+        for seconds in [0.0, 1.2, 2.2, 2.8] {
+            try Task.checkCancellation()
+            let time = CMTime(seconds: seconds, preferredTimescale: 600)
+            guard let sample = try? await frame(time), openingSeconds.contains(sample.actualTime.seconds) else { continue }
+            try Task.checkCancellation()
+            for line in recognize(sample.image) where seen.insert(line.lowercased()).inserted {
+                lines.append(line)
+                if lines.count == 12 { return lines }
+            }
         }
-        return Array(allLines.uniqued { $0.lowercased() }.prefix(12))
+        try Task.checkCancellation()
+        return lines
     }
 
     private static func recognizeText(in image: CGImage) -> [String] {
@@ -141,51 +182,64 @@ enum CreativeDeconstructor {
             .filter { $0.count >= 2 }
     }
 
-    private static func transcribeAudio(from url: URL) async -> String {
-        let status = await withCheckedContinuation { continuation in
-            SFSpeechRecognizer.requestAuthorization { auth in
-                continuation.resume(returning: auth)
-            }
+    private static func transcribeAudio(from url: URL) async throws -> CreativeSpeech {
+        try Task.checkCancellation()
+        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US")),
+              recognizer.isAvailable,
+              let request = try? VideoWordTranscriber.localRequest(for: url, supported: recognizer.supportsOnDeviceRecognition) else {
+            return CreativeSpeech()
         }
-        guard status == .authorized,
-              let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US")),
-              recognizer.isAvailable else {
-            return ""
+        let (statuses, authorization) = AsyncStream<SFSpeechRecognizerAuthorizationStatus>.makeStream()
+        SFSpeechRecognizer.requestAuthorization { status in
+            authorization.yield(status)
+            authorization.finish()
         }
-        guard let request = try? VideoWordTranscriber.localRequest(for: url, supported: recognizer.supportsOnDeviceRecognition) else {
-            return ""
-        }
-        let holder = SpeechRecognitionBox()
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                let recognitionTask = recognizer.recognitionTask(with: request) { result, error in
-                    if let result, result.isFinal {
-                        holder.resume(continuation, with: result.bestTranscription.formattedString)
-                    } else if error != nil {
-                        holder.resume(continuation, with: "")
-                    }
-                }
-                holder.store(recognitionTask)
-                if Task.isCancelled {
-                    holder.cancel()
-                    holder.resume(continuation, with: "")
+        var iterator = statuses.makeAsyncIterator()
+        let status = await iterator.next()
+        try Task.checkCancellation()
+        guard status == .authorized else { return CreativeSpeech() }
+        return try await recognizeSpeech { finish in
+            let task = recognizer.recognitionTask(with: request) { result, error in
+                if let result, result.isFinal {
+                    let transcript = result.bestTranscription
+                    finish(CreativeSpeech(transcript: transcript.formattedString,
+                                          segments: transcript.segments.map { ($0.timestamp, $0.substring) }))
+                } else if error != nil {
+                    finish(CreativeSpeech())
                 }
             }
-        } onCancel: {
-            holder.cancel()
+            return { task.cancel() }
         }
     }
 
-    private static func synthesize(
+    static func recognizeSpeech(
+        start: (@escaping @Sendable (CreativeSpeech) -> Void) -> () -> Void
+    ) async throws -> CreativeSpeech {
+        try Task.checkCancellation()
+        let (results, continuation) = AsyncStream<CreativeSpeech>.makeStream(bufferingPolicy: .bufferingOldest(1))
+        let cancel = start { result in
+            continuation.yield(result)
+            continuation.finish()
+        }
+        defer {
+            continuation.finish()
+            if Task.isCancelled { cancel() }
+        }
+        var iterator = results.makeAsyncIterator()
+        let result = await iterator.next()
+        try Task.checkCancellation()
+        return result ?? CreativeSpeech()
+    }
+
+    static func synthesize(
         video: Video,
         ocrLines: [String],
-        transcript: String
-    ) async -> CreativeDeconstruction {
-        let excerpt = String(transcript.trimmingCharacters(in: .whitespacesAndNewlines).prefix(500))
-        let fallback = deterministicFallback(video: video, ocrLines: ocrLines, transcript: excerpt)
+        speech: CreativeSpeech
+    ) async throws -> CreativeDeconstruction {
+        try Task.checkCancellation()
         let model = SystemLanguageModel.default
         guard case .available = model.availability else {
-            return fallback
+            return deterministicFallback(video: video, ocrLines: ocrLines, speech: speech)
         }
 
         let payload: [String: Any] = [
@@ -195,11 +249,13 @@ enum CreativeDeconstructor {
             "topic": video.topic ?? "",
             "hashtags": video.hashtags,
             "openingOnScreenText0to3s": ocrLines,
-            "spokenTranscript": excerpt,
+            "openingSpeech0to3s": speech.opening,
+            "spokenTranscriptExcerpt": speech.excerpt,
         ]
         let instructions = """
             You are a senior mobile app performance marketer deconstructing a short-form video or ad into a structured swipe-file entry.
-            Base every field strictly on the supplied caption, opening 0-3s OCR text, and transcript. Never invent details.
+            Use only the supplied evidence. For opening timing, use only openingOnScreenText0to3s and openingSpeech0to3s.
+            The general transcript and caption do not establish when something happens. Never invent details.
             """
         do {
             let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
@@ -218,64 +274,76 @@ enum CreativeDeconstructor {
             let c = response.content
             return CreativeDeconstruction(
                 hookType: c.hookType,
-                hookSummary: c.hookSummary,
+                hookSummary: ocrLines.isEmpty && speech.opening.isEmpty ? missingOpeningSummary(speech) : c.hookSummary,
                 creativeFormat: c.creativeFormat,
                 marketingAngle: c.marketingAngle,
                 appRevealTiming: c.appRevealTiming,
                 cta: c.cta,
                 onScreenHookText: ocrLines,
-                transcriptExcerpt: excerpt,
+                transcriptExcerpt: speech.excerpt,
                 generatedByModel: true
             )
         } catch {
-            return fallback
+            try Task.checkCancellation()
+            return deterministicFallback(video: video, ocrLines: ocrLines, speech: speech)
         }
     }
 
-    private static func deterministicFallback(
+    private static func missingOpeningSummary(_ speech: CreativeSpeech) -> String {
+        speech.excerpt.isEmpty ? CreativeDeconstruction.metadataOnlySummary : CreativeDeconstruction.noOpeningSummary
+    }
+
+    private static func fallbackCTA(in evidence: [String]) -> String {
+        let phrases = [/(?i)\blink\s+in\s+bio\b/,
+                       /(?i)\bdownload\s+(?:(?:the|this|our)\s+app(?:\s+now)?|now)\b/,
+                       /(?i)\btry\s+(?:it|the\s+app)(?:\s+(?:(?:for\s+)?free|today|now))?\b/]
+        for phrase in phrases {
+            for text in evidence {
+                if let match = text.firstMatch(of: phrase) { return String(match.output) }
+            }
+        }
+        return "None detected"
+    }
+
+    static func deterministicFallback(
         video: Video,
         ocrLines: [String],
-        transcript: String
+        speech: CreativeSpeech
     ) -> CreativeDeconstruction {
-        let combined = ([video.title ?? ""] + ocrLines + [transcript]).joined(separator: " ").lowercased()
+        let opening = ocrLines + [speech.opening]
+        let hooks = opening + [video.title ?? ""]
+        let evidence = hooks + [speech.excerpt]
         let hookType: String
-        if combined.contains("pov") {
+        if hooks.contains(where: { $0.contains(/(?i)\bpov\b/) }) {
             hookType = "POV"
-        } else if combined.contains("how to") || combined.contains("learn") {
+        } else if hooks.contains(where: { $0.contains(/(?i)\b(how\s+to|learn(ing)?)\b/) }) {
             hookType = "Tutorial"
-        } else if combined.contains("stop ") || combined.contains("mistake") || combined.contains("struggl") {
+        } else if hooks.contains(where: { $0.contains(/(?i)\b(stop|mistakes?|struggl(e|es|ed|ing))\b/) }) {
             hookType = "Problem / Agitation"
-        } else if combined.contains("app") || combined.contains("demo") {
+        } else if hooks.contains(where: { $0.contains(/(?i)\bdemo(nstration)?\b/) }) {
             hookType = "Demo-first"
         } else {
-            hookType = "Curiosity Gap"
+            hookType = "Other"
         }
-
-        let format = combined.contains("app") ? "App screen demo" : "UGC talking head"
-        let cta: String
-        if combined.contains("link in bio") {
-            cta = "Link in bio"
-        } else if combined.contains("download") {
-            cta = "Download the app"
-        } else if combined.contains("try") {
-            cta = "Try it free"
+        let appDemo = evidence.contains { $0.contains(/(?i)\bapp\s+(screen\s+)?demo(nstration)?\b/) }
+        let hookSummary: String
+        if !ocrLines.isEmpty {
+            hookSummary = "Opening on-screen text (0–3s): \"\(ocrLines.prefix(3).joined(separator: " · "))\"."
+        } else if !speech.opening.isEmpty {
+            hookSummary = "Opening spoken line: \"\(speech.opening.prefix(140))\""
         } else {
-            cta = "None detected"
+            hookSummary = missingOpeningSummary(speech)
         }
-
-        let hookSummary = !ocrLines.isEmpty
-            ? "Opening on-screen text (0–3s): \"\(ocrLines.prefix(3).joined(separator: " · "))\"."
-            : (!transcript.isEmpty ? "Opening spoken line: \"\(String(transcript.prefix(140)))\"" : CreativeDeconstruction.metadataOnlySummary)
 
         return CreativeDeconstruction(
             hookType: hookType,
             hookSummary: hookSummary,
-            creativeFormat: format,
-            marketingAngle: video.title ?? video.topic ?? "Short-form demonstration",
-            appRevealTiming: combined.contains("app") ? "Mentioned in opening/caption" : "Not explicitly detected",
-            cta: cta,
+            creativeFormat: appDemo ? "App screen demo" : "Other",
+            marketingAngle: CreativeDeconstruction.nonblank(video.title) ?? CreativeDeconstruction.nonblank(video.topic) ?? "Not determined",
+            appRevealTiming: opening.contains { $0.contains(/(?i)\bapp\b/) } ? "Mentioned in opening" : "Not explicitly detected",
+            cta: fallbackCTA(in: evidence),
             onScreenHookText: ocrLines,
-            transcriptExcerpt: transcript,
+            transcriptExcerpt: speech.excerpt,
             generatedByModel: false
         )
     }
@@ -290,14 +358,14 @@ enum CreativeDeconstructor {
             throw CocoaError(.fileReadCorruptFile)
         }
         guard json["recordingId"] as? String == "\(video.platform.rawValue):\(video.postId)",
-              (json["postId"] as? String ?? video.postId) == video.postId,
-              (json["platform"] as? String ?? video.platform.rawValue) == video.platform.rawValue,
-              (json["movie"] as? String ?? "source.mp4") == movieURL.lastPathComponent else { return nil }
+              (json["postId"] == nil || json["postId"] as? String == video.postId),
+              (json["platform"] == nil || json["platform"] as? String == video.platform.rawValue),
+              (json["movie"] == nil ? "source.mp4" : json["movie"] as? String) == movieURL.lastPathComponent else { return nil }
         return (url, json)
     }
 
     static func needsLessonPublication(_ video: Video) -> Bool {
-        guard let saved = video.deconstruction else { return false }
+        guard let saved = video.analysisForCurrentMovie else { return false }
         do {
             guard let lesson = try ownedLesson(for: video) else { return false }
             guard let value = lesson.json["deconstruction"] as? [String: Any] else { return true }
@@ -308,6 +376,7 @@ enum CreativeDeconstructor {
 
     @discardableResult
     static func persistIntoLessonJSON(for video: Video, deconstruction: CreativeDeconstruction) throws -> Bool {
+        guard video.deconstruction == nil || video.analysisForCurrentMovie != nil else { return false }
         guard let (lessonURL, original) = try ownedLesson(for: video) else { return false }
         var json = original
         let encoded = try JSONEncoder().encode(deconstruction)
@@ -315,38 +384,6 @@ enum CreativeDeconstructor {
         let updated = try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys])
         try updated.write(to: lessonURL, options: .atomic)
         return true
-    }
-}
-
-/// Thread-safe bridge for Speech framework's non-Sendable `SFSpeechRecognitionTask` and single-shot continuation resume.
-private final class SpeechRecognitionBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var task: SFSpeechRecognitionTask?
-    private var resumed = false
-
-    func store(_ recognitionTask: SFSpeechRecognitionTask) {
-        lock.lock()
-        task = recognitionTask
-        lock.unlock()
-    }
-
-    func cancel() {
-        lock.lock()
-        let active = task
-        lock.unlock()
-        active?.cancel()
-    }
-
-    func resume(_ continuation: CheckedContinuation<String, Never>, with value: String) {
-        lock.lock()
-        let shouldResume = !resumed
-        if shouldResume {
-            resumed = true
-        }
-        lock.unlock()
-        if shouldResume {
-            continuation.resume(returning: value)
-        }
     }
 }
 
@@ -360,12 +397,23 @@ enum BatchDeconstructionState: Equatable, Sendable {
     }
 }
 
+struct CreativeTagReceipt {
+    let warning: String?
+
+    init(warning: String? = nil) { self.warning = warning }
+
+    func analysisStatus(generatedByModel: Bool) -> CreativeToolStatus {
+        if let warning { return .savedWithWarnings("Analysis saved to the catalog. " + warning) }
+        return .succeeded(generatedByModel ? "Deconstructed with Apple Intelligence." : "Deconstructed locally.")
+    }
+}
+
 struct BatchDeconstructionDependencies {
     var downloadVideo: @MainActor (Video) async throws -> MediaDownloadReceipt
     var latestVideo: @MainActor (PostKey) -> Video?
     var deconstruct: @Sendable (Video) async throws -> CreativeDeconstruction
     var reconcileLesson: @MainActor (PostKey) async throws -> Void
-    var tagVideo: @MainActor (Video, CreativeDeconstruction) async throws -> Void
+    var tagVideo: @MainActor (Video, CreativeDeconstruction) async throws -> CreativeTagReceipt
 }
 
 /// Testable `@MainActor` runner that downloads (when needed) and deconstructs up to N breakout videos sequentially.
@@ -382,9 +430,15 @@ final class BatchDeconstructionRunner {
         dependencies: BatchDeconstructionDependencies
     ) -> Task<Void, Never>? {
         guard !state.isRunning else { return nil }
-        let targets = Array(videos.lazy.filter { $0.deconstruction == nil || CreativeDeconstructor.needsLessonPublication($0) }.prefix(max(1, limit)))
+        var targets: [Video] = []
+        for video in videos {
+            guard targets.count < limit else { break }
+            if video.analysisForCurrentMovie == nil || CreativeDeconstructor.needsLessonPublication(video) {
+                targets.append(video)
+            }
+        }
         guard !targets.isEmpty else {
-            state = .finished(completed: 0, failed: 0, cancelled: false, summary: "All top breakout videos are already deconstructed.")
+            state = .finished(completed: 0, failed: 0, cancelled: false, summary: limit <= 0 ? "No videos requested." : "All top breakout videos are already deconstructed.")
             return nil
         }
 
@@ -415,12 +469,7 @@ final class BatchDeconstructionRunner {
                     guard var currentVideo = dependencies.latestVideo(initialVideo.postKey) else {
                         throw CocoaError(.fileNoSuchFile)
                     }
-                    if currentVideo.deconstruction != nil {
-                        try await dependencies.reconcileLesson(currentVideo.postKey)
-                        completed += 1
-                        continue
-                    }
-                    if !currentVideo.downloaded {
+                    if !currentVideo.downloaded && currentVideo.analysisForCurrentMovie == nil {
                         let receipt = try await dependencies.downloadVideo(currentVideo)
                         if !receipt.warnings.isEmpty {
                             issues.append("\(currentVideo.postKey) saved to \(receipt.savedPath). " + receipt.warnings.joined(separator: " "))
@@ -433,9 +482,19 @@ final class BatchDeconstructionRunner {
                         }
                         currentVideo = attached
                     }
+                    if currentVideo.analysisForCurrentMovie != nil {
+                        if CreativeDeconstructor.needsLessonPublication(currentVideo) {
+                            try await dependencies.reconcileLesson(currentVideo.postKey)
+                        }
+                        completed += 1
+                        continue
+                    }
                     let decon = try await dependencies.deconstruct(currentVideo)
                     try Task.checkCancellation()
-                    try await dependencies.tagVideo(currentVideo, decon)
+                    let receipt = try await dependencies.tagVideo(currentVideo, decon)
+                    if let warning = receipt.warning {
+                        issues.append("\(currentVideo.postKey) analysis saved. " + warning)
+                    }
                     completed += 1
                 } catch is DownloadPickerDismissed {
                     wasCancelled = true
@@ -455,7 +514,7 @@ final class BatchDeconstructionRunner {
                 completed: completed,
                 failed: failed,
                 cancelled: wasCancelled,
-                summary: (["\(prefix): \(completed)/\(targets.count) video(s) deconstructed\(failNote)."] + issues).joined(separator: "\n")
+                summary: (["\(prefix): analysis available for \(completed)/\(targets.count) video(s)\(failNote)."] + issues).joined(separator: "\n")
             )
         }
         activeTask = task

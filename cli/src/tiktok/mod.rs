@@ -428,6 +428,9 @@ enum CatalogCommand {
         cta: Option<String>,
         #[arg(long)]
         deconstruction_file: Option<PathBuf>,
+        /// Save analysis only if this movie is still the playable attachment.
+        #[arg(long, requires = "deconstruction_file")]
+        expected_movie: Option<PathBuf>,
     },
     /// Save scraped comments for a video or ad into SQLite for VoC analysis.
     SaveComments { file: PathBuf },
@@ -3205,10 +3208,11 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             hook,
             cta,
             deconstruction_file,
+            expected_movie,
             creative_style,
             platform_format,
         } => {
-            let deconstruction = deconstruction_file.as_deref().map(read_deconstruction).transpose()?;
+            let mut deconstruction = deconstruction_file.as_deref().map(read_deconstruction).transpose()?;
             let clean = |v: Option<String>| v.map(|value| value.trim().to_owned());
             ensure!(platform == Platform::Youtube || platform_format.is_none(), "--platform-format requires YouTube");
             let platform_format = clean(platform_format);
@@ -3226,8 +3230,13 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             let hook = clean(hook);
             let cta = clean(cta);
             let style = clean(style);
-            let analysis = deconstruction.map(|analysis| analysis.to_string());
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if let (Some(expected), Some(value)) = (expected_movie.as_deref(), deconstruction.as_mut()) {
+                ensure!(media::matches_current_movie(&tx, platform.as_str(), &post_id, expected)?,
+                    "attachment changed before analysis could be saved");
+                value["sourceMoviePath"] = expected.to_str().context("movie path must be valid UTF-8")?.into();
+            }
+            let analysis = deconstruction.map(|analysis| analysis.to_string());
             let updated = tx.execute(
                 "UPDATE video
                  SET brand = NULLIF(COALESCE(?1, brand), ''),

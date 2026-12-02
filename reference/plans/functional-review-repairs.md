@@ -1019,3 +1019,19 @@ FP-679 verification refinement: seed the shorter YouTube ID “clip” using the
 | FP-683 | Represent picker cancellation explicitly and settle the inspector and batch accordingly. | Dismiss the picker and assert idle/stop with zero transfers. Check a rejected transfer still appears as an error. |
 | FP-684 | Include row identity, confirmed attachments and reasons in the batch outcome. Require current scoped movie evidence to begin analysis. | Inject an export warning, a missing refreshed attachment and a rejected transfer. Check effects, counts and final summary. |
 | FP-685 | Pass the credential file path unchanged. | Use files differing by a trailing space and verify the selected path is the one serialized to the CLI. |
+
+## Gallery creative analysis at 17fd93b
+
+| Finding | Proposed change | Verification |
+| --- | --- | --- |
+| FP-686 | Sample and admit actual frame times only inside the first three seconds. Stop at twelve distinct lines. | Use the real movie fixture and controlled frame results at the upper bound. Assert order, bounded recognition and exclusion of later frames. |
+| FP-687 | Match fallback categories and CTAs against complete words or evidenced phrases, with neutral categories for unknowns. | Compare misleading substrings, empty evidence, distinct source fields, genuine categories and literal CTA phrases. |
+| FP-688 | Carry timed opening speech separately from the formatted transcript excerpt used for general analysis. | Compare evidence and hook summaries for early speech, late-only speech and a silent clip. |
+| FP-689 | Distinguish an acknowledged write with refresh or lesson warnings from a rejected write in the store, inspector and batch. | Fail each phase against disposable storage, inspect the catalog independently and check status and counts. |
+| FP-690 | Consult the current analysis after waiting and after download. Reconcile only a stale managed lesson. | Supply a saved post at both handoffs and assert zero regeneration or redundant publication. Retain publication retry coverage. |
+| FP-691 | Check cancellation before each new analysis effect and release pending speech waits on cancellation. | Cancel before and during evidence gathering and while a recognition provider withholds its final callback. Assert no later effect. |
+| FP-692 | Submit the displayed ranking, describe processing and lesson synchronization together, and bound selection without repeated effectful filtering. | Run a mixed queue of pending lessons and new analyses, including a zero limit. Check the ordered work and bound. |
+| FP-693 | Default only missing legacy identity fields. | For each field, test a mismatched value, null, an invalid type, omission and a matching value against actual lesson bytes. |
+| FP-694 | Validate that an attached asset has a video track before requesting OCR, speech or inference. | Exercise a corrupt input, an audio-only input and the repository's silent video. |
+| FP-695 | Preserve the raw path of an admitted local attachment. | Attach a filename ending in a space next to a distinct file, reload and compare its URL and bytes. |
+| FP-696 | Add an optional attachment precondition for analysis writes inside the CLI transaction. Check the reloaded attachment before sidecar delivery. | Change the attachment before and after commit, test successful current and discovered paths, and inspect saved data and sidecar effects. |

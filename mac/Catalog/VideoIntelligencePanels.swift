@@ -364,7 +364,7 @@ struct VideoCreativeToolsSection: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let video: Video
     let onDownloadVideo: (Video) async throws -> MediaDownloadReceipt
-    let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> Void
+    let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> CreativeTagReceipt
     let onReconcileLesson: @MainActor (PostKey) async throws -> Void
     let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
 
@@ -427,7 +427,7 @@ struct VideoCreativeToolsSection: View {
             }
             .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: status)
 
-            if let decon = video.deconstruction {
+            if let decon = video.analysisForCurrentMovie {
                 VStack(alignment: .leading, spacing: 5) {
                     SwissKicker(decon.generatedByModel ? "Deconstruction (AI)" : "Deconstruction")
                     Text(decon.hookSummary)
@@ -523,7 +523,7 @@ struct VideoCreativeToolsSection: View {
                 return .init(status: .succeeded("Saved the existing analysis to lesson.json."))
             }
             let decon = try await CreativeDeconstructor.deconstruct(video: video)
-            try await onTagVideo(
+            let receipt = try await onTagVideo(
                 video,
                 nil,
                 decon.creativeFormat,
@@ -531,11 +531,7 @@ struct VideoCreativeToolsSection: View {
                 decon.cta,
                 decon
             )
-            return .init(status: .succeeded(
-                decon.generatedByModel
-                    ? "Deconstructed with Apple Intelligence."
-                    : "Deconstructed locally."
-            ))
+            return .init(status: receipt.analysisStatus(generatedByModel: decon.generatedByModel))
         }
     }
 

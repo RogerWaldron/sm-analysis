@@ -138,6 +138,17 @@ actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Opening frame times and bounded OCR", testCreativeOpeningFrames),
+            ("Fallback categories and literal CTA evidence", testCreativeFallbackEvidence),
+            ("Timed speech in creative summaries", testCreativeTimedSpeech),
+            ("Creative analysis media prerequisites", testCreativeMediaPrerequisites),
+            ("Creative evidence cancellation boundaries", testCreativeCancellationBoundaries),
+            ("Lesson ownership fields and legacy omissions", testCreativeLessonOwnershipFields),
+            ("Current creative analysis after a wait", testCreativeBatchCurrentEvidence),
+            ("Cancelled batch analysis cannot tag the movie", testCreativeBatchCancellationBeforeSave),
+            ("Mixed lesson and analysis batch ordering", testCreativeBatchRankingAndLimit),
+            ("Creative analysis save receipts", testCreativeSaveReceipts),
+            ("Analysis attachment path and relink preconditions", testCreativeAttachmentPreconditions),
             ("Hook Bank entity selection follows the topic leaderboard", testHookBankEntitySelection),
             ("Topic exports retain customer quote attribution", testHookBankQuoteAttribution),
             ("Creator searches accept displayed handles", testHookBankCreatorSearch),
@@ -2292,6 +2303,7 @@ struct CatalogTests {
                 reconcileLesson: { _ in },
                 tagVideo: { video, _ in
                     await taggedBox.append(video.postKey)
+                    return CreativeTagReceipt()
                 }
             )
         )
