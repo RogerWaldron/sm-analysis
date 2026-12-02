@@ -603,3 +603,17 @@ For FP-499, round once to the timeline's hundredth-of-a-second precision and dis
 Run the Swift catalog suite, build the macOS app and verify its signature.
 
 For FP-504, run the caption visibility decision when the transcript has zero playable intervals and check that the rail is hidden on seek.
+
+## Video Creator playback controls at fb3d21b
+
+| ID | Repair and check |
+| --- | --- |
+| FP-505 | Make play idempotent and resolve toggle in the player. Simulate frame scheduling across repeated play, restart and resume. |
+| FP-506 | Align the initial frame with the native playhead and use the exact endpoint for replay. Check a final fractional seek and replay after completion. |
+| FP-507 | Route external and interactive seeks through one transition. Check paused seeks, active seeks, the tail after short footage and returning to playable media. |
+| FP-508 | Identify each active document and navigation. Restore seek and mute before enabling transport, ignore stale reports, and reload a replacement web view. Verify through the controller. |
+| FP-509 | Derive minutes and seconds from validated total tenths. Check the last tenth before a minute, carry, and invalid values. |
+
+Run the Swift catalog suite, build the app and verify its signature.
+
+For FP-507, synchronize the source to the terminal composition frame before reporting completion. For FP-508, pause the outgoing document and verify the replacement player's restored progress in WebKit.

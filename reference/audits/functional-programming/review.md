@@ -1930,3 +1930,31 @@ FP-504 also covers a completely silent clip. The player skips its visibility upd
 | FP-504 | Replaying the original player selected the first word at the second word’s onset and still displayed the second word at the composition endpoint. The revised player switches at onset, retains the existing 180 ms grace period during short pauses, and hides the rail through longer silence and at the end. A separate comparison passed 601 backward seeks across tied starts, overlapping words and silence. [Playback regression](../../../tests/CatalogMutationTests.swift#L3998) |
 
 All 246 Swift catalog tests passed, including the four regressions above. Both compiled HTML players hid the empty rail on a silent storyboard. The macOS app built and passed strict code-signature verification. FP-501 through FP-504 are closed in the working tree. Playback verification exercised the generated JavaScript with a test caption rail. Live microphone recognition, model generation and visual playback in WebKit were outside this pass.
+
+## Video Creator playback controls at fb3d21b
+
+Trace play, pause, seek and preview readiness across the Swift bridge and the generated player.
+
+SwiftUI toolbar, timeline and beat-row actions feed HyperframesStageController. It loads a staged HTML file and publishes messages from the embedded player. The generated JavaScript owns media playback and animation frame requests. Export uses the same JavaScript without a Swift host. The state-machine review traced load, repeated play, restart, paused and playing seeks, completion and view replacement.
+
+| ID | Confirmed behavior at the reviewed revision | Repair and verification |
+| --- | --- | --- |
+| FP-505 | Every play schedules a frame even if already playing. Restart during playback starts a second chain. Pause cancels only the last stored frame, so an older frame can survive pause and resume. The native toggle also reads the last asynchronous playback report. | Let the player decide toggle and admit one play transition and one frame chain. Exercise repeated play, restart, pause and resume with a counted frame scheduler. |
+| FP-506 | A fresh HTML player renders at 0.35 seconds while the controller starts at zero. Play also rewinds a paused composition up to 50 ms before its actual end. | Start both at zero, keep an interior seek position and rewind only at completion. Check initial, near-end and endpoint playback. |
+| FP-507 | The external seek hook updates overlays during playback without seeking the media. When the footage has ended, seeking back only sets its timestamp, leaving the source paused while the composition plays. | Share the seek transition, reset frame timing, and synchronize play or pause to the usable portion of the source. Exercise both seek entry points with shorter footage. |
+| FP-508 | Load deduplication uses the revision alone. A newly created web view can skip the already seen revision and stay blank. An old navigation completion can consume a new restore time, and player reports have no document ownership. The controls are enabled as soon as a file exists, before the bridge is ready. | Bind readiness, restoration and reports to the current view and load. Admit transport commands once initialization succeeds. Check replacement at the same revision, reload, preserved and reset positions, and obsolete reports. |
+| FP-509 | The timecode splits minutes before rounding seconds. A playhead at 59.96 displays 00:60.0. The unchecked conversion to Int can also trap on a large decoded beat time. | Round the total to tenths before splitting. Test minute carry, negative inputs and unrepresentable values. |
+
+The source checks target observable transport state and effect ownership. Scoped inspection is complete.
+
+Follow-up within FP-507 and FP-508. At the natural endpoint the player paused longer footage at its sampled media time, which can already be past the composition boundary. Replacing or dismantling a web view also released the controller without sending a stop command to that document.
+
+| ID | Verified outcome |
+| --- | --- |
+| FP-505 | Two play calls queued two animation frames on the reviewed revision and one after the repair. The fixed player kept one callback across restart and resume and canceled the pending frame on pause. [Regression](../../../tests/CatalogMutationTests.swift#L4070) |
+| FP-506 | The original player reported 0.35 on first play and rewound a 5.98-second seek in a six-second clip to zero. Preview and export now start at zero, honor 5.98, stop at six and replay from zero. [Regression](../../../tests/CatalogMutationTests.swift#L4083) |
+| FP-507 | An external seek to two seconds left the simulated media at 0.35 on the reviewed revision. Both repaired entry points synchronize it to the target. A three-second source pauses while a six-second composition advances through its tail, and resumes after a backward seek. Longer footage is positioned at the composition endpoint on completion. [Regression](../../../tests/CatalogMutationTests.swift#L4096) |
+| FP-508 | Local WebKit views loaded the same staged file across replacement and reload. The replacement paused the outgoing view, displayed 2.5 seconds of restored progress and ignored the old view’s teardown. A stale report was delivered before a test receipt and left the new playhead and play state intact. A fresh revision reset to zero and a preserving reload kept three seconds. [Regression](../../../tests/CatalogMutationTests.swift#L4115) |
+| FP-509 | 59.94 seconds displayed as 00:59.9, 59.96 as 01:00.0 and 119.99 as 02:00.0. Negative finite time displayed as zero and unrepresentable values used a placeholder. [Regression](../../../tests/CatalogMutationTests.swift#L4181) |
+
+All 251 Swift catalog tests passed. The macOS app built and passed strict code-signature verification. FP-505 through FP-509 are closed in the working tree. The bridge test used real WKWebView navigation and script messages. The media and frame-scheduling tests exercised the generated JavaScript with a simulated source and clock. Real video decoding and audible playback were outside this pass.

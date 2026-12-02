@@ -14,74 +14,82 @@ final class HyperframesStageController: NSObject, WKScriptMessageHandler, WKNavi
     var isMuted: Bool = false
     var isReady: Bool = false
 
-    fileprivate weak var webView: WKWebView?
-    private var loadedRevision: Int = -1
-    private var pendingSeekAfterLoad: Double? = nil
+    private weak var webView: WKWebView?
+    private var loadedRevision: Int?
+    private var navigation: WKNavigation?
+    private var documentID = UUID()
 
-    func load(htmlURL: URL, readAccessURL: URL, duration: Double, revision: Int, preservePlayhead: Bool = false) {
+    func load(in view: WKWebView, htmlURL: URL, readAccessURL: URL, duration: Double, revision: Int, preservePlayhead: Bool = false) {
+        let sameRevision = revision == loadedRevision
+        guard view !== webView || !sameRevision else { return }
+        pause()
         self.duration = max(1, duration)
-        guard let webView else { return }
-        guard revision != loadedRevision else { return }
+        currentTime = preservePlayhead || sameRevision ? min(currentTime, self.duration) : 0
+        webView = view
         loadedRevision = revision
-        pendingSeekAfterLoad = preservePlayhead ? min(self.duration, max(0, currentTime)) : nil
+        documentID = UUID()
         isReady = false
         isPlaying = false
-        if !preservePlayhead {
-            currentTime = 0
-        }
-        webView.loadFileURL(htmlURL, allowingReadAccessTo: readAccessURL)
+        navigation = view.loadFileURL(htmlURL, allowingReadAccessTo: readAccessURL)
+    }
+
+    func detach(_ view: WKWebView) {
+        guard view === webView else { return }
+        pause()
+        webView = nil
+        navigation = nil
+        isReady = false
+        isPlaying = false
     }
 
     func togglePlay() {
-        if isPlaying {
-            pause()
-        } else {
-            play()
-        }
-    }
-
-    func play() {
-        webView?.evaluateJavaScript("window.hfPlayer && window.hfPlayer.play();")
+        guard isReady else { return }
+        webView?.evaluateJavaScript("window.hfPlayer.toggle();")
     }
 
     func pause() {
-        webView?.evaluateJavaScript("window.hfPlayer && window.hfPlayer.pause();")
+        guard isReady else { return }
+        webView?.evaluateJavaScript("window.hfPlayer.pause();")
     }
 
     func seek(to seconds: Double) {
-        let clamped = max(0, min(duration, seconds))
-        currentTime = clamped
-        webView?.evaluateJavaScript("window.hfPlayer && window.hfPlayer.seek(\(String(format: "%.3f", clamped)));")
+        guard isReady, seconds.isFinite else { return }
+        currentTime = max(0, min(duration, seconds))
+        webView?.evaluateJavaScript("window.hfPlayer.seek(\(currentTime));")
     }
 
     func restart() {
-        seek(to: 0)
-        play()
+        guard isReady else { return }
+        webView?.evaluateJavaScript("window.hfPlayer.seek(0); window.hfPlayer.play();")
     }
 
     func toggleMute() {
+        guard isReady else { return }
         isMuted.toggle()
-        webView?.evaluateJavaScript("window.hfPlayer && window.hfPlayer.setMuted(\(isMuted ? "true" : "false"));")
+        webView?.evaluateJavaScript("window.hfPlayer.setMuted(\(isMuted));")
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.name == "hfPlayer",
-              let body = message.body as? [String: Any] else { return }
-        if let time = body["time"] as? Double { self.currentTime = time }
-        if let playing = body["playing"] as? Bool { self.isPlaying = playing }
-        if let dur = body["duration"] as? Double, dur > 0 { self.duration = dur }
+        guard let sender = message.webView, sender === webView, message.frameInfo.isMainFrame,
+              message.name == "hfPlayer", let body = message.body as? [String: Any],
+              body["documentID"] as? String == documentID.uuidString,
+              let time = body["time"] as? Double, time.isFinite,
+              let playing = body["playing"] as? Bool else { return }
+        currentTime = min(duration, max(0, time))
+        isPlaying = playing
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        self.isReady = true
-        let mutedFlag = self.isMuted ? "true" : "false"
-        let restoreTime = self.pendingSeekAfterLoad
-        self.pendingSeekAfterLoad = nil
-        Task { @MainActor [weak webView] in
-            _ = try? await webView?.evaluateJavaScript("window.hfPlayer && window.hfPlayer.setMuted(\(mutedFlag));")
-            if let restoreTime {
-                _ = try? await webView?.evaluateJavaScript("window.hfPlayer && window.hfPlayer.seek(\(String(format: "%.3f", restoreTime)));")
-            }
+        guard webView === self.webView, let navigation, navigation === self.navigation else { return }
+        let id = documentID
+        let initialize = """
+        window.hfDocumentID = '\(id.uuidString)';
+        window.hfPlayer.setMuted(\(isMuted));
+        window.hfPlayer.seek(\(currentTime));
+        """
+        webView.evaluateJavaScript(initialize) { [weak self, weak webView] _, error in
+            guard let self, let webView, webView === self.webView, id == documentID else { return }
+            isReady = error == nil
         }
     }
 }
@@ -104,10 +112,9 @@ private struct HyperframesStageWebView: NSViewRepresentable {
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = controller
         webView.setValue(false, forKey: "drawsBackground")
-        controller.webView = webView
         if let htmlURL, let readAccessURL {
             controller.load(
-                htmlURL: htmlURL,
+                in: webView, htmlURL: htmlURL,
                 readAccessURL: readAccessURL,
                 duration: duration,
                 revision: revision,
@@ -118,10 +125,9 @@ private struct HyperframesStageWebView: NSViewRepresentable {
     }
 
     func updateNSView(_ webView: WKWebView, context: Context) {
-        controller.webView = webView
         if let htmlURL, let readAccessURL {
             controller.load(
-                htmlURL: htmlURL,
+                in: webView, htmlURL: htmlURL,
                 readAccessURL: readAccessURL,
                 duration: duration,
                 revision: revision,
@@ -130,7 +136,10 @@ private struct HyperframesStageWebView: NSViewRepresentable {
         }
     }
 
-    static func dismantleNSView(_ nsView: WKWebView, coordinator: ()) {
+    func makeCoordinator() -> HyperframesStageController { controller }
+
+    static func dismantleNSView(_ nsView: WKWebView, coordinator: HyperframesStageController) {
+        coordinator.detach(nsView)
         nsView.configuration.userContentController.removeScriptMessageHandler(forName: "hfPlayer")
     }
 }
@@ -285,11 +294,9 @@ struct VideoCreatorSeed: Equatable, Sendable {
 
 // MARK: - Isolated 60Hz Subviews (Preventing Parent Body Recomputation)
 
-private func formatVideoTimecode(_ seconds: Double) -> String {
-    let clamped = max(0, seconds)
-    let mins = Int(clamped) / 60
-    let secs = clamped.truncatingRemainder(dividingBy: 60)
-    return String(format: "%02d:%04.1f", mins, secs)
+func formatVideoTimecode(_ seconds: Double) -> String {
+    guard seconds.isFinite, let tenths = Int(exactly: (max(0, seconds) * 10).rounded()) else { return "--:--.-" }
+    return String(format: "%02lld:%02lld.%lld", tenths / 600, (tenths / 10) % 60, tenths % 10)
 }
 
 private struct StageTransportControlsView: View {
@@ -308,7 +315,6 @@ private struct StageTransportControlsView: View {
                         .frame(width: 14)
                 }
                 .buttonStyle(SwissPrimaryButtonStyle())
-                .disabled(!hasStagedHTML)
 
                 Button {
                     controller.restart()
@@ -316,7 +322,6 @@ private struct StageTransportControlsView: View {
                     Image(systemName: "backward.end.fill")
                 }
                 .buttonStyle(SwissOutlineButtonStyle(compact: true))
-                .disabled(!hasStagedHTML)
                 .help("Restart from 00:00")
 
                 if hasSourceVideo {
@@ -336,7 +341,6 @@ private struct StageTransportControlsView: View {
                     ),
                     in: 0...max(1, controller.duration)
                 )
-                .disabled(!hasStagedHTML)
 
                 Text("\(formatVideoTimecode(controller.currentTime)) / \(formatVideoTimecode(controller.duration))")
                     .font(SwissFont.microTabular)
@@ -348,6 +352,7 @@ private struct StageTransportControlsView: View {
                 multiTrackStrip(board)
             }
         }
+        .disabled(!controller.isReady || !hasStagedHTML)
         .padding(12)
         .background(SwissColor.surface)
         .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
@@ -437,6 +442,7 @@ private struct StageBeatRowView: View {
                         .background(isActive ? SwissColor.accent : SwissColor.surfaceMuted)
                 }
                 .buttonStyle(.plain)
+                .disabled(!controller.isReady)
 
                 if let num = beat.pointNumber {
                     SwissTag(String(format: "POINT %02d", num), tone: .accent)

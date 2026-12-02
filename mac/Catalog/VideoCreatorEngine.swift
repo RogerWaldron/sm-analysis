@@ -1404,14 +1404,23 @@ enum HyperframesHTMLCompiler {
               }
             }
 
-            if (sourceVideo && !playing && Math.abs((sourceVideo.currentTime || 0) - currentTime) > 0.08) {
-              try { sourceVideo.currentTime = currentTime; } catch (_) {}
+          }
+
+          function syncSource() {
+            if (!sourceVideo) return;
+            const end = Number.isFinite(sourceVideo.duration) ? sourceVideo.duration : Infinity;
+            try { sourceVideo.currentTime = Math.min(currentTime, end); } catch (_) {}
+            if (playing && currentTime < end) {
+              sourceVideo.play().catch(function() {});
+            } else {
+              sourceVideo.pause();
             }
           }
 
           function notifyHost() {
             if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hfPlayer) {
               window.webkit.messageHandlers.hfPlayer.postMessage({
+                documentID: window.hfDocumentID,
                 time: currentTime,
                 playing: playing,
                 duration: DURATION
@@ -1420,19 +1429,17 @@ enum HyperframesHTMLCompiler {
           }
 
           function tick(ts) {
+            rafId = null;
             if (!playing) return;
             if (lastFrameTs === null) lastFrameTs = ts;
             const dt = (ts - lastFrameTs) / 1000;
             lastFrameTs = ts;
             let nextTime = currentTime + dt;
-            if (sourceVideo && !sourceVideo.paused && isFinite(sourceVideo.currentTime)) {
+            if (sourceVideo && !sourceVideo.paused && !sourceVideo.ended && isFinite(sourceVideo.currentTime)) {
               nextTime = sourceVideo.currentTime;
             }
             if (nextTime >= DURATION) {
-              renderFrame(DURATION);
-              playing = false;
-              if (sourceVideo) sourceVideo.pause();
-              notifyHost();
+              seek(DURATION);
               return;
             }
             renderFrame(nextTime);
@@ -1440,36 +1447,45 @@ enum HyperframesHTMLCompiler {
             rafId = requestAnimationFrame(tick);
           }
 
-          window.__hfSeek = function(t) { renderFrame(Number(t) || 0); };
+          function seek(time) {
+            renderFrame(Number(time) || 0);
+            lastFrameTs = null;
+            if (playing && currentTime >= DURATION) {
+              pause();
+              return;
+            }
+            syncSource();
+            notifyHost();
+          }
+
+          function play() {
+            if (playing) return;
+            if (currentTime >= DURATION) renderFrame(0);
+            playing = true;
+            lastFrameTs = null;
+            syncSource();
+            notifyHost();
+            rafId = requestAnimationFrame(tick);
+          }
+
+          function pause() {
+            playing = false;
+            if (rafId !== null) cancelAnimationFrame(rafId);
+            rafId = null;
+            syncSource();
+            notifyHost();
+          }
+
+          window.__hfSeek = seek;
           window.hfPlayer = {
-            play: function() {
-              if (currentTime >= DURATION - 0.05) currentTime = 0;
-              playing = true;
-              lastFrameTs = null;
-              if (sourceVideo) {
-                try { sourceVideo.currentTime = currentTime; } catch (_) {}
-                sourceVideo.play().catch(function() {});
-              }
-              notifyHost();
-              rafId = requestAnimationFrame(tick);
-            },
-            pause: function() {
-              playing = false;
-              if (rafId) cancelAnimationFrame(rafId);
-              if (sourceVideo) sourceVideo.pause();
-              notifyHost();
-            },
-            seek: function(t) {
-              renderFrame(Number(t) || 0);
-              if (sourceVideo) { try { sourceVideo.currentTime = currentTime; } catch (_) {} }
-              notifyHost();
-            },
+            play, pause, seek,
+            toggle: function() { if (playing) pause(); else play(); },
             setMuted: function(muted) {
               if (sourceVideo) sourceVideo.muted = Boolean(muted);
             }
           };
 
-          renderFrame(0.35);
+          renderFrame(0);
         })();
         </script>
         """ : ""

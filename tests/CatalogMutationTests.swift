@@ -1,5 +1,6 @@
 import Foundation
 import JavaScriptCore
+import WebKit
 import UniformTypeIdentifiers
 
 private func withDirectory(_ body: (URL) throws -> Void) throws {
@@ -4035,5 +4036,160 @@ extension CatalogTests {
                 }
             }
         }
+    }
+}
+
+extension CatalogTests {
+    private static func transportRuntime(export: Bool = false, media: Bool = false) throws -> JSContext {
+        let board = HyperframesStoryboardGenerator.deterministicStoryboard(script: "Opening", prompt: "6s")
+        let bundle = HyperframesHTMLCompiler.compile(board, previewVideoSrc: media ? "clip.mp4" : nil,
+                                                    exportVideoRelativeSrc: media ? "assets/clip.mp4" : nil)
+        let html = export ? bundle.exportHTML : bundle.previewHTML
+        let start = try require(html.range(of: "<script>")).upperBound
+        let end = try require(html.range(of: "</script>", range: start..<html.endIndex)).lowerBound
+        let js = try require(JSContext())
+        js.evaluateScript("""
+            let state = {}, serial = 0, frames = new Map();
+            const window = {addEventListener(){}, webkit:{messageHandlers:{hfPlayer:{postMessage(s){state = s}}}}};
+            const video = {duration:3, currentTime:0, paused:true, ended:false,
+                play(){this.paused=false; this.ended=false; return Promise.resolve()}, pause(){this.paused=true}};
+            const document = {querySelectorAll(){return []}, getElementById(id){
+                if(id==='stage') return {style:{}};
+                if(id==='hf-source-video' && \(media)) return video;
+                return null;
+            }};
+            function requestAnimationFrame(callback){const id=serial++; frames.set(id,callback); return id}
+            function cancelAnimationFrame(id){frames.delete(id)}
+            function advance(ts){const batch=Array.from(frames.values()); frames.clear(); batch.forEach(fn=>fn(ts))}
+            """)
+        js.evaluateScript(String(html[start..<end]))
+        js.evaluateScript("const p = window.hfPlayer")
+        return js
+    }
+
+    static func testSinglePlaybackLoop() throws {
+        let js = try transportRuntime()
+        for (command, count) in [("p.play(); p.play()", 1), ("p.seek(0); p.play(); advance(100)", 1),
+                                 ("p.pause()", 0), ("p.play(); advance(200); advance(700)", 1),
+                                 ("p.toggle(); p.toggle()", 1), ("p.toggle()", 0)] {
+            js.evaluateScript(command)
+            try expect(js.exception == nil, js.exception?.toString() ?? command)
+            try expectEqual(js.evaluateScript("frames.size")?.toInt32(), Int32(count), command)
+            try expectEqual(js.evaluateScript("state.playing")?.toBool(), count == 1, command)
+        }
+        try expectEqual(js.evaluateScript("state.time")?.toDouble(), 0.5)
+    }
+
+    static func testPlaybackEndpoints() throws {
+        for export in [false, true] {
+            let js = try transportRuntime(export: export)
+            for (command, expected) in [("p.play()", 0.0), ("p.pause(); p.seek(5.98); p.play()", 5.98),
+                                        ("advance(0); advance(50)", 6), ("p.play()", 0)] {
+                js.evaluateScript(command)
+                try expect(js.exception == nil, js.exception?.toString() ?? command)
+                try expectEqual(js.evaluateScript("state.time")?.toDouble(), expected, command)
+                try expectEqual(js.evaluateScript("state.playing")?.toBool(), expected != 6)
+            }
+        }
+    }
+
+    static func testPlayerMediaSeeks() throws {
+        for export in [false, true] {
+            let js = try transportRuntime(export: export, media: true)
+            for (command, timeline, source, paused) in [
+                ("window.__hfSeek(1)", 1.0, 1.0, true), ("p.play(); window.__hfSeek(2)", 2, 2, false),
+                ("p.seek(4); advance(100); advance(600)", 4.5, 3, true),
+                ("window.__hfSeek(1.25); advance(900)", 1.25, 1.25, false),
+                ("p.seek(6)", 6, 3, true),
+                ("video.duration=9; p.play(); video.currentTime=6.2; advance(1000)", 6, 6, true)
+            ] {
+                js.evaluateScript(command)
+                try expect(js.exception == nil, js.exception?.toString() ?? command)
+                try expectEqual(js.evaluateScript("state.time")?.toDouble(), timeline, command)
+                try expectEqual(js.evaluateScript("video.currentTime")?.toDouble(), source, command)
+                try expectEqual(js.evaluateScript("video.paused")?.toBool(), paused, command)
+            }
+        }
+    }
+
+    @MainActor static func testStagePlaybackOwnership() async throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let board = HyperframesStoryboardGenerator.deterministicStoryboard(script: "Ready?", prompt: "6s")
+        let url = dir.appending(path: "preview.html")
+        try HyperframesHTMLCompiler.compile(board).previewHTML.write(to: url, atomically: true, encoding: .utf8)
+        let controller = HyperframesStageController()
+        func makeView() -> WKWebView {
+            let config = WKWebViewConfiguration()
+            config.userContentController.add(controller, name: "hfPlayer")
+            let view = WKWebView(frame: .zero, configuration: config)
+            view.navigationDelegate = controller
+            return view
+        }
+        func waitUntil(_ condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(10)
+            while !condition() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            try expect(condition(), "Timed out waiting for the preview bridge")
+        }
+        let first = makeView()
+        controller.load(in: first, htmlURL: url, readAccessURL: dir, duration: 6, revision: 1)
+        controller.seek(to: 4)
+        try expectEqual(controller.currentTime, 0)
+        try await waitUntil { controller.isReady }
+        let firstID = try require(try await first.evaluateJavaScript("window.hfDocumentID") as? String)
+        _ = try await first.evaluateJavaScript("window.hfPlayer.seek(2.5); true")
+        try await waitUntil { controller.currentTime == 2.5 }
+        _ = try await first.evaluateJavaScript("""
+            window.pauseCount = 0;
+            const pausePlayer = window.hfPlayer.pause;
+            window.hfPlayer.pause = () => { window.pauseCount++; pausePlayer(); };
+            true
+            """)
+        let next = makeView()
+        controller.load(in: next, htmlURL: url, readAccessURL: dir, duration: 6, revision: 1)
+        controller.detach(first)
+        try expect(!controller.isReady, "A replacement must initialize its own document")
+        try await waitUntil { controller.isReady }
+        let pauses = try await first.evaluateJavaScript("window.pauseCount")
+        try expectEqual(pauses as? Int, 1)
+        let restored = try await next.evaluateJavaScript("parseFloat(document.getElementById('hf-progress-fill').style.width)")
+        try expectEqual(restored as? Double, 41.67)
+        let nextID = try require(try await next.evaluateJavaScript("window.hfDocumentID") as? String)
+        try expect(firstID != nextID, "The replacement needs its own bridge identity")
+        _ = try await next.evaluateJavaScript("window.hfPlayer.pause(); true")
+        try expectEqual(controller.currentTime, 2.5)
+        controller.load(in: next, htmlURL: url, readAccessURL: dir, duration: 6, revision: 2)
+        try await waitUntil { controller.isReady }
+        let receipt = PlaybackTestReceipt()
+        next.configuration.userContentController.add(receipt, name: "received")
+        _ = try await next.evaluateJavaScript("""
+            window.webkit.messageHandlers.hfPlayer.postMessage({documentID:'\(nextID)',time:5,playing:true});
+            window.webkit.messageHandlers.received.postMessage(true);
+            true
+            """)
+        try await waitUntil { receipt.received }
+        try expectEqual(controller.currentTime, 0)
+        try expect(!controller.isPlaying, "A superseded document cannot resume the new preview")
+        _ = try await next.evaluateJavaScript("window.hfPlayer.seek(3); true")
+        try await waitUntil { controller.currentTime == 3 }
+        controller.load(in: next, htmlURL: url, readAccessURL: dir, duration: 6, revision: 3, preservePlayhead: true)
+        try await waitUntil { controller.isReady }
+        try expectEqual(controller.currentTime, 3)
+    }
+
+    static func testVideoTimecodeCarry() throws {
+        for (time, label) in [(0.0, "00:00.0"), (-2, "00:00.0"), (59.94, "00:59.9"), (59.96, "01:00.0"),
+                              (119.99, "02:00.0"), (.greatestFiniteMagnitude, "--:--.-"), (.infinity, "--:--.-")] {
+            try expectEqual(formatVideoTimecode(time), label)
+        }
+    }
+}
+
+@MainActor private final class PlaybackTestReceipt: NSObject, WKScriptMessageHandler {
+    var received = false
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        received = true
     }
 }
