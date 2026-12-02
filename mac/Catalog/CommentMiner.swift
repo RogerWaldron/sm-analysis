@@ -228,72 +228,95 @@ enum CommentOpportunityAnalyzer {
         "paid", "new", "old", "other", "another", "same", "real", "nice", "cool",
         "amazing", "awesome", "one", "to", "for", "on", "in", "of", "with", "and",
         "or", "but", "just", "only", "actually", "really", "also", "still", "every",
-        "mobile", "phone", "ios", "android", "iphone", "web", "online", "random",
+        "app", "apps", "website", "websites", "mobile", "phone", "ios", "android", "iphone", "web", "online", "random",
     ]
 
     /// Extracts mentioned competitor/tool names from `@handles`, `"i use <Product>"`, and `"<Product> app/website"`.
     static func extractMentionedEntities(from text: String) -> [String] {
         var found: [String] = []
 
-        for match in text.matches(of: /(?:^|[^\w@.%+-])@([A-Za-z0-9._-]*[A-Za-z0-9_-])/) where (2...40).contains(match.1.count) {
+        // A suffix cue can point to the same occurrence as a handle or usage cue.
+        var recognizedEnds = Set<String.Index>()
+        for match in text.matches(of: /(?:^|[^\w@.%+-])@([\w.-]*[\w-])/) {
+            guard match.1.wholeMatch(of: /[A-Za-z0-9._-]{2,40}/) != nil else { continue }
+            recognizedEnds.insert(match.1.endIndex)
             found.append("@\(match.1)")
         }
 
-        for match in text.matches(of: /(?i:\b(?:i\s+use|i['’]?ve\s+been\s+using|we\s+use)\s+(?:the\s+)?)([A-Za-z][A-Za-z0-9._-]{0,27}[A-Za-z0-9_-](?:\s+[A-Z][A-Za-z0-9._-]{0,19}[A-Za-z0-9_-])?)/) {
-            let parts = String(match.1)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .split(separator: " ")
-                .map(String.init)
-            guard let first = parts.first, !entityStopWords.contains(first.lowercased()), first.count >= 2 else {
-                continue
-            }
-            if parts.count == 2, !entityStopWords.contains(parts[1].lowercased()) {
-                found.append("\(first) \(parts[1])")
+        for match in text.matches(of: /(?i:\b(?:i\s+use|i['’]?ve\s+been\s+using|we\s+use)\s+(?:the\s+)?)(\w[\w.-]*[\w-])(?:\s+(\p{Lu}[\w.-]*[\w-]))?/) {
+            let first = match.1
+            guard first.wholeMatch(of: /[A-Za-z][A-Za-z0-9._-]{0,27}[A-Za-z0-9_-]/) != nil,
+                  !entityStopWords.contains(first.lowercased()) else { continue }
+            if let second = match.2, !entityStopWords.contains(second.lowercased()) {
+                guard second.wholeMatch(of: /[A-Z][A-Za-z0-9._-]{0,19}[A-Za-z0-9_-]/) != nil else { continue }
+                found.append("\(first) \(second)")
+                recognizedEnds.insert(second.endIndex)
             } else {
-                found.append(first)
+                found.append(String(first))
+                recognizedEnds.insert(first.endIndex)
             }
         }
 
-        for match in text.matches(of: /(?i)\b([A-Za-z][A-Za-z0-9._-]{2,28})\s+(?:apps?|websites?)\b/) {
-            let candidate = String(match.1).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !entityStopWords.contains(candidate.lowercased()) {
-                found.append(candidate)
-            }
+        for match in text.matches(of: /(?i)(?:^|[^\w@.-])(\w[\w.-]*)\s+(?:apps?|websites?)\b/) {
+            let candidate = match.1
+            guard !recognizedEnds.contains(candidate.endIndex),
+                  candidate.wholeMatch(of: /[A-Za-z][A-Za-z0-9._-]{1,27}[A-Za-z0-9_-]/) != nil,
+                  !entityStopWords.contains(candidate.lowercased()) else { continue }
+            found.append(String(candidate))
         }
 
         return found.uniqued { $0.lowercased() }
     }
 
-    static func frustrationTrigger(in text: String, customPhrases: [String] = []) -> String? {
-        let lower = text.lowercased()
-        for custom in customPhrases {
-            let clean = custom.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if !clean.isEmpty, lower.contains(clean) {
-                return clean
-            }
-        }
-        return frustrationPhrases.first { lower.contains($0) }?.trimmingCharacters(in: .whitespaces)
+    private static func comparisonText(_ text: String) -> String {
+        text.lowercased().replacingOccurrences(of: "’", with: "'")
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
-    static func requestTrigger(in text: String, customPhrases: [String] = []) -> String? {
-        let lower = text.lowercased()
-        for custom in customPhrases {
-            let clean = custom.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if !clean.isEmpty, lower.contains(clean) {
-                return clean
+    private static func customTrigger(in text: String, phrases: [String]) -> String? {
+        for phrase in phrases {
+            let key = comparisonText(phrase)
+            if !key.isEmpty, text.contains(key) {
+                return phrase.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             }
         }
-        return requestPhrases.first { lower.contains($0) }?.trimmingCharacters(in: .whitespaces)
+        return nil
+    }
+
+    // Preserve common inflections that previously matched the configured trigger stem.
+    private static let inflections: [String: [String]] = [
+        "crash": ["crashes", "crashed", "crashing"],
+        "glitch": ["glitches", "glitched", "glitching", "glitchy"],
+        "scam": ["scams", "scammed", "scamming", "scammer", "scammers", "scammy"],
+        "paywall": ["paywalls", "paywalled"], "struggle": ["struggles", "struggled"],
+        "feature request": ["feature requests"], "offline mode": ["offline modes"],
+        "free version": ["free versions"],
+    ]
+
+    private static func builtInTrigger(in text: String, phrases: [String]) -> String? {
+        func isWord(_ character: Character) -> Bool {
+            character.isLetter || character.isNumber || character == "_"
+        }
+        func matches(_ phrase: String) -> Bool {
+            let endsInWord = phrase.last.map(isWord) ?? false
+            var remaining = text.startIndex..<text.endIndex
+            while let range = text.range(of: phrase, options: .literal, range: remaining) {
+                remaining = range.upperBound..<text.endIndex
+                guard range.lowerBound.samePosition(in: text) != nil,
+                      range.upperBound.samePosition(in: text) != nil else { continue }
+                let startsWord = range.lowerBound == text.startIndex || !isWord(text[text.index(before: range.lowerBound)])
+                let endsWord = range.upperBound == text.endIndex || !endsInWord || !isWord(text[range.upperBound])
+                if startsWord && endsWord { return true }
+            }
+            return false
+        }
+        return phrases.first { phrase in
+            matches(phrase) || inflections[phrase]?.contains(where: matches) == true
+        }?.trimmingCharacters(in: .whitespaces)
     }
 
     private static func mentionTrigger(in text: String, entities: [String], customPhrases: [String]) -> String? {
-        let lower = text.lowercased()
-        for custom in customPhrases {
-            let clean = custom.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if !clean.isEmpty, lower.contains(clean) {
-                return clean
-            }
-        }
+        if let trigger = customTrigger(in: text, phrases: customPhrases) { return trigger }
         if text.firstMatch(of: /(?i)\bi\s+use\b/) != nil {
             return "i use"
         }
@@ -368,9 +391,12 @@ enum CommentOpportunityAnalyzer {
                 processed += 1
 
                 let entities = extractMentionedEntities(from: clean)
-                let frust = frustrationTrigger(in: clean, customPhrases: custom[.frustration] ?? [])
-                let req = requestTrigger(in: clean, customPhrases: custom[.request] ?? [])
-                let ment = mentionTrigger(in: clean, entities: entities, customPhrases: custom[.mention] ?? [])
+                let comparison = comparisonText(clean)
+                let frust = customTrigger(in: comparison, phrases: custom[.frustration] ?? [])
+                    ?? builtInTrigger(in: comparison, phrases: frustrationPhrases)
+                let req = customTrigger(in: comparison, phrases: custom[.request] ?? [])
+                    ?? builtInTrigger(in: comparison, phrases: requestPhrases)
+                let ment = mentionTrigger(in: comparison, entities: entities, customPhrases: custom[.mention] ?? [])
 
                 if let trigger = frust {
                     let match = OpportunityCommentMatch(

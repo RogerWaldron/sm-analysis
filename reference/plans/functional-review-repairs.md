@@ -912,3 +912,12 @@ Verify the repaired paths with local provider fixtures, temporary SQLite catalog
 | FP-631 | Use an unambiguous author/text representation for new anonymous keys and match the exact stored tuple before reusing a legacy key. Test both insertion orders, a pre-existing legacy row and retries against SQLite. |
 | FP-632 | Count a post as saved only on positive acknowledgement and display an explicit zero-write outcome when processable comments were returned. Exercise mixed, all-zero and empty batches. |
 | FP-633 | Capture each rendered ranking once and submit it to the action. Use a fixed clock to place one post on the recency boundary and verify the requested keys and order. |
+
+## Saved comment signal classification at 06dd1c3
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-634 | Check the boundaries of built-in phrases while keeping their precedence, punctuation and common inflections. Verify neutral near-matches, a later valid occurrence in the same quote, and request and frustration evidence in briefs. |
+| FP-635 | Normalize apostrophes and whitespace for comparison and reuse that input across trigger categories. Test typographic equivalents, custom precedence, the reported trigger and the original quote. |
+| FP-636 | Track recognized name ranges during extraction, normalize interword spacing and skip a suffix match already covered by a handle or usage name. Verify a separate occurrence still counts and inspect rollups and brief mentions. |
+| FP-637 | Validate complete handle and product tokens, including both words of a usage name, before publishing an ASCII identity. Test overlong and non-ASCII tokens alongside valid dotted names and boundary lengths. |

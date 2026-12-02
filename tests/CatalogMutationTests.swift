@@ -5608,3 +5608,59 @@ extension CatalogTests {
         try expectEqual(saved, ["101", "102"])
     }
 }
+
+extension CatalogTests {
+    static func testBuiltInOpportunityBoundaries() throws {
+        let complaints = ["After a scamper, the player crashes", "Another glitchy release", "The scamper was a scam!"]
+        let requests = ["A swish is fine, but I wish it had captions", "Where is the link?"]
+        let neutral = ["A scamper through the park", "A swish of color", "Watch the lights blink?",
+                       "A paywallpaper collage", "Please address the audience", "Read the word scam\u{301}."]
+        let video = try researchVideo(id: "one", topic: "film", comments: neutral + complaints + requests)
+        let report = CommentOpportunityAnalyzer.analyze(videos: [video])
+        let brief = try require(OpportunityBriefContext(report: report))
+        try expectEqual(brief.frustrations.sorted(), complaints.sorted())
+        try expectEqual(brief.requests.sorted(), requests.sorted())
+        try expectEqual(report.frustrations.first { $0.commentText == complaints[0] }?.matchedTrigger, "crash")
+    }
+
+    static func testOpportunityTriggerTypography() throws {
+        let quotes = ["Playback doesn’t work", "I can’t   find captions", "Please\t add captions",
+                      "I’ve tried   this before"]
+        let video = try researchVideo(id: "one", topic: "film", comments: quotes)
+        let keywords = [OpportunityCategory.mention, .request].map {
+            CustomOpportunityKeyword(term: "film", category: $0, phrase: "i've tried this")
+        } + [CustomOpportunityKeyword(term: "film", category: .frustration, phrase: "playback doesn't work")]
+        let report = CommentOpportunityAnalyzer.analyze(videos: [video], customKeywords: keywords)
+        try expectEqual(report.frustrations.map(\.commentText).sorted(), Array(quotes.prefix(2)).sorted())
+        try expectEqual(report.frustrations.first { $0.commentText == quotes[0] }?.matchedTrigger, "playback doesn't work")
+        try expectEqual(report.requests.first { $0.commentText == quotes[2] }?.matchedTrigger, "please add")
+        try expectEqual(report.requests.first { $0.commentText == quotes[3] }?.matchedTrigger, "i've tried this")
+        try expectEqual(report.mentions.map(\.commentText), [quotes[3]])
+        try expectEqual(report.mentions.first?.matchedTrigger, "i've tried this")
+    }
+
+    static func testOpportunityEntityOccurrences() throws {
+        let quotes = ["We use Pixel\tStudio app", "We use Pixel Studio app", "Try @notion app",
+                      "We use Pixel Studio app alongside Studio app"]
+        let video = try researchVideo(id: "one", topic: "film", comments: quotes)
+        let report = CommentOpportunityAnalyzer.analyze(videos: [video])
+        try expectEqual(report.mentionRollup.map(\.displayName), ["Pixel Studio", "@notion", "Studio"])
+        try expectEqual(report.mentionRollup.map(\.mentionCount), [3, 1, 1])
+        let matches = report.filteredMatches(category: .mention, entity: "studio", search: "")
+        try expectEqual(matches.map(\.commentText), [quotes[3]])
+        try expectEqual(OpportunityBriefContext(report: report)?.mentions.first, "Pixel Studio (3 mentions)")
+    }
+
+    static func testCompleteOpportunityEntityTokens() throws {
+        let limit = String(repeating: "Z", count: 29)
+        let tooLong = limit + "Q"
+        let rejected = ["We use Café", "Ask @café for help", "We use \(tooLong)", "Try \(tooLong) app",
+                        "We use Alpha \(tooLong)", "We use \(limit).tools"]
+        for quote in rejected {
+            try expectEqual(CommentOpportunityAnalyzer.extractMentionedEntities(from: quote), [], quote)
+        }
+        let valid = "We use \(limit) and visit Foo.Bar app or @team.tools."
+        try expectEqual(Set(CommentOpportunityAnalyzer.extractMentionedEntities(from: valid)),
+                        ["@team.tools", limit, "Foo.Bar"])
+    }
+}

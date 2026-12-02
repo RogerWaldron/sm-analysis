@@ -2621,3 +2621,26 @@ The scoped inspection followed both dashboard controls, the per-key fetch and sa
 Against f406552, eight Swift regression groups failed and the Rust replay test reproduced the one-row overwrite. The isolated Swift comparison used the original fetch and save functions and the original saved-post counter. The selection finding was traced through both original button actions and verified through the repaired batch with a fixed clock. The repaired checks used HTTP fixtures and temporary SQLite catalogs. Live platforms and manual button interaction were outside this verification.
 
 All 340 Swift catalog tests, nine Rust unit tests and 126 Rust integration tests passed. The playlist probe, macOS app build and strict signature check also passed. All ten findings are verified.
+
+## Saved comment signal classification at 06dd1c3
+
+The starting worktree was clean on main. This pass examines how saved customer text becomes frustration, request and product mention signals in dashboard and brief results.
+
+**FP-634 · Open.** The built-in phrase checks use substring containment. “A scamper through the park” becomes a frustration through “scam”, and “A swish of color” becomes a request through “wish ”. Both enter ranked customer evidence. Match complete built-in words and supported inflections, retaining trigger priority.
+
+**FP-635 · Open.** Built-in contraction and multiword checks depend on typography. “It doesn’t work” and “Please   add captions” miss their respective triggers. The scraper can collapse whitespace, but the public CLI stores supplied quote text. Normalize comparison text for classification while preserving the original quote and the configured custom phrase in report output.
+
+**FP-636 · Open.** The usage rule captures a multiword name with any whitespace and then splits only on literal spaces. “We use Pixel Studio” and “We use Pixel<TAB>Studio” create separate product rollups. The app-suffix rule also extracts “Studio” separately from “We use Pixel Studio app”, and “@notion app” supplies both “@notion” and “notion”. Use the recognized name span to prevent a second entity from the same occurrence and normalize the display spacing.
+
+**FP-637 · Open.** The usage regex can end its bounded capture in the middle of a name. “We use Café” yields “Caf” and an overlong ASCII name supplies its first 29 characters as a competitor. ASCII handle recognition similarly accepts the prefix of “@café”. Require complete tokens before publishing a name under the existing extraction grammar.
+
+The scoped review traced dashboard and Hook Bank calls through the saved-comment filter, category trigger selection, entity rollup and brief projection. The evidence is local to function composition in CommentOpportunityAnalyzer. The existing ranking, topic scope, explicit custom-trigger precedence and literal substring support for user-defined triggers are preserved. Collection and persistence were covered by the preceding audit. FP-634 through FP-637 are open pending repair and verification.
+
+| Finding | Baseline and regression evidence |
+| --- | --- |
+| FP-634 | The original classifier let “scamper” and “paywallpaper” take two of the four frustration slots in the brief fixture. The regression checks the exact request and frustration quotes, including the inflected forms “crashes” and “glitchy”, punctuation in “link?”, and a genuine trigger following a partial match. [Phrase matching](../../../mac/Catalog/CommentMiner.swift#L296) · [Brief regression](../../../tests/CatalogMutationTests.swift#L5613) |
+| FP-635 | The original report returned neither frustration quote for the typographic fixtures. The regression checks the configured trigger, the built-in trigger and verbatim quote text for curly apostrophes, tabs and repeated spaces. [Comparison text](../../../mac/Catalog/CommentMiner.swift#L271) · [Regression](../../../tests/CatalogMutationTests.swift#L5626) |
+| FP-636 | The original report returned five entity labels for three products. The regression checks three mentions of Pixel Studio, one of @notion and one separate Studio occurrence. It also checks the Studio filter and the leading entity in the brief. [Entity extraction](../../../mac/Catalog/CommentMiner.swift#L235) · [Rollup regression](../../../tests/CatalogMutationTests.swift#L5642) |
+| FP-637 | The original extractor published “Caf” from “Café”. The regression checks complete tokens for non-ASCII and overlong names, including an overlong second word, and verifies valid dotted names and the supported maximum length. [Entity extraction](../../../mac/Catalog/CommentMiner.swift#L235) · [Token regression](../../../tests/CatalogMutationTests.swift#L5654) |
+
+FP-634 through FP-637 are verified. Each regression group failed against the original classifier. All 344 Swift catalog tests passed on the final implementation, and the macOS app built and passed strict code-signature verification. Verification used decoded saved comments, filtered reports and deterministic brief content. Live scraping and manual UI interaction were outside the scope of this pass.
