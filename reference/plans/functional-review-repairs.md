@@ -631,3 +631,18 @@ For FP-507, synchronize the source to the terminal composition frame before repo
 Run the Swift catalog suite, build the macOS app and verify its signature.
 
 FP-511 adjustment after local inference. Ignore an unused number on a recognized non-point role. Compare the output against the same plan carrying zero there, then exercise the CTA response through live generation again.
+
+## Video Creator editor and draft lifecycle at 01988f1
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-515 | Derive the seed composition from its explicit content, the existing editor preferences and recognition owned by the same file. Exercise missing, different and matching paths. |
+| FP-516 | Stage and save that composition synchronously, then refine the same board. Compare the reloaded draft and exported manifest before any refinement returns. |
+| FP-517 | Address text edits by composition and beat identity. Exercise edits after replacing a board, removing or moving a beat, and changing the same field twice. |
+| FP-518 | Use the existing cue naming rule for edited keywords. Compare the persisted cue with the actual beat and check unaffected cue properties and speech timings. |
+| FP-519 | Render the subtitle field unconditionally. Inspect hosted rows for every beat kind and verify subtitle add, clear and re-entry through the editor and compiler. |
+| FP-520 | Give the beat one padded point-number representation for the inspector and compiler. Check a single digit and a value above 32 bits across both surfaces. |
+| FP-521 | Give the existing debounce an explicit flush. Flush before entering the code inspector and before cancellation on departure. Supersede queued work on an explicit commit. Verify the staged HTML against an immediate folder export and exercise duplicate and superseded work. |
+| FP-522 | Resolve the row’s binding getters against the current board using the same identity rule as writes. Check immediate native focus loss after editing each field, before SwiftUI has rendered the row again. |
+
+Run the Swift catalog suite, build the macOS app and verify its signature.

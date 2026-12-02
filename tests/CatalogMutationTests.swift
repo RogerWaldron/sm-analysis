@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import JavaScriptCore
 import WebKit
 import UniformTypeIdentifiers
@@ -4309,5 +4310,263 @@ extension CatalogTests {
                 try expect(html.contains("<div class=\"hf-point-num\">\(label)</div>"), "Wrong point label for \(number)")
             }
         }
+    }
+}
+
+extension CatalogTests {
+    private static func priorTeaserDraft() -> VideoCreatorWorkspaceIO.DraftState {
+        let words = [TimedWord(id: "speech-0", word: "older", start: 1, duration: 0.4),
+                     TimedWord(id: "speech-1", word: "later", start: 10, duration: 0.3)]
+        let board = HyperframesStoryboardGenerator.deterministicStoryboard(
+            script: "Older post", prompt: "6s captions and punch-ins", topic: "Old topic", aspect: .square1x1,
+            style: .studioClean, sourceVideoPath: "older.mov", transcribedWords: words, id: "previous"
+        )
+        return .init(prompt: board.prompt, script: board.script, topic: board.topic, aspect: board.aspect,
+                     style: board.style, sourceVideoPath: board.sourceVideoPath, storyboard: board, transcribedWords: words)
+    }
+
+    static func testSeedContentOwnership() throws {
+        let previous = priorTeaserDraft()
+        for path in [nil, "different.mov", previous.sourceVideoPath] {
+            let seed = VideoCreatorSeed(copy: "Incoming caption", sourceVideoPath: path)
+            let draft = seed.draft(replacing: previous)
+            let board = try require(draft.storyboard)
+            try expectEqual(draft.topic, nil)
+            try expectEqual(board.topic, nil)
+            try expectEqual(draft.sourceVideoPath, path)
+            try expectEqual(board.sourceVideoPath, path)
+            try expectEqual(board.prompt, previous.prompt)
+            try expectEqual(board.aspect, previous.aspect)
+            try expectEqual(board.style, previous.style)
+            if path == previous.sourceVideoPath {
+                try expectEqual(draft.sourceWords, previous.sourceWords, "Retain even speech beyond this opener")
+                try expectEqual(board.timedWords, Array(previous.sourceWords.prefix(1)))
+            } else {
+                try expectEqual(draft.sourceWords, [])
+                try expectEqual(board.timedWords.map(\.word), ["Incoming", "caption"])
+            }
+        }
+    }
+
+    @MainActor static func testSeedDraftPublication() throws {
+        let previous = priorTeaserDraft()
+        let seed = VideoCreatorSeed(copy: "Brew fresh tea\nSave this recipe", topic: "Tea")
+        defer { removeTestPreview(seed.id.uuidString) }
+        let suite = UUID().uuidString, defaults = try require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        VideoCreatorWorkspaceIO.saveDraft(previous, defaults: defaults)
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 900),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        var incoming: VideoCreatorSeed? = seed
+        let host = NSHostingView(rootView: VideoCreatorView(library: Library(videos: []),
+            incomingSeed: Binding(get: { incoming }, set: { incoming = $0 }), draftDefaults: defaults))
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        try expectEqual(incoming, nil, "The editor must consume its seed when opened")
+        // No suspension between opening and leaving. Refinement cannot publish here.
+        let published = try require(VideoCreatorWorkspaceIO.loadDraft(defaults: defaults))
+        window.contentView = nil
+        let reopened = try require(VideoCreatorWorkspaceIO.loadDraft(defaults: defaults))
+        let board = try require(reopened.storyboard)
+        try expectEqual(published, seed.draft(replacing: previous))
+        try expectEqual(reopened, published)
+        try expectEqual(board.script, seed.copy)
+        try expectEqual(board.topic, seed.topic)
+        try expectEqual(board.id, seed.id.uuidString)
+        try expectEqual(board.beats.first?.headline, "Brew fresh tea")
+        try withDirectory { root in
+            let folder = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: root)
+            let saved = try JSONDecoder().decode(HyperframesStoryboard.self, from: Data(contentsOf: folder.appending(path: "storyboard.json")))
+            try expectEqual(saved, board)
+            try expect(!FileManager.default.fileExists(atPath: folder.appending(path: "assets").path), "Text-only handoff exported old footage")
+        }
+        let (_, plan) = refinementFixture()
+        let refined = HyperframesStoryboardGenerator.applying(plan, to: board)
+        try expect(refined.generatedByModel, "Exercise accepted refinement")
+        try expectEqual(refined.id, board.id)
+        try expectEqual(refined.script, seed.copy)
+    }
+
+    static func testBeatEditIdentity() throws {
+        let (origin, plan) = refinementFixture()
+        let id = origin.beats[0].id
+        var current = origin
+        current.beats.swapAt(0, 1)
+        let other = current.beats[0]
+        for value in ["F", "Fresh headline"] {
+            try expect(current.editBeat(id, from: origin, field: .headline, to: value), "Accept typing from original row")
+            try expectEqual(current.beats[1].headline, value)
+            try expectEqual(current.beats[0], other)
+        }
+        var replacement = current
+        replacement.id = "replacement"
+        var removed = current
+        removed.beats.removeAll { $0.id == id }
+        let refined = HyperframesStoryboardGenerator.applying(plan, to: origin)
+        for original in [replacement, removed, refined] {
+            var board = original
+            try expect(!board.editBeat(id, from: origin, field: .subtitle, to: "Late edit"), "An obsolete row still has write access")
+            try expectEqual(board, original)
+        }
+    }
+
+    static func testEditedKeywordCues() throws {
+        let (base, template) = refinementFixture()
+        var plan = template
+        plan.beats[2].role = "keyword"
+        var board = HyperframesStoryboardGenerator.applying(plan, to: base)
+        board.sourceVideoPath = nil
+        let origin = board
+        let oldCue = try require(origin.punchIns.first { $0.reason == "Keyword emphasis: Save" })
+        try expect(board.editBeat(origin.beats[2].id, from: origin, field: .keyword, to: "recipe"), "Keyword edit rejected")
+        var expected = origin
+        expected.beats[2].keyword = "recipe"
+        let index = try require(expected.punchIns.firstIndex { $0.id == oldCue.id })
+        expected.punchIns[index].reason = "Keyword emphasis: recipe"
+        try expectEqual(board, expected)
+        let suite = UUID().uuidString, defaults = try require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        VideoCreatorWorkspaceIO.saveDraft(.init(prompt: board.prompt, script: board.script, aspect: board.aspect,
+                                              style: board.style, storyboard: board), defaults: defaults)
+        try expectEqual(VideoCreatorWorkspaceIO.loadDraft(defaults: defaults)?.storyboard, expected)
+        try withDirectory { root in
+            let folder = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: root)
+            let data = try Data(contentsOf: folder.appending(path: "storyboard.json"))
+            try expectEqual(try JSONDecoder().decode(HyperframesStoryboard.self, from: data), expected)
+        }
+    }
+
+    private static func removeTestPreview(_ id: String) {
+        let preview = FileManager.default.temporaryDirectory.appending(path: "SMAnalysis-Hyperframes-Preview").appending(path: id)
+        try? FileManager.default.removeItem(at: preview)
+    }
+
+    @MainActor private static func textField(_ placeholder: String, in view: NSView) -> NSTextField? {
+        if let field = view as? NSTextField, field.placeholderString == placeholder { return field }
+        return view.subviews.lazy.compactMap { textField(placeholder, in: $0) }.first
+    }
+
+    @MainActor static func testBeatSubtitleField() throws {
+        let (base, plan) = refinementFixture()
+        let origin = HyperframesStoryboardGenerator.applying(plan, to: base)
+        let controller = HyperframesStageController()
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 180),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        for beat in origin.beats {
+            var board = origin
+            let index = try require(board.beatIndex(beat.id, from: origin))
+            let row = StageBeatRowView(currentBeat: { board.beats[index] }, controller: controller,
+                                       onSeek: { _ in }, onEdit: { field, text in
+                _ = board.editBeat(beat.id, from: origin, field: field, to: text)
+            })
+            let host = NSHostingView(rootView: row)
+            window.contentView = host
+            for value in ["First subtitle", "", "Second subtitle"] {
+                host.layoutSubtreeIfNeeded()
+                let field = try require(textField("Supporting subtitle (optional)", in: host))
+                try expectEqual(field.stringValue, board.beats[index].subtitle)
+                try expect(window.makeFirstResponder(field), "Subtitle field must accept focus")
+                let editor = try require(field.currentEditor() as? NSTextView)
+                editor.selectAll(nil)
+                if value.isEmpty { editor.deleteBackward(nil) }
+                else { editor.insertText(value, replacementRange: editor.selectedRange()) }
+                window.makeFirstResponder(nil)
+                try expectEqual(board.beats.first { $0.id == beat.id }?.subtitle, value, beat.kind.rawValue)
+                let html = HyperframesHTMLCompiler.compile(board).exportHTML
+                if value.isEmpty { try expect(!html.contains("First subtitle"), "Cleared subtitle survived export") }
+                else { try expect(html.contains(">\(value)</p>"), "Entered subtitle missing from export") }
+            }
+        }
+    }
+
+    @MainActor static func testTimelinePointBadges() throws {
+        let (base, template) = refinementFixture()
+        for (number, label) in [(7, "07"), (4_294_967_297, "4294967297"), (Int.max, String(Int.max))] {
+            var plan = template
+            plan.beats[1].pointNumber = number
+            let board = HyperframesStoryboardGenerator.applying(plan, to: base)
+            let row = StageBeatRowView(currentBeat: { board.beats[1] }, controller: HyperframesStageController(),
+                                       onSeek: { _ in }, onEdit: { _, _ in })
+            try expectEqual(row.roleBadge.text, "POINT \(label)")
+            let bundle = HyperframesHTMLCompiler.compile(board)
+            for html in [bundle.previewHTML, bundle.exportHTML] {
+                try expect(html.contains("<div class=\"hf-point-num\">\(label)</div>"), "Rendered point disagrees with badge")
+            }
+        }
+    }
+
+    @MainActor static func testPendingBeatPublication() throws {
+        let coordinator = VideoCreatorCoordinator()
+        var board = HyperframesStoryboardGenerator.deterministicStoryboard(script: "Fresh tea", prompt: "")
+        var stages = 0
+        var stagedHTML = ""
+        var failure: (any Error)?
+        var preview: URL?
+        defer { if let preview { try? FileManager.default.removeItem(at: preview) } }
+        func queue(_ value: String) {
+            board.beats[0].subtitle = value
+            coordinator.schedulePreviewStage(delayNanoseconds: 60_000_000_000, currentStoryboard: { board }) { latest in
+                stages += 1
+                do {
+                    let staged = try VideoCreatorWorkspaceIO.stagePreview(storyboard: latest)
+                    preview = staged.readAccessURL
+                    stagedHTML = staged.bundle.exportHTML
+                } catch { failure = error }
+            }
+        }
+        for leaving in [false, true] {
+            let edited = leaving ? "Final edit before leaving" : "Final edit before copying"
+            let before = stages
+            queue("Superseded typing")
+            queue(edited)
+            try expectEqual(stages, before)
+            if leaving { coordinator.finishEditing() } else { coordinator.flushPreviewStage() }
+            if let failure { throw failure }
+            coordinator.flushPreviewStage()
+            try expectEqual(stages, before + 1)
+            try withDirectory { root in
+                let folder = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: root)
+                let export = try String(contentsOf: folder.appending(path: "index.html"), encoding: .utf8)
+                for html in [stagedHTML, export] {
+                    try expect(html.contains(">\(edited)</p>") && !html.contains("Superseded typing"), "Consumer read stale HTML")
+                }
+            }
+        }
+        queue("Superseded by an explicit stage")
+        coordinator.discardPendingPreviewStage()
+        coordinator.finishEditing()
+        try expectEqual(stages, 2)
+    }
+
+    @MainActor static func testBeatFieldFocusLoss() throws {
+        let suite = UUID().uuidString, defaults = try require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let board = HyperframesStoryboardGenerator.deterministicStoryboard(script: "Open the carton", prompt: "")
+        defer { removeTestPreview(board.id) }
+        VideoCreatorWorkspaceIO.saveDraft(.init(prompt: board.prompt, script: board.script, aspect: board.aspect,
+                                              style: board.style, storyboard: board), defaults: defaults)
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 900),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: VideoCreatorView(library: Library(videos: []),
+                                                            incomingSeed: .constant(nil), draftDefaults: defaults))
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        for (placeholder, value) in [("Headline", "Pour the tea"), ("Keyword", "tea"), ("Supporting subtitle (optional)", "Steep gently")] {
+            let field = try require(textField(placeholder, in: host))
+            try expect(window.makeFirstResponder(field), "Cannot focus " + placeholder)
+            let editor = try require(field.currentEditor() as? NSTextView)
+            editor.selectAll(nil)
+            editor.insertText(value, replacementRange: editor.selectedRange())
+            window.makeFirstResponder(nil)
+        }
+        window.contentView = nil
+        let reopened = try require(VideoCreatorWorkspaceIO.loadDraft(defaults: defaults)?.storyboard)
+        let edited = try require(reopened.beats.first)
+        try expectEqual(edited.headline, "Pour the tea")
+        try expectEqual(edited.keyword, "tea")
+        try expectEqual(edited.subtitle, "Steep gently")
     }
 }

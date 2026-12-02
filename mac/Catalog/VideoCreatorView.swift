@@ -167,6 +167,7 @@ final class VideoCreatorCoordinator {
     private var activeToken: UUID? = nil
     private var draftSaveTask: Task<Void, Never>? = nil
     private var stageDebounceTask: Task<Void, Never>? = nil
+    private var pendingPreviewStage: (@MainActor () -> Void)?
 
     static func transcribe(
         script: String,
@@ -242,12 +243,23 @@ final class VideoCreatorCoordinator {
         }
     }
 
-    func cancelAll() {
+    func finishEditing() {
         cancelActive()
         draftSaveTask?.cancel()
         draftSaveTask = nil
+        flushPreviewStage()
+    }
+
+    func discardPendingPreviewStage() {
         stageDebounceTask?.cancel()
         stageDebounceTask = nil
+        pendingPreviewStage = nil
+    }
+
+    func flushPreviewStage() {
+        let action = pendingPreviewStage
+        discardPendingPreviewStage()
+        action?()
     }
 
     func scheduleDraftSave(
@@ -268,10 +280,13 @@ final class VideoCreatorCoordinator {
         action: @escaping @MainActor (HyperframesStoryboard) -> Void
     ) {
         stageDebounceTask?.cancel()
-        stageDebounceTask = Task { @MainActor in
+        pendingPreviewStage = {
+            if let latest = currentStoryboard() { action(latest) }
+        }
+        stageDebounceTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: delayNanoseconds)
-            guard !Task.isCancelled, let latest = currentStoryboard() else { return }
-            action(latest)
+            guard !Task.isCancelled else { return }
+            self?.flushPreviewStage()
         }
     }
 }
@@ -289,6 +304,16 @@ struct VideoCreatorSeed: Equatable, Sendable {
         self.copy = copy
         self.topic = topic
         self.sourceVideoPath = sourceVideoPath
+    }
+
+    func draft(replacing previous: VideoCreatorWorkspaceIO.DraftState) -> VideoCreatorWorkspaceIO.DraftState {
+        let words = sourceVideoPath == previous.sourceVideoPath ? previous.sourceWords : []
+        let board = HyperframesStoryboardGenerator.deterministicStoryboard(
+            script: copy, prompt: previous.prompt, topic: topic, aspect: previous.aspect, style: previous.style,
+            sourceVideoPath: sourceVideoPath, transcribedWords: words, id: id.uuidString
+        )
+        return .init(prompt: previous.prompt, script: copy, topic: topic, aspect: previous.aspect, style: previous.style,
+                     sourceVideoPath: sourceVideoPath, storyboard: board, transcribedWords: words)
     }
 }
 
@@ -419,15 +444,23 @@ private struct StageTransportControlsView: View {
     }
 }
 
-private struct StageBeatRowView: View {
-    let beat: TeaserBeat
+struct StageBeatRowView: View {
+    let currentBeat: @MainActor () -> TeaserBeat
     let controller: HyperframesStageController
     let onSeek: @MainActor (Double) -> Void
-    let onUpdateHeadline: @MainActor (String) -> Void
-    let onUpdateKeyword: @MainActor (String) -> Void
-    let onUpdateSubtitle: @MainActor (String) -> Void
+    let onEdit: @MainActor (TeaserBeat.CopyField, String) -> Void
+
+    var roleBadge: SwissTag {
+        let beat = currentBeat()
+        return beat.kind == .numberedPoint ? SwissTag("POINT \(beat.pointLabel)", tone: .accent) : SwissTag(beat.kind.rawValue)
+    }
+
+    private func text(_ field: TeaserBeat.CopyField) -> Binding<String> {
+        Binding(get: { currentBeat()[keyPath: field.keyPath] }, set: { onEdit(field, $0) })
+    }
 
     var body: some View {
+        let beat = currentBeat()
         let isActive = controller.currentTime >= beat.start && controller.currentTime < beat.end
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
@@ -444,11 +477,7 @@ private struct StageBeatRowView: View {
                 .buttonStyle(.plain)
                 .disabled(!controller.isReady)
 
-                if let num = beat.pointNumber {
-                    SwissTag(String(format: "POINT %02d", num), tone: .accent)
-                } else {
-                    SwissTag(beat.kind.rawValue)
-                }
+                roleBadge
 
                 Spacer()
 
@@ -460,7 +489,7 @@ private struct StageBeatRowView: View {
             HStack(spacing: 8) {
                 TextField(
                     "Headline",
-                    text: Binding(get: { beat.headline }, set: onUpdateHeadline)
+                    text: text(.headline)
                 )
                 .textFieldStyle(.plain)
                 .font(SwissFont.bodyStrong)
@@ -471,7 +500,7 @@ private struct StageBeatRowView: View {
 
                 TextField(
                     "Keyword",
-                    text: Binding(get: { beat.keyword }, set: onUpdateKeyword)
+                    text: text(.keyword)
                 )
                 .textFieldStyle(.plain)
                 .font(SwissFont.microStrong)
@@ -483,19 +512,17 @@ private struct StageBeatRowView: View {
                 .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
             }
 
-            if !beat.subtitle.isEmpty || beat.kind == .numberedPoint {
-                TextField(
-                    "Supporting subtitle (optional)",
-                    text: Binding(get: { beat.subtitle }, set: onUpdateSubtitle)
-                )
-                .textFieldStyle(.plain)
-                .font(SwissFont.micro)
-                .foregroundStyle(SwissColor.inkSecondary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(SwissColor.canvas)
-                .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
-            }
+            TextField(
+                "Supporting subtitle (optional)",
+                text: text(.subtitle)
+            )
+            .textFieldStyle(.plain)
+            .font(SwissFont.micro)
+            .foregroundStyle(SwissColor.inkSecondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(SwissColor.canvas)
+            .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
         }
         .padding(10)
         .background(isActive ? SwissColor.accent.opacity(0.08) : SwissColor.surface)
@@ -517,6 +544,7 @@ private enum StageInspectorTab: String, CaseIterable, Identifiable {
 struct VideoCreatorView: View {
     let library: Library
     @Binding var incomingSeed: VideoCreatorSeed?
+    var draftDefaults: UserDefaults = .standard
 
     @State private var coordinator = VideoCreatorCoordinator()
     @State private var prompt: String = HyperframesPromptDirectives.defaultOpenerPrompt
@@ -579,23 +607,22 @@ struct VideoCreatorView: View {
         .background(SwissColor.canvas)
         .onAppear {
             bootstrapIfNeeded()
-            applyIncomingSeedIfPresent()
         }
         .onDisappear {
             stageController.pause()
-            coordinator.cancelAll()
+            coordinator.finishEditing()
             persistDraftNow()
         }
         .onChange(of: incomingSeed) { _, _ in
             applyIncomingSeedIfPresent()
         }
         .onChange(of: aspect) { _, newAspect in
-            guard var current = storyboard else { return }
+            guard var current = storyboard, current.aspect != newAspect else { return }
             current.aspect = newAspect
             commitStoryboard(current, preservePlayhead: true)
         }
         .onChange(of: style) { _, newStyle in
-            guard var current = storyboard else { return }
+            guard var current = storyboard, current.style != newStyle else { return }
             current.style = newStyle
             commitStoryboard(current, preservePlayhead: true)
         }
@@ -1018,7 +1045,10 @@ struct VideoCreatorView: View {
                         SwissUnderlineTabItem(StageInspectorTab.timeline, label: "Timeline Beats", count: storyboard?.beats.count ?? 0),
                         SwissUnderlineTabItem(StageInspectorTab.code, label: "HyperFrames HTML", count: nil),
                     ],
-                    selection: $inspectorTab
+                    selection: Binding(get: { inspectorTab }, set: { tab in
+                        if tab == .code { coordinator.flushPreviewStage() }
+                        inspectorTab = tab
+                    })
                 )
                 Spacer()
                 if inspectorTab == .code, let html = compiledBundle?.exportHTML {
@@ -1049,17 +1079,20 @@ struct VideoCreatorView: View {
         ScrollView {
             if let board = storyboard {
                 VStack(alignment: .leading, spacing: 8) {
-                    ForEach(Array(board.beats.enumerated()), id: \.element.id) { idx, beat in
+                    ForEach(board.beats) { beat in
                         StageBeatRowView(
-                            beat: beat,
+                            currentBeat: {
+                                guard let latest = storyboard, let index = latest.beatIndex(beat.id, from: board) else { return beat }
+                                return latest.beats[index]
+                            },
                             controller: stageController,
                             onSeek: { stageController.seek(to: $0) },
-                            onUpdateHeadline: { newVal in updateBeatDebounced(at: idx) { $0.headline = newVal } },
-                            onUpdateKeyword: { newVal in updateBeatDebounced(at: idx) { $0.keyword = newVal } },
-                            onUpdateSubtitle: { newVal in updateBeatDebounced(at: idx) { $0.subtitle = newVal } }
+                            onEdit: { updateBeat(beat.id, from: board, field: $0, to: $1) }
                         )
                     }
                 }
+                .id(board.generatedByModel)
+                .id(board.id)
                 .padding(16)
             } else {
                 Text("Generate a teaser to inspect and edit timeline beats.")
@@ -1086,20 +1119,19 @@ struct VideoCreatorView: View {
     // MARK: - Actions
 
     private func bootstrapIfNeeded() {
-        guard !didBootstrap else { return }
+        guard !didBootstrap else {
+            applyIncomingSeedIfPresent()
+            return
+        }
         didBootstrap = true
-        if let saved = VideoCreatorWorkspaceIO.loadDraft() {
-            prompt = saved.prompt
-            script = saved.script
-            selectedTopic = saved.topic
-            aspect = saved.aspect
-            style = saved.style
-            sourceVideoPath = saved.sourceVideoPath
-            transcribedWords = saved.sourceWords
-            if let board = saved.storyboard {
-                commitStoryboard(board, saveDraft: false, preservePlayhead: false)
-                return
-            }
+        let saved = VideoCreatorWorkspaceIO.loadDraft(defaults: draftDefaults)
+        if incomingSeed != nil {
+            applyIncomingSeedIfPresent(replacing: saved)
+            return
+        }
+        if let saved {
+            openDraft(saved, saveDraft: false)
+            if saved.storyboard != nil { return }
         }
         if script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             script = DiscoveredCopyCollector.autoDraftScript(from: library, topic: selectedTopic)
@@ -1116,14 +1148,23 @@ struct VideoCreatorView: View {
         commitStoryboard(initial, saveDraft: true, preservePlayhead: false)
     }
 
-    private func applyIncomingSeedIfPresent() {
+    private func openDraft(_ draft: VideoCreatorWorkspaceIO.DraftState, saveDraft: Bool) {
+        prompt = draft.prompt
+        script = draft.script
+        selectedTopic = draft.topic
+        aspect = draft.aspect
+        style = draft.style
+        sourceVideoPath = draft.sourceVideoPath
+        transcribedWords = draft.sourceWords
+        if let board = draft.storyboard { commitStoryboard(board, saveDraft: saveDraft) }
+    }
+
+    private func applyIncomingSeedIfPresent(replacing previous: VideoCreatorWorkspaceIO.DraftState? = nil) {
         guard let seed = incomingSeed else { return }
         incomingSeed = nil
-        if let t = seed.topic { selectedTopic = t }
-        if let v = seed.sourceVideoPath { replaceSourceFootage(v) }
-        script = seed.copy
-        persistDraftNow()
-        generateTeaser(replaceExisting: true)
+        let draft = seed.draft(replacing: previous ?? draftState)
+        openDraft(draft, saveDraft: true)
+        generateTeaser(refining: draft.storyboard)
     }
 
     private func appendCopy(_ snippet: String) {
@@ -1132,29 +1173,38 @@ struct VideoCreatorView: View {
         scheduleDraftSave()
     }
 
-    private func generateTeaser(replaceExisting: Bool = true) {
+    private func generateTeaser(refining initial: HyperframesStoryboard? = nil) {
         let input = draftState
-        coordinator.runOperation(activity: "Building HyperFrames opener composition…", replaceExisting: replaceExisting) {
-            let board = await HyperframesStoryboardGenerator.generate(
-                script: input.script, prompt: input.prompt, topic: input.topic, aspect: input.aspect,
-                style: input.style, sourceVideoPath: input.sourceVideoPath, transcribedWords: input.sourceWords
-            )
+        coordinator.runOperation(activity: "Building HyperFrames opener composition…") {
+            guard !Task.isCancelled else { return .idle }
+            let board = if let initial {
+                await HyperframesStoryboardGenerator.refining(initial)
+            } else {
+                await HyperframesStoryboardGenerator.generate(
+                    script: input.script, prompt: input.prompt, topic: input.topic, aspect: input.aspect,
+                    style: input.style, sourceVideoPath: input.sourceVideoPath, transcribedWords: input.sourceWords
+                )
+            }
             guard !Task.isCancelled, draftState == input else { return .idle }
             let modeLabel = board.generatedByModel ? "Apple Intelligence" : "deterministic HyperFrames"
             let terminalNote = board.directives.noTerminalMode ? " (no terminal commands run)" : ""
-            return commitStoryboard(board, success: .succeeded("Generated \(board.beats.count) beats + \(board.punchIns.count) punch-ins via \(modeLabel)\(terminalNote)."))
+            let success = VideoCreatorStatus.succeeded("Generated \(board.beats.count) beats + \(board.punchIns.count) punch-ins via \(modeLabel)\(terminalNote).")
+            if board == initial, stagedHTMLURL != nil { return success }
+            return commitStoryboard(board, preservePlayhead: initial != nil, success: success)
         }
     }
 
     /// Mutates in-memory beat immediately for smooth typing, then debounces disk staging + WebView reload
     /// while preserving the current playhead timestamp.
-    private func updateBeatDebounced(at index: Int, mutate: (inout TeaserBeat) -> Void) {
-        guard var board = storyboard, board.beats.indices.contains(index) else { return }
-        mutate(&board.beats[index])
+    private func updateBeat(
+        _ id: String, from origin: HyperframesStoryboard, field: TeaserBeat.CopyField, to value: String
+    ) {
+        guard var board = storyboard, board.editBeat(id, from: origin, field: field, to: value) else { return }
         storyboard = board
         coordinator.schedulePreviewStage(currentStoryboard: { storyboard }) { latest in
             commitStoryboard(latest, saveDraft: true, preservePlayhead: true)
         }
+        if inspectorTab == .code { coordinator.flushPreviewStage() }
     }
 
     @discardableResult
@@ -1164,6 +1214,7 @@ struct VideoCreatorView: View {
         preservePlayhead: Bool = false,
         success: VideoCreatorStatus = .idle
     ) -> VideoCreatorStatus {
+        coordinator.discardPendingPreviewStage()
         storyboard = board
         defer { if saveDraft { persistDraftNow() } }
         return coordinator.stagePreview(success: success) {
@@ -1190,7 +1241,7 @@ struct VideoCreatorView: View {
     }
 
     private func persistDraftNow() {
-        VideoCreatorWorkspaceIO.saveDraft(draftState)
+        VideoCreatorWorkspaceIO.saveDraft(draftState, defaults: draftDefaults)
     }
 
     private func chooseLocalVideoFile() {

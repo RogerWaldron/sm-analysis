@@ -163,6 +163,18 @@ enum TeaserBeatKind: String, CaseIterable, Identifiable, Codable, Sendable {
 }
 
 struct TeaserBeat: Identifiable, Codable, Equatable, Sendable {
+    enum CopyField {
+        case headline, keyword, subtitle
+
+        var keyPath: WritableKeyPath<TeaserBeat, String> {
+            switch self {
+            case .headline: \.headline
+            case .keyword: \.keyword
+            case .subtitle: \.subtitle
+            }
+        }
+    }
+
     var id: String
     var kind: TeaserBeatKind
     var start: Double
@@ -174,6 +186,11 @@ struct TeaserBeat: Identifiable, Codable, Equatable, Sendable {
     var graphicSymbol: PointGraphicSymbol
 
     var end: Double { start + duration }
+    var pointLabel: String { String(format: "%02lld", Int64(pointNumber ?? 1)) }
+
+    // Keep the cue IDs already stored in drafts ("beat-3" owns "punch-3").
+    var punchInID: String { id.replacingOccurrences(of: "beat-", with: "punch-", options: .anchored) }
+    var keywordCueReason: String { "Keyword emphasis: \(keyword)" }
 
     /// Pure smart constructor that enforces beat invariants (positive duration, non-negative start,
     /// `pointNumber >= 1` iff `.numberedPoint`).
@@ -233,6 +250,25 @@ struct HyperframesStoryboard: Identifiable, Codable, Equatable, Sendable {
     var punchIns: [PunchInCue]
     var timedWords: [TimedWord]
     var generatedByModel: Bool
+
+    func beatIndex(_ beatID: String, from origin: Self) -> Int? {
+        guard id == origin.id, generatedByModel == origin.generatedByModel else { return nil }
+        return beats.firstIndex { $0.id == beatID }
+    }
+
+    mutating func editBeat(
+        _ beatID: String, from origin: Self, field: TeaserBeat.CopyField, to value: String
+    ) -> Bool {
+        guard let index = beatIndex(beatID, from: origin),
+              beats[index][keyPath: field.keyPath] != value else { return false }
+        beats[index][keyPath: field.keyPath] = value
+        let beat = beats[index]
+        if field == .keyword, beat.kind == .keywordTitle,
+           let cue = punchIns.firstIndex(where: { $0.id == beat.punchInID }) {
+            punchIns[cue].reason = beat.keywordCueReason
+        }
+        return true
+    }
 }
 
 struct HyperframesBundle: Equatable, Sendable {
@@ -738,14 +774,18 @@ enum HyperframesStoryboardGenerator {
             id: id
         )
 
+        return await refining(base)
+    }
+
+    static func refining(_ base: HyperframesStoryboard) async -> HyperframesStoryboard {
         let model = SystemLanguageModel.default
         guard case .available = model.availability else {
             return base
         }
 
         let payload: [String: Any] = [
-            "prompt": prompt,
-            "topic": topic ?? "",
+            "prompt": base.prompt,
+            "topic": base.topic ?? "",
             "targetDurationSeconds": base.durationSeconds,
             "script": base.script,
             "directives": base.directives.badgeLabels,
@@ -1115,7 +1155,7 @@ enum HyperframesStoryboardGenerator {
             switch beat.kind {
             case .hookTitle:
                 return clampedCue(
-                    id: "punch-\(idx + 1)",
+                    id: beat.punchInID,
                     start: beat.start + min(0.25, beat.duration * 0.2),
                     desiredDuration: min(2.4, beat.duration * 0.65),
                     scale: 1.12,
@@ -1124,7 +1164,7 @@ enum HyperframesStoryboardGenerator {
                 )
             case .numberedPoint:
                 return clampedCue(
-                    id: "punch-\(idx + 1)",
+                    id: beat.punchInID,
                     start: beat.start,
                     desiredDuration: min(2.2, beat.duration * 0.55),
                     scale: idx.isMultiple(of: 2) ? 1.10 : 1.14,
@@ -1133,7 +1173,7 @@ enum HyperframesStoryboardGenerator {
                 )
             case .ctaCard:
                 return clampedCue(
-                    id: "punch-\(idx + 1)",
+                    id: beat.punchInID,
                     start: beat.start,
                     desiredDuration: min(2.4, beat.duration * 0.7),
                     scale: 1.11,
@@ -1143,12 +1183,12 @@ enum HyperframesStoryboardGenerator {
             case .keywordTitle:
                 guard idx.isMultiple(of: 2) else { return nil }
                 return clampedCue(
-                    id: "punch-\(idx + 1)",
+                    id: beat.punchInID,
                     start: beat.start,
                     desiredDuration: min(1.8, beat.duration * 0.5),
                     scale: 1.09,
                     focusY: 45,
-                    reason: "Keyword emphasis: \(beat.keyword)"
+                    reason: beat.keywordCueReason
                 )
             }
         }
@@ -1261,12 +1301,11 @@ enum HyperframesHTMLCompiler {
                 </div>
                 """
             case .numberedPoint:
-                let numStr = String(format: "%02lld", Int64(beat.pointNumber ?? 1))
                 let iconSVG = svgIcon(for: beat.graphicSymbol, accent: palette.accent)
                 return """
                 <div class="hf-clip hf-point-card" data-clip-id="\(escapeAttr(beat.id))" data-start="\(start)" data-duration="\(beatDur)" data-track-index="\(track)">
                   <div class="hf-point-header">
-                    <div class="hf-point-num">\(numStr)</div>
+                    <div class="hf-point-num">\(beat.pointLabel)</div>
                     <div class="hf-point-icon">\(iconSVG)</div>
                   </div>
                   <div class="hf-point-bar"><span></span></div>
