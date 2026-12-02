@@ -166,8 +166,7 @@ enum SessionDataScope: Hashable, Sendable {
                 fallbackToActive: true,
                 defaults: defaults
             )
-            guard let profile = match.profile, profile.isFileReadable() else { return nil }
-            return profile.name
+            return match.profile?.name
         }
         let candidates = platform.map { p in videos.filter { $0.platform == p } } ?? videos
         return preferredScope(assignedAccountNames: assignedNames, videos: candidates, allowAllAccounts: allowAllAccounts, matching: matching)
@@ -580,26 +579,36 @@ enum ResearchSessionStore {
         return "\(platform.rawValue):\(rawKey)"
     }
 
+    private static func readMap(forKey key: String, defaults: UserDefaults) throws -> [String: String] {
+        guard let stored = defaults.object(forKey: key) else { return [:] }
+        guard let data = stored as? Data else { throw CocoaError(.coderReadCorrupt) }
+        return try JSONDecoder().decode([String: String].self, from: data)
+    }
+
     private static func loadMap(forKey key: String, defaults: UserDefaults) -> [String: String] {
-        guard let data = defaults.data(forKey: key),
-              let dict = try? JSONDecoder().decode([String: String].self, from: data) else {
-            return [:]
-        }
-        return dict
+        (try? readMap(forKey: key, defaults: defaults)) ?? [:]
     }
 
-    @discardableResult
-    private static func saveMapResult(_ map: [String: String], forKey key: String, defaults: UserDefaults) -> Result<Void, Error> {
-        let result = Result {
-            let data = try JSONEncoder().encode(map)
-            defaults.set(data, forKey: key)
-        }
-        if case .success = result { notifyChangedIfStandard(defaults) }
-        return result
+    private static func saveMap(_ map: [String: String], forKey key: String, defaults: UserDefaults) throws {
+        let data = try JSONEncoder().encode(map)
+        defaults.set(data, forKey: key)
+        notifyChangedIfStandard(defaults)
     }
 
-    private static func saveMap(_ map: [String: String], forKey key: String, defaults: UserDefaults) {
-        _ = saveMapResult(map, forKey: key, defaults: defaults)
+    private static func setAssignment(_ profileID: String?, key: String, in mapName: String, defaults: UserDefaults) throws {
+        var map = try readMap(forKey: mapName, defaults: defaults)
+        map[key] = profileID.flatMap { $0.isEmpty ? nil : $0 }
+        try saveMap(map, forKey: mapName, defaults: defaults)
+    }
+
+    private static func assignments(in mapName: String, for platform: Platform, defaults: UserDefaults) -> [String: String] {
+        let prefix = "\(platform.rawValue):".utf8
+        var matches: [String: String] = [:]
+        for (key, id) in loadMap(forKey: mapName, defaults: defaults) where key.utf8.starts(with: prefix) {
+            let suffix = String(decoding: key.utf8.dropFirst(prefix.count), as: UTF8.self)
+            matches[suffix] = id
+        }
+        return matches
     }
 
     static func assignedProfileID(forTopic term: String, platform: Platform, defaults: UserDefaults = .standard) -> String? {
@@ -609,27 +618,14 @@ enum ResearchSessionStore {
         return map[assignmentKey(platform: platform, rawKey: normalized)]
     }
 
-    static func setAssignedProfileID(_ profileID: String?, forTopic term: String, platform: Platform, defaults: UserDefaults = .standard) {
+    static func setAssignedProfileID(_ profileID: String?, forTopic term: String, platform: Platform, defaults: UserDefaults = .standard) throws {
         let normalized = AnalyticsCore.normalizedTerm(term)
         guard !normalized.isEmpty else { return }
-        var map = loadMap(forKey: topicAssignmentsKey, defaults: defaults)
-        let key = assignmentKey(platform: platform, rawKey: normalized)
-        if let profileID, !profileID.isEmpty {
-            map[key] = profileID
-        } else {
-            map.removeValue(forKey: key)
-        }
-        saveMap(map, forKey: topicAssignmentsKey, defaults: defaults)
+        try setAssignment(profileID, key: assignmentKey(platform: platform, rawKey: normalized), in: topicAssignmentsKey, defaults: defaults)
     }
 
     static func allTopicAssignments(for platform: Platform, defaults: UserDefaults = .standard) -> [String: String] {
-        let prefix = "\(platform.rawValue):"
-        let map = loadMap(forKey: topicAssignmentsKey, defaults: defaults)
-        var out: [String: String] = [:]
-        for (k, v) in map where k.hasPrefix(prefix) {
-            out[String(k.dropFirst(prefix.count))] = v
-        }
-        return out
+        assignments(in: topicAssignmentsKey, for: platform, defaults: defaults)
     }
 
     static func assignedProfileID(forCreatorID creatorID: String, platform: Platform, defaults: UserDefaults = .standard) -> String? {
@@ -639,17 +635,10 @@ enum ResearchSessionStore {
         return map[assignmentKey(platform: platform, rawKey: clean)]
     }
 
-    static func setAssignedProfileID(_ profileID: String?, forCreatorID creatorID: String, platform: Platform, defaults: UserDefaults = .standard) {
+    static func setAssignedProfileID(_ profileID: String?, forCreatorID creatorID: String, platform: Platform, defaults: UserDefaults = .standard) throws {
         let clean = creatorID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !clean.isEmpty else { return }
-        var map = loadMap(forKey: creatorAssignmentsKey, defaults: defaults)
-        let key = assignmentKey(platform: platform, rawKey: clean)
-        if let profileID, !profileID.isEmpty {
-            map[key] = profileID
-        } else {
-            map.removeValue(forKey: key)
-        }
-        saveMap(map, forKey: creatorAssignmentsKey, defaults: defaults)
+        try setAssignment(profileID, key: assignmentKey(platform: platform, rawKey: clean), in: creatorAssignmentsKey, defaults: defaults)
     }
 
     static func removeAssignments(forProfileID profileID: String, defaults: UserDefaults = .standard) {
@@ -657,13 +646,13 @@ enum ResearchSessionStore {
         let oldTopicCount = topicMap.count
         topicMap = topicMap.filter { $0.value != profileID }
         if topicMap.count != oldTopicCount {
-            saveMap(topicMap, forKey: topicAssignmentsKey, defaults: defaults)
+            try? saveMap(topicMap, forKey: topicAssignmentsKey, defaults: defaults)
         }
         var creatorMap = loadMap(forKey: creatorAssignmentsKey, defaults: defaults)
         let oldCreatorCount = creatorMap.count
         creatorMap = creatorMap.filter { $0.value != profileID }
         if creatorMap.count != oldCreatorCount {
-            saveMap(creatorMap, forKey: creatorAssignmentsKey, defaults: defaults)
+            try? saveMap(creatorMap, forKey: creatorAssignmentsKey, defaults: defaults)
         }
     }
 
@@ -684,7 +673,6 @@ enum ResearchSessionStore {
         return kwTokens.allSatisfy { querySet.contains($0) }
     }
 
-    /// Pure functional core for session routing (zero I/O, zero `UserDefaults`, deterministic).
     static func resolveSession(
         forPlatform platform: Platform,
         term: String? = nil,
@@ -698,28 +686,44 @@ enum ResearchSessionStore {
         now: Date = Date(),
         loadCookie: (ResearchSessionProfile) -> String?
     ) -> ResolvedResearchSession {
+        guard let (profile, source) = selectProfile(
+            forPlatform: platform, term: term, creatorID: creatorID, creatorTopics: creatorTopics,
+            profiles: allProfiles, topicAssignments: topicAssignments, creatorAssignments: creatorAssignments,
+            defaultProfileID: defaultProfileID, fallbackToActive: fallbackToActive
+        ) else { return .anonymous }
+        let credentials = profile.sessionExpired ? nil : loadCookie(profile)
+        return .resolve(profile, credentials: credentials, source: source, now: now)
+    }
+
+    private static func selectProfile(
+        forPlatform platform: Platform,
+        term: String? = nil,
+        creatorID: String? = nil,
+        creatorTopics: [String] = [],
+        profiles allProfiles: [ResearchSessionProfile],
+        topicAssignments: [String: String],
+        creatorAssignments: [String: String],
+        defaultProfileID: String? = nil,
+        fallbackToActive: Bool = true
+    ) -> (ResearchSessionProfile, SessionResolutionSource)? {
         let profiles = allProfiles.filter { $0.platform == platform }
         let byID = Dictionary(profiles.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-
-        func makeResolved(_ profile: ResearchSessionProfile, source: SessionResolutionSource) -> ResolvedResearchSession {
-            .resolve(profile, credentials: loadCookie(profile), source: source, now: now)
-        }
 
         // 1. Direct creator assignment
         if let creatorID {
             let cleanCreator = creatorID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if let assignedID = creatorAssignments[cleanCreator], let profile = byID[assignedID] {
-                return makeResolved(profile, source: .assignedChannel)
+                return (profile, .assignedChannel)
             }
         }
 
-        func matchTerm(_ rawTerm: String) -> ResolvedResearchSession? {
+        func matchTerm(_ rawTerm: String) -> (ResearchSessionProfile, SessionResolutionSource)? {
             let normalized = AnalyticsCore.normalizedTerm(rawTerm)
             guard !normalized.isEmpty else { return nil }
 
             // 2. Exact per-dashboard topic assignment
             if let exactID = topicAssignments[normalized], let profile = byID[exactID] {
-                return makeResolved(profile, source: .assignedTopic(normalized))
+                return (profile, .assignedTopic(normalized))
             }
 
             // 3. Longest-first whole-word match across topic overrides and profile main keywords
@@ -743,7 +747,7 @@ enum ResearchSessionStore {
             }
             for candidate in keywordCandidates {
                 if query(normalized, matchesKeyword: candidate.keyword) {
-                    return makeResolved(candidate.profile, source: candidate.source)
+                    return (candidate.profile, candidate.source)
                 }
             }
             return nil
@@ -764,20 +768,14 @@ enum ResearchSessionStore {
         if fallbackToActive,
            let defaultProfileID,
            let profile = byID[defaultProfileID] {
-            return makeResolved(profile, source: .defaultSession)
+            return (profile, .defaultSession)
         }
 
-        return .anonymous
+        return nil
     }
 
     static func allCreatorAssignments(for platform: Platform, defaults: UserDefaults = .standard) -> [String: String] {
-        let prefix = "\(platform.rawValue):"
-        let map = loadMap(forKey: creatorAssignmentsKey, defaults: defaults)
-        var out: [String: String] = [:]
-        for (k, v) in map where k.hasPrefix(prefix) {
-            out[String(k.dropFirst(prefix.count))] = v
-        }
-        return out
+        assignments(in: creatorAssignmentsKey, for: platform, defaults: defaults)
     }
 
     /// Lightweight metadata-only resolution (never reads `.cookie` files off disk) — safe to call from SwiftUI `body`.
@@ -789,7 +787,7 @@ enum ResearchSessionStore {
         fallbackToActive: Bool = true,
         defaults: UserDefaults = .standard
     ) -> (profile: ResearchSessionProfile?, source: SessionResolutionSource) {
-        let resolved = resolveSession(
+        let match = selectProfile(
             forPlatform: platform,
             term: term,
             creatorID: creatorID,
@@ -798,10 +796,9 @@ enum ResearchSessionStore {
             topicAssignments: allTopicAssignments(for: platform, defaults: defaults),
             creatorAssignments: allCreatorAssignments(for: platform, defaults: defaults),
             defaultProfileID: activeProfileID(for: platform, defaults: defaults),
-            fallbackToActive: fallbackToActive,
-            loadCookie: { _ in nil }
+            fallbackToActive: fallbackToActive
         )
-        return (resolved.profile, resolved.source)
+        return (match?.0, match?.1 ?? .anonymous)
     }
 
     /// Imperative shell wrapper reading persisted profiles/assignments and loading cookie files.
@@ -1157,14 +1154,25 @@ struct SessionAssignmentMenu: View {
     enum Target: Equatable {
         case topic(String)
         case creator(id: String, topics: [String])
+
+        func match(for platform: Platform, defaults: UserDefaults = .standard) -> (profile: ResearchSessionProfile?, source: SessionResolutionSource) {
+            switch self {
+            case .topic(let term):
+                ResearchSessionStore.resolveProfile(forPlatform: platform, term: term, fallbackToActive: false, defaults: defaults)
+            case .creator(let id, let topics):
+                ResearchSessionStore.resolveProfile(forPlatform: platform, creatorID: id, creatorTopics: topics, fallbackToActive: false, defaults: defaults)
+            }
+        }
     }
 
     let platform: Platform
     let target: Target
 
-    @State private var profiles: [ResearchSessionProfile] = ResearchSessionStore.loadProfiles()
+    @State private var profiles: [ResearchSessionProfile] = []
     @State private var activeProfileID: String? = nil
     @State private var assignedID: String? = nil
+    @State private var match: (profile: ResearchSessionProfile?, source: SessionResolutionSource) = (nil, .anonymous)
+    @State private var assignmentError: String?
     @State private var showManager = false
     @State private var isHovered = false
 
@@ -1172,16 +1180,8 @@ struct SessionAssignmentMenu: View {
         profiles.filter { $0.platform == platform }
     }
 
-    private var resolved: ResolvedResearchSession {
-        switch target {
-        case .topic(let term):
-            return ResearchSessionStore.resolveSession(forPlatform: platform, term: term, fallbackToActive: false)
-        case .creator(let id, let topics):
-            return ResearchSessionStore.resolveSession(forPlatform: platform, creatorID: id, creatorTopics: topics, fallbackToActive: false)
-        }
-    }
-
     private func reloadState() {
+        match = target.match(for: platform)
         profiles = ResearchSessionStore.loadProfiles()
         activeProfileID = ResearchSessionStore.activeProfileID(for: platform)
         switch target {
@@ -1193,17 +1193,21 @@ struct SessionAssignmentMenu: View {
     }
 
     private func assign(_ profileID: String?) {
-        switch target {
-        case .topic(let term):
-            ResearchSessionStore.setAssignedProfileID(profileID, forTopic: term, platform: platform)
-        case .creator(let id, _):
-            ResearchSessionStore.setAssignedProfileID(profileID, forCreatorID: id, platform: platform)
+        do {
+            switch target {
+            case .topic(let term):
+                try ResearchSessionStore.setAssignedProfileID(profileID, forTopic: term, platform: platform)
+            case .creator(let id, _):
+                try ResearchSessionStore.setAssignedProfileID(profileID, forCreatorID: id, platform: platform)
+            }
+            reloadState()
+        } catch {
+            assignmentError = error.localizedDescription
         }
-        reloadState()
     }
 
     var body: some View {
-        let current = resolved
+        let current = match
         let isAssigned = current.profile != nil
         let isExpired = current.profile?.sessionExpired == true
         let labelText: String = {
@@ -1221,7 +1225,7 @@ struct SessionAssignmentMenu: View {
                 assign(nil)
             } label: {
                 let autoNote = (assignedID == nil && current.profile != nil)
-                    ? "Auto (\(current.matchedReason))"
+                    ? "Auto (\(current.source.displayReason))"
                     : "Auto (by main keyword / Anonymous)"
                 if assignedID == nil {
                     Label(autoNote, systemImage: "checkmark")
@@ -1236,7 +1240,7 @@ struct SessionAssignmentMenu: View {
                     Button {
                         assign(profile.id)
                     } label: {
-                        let suffix = profile.sessionExpired ? " (Expired)" : (profile.isFileReadable() ? "" : " (Not signed in)")
+                        let suffix = profile.sessionExpired ? " (Expired)" : (FileManager.default.isReadableFile(atPath: profile.authFilePath) ? "" : " (Not signed in)")
                         if assignedID == profile.id {
                             Label("\(profile.name)\(suffix)", systemImage: "checkmark")
                         } else {
@@ -1275,11 +1279,19 @@ struct SessionAssignmentMenu: View {
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
-        .help(current.matchedReason)
+        .help(current.source.displayReason)
         .onAppear { reloadState() }
+        .onChange(of: platform) { _, _ in reloadState() }
         .onChange(of: target) { _, _ in reloadState() }
         .onReceive(NotificationCenter.default.publisher(for: ResearchSessionStore.didChangeNotification)) { _ in
             reloadState()
+        }
+        .alert("Couldn’t change the account assignment", isPresented: Binding(
+            get: { assignmentError != nil }, set: { if !$0 { assignmentError = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(assignmentError ?? "")
         }
         .sheet(isPresented: $showManager) {
             ResearchSessionManagerSheet(

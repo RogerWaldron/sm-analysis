@@ -1625,7 +1625,7 @@ fn upgrading_v11_preserves_scope_and_recovers_chronological_rank() {
     assert_eq!(db.json(&["library"])["nicheCreators"].as_array().unwrap().len(), 2);
     let conn = rusqlite::Connection::open(path).unwrap();
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 35);
+    assert_eq!(version, 36);
 }
 
 #[test]
@@ -5230,4 +5230,32 @@ fn mac_app_request_rejects_invalid_arguments_before_opening_the_catalog() {
         assert!(!output.status.success());
         assert!(!db.exists());
     }
+}
+
+#[test]
+fn deleted_topics_stay_deleted_on_legacy_import_replay() {
+    let db = Catalog::new();
+    db.ok(&["set-topic-state", "Existing", "--state", "saved"]);
+    let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+    // Reopen the previous schema, including an outstanding refresh revision.
+    conn.execute_batch("DROP TABLE IF EXISTS legacy_topic_import_exclusion; PRAGMA user_version=35;").unwrap();
+    let revision: String = conn.query_row("SELECT revision FROM topic_refresh_revision WHERE term='existing'", [], |r| r.get(0)).unwrap();
+    assert_eq!(db.json(&["library"])["savedTopicRevisions"]["existing"], revision);
+    db.ok(&["delete-topic", " École "]);
+    let legacy = json!({"saved":["école","Tea","Other"],"archived":["Existing","Retry"]});
+    db.submit_json("import-topic-states", &legacy);
+    db.ok(&["delete-topic", "TEA"]);
+    conn.execute_batch("CREATE TRIGGER reject_delete BEFORE DELETE ON topic_state WHEN OLD.term='retry'
+        BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
+    assert!(!db.cmd(&["delete-topic","retry"]).status.success());
+    db.submit_json("import-topic-states", &legacy);
+    let library = db.json(&["library"]);
+    assert_eq!(library["savedNiches"], json!(["existing","other"]));
+    assert_eq!(library["archivedTopics"], json!(["retry"]));
+    assert_eq!(library["savedTopicRevisions"]["existing"], revision);
+    let rejected_markers: i64 = conn.query_row("SELECT count(*) FROM legacy_topic_import_exclusion", [], |r| r.get(0)).unwrap();
+    assert_eq!(rejected_markers, 2, "a rejected deletion must also roll back its exclusion");
+    db.ok(&["set-topic-state", "Tea", "--state", "saved"]);
+    db.submit_json("import-topic-states", &legacy);
+    assert_eq!(db.json(&["library"])["savedNiches"], json!(["existing","other","tea"]));
 }

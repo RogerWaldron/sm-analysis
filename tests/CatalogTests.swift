@@ -138,6 +138,12 @@ actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Assignment display and execution share a profile choice", testAssignmentPresentationAndCredentialDemand),
+            ("Assignment keys retain leading combining marks", testAssignmentKeyRoundTrips),
+            ("Confirmed deletion keeps the presented topic", testCapturedTopicDeletion),
+            ("Invalid assignment maps survive edits", testRejectedAssignmentPreservesPreferences),
+            ("Dashboard suggestions belong to the selected topic and session", testDashboardSuggestionOwnership),
+            ("Historical account data survives sign-out", testHistoricalScopeAfterSignOut),
             ("Catalog arguments preserve exact UTF-8 and large inputs", testCatalogArgumentRoundTrip),
             ("Manual metadata preserves spelling corrections", testManualObservationTextSpelling),
             ("Ad tag acknowledgements compare exact text", testAdTagExactAcknowledgement),
@@ -3022,7 +3028,7 @@ struct CatalogTests {
         try expectEqual(rAsleep.context, .anonymous)
 
         // 4. Exact topic override + creator assignment override + creator topic fallback
-        ResearchSessionStore.setAssignedProfileID("adhd-acc", forTopic: "dopamine menu", platform: .tiktok, defaults: defaults)
+        try ResearchSessionStore.setAssignedProfileID("adhd-acc", forTopic: "dopamine menu", platform: .tiktok, defaults: defaults)
         let rTopic = ResearchSessionStore.resolveSession(forPlatform: .tiktok, term: "dopamine menu", defaults: defaults)
         try expectEqual(rTopic.profile?.id, "adhd-acc")
 
@@ -3034,7 +3040,7 @@ struct CatalogTests {
         )
         try expectEqual(rCreatorTopicFallback.profile?.id, "asl-acc")
 
-        ResearchSessionStore.setAssignedProfileID("adhd-acc", forCreatorID: "creator-99", platform: .tiktok, defaults: defaults)
+        try ResearchSessionStore.setAssignedProfileID("adhd-acc", forCreatorID: "creator-99", platform: .tiktok, defaults: defaults)
         let rCreatorDirect = ResearchSessionStore.resolveSession(
             forPlatform: .tiktok,
             creatorID: "creator-99",

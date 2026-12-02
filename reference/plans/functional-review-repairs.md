@@ -1110,3 +1110,15 @@ FP-720 verification amendment. Foundation Process normalizes argument strings on
 | FP-732 | Compare the proposed date at catalog precision before adding evidence. | Submit a stale fractional edit over a correction, then a genuine change and an invalid date. |
 | FP-733 | Use the persisted whitespace rule when constructing and matching observation sessions and account choices. | Record separate counts for two almost-identical labels and check each scope, the unnamed account and Anonymous. |
 | FP-734 | Match the database's topic trim on state commands, catalog lists and video membership. | Create neighboring topics, archive and delete one, and check the surviving row and relevant observations. |
+
+## Saved topic management at 8310b6d
+
+| Finding | Repair | Verification |
+| --- | --- | --- |
+| FP-735 | Share a deterministic profile selection decision between account labels and credential resolution. Load credentials at execution and skip known expired profiles. | Compare display and execution selections for topic and creator assignments, with a counting credential reader for selected, expired and anonymous cases. |
+| FP-736 | Decode the ASCII platform prefix in the same units it was written, retaining the entire Unicode suffix in both assignment maps. | Round-trip leading marks, embedded separators and ordinary keys on both platforms through stored assignment and selection. |
+| FP-737 | Record explicit deletion in the same SQLite transaction and exclude those keys only during legacy import. | Replay stale preferences before and after deletion, including a delete before first import, unrelated keys, a rolled-back delete, reopening and explicit re-creation. Verify upgrade from schema 35. |
+| FP-738 | Share a confirmation bound to a captured topic for the dashboard and the archive. Pass the captured term to the delete command. | Confirm a captured request after the view selection and presentation binding change. Check cancellation and read back both topics. |
+| FP-739 | Distinguish a missing assignment map from an invalid one at the mutation boundary. Present the failure and preserve original bytes. | Attempt set and clear on malformed data and wrong-type preferences for both maps. Recover and edit a valid map while preserving neighboring entries. |
+| FP-740 | Use one scope-aware query for saved suggestions and resolve the opening platform from evidence in that scope. | Store separate topics that Foundation folds together. Test both platforms, session isolation, a reversed topic and a tie that retains the user's selection. |
+| FP-741 | Use profile metadata to choose historical catalog scopes, leaving current sign-in checks at execution. | Remove a synthetic credential file, reopen the assigned topic scope, check its historical data and the separate sign-in outcome. |

@@ -833,6 +833,9 @@ fn delete_topic(db: &mut Connection, raw_term: &str) -> Result<usize> {
     ensure!(!term.is_empty(), "topic term cannot be blank");
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
+    tx.execute("INSERT OR IGNORE INTO legacy_topic_import_exclusion(term_digest) VALUES (?1)",
+        [Sha256::digest(term.as_bytes()).as_slice()])?;
+
     let posts: Vec<(String, String)> = {
         let mut stmt = tx.prepare(
             "SELECT platform,post FROM observation WHERE catalog_term(topic)=?1
@@ -2593,7 +2596,7 @@ fn connect(path: &Path) -> Result<Connection> {
         )?;
         ensure!(empty, "selected database already contains other tables");
         tx.execute_batch(include_str!("schema.sql"))?;
-    } else if app == CREATOR_DB_APP_ID && (1..=35).contains(&version) {
+    } else if app == CREATOR_DB_APP_ID && (1..=36).contains(&version) {
         if version < 2 {
             tx.execute_batch(
                 "ALTER TABLE account_check ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated'));
@@ -2846,7 +2849,7 @@ fn connect(path: &Path) -> Result<Connection> {
     }
     tx.commit()?;
     db.pragma_update(None, "foreign_keys", true)?;
-    if version < 35 {
+    if version < 36 {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prior: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if prior < 20 {
@@ -2934,6 +2937,12 @@ fn connect(path: &Path) -> Result<Connection> {
         if prior < 33 { tx.execute_batch(include_str!("migrate_v33.sql"))?; }
         if prior < 34 { tx.execute_batch(include_str!("migrate_v34.sql"))?; }
         if prior < 35 { tx.execute_batch(include_str!("migrate_v35.sql"))?; }
+        if prior < 36 {
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS legacy_topic_import_exclusion (
+                term_digest BLOB PRIMARY KEY
+            ) WITHOUT ROWID;
+            PRAGMA user_version=36;")?;
+        }
         tx.commit()?;
     }
     if media::configured(&db)?.is_none() {
@@ -3211,8 +3220,11 @@ pub fn run(args: CatalogArgs) -> Result<()> {
                 for raw in terms {
                     let term = topic_key(&raw);
                     if !term.is_empty() {
-                        tx.execute("INSERT INTO topic_state(term,status,updated_at) VALUES (?1,?2,unixepoch())
-                            ON CONFLICT(term) DO NOTHING", params![term,state])?;
+                        tx.execute("INSERT INTO topic_state(term,status,updated_at)
+                            SELECT ?1,?2,unixepoch() WHERE NOT EXISTS (
+                                SELECT 1 FROM legacy_topic_import_exclusion WHERE term_digest=?3
+                            ) ON CONFLICT(term) DO NOTHING",
+                            params![term,state,Sha256::digest(term.as_bytes()).as_slice()])?;
                     }
                 }
             }

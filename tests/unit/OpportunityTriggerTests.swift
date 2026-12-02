@@ -128,7 +128,7 @@ extension CatalogTests {
             // Inspect the actual empty dashboard in a hosted, offscreen macOS window.
             _ = NSApplication.shared
             let dashboard = SearchTermDashboardView(term: "tea", isSavedNiche: true, isArchived: false,
-                library: store.library, onToggleSavedNiche: {}, onArchive: {}, onRestore: {}, onDelete: {},
+                library: store.library, onToggleSavedNiche: {}, onArchive: {}, onRestore: {}, onDelete: { _ in },
                 onOpenNicheExplorer: { _, _ in }, onOpenAdExplorer: { _, _ in }, onSetTracking: { _, _, _ in },
                 onResolveYouTubeCreators: { _, _ in 0 }, onFetchFollowers: { _, _ in 0 },
                 batchDeconstruction: { _ in fatalError("Unexpected deconstruction") },

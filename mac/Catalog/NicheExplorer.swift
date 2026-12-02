@@ -1278,11 +1278,7 @@ struct NicheExplorerView: View {
     private var ownDBSuggestions: [String] {
         let q = normalizedQuery
         guard !q.isEmpty else { return [] }
-        let rows = library.nicheSuggestions.filter {
-            $0.platform == platformFilter && dataScope.matches($0.session) && $0.query == q
-        }
-        let unique = rows.map(\.suggestion).uniqued()
-        return unique.filter { SwissLanguageFilter.isEnglishSuggestion($0) }
+        return library.dashboardSuggestions(for: q, platform: platformFilter, scope: dataScope)
     }
 
     private var ownDBUsers: [SavedNicheCreator] {

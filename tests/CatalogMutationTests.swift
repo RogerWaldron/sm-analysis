@@ -6390,7 +6390,7 @@ extension CatalogTests {
         try expectEqual(sent, [MediaDownloadCommand(bucket: .ad, url: draftURL, topic: draftTopic, handle: nil,
                                                   credential: MediaDownloadCredential(path: tt.authFilePath, label: "Work"))])
         ResearchSessionStore.setActiveProfileID(nil, for: .youtube, defaults: defaults)
-        ResearchSessionStore.setAssignedProfileID(yt.id, forTopic: "coffee", platform: .youtube, defaults: defaults)
+        try ResearchSessionStore.setAssignedProfileID(yt.id, forTopic: "coffee", platform: .youtube, defaults: defaults)
         func resolve(_ platform: Platform, _ topic: String?) throws -> MediaDownloadCredential? {
             try MediaDownloadCredential.resolve(platform: platform, topic: topic, creatorID: nil,
                                              fallback: tt.authFilePath, defaults: defaults)
@@ -6544,9 +6544,9 @@ extension CatalogTests {
             ResearchSessionStore.saveProfiles([owner, topic, active], defaults: defaults)
             ResearchSessionStore.setActiveProfileID(active.id, for: post.platform, defaults: defaults)
             try expectEqual(try command(post).credential?.label, active.name)
-            ResearchSessionStore.setAssignedProfileID(topic.id, forTopic: "tea", platform: post.platform, defaults: defaults)
+            try ResearchSessionStore.setAssignedProfileID(topic.id, forTopic: "tea", platform: post.platform, defaults: defaults)
             try expectEqual(try command(post).credential?.label, topic.name)
-            ResearchSessionStore.setAssignedProfileID(owner.id, forCreatorID: post.creatorId, platform: post.platform, defaults: defaults)
+            try ResearchSessionStore.setAssignedProfileID(owner.id, forCreatorID: post.creatorId, platform: post.platform, defaults: defaults)
             let selected = try command(post)
             try expectEqual(selected.credential?.label, owner.name)
             let recorded = RecordingBox<[String]>()

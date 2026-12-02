@@ -459,7 +459,7 @@ struct CatalogView: View {
                 onToggleSavedNiche: { toggleSavedNiche(term) },
                 onArchive: { archiveTopic(term) },
                 onRestore: { restoreTopic(term) },
-                onDelete: { deleteTopic(term) },
+                onDelete: deleteTopic,
                 onOpenNicheExplorer: { queryTerm, platform in
                     nichePlatform = platform
                     navigate(to: .nicheExplorer, explorerTopic: queryTerm)

@@ -254,6 +254,60 @@ struct DashboardBriefCandidates {
     }
 }
 
+extension Library {
+    private func visibleSuggestions(for term: String, platform: Platform, scope: SessionDataScope) -> some Collection<String> {
+        let key = AnalyticsCore.normalizedTerm(term)
+        return nicheSuggestions.lazy.filter {
+            $0.platform == platform && scope.matches($0.session) && AnalyticsCore.normalizedTerm($0.query) == key
+                && SwissLanguageFilter.isEnglishSuggestion($0.suggestion)
+        }.map(\.suggestion)
+    }
+
+    func dashboardSuggestions(for term: String, platform: Platform, scope: SessionDataScope) -> [String] {
+        visibleSuggestions(for: term, platform: platform, scope: scope).uniqued()
+    }
+
+    func dashboardPlatform(for term: String, scope: SessionDataScope, retaining selected: Platform) -> Platform {
+        func hasEvidence(_ platform: Platform) -> Bool {
+            videos.contains {
+                $0.platform == platform && $0.projected(in: scope)?.matchesTerm(term, in: scope) == true
+            } || !visibleSuggestions(for: term, platform: platform, scope: scope).isEmpty
+        }
+        if hasEvidence(selected) { return selected }
+        return Platform.allCases.first { $0 != selected && hasEvidence($0) } ?? selected
+    }
+}
+
+@MainActor
+struct TopicDeletionRequest {
+    let term: String
+    private let delete: (String) -> Void
+
+    init(term: String, delete: @escaping (String) -> Void) {
+        self.term = term
+        self.delete = delete
+    }
+
+    func confirm() { delete(term) }
+}
+
+private struct TopicDeletionAlert: ViewModifier {
+    @Binding var request: TopicDeletionRequest?
+
+    func body(content: Content) -> some View {
+        content.alert(
+            "Delete \"\(request?.term ?? "")\"?",
+            isPresented: Binding(get: { request != nil }, set: { if !$0 { request = nil } }),
+            presenting: request
+        ) { submitted in
+            Button("Cancel", role: .cancel) {}
+            Button("Delete Dashboard & Media", role: .destructive) { submitted.confirm() }
+        } message: { submitted in
+            Text("This permanently deletes the suggestions and creator search results for \"\(submitted.term)\". Videos and their saved media are removed when used only by this topic.")
+        }
+    }
+}
+
 struct SearchTermDashboardView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let term: String
@@ -263,7 +317,7 @@ struct SearchTermDashboardView: View {
     let onToggleSavedNiche: () -> Void
     let onArchive: () -> Void
     let onRestore: () -> Void
-    let onDelete: () -> Void
+    let onDelete: (String) -> Void
     let onOpenNicheExplorer: (String, Platform) -> Void
     let onOpenAdExplorer: (String, Platform) -> Void
     let onSetTracking: (CreatorHandle, Platform, CreatorTrackingEdit) async throws -> Void
@@ -295,7 +349,7 @@ struct SearchTermDashboardView: View {
     @State private var selectedMentionEntity: String? = nil
     @State private var copiedOpportunityID: String? = nil
     @State private var overflowHovered = false
-    @State private var showDeleteConfirm = false
+    @State private var pendingDeletion: TopicDeletionRequest?
     @State private var inspectingPost: PostKey?
     @State private var statusMessage: String?
     @State private var errorMessage: String?
@@ -452,13 +506,7 @@ struct SearchTermDashboardView: View {
     }
 
     private var savedSuggestions: [String] {
-        let rows = library.nicheSuggestions.filter {
-            $0.platform == platformFilter
-                && $0.query.caseInsensitiveCompare(term) == .orderedSame
-                && dataScope.matches($0.session)
-        }
-        let unique = rows.map(\.suggestion).uniqued()
-        return unique.filter { SwissLanguageFilter.isEnglishSuggestion($0) }
+        library.dashboardSuggestions(for: term, platform: platformFilter, scope: dataScope)
     }
 
     private var customKeywordsForTerm: [CustomOpportunityKeyword] {
@@ -555,24 +603,18 @@ struct SearchTermDashboardView: View {
             }
             .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
             .background(SwissColor.canvas)
-            .onAppear {
-                dataScope = SessionDataScope.preferredScope(term: term, videos: library.videos, allowAllAccounts: true, matching: matchesTopic)
-            }
-            .onChange(of: term) { _, newTerm in
-                dataScope = SessionDataScope.preferredScope(term: newTerm, videos: library.videos, allowAllAccounts: true, matching: matchesTopic)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: ResearchSessionStore.didChangeNotification)) { _ in
-                dataScope = SessionDataScope.preferredScope(term: term, videos: library.videos, allowAllAccounts: true, matching: matchesTopic)
-            }
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         .background(SwissColor.canvas)
         .navigationTitle(term)
-        .onAppear { selectBestPlatform() }
+        .onAppear { selectTopicDefaults() }
+        .onReceive(NotificationCenter.default.publisher(for: ResearchSessionStore.didChangeNotification)) { _ in
+            selectTopicDefaults()
+        }
         .onChange(of: term) { _, _ in
             statusMessage = nil
             errorMessage = nil
-            selectBestPlatform()
+            selectTopicDefaults()
         }
         .sheet(item: $generatedBrief) { brief in
             CreativeBriefSheet(brief: brief)
@@ -589,14 +631,7 @@ struct SearchTermDashboardView: View {
                 Color.clear.onAppear { inspectingPost = nil }
             }
         }
-        .alert("Delete \"\(term)\"?", isPresented: $showDeleteConfirm) {
-            Button("Cancel", role: .cancel) {}
-            Button("Delete Dashboard & Media", role: .destructive) {
-                onDelete()
-            }
-        } message: {
-            Text("This permanently deletes the suggestions and creator search results for \"\(term)\". Videos and their saved media are removed when used only by this topic.")
-        }
+        .modifier(TopicDeletionAlert(request: $pendingDeletion))
     }
 
     private func dashboardInspector(_ video: Video) -> some View {
@@ -734,7 +769,7 @@ struct SearchTermDashboardView: View {
                         }
                         Divider()
                         Button("Delete Dashboard & Media…", role: .destructive) {
-                            showDeleteConfirm = true
+                            pendingDeletion = TopicDeletionRequest(term: term, delete: onDelete)
                         }
                     } label: {
                         Image(systemName: "ellipsis")
@@ -1681,16 +1716,10 @@ struct SearchTermDashboardView: View {
         }
     }
 
-    private func selectBestPlatform() {
-        let ttCount = allTermVideos.filter { $0.platform == .tiktok }.count
-            + library.nicheSuggestions.filter { $0.platform == .tiktok && $0.query.caseInsensitiveCompare(term) == .orderedSame }.count
-        let ytCount = allTermVideos.filter { $0.platform == .youtube }.count
-            + library.nicheSuggestions.filter { $0.platform == .youtube && $0.query.caseInsensitiveCompare(term) == .orderedSame }.count
-        if ytCount > 0 && ttCount == 0 {
-            platformFilter = .youtube
-        } else if ttCount > 0 && ytCount == 0 {
-            platformFilter = .tiktok
-        }
+    private func selectTopicDefaults() {
+        let scope = SessionDataScope.preferredScope(term: term, videos: library.videos, allowAllAccounts: true, matching: matchesTopic)
+        dataScope = scope
+        platformFilter = library.dashboardPlatform(for: term, scope: scope, retaining: platformFilter)
     }
 
     private func fetchFollowers(_ handles: [CreatorHandle]) {
@@ -1794,7 +1823,7 @@ struct ArchivedDashboardsView: View {
     let onRestore: (String) -> Void
     let onDelete: (String) -> Void
 
-    @State private var termPendingDelete: String?
+    @State private var pendingDeletion: TopicDeletionRequest?
 
     private func counts(for term: String) -> (tiktok: Int, youtube: Int) {
         let matching = AnalyticsCore.videos(in: library, matchingTerm: term)
@@ -1862,7 +1891,7 @@ struct ArchivedDashboardsView: View {
                                         .buttonStyle(SwissOutlineButtonStyle(compact: true))
                                     Button("Restore") { onRestore(term) }
                                         .buttonStyle(SwissPrimaryButtonStyle(compact: true))
-                                    Button("Delete") { termPendingDelete = term }
+                                    Button("Delete") { pendingDeletion = TopicDeletionRequest(term: term, delete: onDelete) }
                                         .buttonStyle(SwissOutlineButtonStyle(destructive: true, compact: true))
                                 }
                                 .frame(width: 210, alignment: .trailing)
@@ -1878,19 +1907,6 @@ struct ArchivedDashboardsView: View {
         }
         .background(SwissColor.canvas)
         .navigationTitle("Archive")
-        .alert(
-            "Delete \"\(termPendingDelete ?? "")\"?",
-            isPresented: Binding(get: { termPendingDelete != nil }, set: { if !$0 { termPendingDelete = nil } })
-        ) {
-            Button("Cancel", role: .cancel) { termPendingDelete = nil }
-            Button("Delete Dashboard & Media", role: .destructive) {
-                if let term = termPendingDelete {
-                    termPendingDelete = nil
-                    onDelete(term)
-                }
-            }
-        } message: {
-            Text("This permanently deletes the suggestions and creator search results for \"\(termPendingDelete ?? "")\". Videos and their saved media are removed when used only by this topic.")
-        }
+        .modifier(TopicDeletionAlert(request: $pendingDeletion))
     }
 }
