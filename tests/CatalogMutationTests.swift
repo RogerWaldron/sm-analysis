@@ -7025,3 +7025,142 @@ extension CatalogTests {
         }
     }
 }
+
+extension CatalogTests {
+    @MainActor static func testCreativeMovieRevisionGuards() async throws {
+        try await withCatalog { store, runner in
+            let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let movie = root.appending(path: "clip.mp4")
+            let original = try Data(contentsOf: URL(fileURLWithPath: "fixtures/role-study.mp4"))
+            try original.write(to: movie)
+            let check: [String: Any] = ["platform": "tiktok", "creator": "alice", "source": "fixture", "checkedAt": 100,
+                "status": "complete", "videos": [["postId": "42", "moviePath": movie.path]]]
+            try await store.recordRawCheck(JSONSerialization.data(withJSONObject: check))
+            let selected = try require(store.library.videos.first)
+            let firstRevision = try require(selected.movieIdentity)
+            let prior = CreativeDeconstructor.deterministicFallback(video: selected, ocrLines: ["First footage"], speech: CreativeSpeech())
+            var changed = original
+            changed[11] ^= 1 // Change the minor version in the MP4 file type box, preserving its length and tracks.
+            let replacement = changed
+            do {
+                _ = try await CreativeDeconstructor.deconstruct(video: selected, openingText: { _ in ["First footage"] },
+                    analysis: { _, _, _ in
+                        try replacement.write(to: movie, options: .atomic)
+                        return prior
+                    })
+                throw TestFailure(description: "Inference returned an analysis of the replaced movie")
+            } catch let failure as TestFailure { throw failure }
+            catch { try expect(error.localizedDescription.contains("attachment changed"), error.localizedDescription) }
+
+            _ = try await runner(["attach-movie", "42", movie.path])
+            do {
+                try await store.tagVideo(selected, brand: "Wrong", format: nil, hook: nil, cta: nil, deconstruction: prior)
+                throw TestFailure(description: "Accepted stale same-path analysis")
+            } catch let failure as TestFailure { throw failure }
+            catch { try expect(error.localizedDescription.contains("attachment changed"), error.localizedDescription) }
+            try await store.reload()
+            let current = try require(store.library.videos.first)
+            try expectEqual(current.moviePath, selected.moviePath)
+            try expect(try require(current.movieIdentity) != firstRevision, "Replacement retained the old stamp")
+            try expectEqual(current.brand, nil)
+            try expectEqual(current.deconstruction, nil)
+            let fresh = try await CreativeDeconstructor.deconstruct(video: current, openingText: { _ in ["Second footage"] },
+                analysis: CreativeDeconstructor.deterministicFallback)
+            let receipt = try await store.tagVideo(current, brand: nil, format: nil, hook: nil, cta: nil, deconstruction: fresh)
+            try expectEqual(receipt.warning, nil)
+            try expectEqual(store.library.videos.first?.analysisForCurrentMovie, fresh)
+        }
+    }
+
+    @MainActor static func testCreativeMovieRevisionPublication() async throws {
+        try await withCatalog { store, runner in
+            let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let movie = root.appending(path: "clip.mov")
+            let lesson = root.appending(path: "lesson.json")
+            let initial = try JSONSerialization.data(withJSONObject: ["recordingId": "tiktok:42", "movie": "clip.mov"])
+            try Data([1,2]).write(to: movie)
+            try initial.write(to: lesson)
+            let check: [String: Any] = ["platform": "tiktok", "creator": "alice", "source": "fixture", "checkedAt": 100,
+                "status": "complete", "videos": [["postId": "42", "moviePath": movie.path, "title": "Post title", "views": 10]]]
+            try await store.recordRawCheck(JSONSerialization.data(withJSONObject: check))
+            let selected = try require(store.library.videos.first)
+            let analysis = CreativeDeconstructor.deterministicFallback(video: selected, ocrLines: ["First footage"], speech: CreativeSpeech())
+            let saved = try await store.tagVideo(selected, brand: "Manual brand", format: nil, hook: nil, cta: nil, deconstruction: analysis)
+            try expectEqual(saved.warning, nil)
+            let snapshot = try require(store.library.videos.first)
+            let portable = try JSONSerialization.jsonObject(with: Data(contentsOf: lesson)) as? [String: Any]
+            let fields = try require(portable?["deconstruction"] as? [String: Any])
+            try expect(fields["sourceMovieIdentity"] == nil && fields["sourceMoviePath"] == nil, "Lesson exposed local file metadata")
+            try expectEqual(fields["onScreenHookText"] as? [String], ["First footage"])
+            try expectEqual(HookBankHook(snapshot, topic: nil)?.openingText, "First footage")
+
+            try initial.write(to: lesson)
+            let suite = UUID().uuidString, defaults = try require(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let replacing = CatalogStore(cliRunner: { args in
+                let output = try await runner(args)
+                if args.first == "tag-video" {
+                    try Data([3,4]).write(to: movie, options: .atomic)
+                    _ = try await runner(["attach-movie", "42", movie.path])
+                }
+                return output
+            }, defaults: defaults)
+            let receipt = try await replacing.tagVideo(selected, brand: nil, format: nil, hook: nil, cta: nil, deconstruction: analysis)
+            try expect(receipt.warning?.contains("attachment changed") == true, "Missing post-commit warning")
+            do {
+                try CreativeDeconstructor.persistIntoLessonJSON(for: snapshot, deconstruction: analysis)
+                throw TestFailure(description: "Stale snapshot published to the replacement lesson")
+            } catch let failure as TestFailure { throw failure }
+            catch { try expect(error.localizedDescription.contains("attachment changed"), error.localizedDescription) }
+            do {
+                try await replacing.reconcileLesson(for: selected.id)
+                throw TestFailure(description: "Retry published stale analysis")
+            } catch let failure as TestFailure { throw failure }
+            catch { try expect(error.localizedDescription.contains("attachment changed"), error.localizedDescription) }
+            try expectEqual(try Data(contentsOf: lesson), initial)
+            let current = try require(replacing.library.videos.first)
+            try expectEqual(current.deconstruction, analysis)
+            try expectEqual(current.analysisForCurrentMovie, nil)
+            let row = try require(HookBankHook(current, topic: nil))
+            try expectEqual(row.brand, "Manual brand")
+            try expectEqual(row.openingText, nil)
+            try expectEqual(row.teaserCopy, "Post title")
+            let creator = try require(replacing.library.creators.first)
+            try expectEqual(OutreachEvidence(creator: creator, library: replacing.library).post?.hook, nil)
+        }
+    }
+
+    @MainActor static func testCreativeMovieRevisionCompatibility() async throws {
+        try await withCatalog { store, _ in
+            let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let movie = root.appending(path: "actual.mp4"), alias = root.appending(path: "linked.mp4")
+            try FileManager.default.copyItem(at: URL(fileURLWithPath: "fixtures/role-study.mp4"), to: movie)
+            try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: movie)
+            let check: [String: Any] = ["platform": "tiktok", "creator": "alice", "source": "fixture", "checkedAt": 100,
+                "status": "complete", "videos": [["postId": "42", "moviePath": alias.path]]]
+            try await store.recordRawCheck(JSONSerialization.data(withJSONObject: check))
+            let video = try require(store.library.videos.first)
+            try expectEqual(video.localMedia.fileURL?.lastPathComponent, "linked.mp4")
+            _ = try require(video.movieIdentity)
+            let analysis = try await CreativeDeconstructor.deconstruct(video: video, openingText: { _ in ["Linked footage"] },
+                analysis: CreativeDeconstructor.deterministicFallback)
+            let saved = try await store.tagVideo(video, brand: nil, format: nil, hook: nil, cta: nil, deconstruction: analysis)
+            try expectEqual(saved.warning, nil)
+            try expectEqual(store.library.videos.first?.analysisForCurrentMovie, analysis)
+
+            var old = try require(JSONSerialization.jsonObject(with: JSONEncoder().encode(analysis)) as? [String: Any])
+            old["sourceMoviePath"] = alias.path
+            let json = String(decoding: try JSONSerialization.data(withJSONObject: old), as: UTF8.self)
+            let legacy = try metricVideo("42", ["deconstructionJson": json, "moviePath": alias.path, "downloaded": true])
+            try expectEqual(legacy.analysisForCurrentMovie, analysis)
+            let relinked = try metricVideo("42", ["deconstructionJson": json, "moviePath": movie.path, "downloaded": true])
+            try expectEqual(relinked.parsedDeconstruction, nil)
+        }
+    }
+}

@@ -316,6 +316,8 @@ pub(super) struct Video {
     thumbnail_path: Option<String>,
     thumbnail_url: Option<String>,
     movie_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    movie_identity: Option<String>,
     downloaded: bool,
     hashtags: Vec<String>,
     likes: Option<i64>,
@@ -612,6 +614,7 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
                 deconstruction_json: r.get(22)?,
                 thumbnail_path: r.get(8)?,
                 thumbnail_url: r.get(15)?,
+                movie_identity: None,
                 downloaded: false,
                 movie_path,
                 hashtags,
@@ -870,7 +873,8 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
         v.downloaded = false;
         if let Some(path) = v.movie_path.as_deref().map(Path::new).filter(|p| p.is_file()) {
             let key = (v.platform.as_str().to_owned(), v.post_id.clone());
-            v.downloaded = super::media::playable_movie(db, &key, path)?;
+            v.movie_identity = super::media::playable_movie_identity(db, &key, path)?;
+            v.downloaded = v.movie_identity.is_some();
             if !v.downloaded { v.movie_path = None; }
         }
     }
@@ -881,7 +885,10 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
             .map(|v| (v.platform.as_str().to_owned(), v.post_id.clone())).collect();
         let mut sources = super::media::discover_and_remember(db, &discovery_root, &missing, &missing)?;
         for v in videos.iter_mut().filter(|v| !v.downloaded) {
-            if let Some(Some(path)) = sources.remove(&(v.platform.as_str().to_owned(), v.post_id.clone())) {
+            let key = (v.platform.as_str().to_owned(), v.post_id.clone());
+            if let Some(Some(path)) = sources.remove(&key)
+                && let Some(identity) = super::media::playable_movie_identity(db, &key, &path)? {
+                v.movie_identity = Some(identity);
                 v.movie_path = Some(path.to_string_lossy().into_owned());
                 v.downloaded = true;
             }

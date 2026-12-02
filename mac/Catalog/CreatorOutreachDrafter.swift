@@ -46,7 +46,7 @@ struct OutreachEvidence: Equatable, Sendable {
             platform = video.platform
             post = FeaturedPost(title: outreachText(video.title), views: views,
                                 ratio: library.punchAboveWeight(views: views, platform: video.platform, handle: video.handle)?.ratio,
-                                hook: outreachText(video.hookType) ?? outreachText(video.deconstruction?.hookType))
+                                hook: video.resolvedHookType)
         } else {
             let account = creator.accounts.first { !$0.handle.isPlaceholder } ?? creator.primaryAccount
             handle = account.flatMap { $0.handle.isPlaceholder ? nil : $0.handle }

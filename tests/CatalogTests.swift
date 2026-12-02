@@ -138,6 +138,9 @@ actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Movie revisions guard inference and tag writes", testCreativeMovieRevisionGuards),
+            ("Same-path replacement and lesson recovery", testCreativeMovieRevisionPublication),
+            ("Linked movie revisions and legacy saved analysis", testCreativeMovieRevisionCompatibility),
             ("Opening frame times and bounded OCR", testCreativeOpeningFrames),
             ("Fallback categories and literal CTA evidence", testCreativeFallbackEvidence),
             ("Timed speech in creative summaries", testCreativeTimedSpeech),

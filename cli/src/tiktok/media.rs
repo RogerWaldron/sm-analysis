@@ -27,13 +27,17 @@ pub(super) fn file_location(path: &Path) -> Option<PathBuf> {
 
 // A pathname may name a different file when a disconnected volume returns.
 pub(super) fn file_identity(path: &Path) -> io::Result<Option<String>> {
-    use std::os::unix::fs::MetadataExt;
     let metadata = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => return Ok(None),
         Err(e) => return Err(e),
     };
-    Ok(metadata.is_file().then(|| {
+    Ok(metadata_identity(metadata))
+}
+
+fn metadata_identity(metadata: fs::Metadata) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    metadata.is_file().then(|| {
         format!(
             "{}:{}:{}:{}:{}",
             metadata.dev(),
@@ -42,7 +46,7 @@ pub(super) fn file_identity(path: &Path) -> io::Result<Option<String>> {
             metadata.mtime(),
             metadata.mtime_nsec()
         )
-    }))
+    })
 }
 
 // An unreadable attachment can still be recorded without authorizing its removal.
@@ -297,9 +301,19 @@ pub(super) fn retire_organizer_copies(db: &Connection, platform: &str, post: &st
 }
 
 pub(super) fn playable_movie(db: &Connection, key: &PostKey, path: &Path) -> Result<bool> {
+    Ok(playable_movie_identity(db, key, path)?.is_some())
+}
+
+pub(super) fn playable_movie_identity(db: &Connection, key: &PostKey, path: &Path) -> Result<Option<String>> {
     let claim = recorded_identity(db, key, path)?;
-    let observed = observed_identity(path)?;
-    Ok(claim.permits_playback(observed.as_deref()) && external_playback_matches(db, key, path, observed.as_deref())?)
+    let entry = observed_identity(path)?;
+    if !claim.permits_playback(entry.as_deref()) { return Ok(None); }
+    // Playback follows links. The managed ownership check above uses the directory entry itself.
+    let revision = entry.or_else(|| fs::metadata(path).ok().and_then(metadata_identity));
+    if revision.is_some() && external_playback_matches(db, key, path, revision.as_deref())? {
+        return Ok(revision);
+    }
+    Ok(None)
 }
 
 fn external_playback_matches(db: &Connection, key: &PostKey, path: &Path, observed: Option<&str>) -> Result<bool> {
@@ -365,22 +379,23 @@ pub(super) const LIBRARY_MOVIE: &str = "COALESCE(v.attached_movie,(
     ORDER BY checked DESC,check_id DESC LIMIT 1))";
 
 /// Mirror the library's explicit/observed attachment and unique discovery precedence for one post.
-pub(super) fn matches_current_movie(db: &Connection, platform: &str, post: &str, expected: &Path) -> Result<bool> {
+pub(super) fn current_movie_identity(db: &Connection, platform: &str, post: &str, expected: &Path) -> Result<Option<String>> {
     let key = (platform.to_owned(), post.to_owned());
     let attached: Option<PathBuf> = db.query_row(
         &format!("SELECT {LIBRARY_MOVIE} FROM video v WHERE platform=?1 AND post=?2"),
         [platform, post], |r| r.get::<_, Option<String>>(0),
     )?.map(PathBuf::from);
     if let Some(path) = attached.filter(|path| path.is_file()) {
-        if playable_movie(db, &key, &path)? {
-            return Ok(path == expected);
+        if let Some(identity) = playable_movie_identity(db, &key, &path)? {
+            return Ok((path == expected).then_some(identity));
         }
     }
     let root = super::playlist::selected_root(db)?;
-    if !root.is_dir() { return Ok(false); }
+    if !root.is_dir() { return Ok(None); }
     let posts = HashSet::from([key.clone()]);
     let mut found = discover_and_remember(db, &root, &posts, &posts)?;
-    Ok(found.remove(&key).flatten().as_deref() == Some(expected))
+    if found.remove(&key).flatten().as_deref() != Some(expected) { return Ok(None); }
+    playable_movie_identity(db, &key, expected)
 }
 
 pub(super) fn remember_discoveries(

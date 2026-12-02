@@ -1035,3 +1035,11 @@ FP-679 verification refinement: seed the shorter YouTube ID “clip” using the
 | FP-694 | Validate that an attached asset has a video track before requesting OCR, speech or inference. | Exercise a corrupt input, an audio-only input and the repository's silent video. |
 | FP-695 | Preserve the raw path of an admitted local attachment. | Attach a filename ending in a space next to a distinct file, reload and compare its URL and bytes. |
 | FP-696 | Add an optional attachment precondition for analysis writes inside the CLI transaction. Check the reloaded attachment before sidecar delivery. | Change the attachment before and after commit, test successful current and discovered paths, and inspect saved data and sidecar effects. |
+
+## Movie replacement during creative analysis at 620b77e
+
+| Finding | Proposed repair | Verification |
+| --- | --- | --- |
+| FP-697 | Carry the catalog movie revision with the selected video. Check it before and after inference and in the tag transaction, alongside the path. | Replace the movie with a same-size file while analysis is suspended, explicitly reattach it, then submit the stale result. Assert rejection and preserved tags. Analyze or tag the replacement from a fresh snapshot. |
+| FP-698 | Store the verified revision with the catalog analysis, compare it on reload and check the live file before lesson publication. Keep the portable lesson format and legacy path-only analysis readable. | Replace before reload and after obtaining a snapshot. Reconcile and retry, compare lesson bytes, and verify that the new revision can publish. Check legacy data and a playable symbolic link. |
+| FP-699 | Use the current-movie projection for the Ad Explorer, Hook Bank, outreach and shared creative evidence readers. | Read a stale saved analysis with a separate post annotation and check the hook row, opening copy and current analysis. Verify an unchanged movie still offers its original text. |

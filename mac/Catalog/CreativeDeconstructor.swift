@@ -105,6 +105,20 @@ enum CreativeDeconstructor {
 
     static let openingSeconds = 0.0..<3.0
 
+    // Use the same file revision as the catalog, following links as the media frameworks do.
+    private static func checkMovieRevision(_ video: Video) throws {
+        guard let expected = video.movieIdentity, let path = video.moviePath else { return }
+        var info = stat()
+        if stat(path, &info) == 0 {
+            let time = info.st_mtimespec
+            let revision = "\(UInt64(truncatingIfNeeded: info.st_dev)):\(info.st_ino):\(info.st_size):\(time.tv_sec):\(time.tv_nsec)"
+            if revision == expected { return }
+        }
+        throw NSError(domain: "CreativeDeconstructor", code: 3, userInfo: [
+            NSLocalizedDescriptionKey: "The movie attachment changed. Reload the catalog and analyze the current movie."
+        ])
+    }
+
     static func deconstruct(
         video: Video,
         fileManager: FileManager = .default,
@@ -119,6 +133,7 @@ enum CreativeDeconstructor {
                 NSLocalizedDescriptionKey: "Download or link the local video file before running deconstruction."
             ])
         }
+        try checkMovieRevision(video)
         let asset = AVURLAsset(url: movieURL)
         guard try await !asset.loadTracks(withMediaType: .video).isEmpty else {
             throw NSError(domain: "CreativeDeconstructor", code: 2, userInfo: [
@@ -128,12 +143,15 @@ enum CreativeDeconstructor {
         try Task.checkCancellation()
         let lines = try await openingText(asset)
         try Task.checkCancellation()
+        try checkMovieRevision(video)
         let hasAudio = try await !asset.loadTracks(withMediaType: .audio).isEmpty
         try Task.checkCancellation()
         let transcript = hasAudio ? try await speech(movieURL) : CreativeSpeech()
         try Task.checkCancellation()
+        try checkMovieRevision(video)
         let result = try await analysis(video, lines, transcript)
         try Task.checkCancellation()
+        try checkMovieRevision(video)
         return result
     }
 
@@ -382,6 +400,7 @@ enum CreativeDeconstructor {
         let encoded = try JSONEncoder().encode(deconstruction)
         json["deconstruction"] = try JSONSerialization.jsonObject(with: encoded)
         let updated = try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys])
+        try checkMovieRevision(video)
         try updated.write(to: lessonURL, options: .atomic)
         return true
     }

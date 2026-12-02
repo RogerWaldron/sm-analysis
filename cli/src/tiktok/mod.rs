@@ -431,6 +431,9 @@ enum CatalogCommand {
         /// Save analysis only if this movie is still the playable attachment.
         #[arg(long, requires = "deconstruction_file")]
         expected_movie: Option<PathBuf>,
+        /// Revision of the movie used to generate this analysis, as returned by library.
+        #[arg(long, requires = "expected_movie")]
+        expected_movie_identity: Option<String>,
     },
     /// Save scraped comments for a video or ad into SQLite for VoC analysis.
     SaveComments { file: PathBuf },
@@ -714,6 +717,8 @@ fn is_internal_comment_key(raw: &str) -> bool {
 fn read_deconstruction(path: &Path) -> Result<serde_json::Value> {
     let mut value: serde_json::Value = crate::read(path)?;
     let fields = value.as_object_mut().context("deconstruction must be an object")?;
+    // Only the checked movie precondition can attest the revision for this import.
+    fields.remove("sourceMovieIdentity");
     let strings = ["hookType", "hookSummary", "creativeFormat", "marketingAngle", "appRevealTiming", "cta", "transcriptExcerpt"];
     ensure!(strings.iter().any(|key| fields.contains_key(*key)) || fields.contains_key("onScreenHookText"),
         "deconstruction contains no analysis fields");
@@ -3209,6 +3214,7 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             cta,
             deconstruction_file,
             expected_movie,
+            expected_movie_identity,
             creative_style,
             platform_format,
         } => {
@@ -3232,8 +3238,13 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             let style = clean(style);
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if let (Some(expected), Some(value)) = (expected_movie.as_deref(), deconstruction.as_mut()) {
-                ensure!(media::matches_current_movie(&tx, platform.as_str(), &post_id, expected)?,
-                    "attachment changed before analysis could be saved");
+                let current = media::current_movie_identity(&tx, platform.as_str(), &post_id, expected)?
+                    .context("attachment changed before analysis could be saved")?;
+                if let Some(identity) = expected_movie_identity {
+                    ensure!(current == identity,
+                        "attachment changed before analysis could be saved");
+                    value["sourceMovieIdentity"] = identity.into();
+                }
                 value["sourceMoviePath"] = expected.to_str().context("movie path must be valid UTF-8")?.into();
             }
             let analysis = deconstruction.map(|analysis| analysis.to_string());

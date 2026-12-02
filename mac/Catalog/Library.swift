@@ -590,8 +590,11 @@ struct Video: Decodable, Identifiable, Sendable {
     let localMedia: LocalMedia
     let brand, creativeFormat, creativeStyle, hookType, ctaText: String?
     let deconstruction: CreativeDeconstruction?
+    let movieIdentity: String?
+    private let analysisMovieIdentity: String?
     private let analysisMoviePath: String?
     var analysisForCurrentMovie: CreativeDeconstruction? {
+        if let analysisMovieIdentity, analysisMovieIdentity != movieIdentity || analysisMoviePath == nil { return nil }
         guard downloaded, let analysisMoviePath else { return deconstruction }
         return analysisMoviePath == moviePath ? deconstruction : nil
     }
@@ -660,12 +663,15 @@ struct Video: Decodable, Identifiable, Sendable {
     private struct SavedAnalysis: Decodable {
         let value: CreativeDeconstruction
         let sourceMoviePath: String?
+        let sourceMovieIdentity: String?
 
-        enum CodingKeys: CodingKey { case sourceMoviePath }
+        enum CodingKeys: CodingKey { case sourceMoviePath, sourceMovieIdentity }
 
         init(from decoder: any Decoder) throws {
             value = try CreativeDeconstruction(from: decoder)
-            sourceMoviePath = try decoder.container(keyedBy: CodingKeys.self).decodeIfPresent(String.self, forKey: .sourceMoviePath)
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            sourceMoviePath = try container.decodeIfPresent(String.self, forKey: .sourceMoviePath)
+            sourceMovieIdentity = try container.decodeIfPresent(String.self, forKey: .sourceMovieIdentity)
         }
     }
 
@@ -677,7 +683,7 @@ struct Video: Decodable, Identifiable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case platform, postId, creatorId, handle
         case sessionMode, sessionLabel
-        case title, topic, thumbnailPath, thumbnailUrl, moviePath, downloaded
+        case title, topic, thumbnailPath, thumbnailUrl, moviePath, movieIdentity, downloaded
         case brand, creativeFormat, creativeStyle, hookType, ctaText, deconstructionJson
         case checkedAt, adDisclosedAt, lastObservedAt, firstObservedAt, daysActive, observationCount, viewsPerDay
         case previousViews, previousViewsAt, viewsDelta, viewsDeltaPercent
@@ -703,6 +709,7 @@ struct Video: Decodable, Identifiable, Sendable {
         let isDownloaded = try c.decodeIfPresent(Bool.self, forKey: .downloaded) ?? false
         let rawMoviePath = try c.decodeIfPresent(String.self, forKey: .moviePath)
         localMedia = LocalMedia(downloaded: isDownloaded, moviePath: rawMoviePath)
+        movieIdentity = localMedia.isDownloaded ? try c.decodeIfPresent(String.self, forKey: .movieIdentity) : nil
 
         brand = try c.decodeIfPresent(String.self, forKey: .brand)
         creativeFormat = try c.decodeIfPresent(String.self, forKey: .creativeFormat)
@@ -713,9 +720,11 @@ struct Video: Decodable, Identifiable, Sendable {
            let data = rawJson.data(using: .utf8) {
             let saved = try? JSONDecoder().decode(SavedAnalysis.self, from: data)
             deconstruction = saved?.value
+            analysisMovieIdentity = saved?.sourceMovieIdentity
             analysisMoviePath = saved?.sourceMoviePath
         } else {
             deconstruction = nil
+            analysisMovieIdentity = nil
             analysisMoviePath = nil
         }
 
@@ -776,7 +785,7 @@ struct Video: Decodable, Identifiable, Sendable {
     var usableComments: [SavedComment] {
         (savedComments ?? []).filter { CommentOpportunityAnalyzer.isProcessable($0.text) }
     }
-    var parsedDeconstruction: CreativeDeconstruction? { deconstruction }
+    var parsedDeconstruction: CreativeDeconstruction? { analysisForCurrentMovie }
     var previousViews: Int? { momentum?.previousViews }
     var viewsDelta: Int? { momentum?.viewsDelta }
     var viewsDeltaPercent: Double? { momentum?.viewsDeltaPercent }
