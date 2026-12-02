@@ -138,6 +138,12 @@ actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Manual observation survives a failed refresh", testManualObservationRefreshFailure),
+            ("Manual counts preserve intervening metadata", testManualObservationMetadataChanges),
+            ("Manual hashtag edits round-trip structured names", testManualObservationHashtagRoundTrip),
+            ("Manual observation preserves publication warnings", testManualObservationPublication),
+            ("Manual counts use the observed session", testManualObservationSessions),
+            ("Blank manual titles preserve measured captions", testManualObservationBlankTitle),
             ("Creator tracking survives account reassignment", testCreatorTrackingAfterAccountRelink),
             ("Manual account checks preserve tracking", testManualCheckPreservesTracking),
             ("Independent tracking choices compose", testIndependentCreatorTrackingChoices),

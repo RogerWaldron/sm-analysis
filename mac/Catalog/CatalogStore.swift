@@ -186,13 +186,14 @@ final class CatalogStore {
         let data = try await cliRunner(command)
         var warning: String?
         if let name = command.first, ["delete-topic", "link-account", "media-folder"].contains(name) {
-            do {
-                warning = try CatalogClient.publicationWarning(data)
-            } catch {
-                warning = "Could not read the publication result. " + error.localizedDescription
-            }
+            warning = publicationWarning(data)
         }
         await reloadAfterCatalogWrite(warning: warning, onReloaded: onReloaded)
+    }
+
+    private func publicationWarning(_ receipt: Data) -> String? {
+        do { return try CatalogClient.publicationWarning(receipt) }
+        catch { return "Could not read the publication result. " + error.localizedDescription }
     }
 
     @discardableResult
@@ -839,10 +840,9 @@ final class CatalogStore {
         }
     }
 
-    func recordRawCheck(_ data: Data) async throws {
-        try await mutateAndReload {
-            try await CatalogClient.recordRawCheck(data, runner: cliRunner)
-        }
+    func recordRawCheck(_ data: Data, onReloaded: @MainActor () -> Void = {}) async throws {
+        let receipt = try await CatalogClient.recordRawCheck(data, runner: cliRunner)
+        await reloadAfterCatalogWrite(warning: publicationWarning(receipt), onReloaded: onReloaded)
     }
 
     func addOpportunityKeyword(term: String, category: OpportunityCategory, phrase: String) async throws {

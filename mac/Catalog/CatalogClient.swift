@@ -7,6 +7,7 @@ struct VideoCheckPayload: Encodable, Sendable {
     let topic: String?
     let creativeFormat: String?
     var formatConfirmed: Bool? = nil
+    var thumbnailPath: String? = nil
     let thumbnailUrl: String?
     let hashtags: [String]?
     let likes: Int?
@@ -558,10 +559,10 @@ enum CatalogClient {
     static func recordRawCheck(
         _ data: Data,
         runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
-    ) async throws {
+    ) async throws -> Data {
         let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString + ".json")
         defer { try? FileManager.default.removeItem(at: file) }
         try data.write(to: file)
-        _ = try await runner(["record-check", file.path])
+        return try await runner(["record-check", file.path, "--report"])
     }
 }

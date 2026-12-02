@@ -1064,3 +1064,14 @@ FP-679 verification refinement: seed the shorter YouTube ID “clip” using the
 | FP-708 | Reuse a post-commit reload boundary for tracking and foreground catalog commands. Decode publication warnings independently of refresh. | Reject a write before reload, fail a real write's reload, and supply a malformed publication receipt after a real link. Check persisted state, callback and warnings. |
 | FP-709 | Disable observed-account tracking for placeholder handles at the menu and guard the same rule in the store. | Submit every placeholder, including an empty handle. Assert zero commands and check a real account and a similarly named handle. |
 | FP-710 | Keep Track and Link forms open on write rejection. On success dismiss the submitting sheet and present any post-commit issues through the catalog. | Use an invalid handle then correct it, checking submission state, retained text, dismissal count and saved account in SQLite. |
+
+## Manual observation entry at 3189141
+
+| Finding | Proposed repair | Verification |
+| --- | --- | --- |
+| FP-711 | Reconcile an acknowledged single check using the catalog's existing post-commit reload boundary. The form dismisses on acknowledgement. Run filter reconciliation only after reload. | Fail the read after a real save, inspect the persisted count independently, then reject an invalid post and count the reads and callbacks. |
+| FP-712 | Compare editable metadata with the sheet's opening values in a deterministic draft. Emit only new evidence, with an empty tag list reserved for an explicit removal. | Save intervening corrections in SQLite, submit only a count from the old draft, then submit actual edits. Check title, topic, publication date, tags and measured zero. |
+| FP-713 | Make structured tags round-trip through the editable text, escaping literal commas and backslashes while retaining ordinary comma and whitespace separators. | Append a tag to a persisted list containing commas, backslashes and combining marks. Check the persisted names and normal separator behavior. |
+| FP-714 | Add an opt-in publication receipt to record-check. Decode its warning independently of the reload and keep the legacy CLI behavior. | Block an export target with a file, save through the app store and inspect its warning and reloaded observation. Recover publication without adding an observation. Check the legacy command and a rejected input. |
+| FP-715 | Expose the observation source on the form, default to Anonymous, and encode the selected mode and optional label through SessionContext. | Record distinct counts in anonymous, named and unlabeled logged-in sessions. Verify the account projections and that a hidden label cannot leak into an anonymous check. |
+| FP-716 | Treat whitespace-only title and topic edits as absent during command construction. | Submit a blank title over an existing title, then a nonblank title. Read the library after each save. |

@@ -35,7 +35,7 @@ test-swift: target/debug/catalog-tests target/debug/sm-analysis-playlist
 
 CATALOG_LIB_SOURCES = $(filter-out mac/Catalog/CatalogApp.swift mac/Catalog/generate_icon.swift,$(wildcard mac/Catalog/*.swift)) $(HASHTAG_SOURCE)
 
-target/debug/catalog-tests: tests/CatalogTests.swift tests/CatalogObservationTests.swift tests/CatalogMutationTests.swift $(CATALOG_LIB_SOURCES)
+target/debug/catalog-tests: tests/CatalogTests.swift tests/CatalogObservationTests.swift tests/CatalogMutationTests.swift tests/unit/ManualObservationTests.swift $(CATALOG_LIB_SOURCES)
 	mkdir -p target/debug target/swift-modules
 	xcrun --sdk macosx swiftc -swift-version 6 -target arm64-apple-macosx26.0 -module-cache-path target/swift-modules -parse-as-library -o $@ $^
 

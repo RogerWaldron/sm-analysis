@@ -318,7 +318,12 @@ enum CatalogCommand {
         platform: Platform,
     },
     /// Import a timestamped creator or playlist check from JSON.
-    RecordCheck { file: PathBuf },
+    RecordCheck {
+        file: PathBuf,
+        /// Return publication warnings separately after the observation commits.
+        #[arg(long)]
+        report: bool,
+    },
     /// Import a batch of timestamped checks from a JSON array in a single SQLite transaction.
     RecordChecks {
         file: PathBuf,
@@ -1702,7 +1707,7 @@ fn record(db: &mut Connection, file: &Path) -> Result<()> {
     store_observation_check(&tx, check, file.parent().context("check must be a file")?)?;
     queue_post_exports(&tx, platform_str, &posts)?;
     tx.commit()?;
-    publish_when_connected(db)
+    Ok(())
 }
 
 fn check_digest(check: &Check) -> Result<String> {
@@ -3041,7 +3046,16 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             .context("recording the creator check (only one full check per account per second)")?;
             tx.commit()?;
         }
-        CatalogCommand::RecordCheck { file } => record(&mut db, &file)?,
+        CatalogCommand::RecordCheck { file, report } => {
+            record(&mut db, &file)?;
+            let publication = publish_when_connected(&mut db);
+            if report {
+                let error = publication.err().map(|e| e.to_string());
+                println!("{}", serde_json::json!({"exportError": error}));
+            } else {
+                publication?;
+            }
+        }
         CatalogCommand::RecordChecks { file, skip_dropped_favorites, saved_topic_revision } => {
             let report = record_batch(&mut db, &file, skip_dropped_favorites, saved_topic_revision.as_deref())?;
             println!("{}", serde_json::to_string(&report)?);

@@ -336,7 +336,7 @@ struct CatalogView: View {
                 creatorHandle: account?.handle.rawValue ?? "",
                 video: video, initialPlatform: account?.platform ?? preferredPlatform ?? .tiktok, accounts: creator?.accounts ?? []
             ) { data in
-                try await record(data)
+                try await store.recordRawCheck(data, onReloaded: pruneStaleFilters)
             }
 
         case .commandPalette:
@@ -863,11 +863,6 @@ struct CatalogView: View {
     private func pruneStaleFilters() {
         let choices = filter.pickerChoices(in: filter.scope(library))
         filter.reconcile(choices)
-    }
-
-    private func record(_ data: Data) async throws {
-        try await store.recordRawCheck(data)
-        pruneStaleFilters()
     }
 
     private func checkFirecrawlHealth() {
