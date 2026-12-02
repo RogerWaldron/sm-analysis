@@ -6130,3 +6130,162 @@ extension CatalogTests {
         }
     }
 }
+
+extension CatalogTests {
+    private static func browseAd(_ id: String, _ fields: [String: Any] = [:]) throws -> Video {
+        try metricVideo(id, ["adOverride": true].merging(fields) { _, value in value })
+    }
+
+    static func testAdBrowseTagChoices() throws {
+        let first = try browseAd("a", ["brand": " Studio ", "creativeFormat": " Demo "])
+        let second = try browseAd("b", ["brand": "studio", "creativeFormat": "demo"])
+        let untagged = try browseAd("other", ["brand": "  "])
+        func browse(_ videos: [Video]) -> AdExplorerRows {
+            AdExplorerRows(videos: videos, platform: .tiktok, scope: .anonymous, topic: nil,
+                           brand: "STUDIO", format: "demo", now: Date(timeIntervalSince1970: 1000))
+        }
+        for videos in [[first, second, untagged], [untagged, second, first]] {
+            let rows = browse(videos)
+            try expectEqual(rows.brands.choices, ["Studio"])
+            try expectEqual(rows.formats.choices, ["Demo"])
+            try expectEqual(rows.brands.selection, "Studio")
+            try expectEqual(rows.formats.selection, "Demo")
+            try expectEqual(rows.visible.map(\.postId), ["a", "b"])
+        }
+        let renamed = browse([untagged, second])
+        try expectEqual(renamed.brands.selection, "studio")
+        try expectEqual(renamed.visible.map(\.postId), ["b"])
+        let cleared = browse([untagged])
+        try expectEqual(cleared.brands.selection, nil)
+        try expectEqual(cleared.formats.selection, nil)
+        try expectEqual(cleared.visible.map(\.postId), ["other"])
+    }
+
+    static func testAdBrowseRankings() throws {
+        let now = Date(timeIntervalSince1970: 1000)
+        let ids = ["a", "b", "c", "d", "e", "f"]
+        for metrics: [String: Any] in [[:], ["likes": 3, "views": 6, "shares": 1, "daysActive": 7, "publishedAt": 900]] {
+            let ties = try ids.map { try browseAd($0, metrics) }
+            for pivot in ties.indices {
+                let rotated = Array(ties[pivot...] + ties[..<pivot])
+                for order in AdSort.allCases {
+                    let rows = AdExplorerRows(videos: rotated, platform: .tiktok, scope: .anonymous, topic: nil, sort: order, now: now)
+                    try expectEqual(rows.visible.map(\.postId), ids, order.rawValue)
+                    try expectEqual(rows.briefSources(checked: [], inspected: nil).map(\.postId), Array(ids.prefix(5)), order.rawValue)
+                }
+            }
+        }
+        let highViews = try browseAd("a", ["views": 200, "likes": 1, "shares": 2, "daysActive": 3, "publishedAt": 0])
+        let recent = try browseAd("z", ["views": 90, "likes": 20, "shares": 11, "daysActive": 13, "publishedAt": 250_000])
+        let rankings: [(AdSort, String)] = [(.views, "a"), (.velocity, "z"), (.daysActive, "z"), (.likeRate, "z"),
+                                            (.likes, "z"), (.shares, "z"), (.newest, "z"), (.outlierScore, "a")]
+        for (order, winner) in rankings {
+            let rows = AdExplorerRows(videos: [recent, highViews], platform: .tiktok, scope: .anonymous, topic: nil,
+                                      sort: order, now: Date(timeIntervalSince1970: 260_000))
+            try expectEqual(rows.visible.first?.postId, winner, order.rawValue)
+        }
+    }
+
+    static func testAdBrowseDownloadEligibility() throws {
+        let a = try browseAd("a"), b = try browseAd("b")
+        let attached = try browseAd("a", ["downloaded": true, "moviePath": "/tmp/ad.mp4"])
+        let chosen = Set([a.id, b.id])
+        func rows(_ videos: [Video], _ download: DownloadFilter = .all) -> AdExplorerRows {
+            AdExplorerRows(videos: videos, platform: .tiktok, scope: .anonymous, topic: nil, download: download, now: .distantPast)
+        }
+        try expectEqual(rows([a, b]).selectedDownloads(chosen).map(\.id), [a.id, b.id])
+        let refreshed = rows([attached, b])
+        try expectEqual(refreshed.visible.map(\.id), [a.id, b.id])
+        try expectEqual(refreshed.eligibleDownloads, [b.id])
+        try expectEqual(refreshed.selectedDownloads(chosen).map(\.id), [b.id])
+        let savedOnly = rows([attached, b], .saved)
+        let checked = savedOnly.selectedDownloads(chosen)
+        try expect(checked.isEmpty, "An invisible checkbox must not dispatch a download")
+        let inspected = try require(savedOnly.visible.first { $0.id == a.id })
+        try expectEqual(savedOnly.briefSources(checked: checked, inspected: inspected).first?.moviePath, "/tmp/ad.mp4")
+    }
+
+    static func testAdBrowseCohortReuse() throws {
+        let peers = try ["a", "b", "c"].map { try browseAd($0, ["topic": "tea", "views": 10]) }
+        let winner = try browseAd("winner", ["topic": "tea", "views": 200, "brand": "Studio"])
+        let unrelated = try browseAd("other", ["topic": "coffee", "views": 999])
+        var cohorts: [[String]] = []
+        let rows = AdExplorerRows(videos: peers + [winner, unrelated], platform: .tiktok, scope: .anonymous,
+                                  topic: "tea", brand: "studio", outliersOnly: true, sort: .outlierScore,
+                                  now: .distantPast) { items in
+            cohorts.append(items.map(\.id.postId))
+            return CohortOutlierDetector.detect(in: items)
+        }
+        try expectEqual(rows.visible.map(\.id), [winner.id])
+        try expectEqual(rows.outliers[winner.id]?.best?.multiplier, 20)
+        try expectEqual(rows.briefSources(checked: [], inspected: nil).map(\.id), [winner.id])
+        try expectEqual(cohorts, [["a", "b", "c", "winner"]])
+    }
+
+    static func testAdBrowseEmptyReasons() throws {
+        let now = Date(timeIntervalSince1970: 1000)
+        let peers = try ["a", "b", "c"].map { try browseAd($0, ["views": 10, "topic": "tea"]) }
+        let winner = try browseAd("z", ["views": 80, "topic": "tea"])
+        func reason(_ videos: [Video], scope: SessionDataScope = .anonymous, topic: String? = nil,
+                    download: DownloadFilter = .all, outliers: Bool = false) -> AdExplorerRows.EmptyReason? {
+            AdExplorerRows(videos: videos, platform: .tiktok, scope: scope, topic: topic, download: download,
+                           outliersOnly: outliers, now: now).emptyReason
+        }
+        try expectEqual(reason([]), .platform)
+        try expectEqual(reason(peers, scope: .account("Work")), .source)
+        try expectEqual(reason(peers, scope: .account("Work"), topic: "coffee"), .filters)
+        try expectEqual(reason(peers, topic: "coffee", outliers: true), .filters)
+        try expectEqual(reason(peers, outliers: true), .noOutliers)
+        try expectEqual(reason(peers), nil)
+        try expectEqual(reason(peers + [winner], download: .saved, outliers: true), .filters)
+        try expectEqual(reason(peers + [winner], outliers: true), nil)
+    }
+
+    static func testAdBrowseTopicSource() throws {
+        let tea = try browseAd("tea", ["topic": "tea"])
+        let coffee = try browseAd("coffee", ["topic": "coffee", "sessionMode": "authenticated", "sessionLabel": "Work"])
+        let organic = try metricVideo("organic", ["topic": "coffee"])
+        let videos = [tea, coffee, organic]
+        let matches = AdTopics.sourcePredicate(for: "COFFEE")
+        let scopes = SessionDataScope.availableScopes(in: videos, matching: matches)
+        try expectEqual(scopes.map(\.scope), [.account("Work")])
+        try expectEqual(scopes.map(\.count), [1])
+        let preferred = SessionDataScope.preferredScope(assignedAccountNames: [], videos: videos, matching: matches)
+        let rows = AdExplorerRows(videos: videos, platform: .tiktok, scope: preferred, topic: "COFFEE", now: .distantPast)
+        try expectEqual(rows.visible.map(\.id), [coffee.id])
+        let absent = AdExplorerRows(videos: videos, platform: .tiktok, scope: .anonymous, topic: "cocoa", now: .distantPast)
+        try expectEqual(absent.topics, ["cocoa", "tea"])
+        try expectEqual(absent.visible.count, 0)
+        try expectEqual(AdTopics.retainedTopic("coffee", on: .tiktok, in: videos), "coffee")
+        try expectEqual(AdTopics.retainedTopic("coffee", on: .youtube, in: videos), nil)
+        try expectEqual(AdTopics.retainedTopic("coffee", on: .tiktok, in: [tea, organic]), nil)
+    }
+
+    static func testAdBrowseActiveSessions() throws {
+        let suite = UUID().uuidString
+        let defaults = try require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        ResearchSessionStore.setActiveProfileID("yt", for: .youtube, defaults: defaults)
+        ResearchSessionStore.setActiveProfileID("tt", for: .tiktok, defaults: defaults)
+        let selections = ResearchSessionStore.activeProfileIDs(defaults: defaults)
+        try expectEqual(selections[.youtube], "yt")
+        try expectEqual(selections[.tiktok], "tt")
+        ResearchSessionStore.setActiveProfileID(nil, for: .youtube, defaults: defaults)
+        try expectEqual(ResearchSessionStore.activeProfileIDs(defaults: defaults), [.tiktok: "tt"])
+    }
+
+    static func testAdBrowseCookieFile() throws {
+        var checked: [String] = []
+        func label(_ platform: Platform, _ path: String) -> String? {
+            AdCookiePicker.label(for: platform, fallbackPath: path) {
+                checked.append($0)
+                return $0 == "/test/tiktok.txt"
+            }
+        }
+        try expectEqual(label(.youtube, "/test/tiktok.txt"), nil)
+        try expectEqual(label(.tiktok, ""), "Cookie File")
+        try expectEqual(label(.tiktok, "/missing"), "Cookie File")
+        try expectEqual(label(.tiktok, "/test/tiktok.txt"), "tiktok.txt")
+        try expectEqual(checked, ["/missing", "/test/tiktok.txt"])
+    }
+}

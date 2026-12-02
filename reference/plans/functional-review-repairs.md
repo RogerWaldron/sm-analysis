@@ -972,3 +972,18 @@ Extend FP-652 through refresh. Normalize for comparison while retaining the user
 | FP-660 | Put the report flag before the delimited playlist link. Submit “--help” from the store and assert URL rejection with no success acknowledgement, navigation or new playlist. |
 
 Run the complete Swift catalog tests and compile and verify the signed macOS app. Native menu and button wiring will be inspected in source.
+
+## Ad Explorer browsing at 0ced2fe
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-661 | Resolve brand and format choices and selected spellings from the same case-insensitive keys used for admission. Exercise equivalent variants, replacement, disappearance and an untagged control. |
+| FP-662 | Preserve each primary sort and the existing velocity and outlier secondary order. Break remaining ties deterministically. Compare all sort orders and the default five brief sources across permutations and verify primary metric ordering. |
+| FP-663 | Gather checked posts only from eligible visible rows, use the same result for counting and dispatch, and prune stored choices as eligibility changes. Keep a saved card inspectable. Exercise a movie attachment and a visibility change. |
+| FP-664 | Build one immutable browsing result per body evaluation with one clock reading and one topic cohort analysis. Give the header, grid, inspector, brief and selection observers that result. Count detector calls with a test cohort and verify downstream ranking and badges. |
+| FP-665 | Derive the empty-state reason from platform, source, topic cohort and filters, and expose a relevant action for clearing filters or choosing a source. Exercise each branch, including a detected outlier hidden by another filter. |
+| FP-666 | Match data sources on the projected ad and requested topic, retain an incoming topic in the picker even with no results, and resolve a platform-tab handoff from ads in all destination sources. Exercise anonymous and authenticated data and a destination lacking the topic. |
+| FP-667 | Derive the session binding from the displayed platform and the current saved selections. Exercise a YouTube-first read with distinct platform profiles, then update and clear one independently. |
+| FP-668 | Display the editable TikTok fallback file independently of profile resolution and omit the control on YouTube. Verify empty/missing/readable files and the platform boundary. |
+
+Run the Swift catalog suite, compile the macOS app and verify its signature. Check native control wiring in source and distinguish it from automated interaction.

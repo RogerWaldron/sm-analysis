@@ -560,6 +560,12 @@ enum ResearchSessionStore {
         return (saved?.isEmpty == false) ? saved : nil
     }
 
+    static func activeProfileIDs(defaults: UserDefaults = .standard) -> [Platform: String] {
+        Platform.allCases.reduce(into: [:]) { selections, platform in
+            selections[platform] = activeProfileID(for: platform, defaults: defaults)
+        }
+    }
+
     static func setActiveProfileID(_ id: String?, for platform: Platform, defaults: UserDefaults = .standard) {
         if let id, !id.isEmpty {
             defaults.set(id, forKey: activePrefix + platform.rawValue)

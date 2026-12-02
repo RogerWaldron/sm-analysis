@@ -20,36 +20,6 @@ extension Video {
     }
 }
 
-enum AdTopics {
-    private static func topics(of ad: Video) -> [String] {
-        [ad.topic].compactMap { $0 } + ad.windowMemberships.filter { $0.status != .dropped }.map(\.term)
-    }
-
-    static func choices(in ads: [Video]) -> [String] {
-        ads.flatMap(topics).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }.sorted().uniqued(by: AnalyticsCore.normalizedTerm)
-    }
-
-    static func ads(_ ads: [Video], matching selected: String?) -> [Video] {
-        guard let selected else { return ads }
-        let key = AnalyticsCore.normalizedTerm(selected)
-        return ads.filter { ad in topics(of: ad).contains { AnalyticsCore.normalizedTerm($0) == key } }
-    }
-}
-
-enum AdSort: String, CaseIterable, Identifiable {
-    case views = "Views"
-    case velocity = "Velocity (views/day)"
-    case daysActive = "Days active"
-    case outlierScore = "Outlier score"
-    case likeRate = "Like rate"
-    case likes = "Likes"
-    case shares = "Shares"
-    case newest = "Newest"
-
-    var id: String { rawValue }
-}
-
 enum AdExplorerStatus: Equatable, Sendable {
     case idle
     case busy(String)
@@ -115,7 +85,7 @@ struct AdExplorerView: View {
     let onSetAdOverride: (Video, AdOverrideState) async throws -> Void
 
     @State private var sessionProfiles: [ResearchSessionProfile] = ResearchSessionStore.loadProfiles()
-    @State private var activeSessionID: String? = ResearchSessionStore.activeProfileID(for: .tiktok)
+    @State private var activeSessionIDs = ResearchSessionStore.activeProfileIDs()
     @State private var dataScope: SessionDataScope = .anonymous
     @State private var showSessionSheet = false
     @State private var selectedBrand: String?
@@ -139,75 +109,8 @@ struct AdExplorerView: View {
     }
 
     private var activeSessionProfile: ResearchSessionProfile? {
-        guard let id = activeSessionID else { return nil }
+        guard let id = activeSessionIDs[platformFilter] else { return nil }
         return platformProfiles.first { $0.id == id }
-    }
-
-    private var allAds: [Video] {
-        library.videos.filter { $0.matchesInAnySession(\.isLikelyAd) }
-    }
-
-    private var platformCandidates: [Video] {
-        library.videos.filter { $0.platform == platformFilter }
-    }
-
-    private var platformAds: [Video] {
-        library.videos.filter { $0.platform == platformFilter }
-            .compactMap { $0.projected(in: dataScope) }
-            .filter(\.isLikelyAd)
-    }
-
-    private var topics: [String] {
-        AdTopics.choices(in: platformAds)
-    }
-
-    private var brands: [String] {
-        Array(Set(platformAds.compactMap(\.brand).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })).sorted()
-    }
-
-    private var formats: [String] {
-        Array(Set(platformAds.compactMap(\.marketingFormat).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })).sorted()
-    }
-
-    private var topicScopedAds: [Video] {
-        AdTopics.ads(platformAds, matching: selectedTopic)
-    }
-
-    private var adOutliers: [PostKey: PostOutlierSummary] {
-        CohortOutlierDetector.detect(in: topicScopedAds.map {
-            OutlierMetricItem(id: $0.postKey, video: $0)
-        })
-    }
-
-    private var visibleAds: [Video] {
-        let outliers = adOutliers
-        let filtered = topicScopedAds.filter { video in
-            let downloadMatches = downloadFilter == .all || video.downloaded == (downloadFilter == .saved)
-            let outlierMatches = !outliersOnly || outliers[video.id] != nil
-            let brandMatches = selectedBrand.map { brand in
-                video.brand?.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(brand) == .orderedSame
-            } ?? true
-            let formatMatches = selectedFormat.map { format in
-                video.marketingFormat?.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(format) == .orderedSame
-            } ?? true
-            return downloadMatches && outlierMatches && brandMatches && formatMatches
-        }
-        switch sort {
-        case .views: return filtered.sorted { ($0.views ?? -1) > ($1.views ?? -1) }
-        case .velocity: return AnalyticsCore.rankedByVelocity(filtered, now: Date())
-        case .daysActive: return filtered.sorted { ($0.daysActive ?? -1) > ($1.daysActive ?? -1) }
-        case .outlierScore:
-            return filtered.sorted {
-                let lhs = outliers[$0.id]?.maxMultiplier ?? 0
-                let rhs = outliers[$1.id]?.maxMultiplier ?? 0
-                if lhs != rhs { return lhs > rhs }
-                return ($0.views ?? -1) > ($1.views ?? -1)
-            }
-        case .likeRate: return filtered.sorted { ($0.likeRate ?? -1) > ($1.likeRate ?? -1) }
-        case .likes: return filtered.sorted { ($0.likes ?? -1) > ($1.likes ?? -1) }
-        case .shares: return filtered.sorted { ($0.shares ?? -1) > ($1.shares ?? -1) }
-        case .newest: return filtered.sorted { ($0.publishedAt ?? $0.checkedAt) > ($1.publishedAt ?? $1.checkedAt) }
-        }
     }
 
     private func resolvedDownloadAuthPath(for ad: Video) -> String? {
@@ -243,35 +146,37 @@ struct AdExplorerView: View {
         return nil
     }
 
-    private var hasCookieFile: Bool {
-        downloadAuthPath(for: platformFilter) != nil
-    }
-
     var body: some View {
+        let rows = AdExplorerRows(videos: library.videos, platform: platformFilter, scope: dataScope,
+                                  topic: selectedTopic, brand: selectedBrand, format: selectedFormat,
+                                  download: downloadFilter, outliersOnly: outliersOnly, sort: sort, now: Date())
+        let checked = rows.selectedDownloads(chosen)
+        let inspected = selectedID.flatMap { id in rows.visible.first { $0.id == id } }
+        let matchesSource = AdTopics.sourcePredicate(for: selectedTopic)
         let assignedNames = [ResearchSessionStore.resolveProfile(forPlatform: platformFilter, term: selectedTopic).profile?.name].compactMap { $0 }
         VStack(alignment: .leading, spacing: 0) {
             DataSourceBanner(
                 scope: $dataScope,
-                videos: platformCandidates,
-                assignedAccountNames: assignedNames, matching: { video, _ in video.isLikelyAd }
+                videos: rows.candidates,
+                assignedAccountNames: assignedNames, matching: matchesSource
             )
             SwissHairline()
-            headerBar
+            headerBar(rows, checked: checked, inspected: inspected)
             SwissHairline()
-            gridArea
+            gridArea(rows)
         }
-        .onAppear {
-            dataScope = SessionDataScope.preferredScope(forPlatform: platformFilter, term: selectedTopic, videos: platformCandidates, matching: { video, _ in video.isLikelyAd })
+        .onChange(of: platformFilter, initial: true) { _, platform in
+            dataScope = SessionDataScope.preferredScope(forPlatform: platform, term: selectedTopic, videos: rows.candidates, matching: matchesSource)
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         .background(SwissColor.canvas)
         .navigationTitle("Ad Explorer")
-        .inspector(isPresented: Binding(get: { selectedID != nil }, set: { if !$0 { selectedID = nil } })) {
-            if let ad = visibleAds.first(where: { $0.id == selectedID }) {
+        .inspector(isPresented: Binding(get: { inspected != nil }, set: { if !$0 { selectedID = nil } })) {
+            if let ad = inspected {
                 let tracking = library.trackingState(platform: ad.platform, handle: ad.handle)
                 AdInspector(
                     video: ad,
-                    outlierSummary: adOutliers[ad.id],
+                    outlierSummary: rows.outliers[ad.id],
                     tracksContent: tracking.content,
                     tracksAds: tracking.ads,
                     busy: busy,
@@ -292,32 +197,34 @@ struct AdExplorerView: View {
                 .inspectorColumnWidth(min: 260, ideal: 310, max: 380)
             }
         }
-        .onChange(of: platformFilter) { _, newPlatform in
-            activeSessionID = ResearchSessionStore.activeProfileID(for: newPlatform)
-            if let topic = selectedTopic {
-                selectedTopic = topics.first { AnalyticsCore.normalizedTerm($0) == AnalyticsCore.normalizedTerm(topic) }
-            }
+        .onChange(of: platformFilter) {
             selectedBrand = nil
             selectedFormat = nil
             chosen.removeAll()
             selectedID = nil
         }
-        .onChange(of: visibleAds.map(\.id)) { _, ids in
-            chosen.formIntersection(ids)
-            if let selectedID, !ids.contains(selectedID) { self.selectedID = nil }
+        .onChange(of: rows.brands.selection) { _, brand in
+            if brand == nil { selectedBrand = nil }
+        }
+        .onChange(of: rows.formats.selection) { _, format in
+            if format == nil { selectedFormat = nil }
+        }
+        .onChange(of: rows.eligibleDownloads) { _, eligible in chosen.formIntersection(eligible) }
+        .onChange(of: inspected?.id) { _, id in
+            if id == nil { selectedID = nil }
         }
         .sheet(isPresented: $showDirectURLSheet) { directURLSheet }
         .sheet(isPresented: $showSessionSheet) {
             ResearchSessionManagerSheet(
                 platform: platformFilter,
                 profiles: $sessionProfiles,
-                activeProfileID: $activeSessionID,
+                activeProfileID: $activeSessionIDs[platformFilter],
                 suggestedKeyword: selectedTopic ?? ""
             )
         }
         .onReceive(NotificationCenter.default.publisher(for: ResearchSessionStore.didChangeNotification)) { _ in
             sessionProfiles = ResearchSessionStore.loadProfiles()
-            activeSessionID = ResearchSessionStore.activeProfileID(for: platformFilter)
+            activeSessionIDs = ResearchSessionStore.activeProfileIDs()
         }
         .sheet(item: $generatedBrief) { brief in
             CreativeBriefSheet(brief: brief)
@@ -327,10 +234,8 @@ struct AdExplorerView: View {
         }
     }
 
-    private var headerBar: some View {
-        let tiktokCount = allAds.filter { $0.platform == .tiktok }.count
-        let youtubeCount = allAds.filter { $0.platform == .youtube }.count
-        return VStack(alignment: .leading, spacing: 14) {
+    private func headerBar(_ rows: AdExplorerRows, checked: [Video], inspected: Video?) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .bottom, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
                     SwissKicker("CREATIVE INTELLIGENCE")
@@ -343,15 +248,16 @@ struct AdExplorerView: View {
                 Spacer()
 
                 HStack(spacing: 8) {
-                    Button("Brief") { generateBrief() }
+                    Button("Brief") { generateBrief(rows, checked: checked, inspected: inspected) }
                         .buttonStyle(SwissOutlineButtonStyle())
-                        .disabled(visibleAds.isEmpty || busy)
+                        .disabled(rows.visible.isEmpty || busy)
 
-                    Button(hasCookieFile ? URL(fileURLWithPath: cookieFilePath).lastPathComponent : "Cookie File") {
-                        pickCookieFile()
+                    if let label = AdCookiePicker.label(for: platformFilter, fallbackPath: cookieFilePath,
+                                                       isReadable: FileManager.default.isReadableFile(atPath:)) {
+                        Button(label) { pickCookieFile() }
+                            .buttonStyle(SwissOutlineButtonStyle())
+                            .help("Choose the fallback cookie file for TikTok downloads")
                     }
-                    .buttonStyle(SwissOutlineButtonStyle())
-                    .help(hasCookieFile ? "Cookie file: \(cookieFilePath)" : "Select your TikTok session cookie file for downloads")
 
                     Button("Add URL") {
                         directURL = ""
@@ -360,21 +266,25 @@ struct AdExplorerView: View {
                     }
                     .buttonStyle(SwissOutlineButtonStyle())
 
-                    Button(chosen.isEmpty ? "Download" : "Download (\(chosen.count))") {
-                        downloadSelection()
+                    Button(checked.isEmpty ? "Download" : "Download (\(checked.count))") {
+                        downloadSelection(checked)
                     }
                     .buttonStyle(SwissPrimaryButtonStyle())
-                    .disabled(chosen.isEmpty || busy)
+                    .disabled(checked.isEmpty || busy)
                 }
             }
 
             HStack(alignment: .bottom, spacing: 16) {
                 SwissUnderlineTabs(
                     items: [
-                        SwissUnderlineTabItem(Platform.tiktok, label: "TikTok", count: tiktokCount),
-                        SwissUnderlineTabItem(Platform.youtube, label: "YouTube", count: youtubeCount),
+                        SwissUnderlineTabItem(Platform.tiktok, label: "TikTok", count: rows.platformCounts[.tiktok, default: 0]),
+                        SwissUnderlineTabItem(Platform.youtube, label: "YouTube", count: rows.platformCounts[.youtube, default: 0]),
                     ],
-                    selection: $platformFilter
+                    selection: Binding(get: { platformFilter }, set: { destination in
+                        guard platformFilter != destination else { return }
+                        selectedTopic = AdTopics.retainedTopic(selectedTopic, on: destination, in: library.videos)
+                        platformFilter = destination
+                    })
                 )
 
                 Spacer()
@@ -383,7 +293,7 @@ struct AdExplorerView: View {
                     ResearchSessionMenu(
                         platform: platformFilter,
                         profiles: sessionProfiles,
-                        activeProfileID: $activeSessionID,
+                        activeProfileID: $activeSessionIDs[platformFilter],
                         onManage: { showSessionSheet = true }
                     )
                 }
@@ -395,29 +305,29 @@ struct AdExplorerView: View {
             SwissFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
                 Picker("Search term", selection: Binding(
                     get: { selectedTopic.map(AnalyticsCore.normalizedTerm) },
-                    set: { key in selectedTopic = topics.first { AnalyticsCore.normalizedTerm($0) == key } }
+                    set: { key in selectedTopic = rows.topics.first { AnalyticsCore.normalizedTerm($0) == key } }
                 )) {
                     Text("All terms").tag(String?.none)
-                    ForEach(topics, id: \.self) { Text($0).tag(Optional(AnalyticsCore.normalizedTerm($0))) }
+                    ForEach(rows.topics, id: \.self) { Text($0).tag(Optional(AnalyticsCore.normalizedTerm($0))) }
                 }
                 .labelsHidden()
                 .controlSize(.small)
                 .frame(width: 145)
 
-                if !brands.isEmpty {
-                    Picker("Brand", selection: $selectedBrand) {
+                if !rows.brands.choices.isEmpty {
+                    Picker("Brand", selection: Binding(get: { rows.brands.selection }, set: { selectedBrand = $0 })) {
                         Text("All brands").tag(String?.none)
-                        ForEach(brands, id: \.self) { Text($0).tag(Optional($0)) }
+                        ForEach(rows.brands.choices, id: \.self) { Text($0).tag(Optional($0)) }
                     }
                     .labelsHidden()
                     .controlSize(.small)
                     .frame(width: 130)
                 }
 
-                if !formats.isEmpty {
-                    Picker("Format", selection: $selectedFormat) {
+                if !rows.formats.choices.isEmpty {
+                    Picker("Format", selection: Binding(get: { rows.formats.selection }, set: { selectedFormat = $0 })) {
                         Text("All formats").tag(String?.none)
-                        ForEach(formats, id: \.self) { Text($0).tag(Optional($0)) }
+                        ForEach(rows.formats.choices, id: \.self) { Text($0).tag(Optional($0)) }
                     }
                     .labelsHidden()
                     .controlSize(.small)
@@ -431,7 +341,7 @@ struct AdExplorerView: View {
                 .controlSize(.small)
                 .frame(width: 130)
 
-                Button("Outliers (\(adOutliers.count))") {
+                Button("Outliers (\(rows.outliers.count))") {
                     outliersOnly.toggle()
                 }
                 .buttonStyle(SwissOutlineButtonStyle(active: outliersOnly, compact: true))
@@ -443,7 +353,7 @@ struct AdExplorerView: View {
                 .controlSize(.small)
                 .frame(width: 140)
 
-                Text("\(visibleAds.count) shown · \(platformAds.filter(\.downloaded).count) saved")
+                Text("\(rows.visible.count) shown · \(rows.savedCount) saved")
                     .font(SwissFont.microTabular)
                     .foregroundStyle(SwissColor.inkSecondary)
                     .padding(.vertical, 4)
@@ -482,42 +392,14 @@ struct AdExplorerView: View {
     }
 
     @ViewBuilder
-    private var gridArea: some View {
-        if visibleAds.isEmpty {
-            ContentUnavailableView {
-                Label(
-                    platformAds.isEmpty
-                        ? "No \(platformFilter.displayName) ads in catalog yet"
-                        : (outliersOnly ? "No \(platformFilter.displayName) ad outliers detected" : "No matching \(platformFilter.displayName) ads"),
-                    systemImage: outliersOnly && !platformAds.isEmpty ? "flame" : "megaphone"
-                )
-            } description: {
-                Text(platformAds.isEmpty
-                    ? (platformFilter == .youtube
-                        ? "No YouTube ads are saved yet. Switch to TikTok above or add YouTube ad observations to your catalog."
-                        : "Import sponsored posts from Niche Explorer or click Add ad URL to download a TikTok ad directly into <search_term>/<creator>/tiktok/Ads.")
-                    : (outliersOnly
-                        ? "Outlier detection requires at least \(CohortOutlierDetector.minimumCohortSize) \(platformFilter.displayName) ads with engagement metrics and a breakout ≥1.8× above the peer median."
-                        : "Try another search term or download status filter."))
-            } actions: {
-                if outliersOnly && !platformAds.isEmpty {
-                    Button("Show all \(platformFilter.displayName) ads") { outliersOnly = false }
-                        .buttonStyle(SwissPrimaryButtonStyle())
-                } else {
-                    Button("Add ad URL") {
-                        directURL = ""
-                        directTopic = selectedTopic ?? ""
-                        showDirectURLSheet = true
-                    }
-                    .buttonStyle(SwissPrimaryButtonStyle())
-                }
-            }
+    private func gridArea(_ rows: AdExplorerRows) -> some View {
+        if let reason = rows.emptyReason {
+            emptyGrid(reason)
         } else {
-            let outliers = adOutliers
             ScrollView {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 205, maximum: 290), spacing: 18)], spacing: 18) {
-                    ForEach(visibleAds) { ad in
-                        let outlier = outliers[ad.id]
+                    ForEach(rows.visible) { ad in
+                        let outlier = rows.outliers[ad.id]
                         VideoCard(video: ad, selected: selectedID == ad.id, saveAvailable: nil) {
                             selectedID = ad.id
                         }
@@ -555,6 +437,48 @@ struct AdExplorerView: View {
                 }
                 .padding(.horizontal, 28)
                 .padding(.vertical, 22)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func emptyGrid(_ reason: AdExplorerRows.EmptyReason) -> some View {
+        let platform = platformFilter.displayName
+        switch reason {
+        case .platform:
+            ContentUnavailableView {
+                Label("No \(platform) ads in the catalog", systemImage: "megaphone")
+            } description: {
+                Text("Add an ad URL or switch platforms.")
+            } actions: {
+                Button("Add ad URL") {
+                    directURL = ""
+                    directTopic = selectedTopic ?? ""
+                    showDirectURLSheet = true
+                }
+            }
+        case .source:
+            ContentUnavailableView("No ads in this data source", systemImage: "megaphone",
+                                   description: Text("Choose another data source above to see its \(platform) ads."))
+        case .filters:
+            ContentUnavailableView {
+                Label("No matching \(platform) ads", systemImage: "megaphone")
+            } actions: {
+                Button("Clear filters") {
+                    selectedTopic = nil
+                    selectedBrand = nil
+                    selectedFormat = nil
+                    downloadFilter = .all
+                    outliersOnly = false
+                }
+            }
+        case .noOutliers:
+            ContentUnavailableView {
+                Label("No \(platform) ad outliers detected", systemImage: "flame")
+            } description: {
+                Text("Outlier detection requires at least \(CohortOutlierDetector.minimumCohortSize) ads with comparable metrics.")
+            } actions: {
+                Button("Turn off outlier filter") { outliersOnly = false }
             }
         }
     }
@@ -653,8 +577,7 @@ struct AdExplorerView: View {
         }
     }
 
-    private func downloadSelection() {
-        let posts = visibleAds.filter { chosen.contains($0.id) }
+    private func downloadSelection(_ posts: [Video]) {
         guard !posts.isEmpty, !busy else { return }
         let needsFallbackTikTokCookie = posts.contains { $0.platform == .tiktok && resolvedDownloadAuthPath(for: $0) == nil }
         var fallbackTikTokCookiePath: String?
@@ -714,25 +637,17 @@ struct AdExplorerView: View {
         }
     }
 
-    private func generateBrief() {
-        let sourceAds: [Video]
-        if !chosen.isEmpty {
-            sourceAds = visibleAds.filter { chosen.contains($0.id) }
-        } else if let selectedID, let selected = visibleAds.first(where: { $0.id == selectedID }) {
-            sourceAds = [selected]
-        } else {
-            sourceAds = Array(visibleAds.prefix(5))
-        }
+    private func generateBrief(_ rows: AdExplorerRows, checked: [Video], inspected: Video?) {
+        let sourceAds = rows.briefSources(checked: checked, inspected: inspected)
         guard !sourceAds.isEmpty else {
             coordinator.status = .failed("No ads available to include in a brief.")
             return
         }
         if case .failed = coordinator.status { coordinator.status = .idle }
-        let outliers = adOutliers
         let refs = sourceAds.map { ad in
-            BriefReferenceItem(video: ad, outlierNote: outliers[ad.id]?.best?.badgeText)
+            BriefReferenceItem(video: ad, outlierNote: rows.outliers[ad.id]?.best?.badgeText)
         }
-        let topic = selectedTopic ?? selectedBrand ?? sourceAds.first?.topic ?? "Mobile App Ad"
+        let topic = selectedTopic ?? rows.brands.selection ?? sourceAds.first?.topic ?? "Mobile App Ad"
         generatedBrief = CreativeBriefGenerator.instantBrief(
             topic: topic,
             platform: platformFilter.displayName,
