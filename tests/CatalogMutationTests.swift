@@ -5398,3 +5398,57 @@ extension CatalogTests {
         }
     }
 }
+
+extension CatalogTests {
+    private static func frozenSyncVideo() throws -> Video {
+        try metricVideo("frozen", ["favorite": true, "windowMemberships": [
+            ["term": "coffee", "window": "tiktok", "status": "dropped", "firstSeenAt": 10, "lastSeenAt": 20, "daysSeen": 1]
+        ]])
+    }
+
+    static func testDashboardStatsBatch() throws {
+        let creator = try decodeCreator(id: "alice", displayName: "Alice", accounts: [("tiktok", "alice", 0)])
+        let library = Library(creators: [creator])
+        let ranked = try (1...25).map { try decodeVideo(platform: "tiktok", postId: "p\($0)", handle: "alice", views: 0, likes: 0, publishedAt: 100) }
+        let missing = try decodeVideo(platform: "tiktok", postId: "last", handle: "alice", views: 0, publishedAt: 100)
+        let audienceOnly = try decodeVideo(platform: "tiktok", postId: "extra", handle: "bob", views: 10, likes: 0, publishedAt: 100)
+        let frozen = try frozenSyncVideo()
+        let batch = DashboardVideoSelection.statsTargets(ranked: [frozen] + ranked + [missing], scopedVideos: [missing, audienceOnly], library: library, scope: .anonymous)
+        try expectEqual(batch.videos.map(\.postId), [missing.postId, audienceOnly.postId] + ranked.prefix(22).map(\.postId))
+        try expectEqual(batch.incompleteCount, 2)
+        let estimate = try JSONDecoder().decode(SavedNicheCreator.self, from: Data(
+            #"{"platform":"tiktok","query":"coffee","position":1,"scrapedAt":100,"handle":"bob","sessionMode":"authenticated","sessionLabel":"Work","followers":"10"}"#.utf8))
+        let scopedLibrary = Library(creators: [creator], nicheCreators: [estimate])
+        for (scope, count): (SessionDataScope, Int) in [(.anonymous, 1), (.account("Work"), 0)] {
+            let audience = DashboardVideoSelection.statsTargets(ranked: [audienceOnly], scopedVideos: [], library: scopedLibrary, scope: scope)
+            try expectEqual(audience.incompleteCount, count)
+        }
+        for platform in Platform.allCases {
+            let unknown = try decodeVideo(platform: platform.rawValue, postId: "unresolved", handle: "unknown", views: 0, likes: 0, publishedAt: 100)
+            let batch = DashboardVideoSelection.statsTargets(ranked: [unknown], scopedVideos: [], library: library, scope: .anonymous)
+            try expectEqual(batch.incompleteCount, platform == .youtube ? 1 : 0)
+        }
+        let complete = DashboardVideoSelection.statsTargets(ranked: ranked, scopedVideos: [], library: library, scope: .anonymous)
+        try expectEqual(complete.videos.map(\.postKey), Array(ranked.prefix(24)).map(\.postKey))
+        try expectEqual(complete.incompleteCount, 0)
+        let allMissing = DashboardVideoSelection.statsTargets(ranked: ranked, scopedVideos: ranked, library: Library(), scope: .anonymous)
+        try expectEqual(allMissing.incompleteCount, 24)
+        try expectEqual(DashboardVideoSelection.statsTargets(ranked: [frozen], scopedVideos: [], library: library, scope: .anonymous).videos.count, 0)
+    }
+
+    static func testOwnDBStatsBatch() throws {
+        let creator = try decodeCreator(id: "measured", displayName: "Measured", accounts: [("tiktok", "measured", 10)])
+        let complete = try decodeVideo(platform: "tiktok", postId: "keep", handle: "measured", title: "Post your favorite idea", views: 0, likes: 0, publishedAt: 100)
+        let placeholder = try decodeVideo(platform: "tiktok", postId: "seed", handle: "measured", title: "Post seed", views: 0, likes: 0, publishedAt: 100)
+        let missing = try (1...41).map { try decodeVideo(platform: "tiktok", postId: "v\($0)", handle: "unmeasured", views: 0, likes: 0, publishedAt: 100) }
+        let frozen = try frozenSyncVideo()
+        let library = Library(creators: [creator], videos: missing + [frozen, complete, placeholder])
+        let order = [frozen, complete, placeholder, placeholder] + missing.reversed()
+        let batch = library.nicheStatsTargets(for: order.map(\.postKey))
+        try expectEqual(batch.incompleteCount, 40)
+        try expectEqual(batch.videos.map(\.postId), [placeholder.postId] + missing.reversed().prefix(39).map(\.postId))
+        let full = library.nicheStatsTargets(for: [complete.postKey, frozen.postKey])
+        try expectEqual(full.videos.map(\.postKey), [complete.postKey])
+        try expectEqual(full.incompleteCount, 0)
+    }
+}

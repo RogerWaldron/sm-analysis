@@ -176,6 +176,15 @@ struct Library: Decodable, Sendable {
         return (Double(views) / Double(followers), followers)
     }
 
+    func needsStats(_ video: Video, in scope: SessionDataScope? = nil) -> Bool {
+        let title = video.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if video.views == nil || video.likes == nil || video.publishedAt == nil || title.isEmpty || title == "Post \(video.postId)" {
+            return true
+        }
+        if video.handle.isPlaceholder { return video.platform == .youtube }
+        return followerCount(platform: video.platform, handle: video.handle, in: scope) == nil
+    }
+
     static func parseCompactFollowerCount(_ raw: String, for platform: Platform) -> Int? {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard let match = text.wholeMatch(of: /([0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.([0-9]+))?\s*([kmb])?(?:\s+(followers?|subscribers?))?/) else { return nil }

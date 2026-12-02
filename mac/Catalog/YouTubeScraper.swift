@@ -600,11 +600,8 @@ enum YouTubeLocalScraper {
             request.setValue(header, forHTTPHeaderField: "Cookie")
         }
         guard let (data, response) = try? await httpLoader(request),
-              let http = response as? HTTPURLResponse,
-              (200...299).contains(http.statusCode) else {
-            return nil
-        }
-        let html = String(decoding: data, as: UTF8.self)
+              let final = completeResponseURL(response), identifiesVideo(final, id: videoId),
+              let html = String(data: data, encoding: .utf8) else { return nil }
         let details = parseWatchPageDetails(html: html, expectedVideoID: videoId)
         return details.hasAnyValue ? details : nil
     }
@@ -647,10 +644,10 @@ enum YouTubeLocalScraper {
                 let microformat = (player["microformat"] as? [String: Any])?["playerMicroformatRenderer"] as? [String: Any]
                 if let raw = (microformat?["publishDate"] ?? microformat?["uploadDate"]) as? String,
                    let date = parseISODate(raw) { dates.insert(date) }
-                if let raw = microformat?["ownerProfileUrl"] as? String, let url = URL(string: raw),
-                   ["youtube.com", "www.youtube.com"].contains(url.host?.lowercased()),
-                   url.lastPathComponent.hasPrefix("@"), let name = validatedHandle(url.lastPathComponent) {
-                    handles.insert(CreatorHandle(name))
+                if let raw = microformat?["ownerProfileUrl"] as? String, !raw.hasPrefix("/"),
+                   let name = ChannelDestination(raw)?.handle {
+                    let owner = CreatorHandle(name)
+                    if !owner.isPlaceholder { handles.insert(owner) }
                 }
             }
         }
@@ -788,14 +785,11 @@ enum YouTubeLocalScraper {
         var request = URLRequest(url: url)
         request.timeoutInterval = 6
         guard let (data, response) = try? await httpLoader(request),
-              let http = response as? HTTPURLResponse,
-              (200...299).contains(http.statusCode),
-              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            return nil
-        }
-        guard let raw = json["author_url"] as? String, ContentClassifier.isYouTubeURL(raw),
-              let url = URL(string: raw), url.pathComponents.count == 2,
-              let segment = url.pathComponents.last, segment.first == "@",
+              let final = completeResponseURL(response), let route = youtubeRoute(final), route.percentEncodedPath == "/oembed",
+              let target = singleQueryValue("url", in: route).flatMap(URL.init(string:)), identifiesVideo(target, id: videoId),
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let raw = json["author_url"] as? String, !raw.hasPrefix("/"), ChannelDestination(raw)?.handle != nil,
+              let segment = URL(string: raw)?.lastPathComponent,
               let match = segment.wholeMatch(of: /@([A-Za-z0-9._-]{2,50})/) else { return nil }
         let handle = CreatorHandle(String(match.1))
         return handle.isPlaceholder ? nil : handle
@@ -822,10 +816,8 @@ enum YouTubeLocalScraper {
             }
             do {
                 let (data, response) = try await httpLoader(request)
-                if let http = response as? HTTPURLResponse, [200, 203].contains(http.statusCode),
-                   http.value(forHTTPHeaderField: "Content-Range") == nil, let final = http.url,
-                   matchesProfile(final, platform: platform, handle: handle) {
-                    let html = String(decoding: data, as: UTF8.self)
+                if let final = completeResponseURL(response), matchesProfile(final, platform: platform, handle: handle),
+                   let html = String(data: data, encoding: .utf8) {
                     if platform == .youtube { return subscriberCount(in: html, handle: handle) }
                     if let count = FirecrawlLocalScraper.profileFollowerCount(html: html, markdown: "", handle: handle) { return count }
                 }
@@ -838,6 +830,32 @@ enum YouTubeLocalScraper {
                   page.reportedURLs.allSatisfy({ matchesProfile($0, platform: platform, handle: handle) }) else { return nil }
             return FirecrawlLocalScraper.profileFollowerCount(html: page.html, markdown: page.markdown, handle: handle)
         }
+    }
+
+    private static func completeResponseURL(_ response: URLResponse) -> URL? {
+        guard let http = response as? HTTPURLResponse, [200, 203].contains(http.statusCode),
+              http.value(forHTTPHeaderField: "Content-Range") == nil else { return nil }
+        return http.url
+    }
+
+    private static func youtubeRoute(_ url: URL) -> URLComponents? {
+        guard let route = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              route.scheme?.lowercased() == "https", route.user == nil, route.password == nil,
+              route.port == nil || route.port == 443, let host = route.host?.lowercased(),
+              ["www.youtube.com", "youtube.com", "m.youtube.com"].contains(host) else { return nil }
+        return route
+    }
+
+    private static func singleQueryValue(_ name: String, in route: URLComponents) -> String? {
+        let fields = route.queryItems?.filter { $0.name == name }
+        return fields?.count == 1 ? fields?.first?.value : nil
+    }
+
+    private static func identifiesVideo(_ url: URL, id: String) -> Bool {
+        guard let route = youtubeRoute(url) else { return false }
+        if route.percentEncodedPath == "/watch" { return singleQueryValue("v", in: route) == id }
+        guard let short = route.percentEncodedPath.wholeMatch(of: /\/shorts\/([A-Za-z0-9_-]+)\/?/) else { return false }
+        return short.1 == id
     }
 
     private static func matchesProfile(_ url: URL?, platform: Platform, handle: CreatorHandle) -> Bool {

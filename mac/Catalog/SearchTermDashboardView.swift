@@ -125,6 +125,15 @@ struct DashboardVideoSelection {
         return Array(sorted.prefix(RankingWindow.visibleLimit))
     }
 
+    static func statsTargets(ranked: [Video], scopedVideos: [Video], library: Library, scope: SessionDataScope) -> (videos: [Video], incompleteCount: Int) {
+        let limit = 24
+        let candidates = (ranked + scopedVideos).uniqued(by: \.postKey).filter { !$0.isDroppedFavorite() }
+        let incomplete = Array(candidates.lazy.filter { library.needsStats($0, in: scope) }.prefix(limit))
+        let selected = Set(incomplete.map(\.postKey))
+        let complete = ranked.uniqued(by: \.postKey).lazy.filter { !$0.isDroppedFavorite() && !selected.contains($0.postKey) }
+        return (incomplete + complete.prefix(limit - incomplete.count), incomplete.count)
+    }
+
     static func outliers(in videos: [Video]) -> [PostKey: PostOutlierSummary] {
         CohortOutlierDetector.detect(in: videos.map {
             OutlierMetricItem(id: $0.postKey, video: $0)
@@ -964,9 +973,14 @@ struct SearchTermDashboardView: View {
 
     private var topVideosSection: some View {
         let split = windowSplit
+        let now = Date()
+        let selection = videoSelection
+        let slice = selection.videos(in: split, now: now)
+        let signals = DashboardVideoSelection.outliers(in: slice)
+        let ranked = selection.topVideos(in: slice, outliers: signals, library: library, scope: dataScope, now: now)
         let windowSubtitle = split.hiddenTop100Count > 0
-            ? "\(activeSliceLabel) · Top \(min(RankingWindow.visibleLimit, topBreakoutVideos.count)) · \(split.hiddenTop100Count) tracked in #51–100"
-            : "\(activeSliceLabel) · Top \(min(RankingWindow.visibleLimit, topBreakoutVideos.count))"
+            ? "\(activeSliceLabel) · Top \(min(RankingWindow.visibleLimit, ranked.count)) · \(split.hiddenTop100Count) tracked in #51–100"
+            : "\(activeSliceLabel) · Top \(min(RankingWindow.visibleLimit, ranked.count))"
 
         return VStack(alignment: .leading, spacing: 10) {
             SwissSectionHeader(
@@ -976,12 +990,9 @@ struct SearchTermDashboardView: View {
             ) {
                 HStack(spacing: 8) {
                     if onSyncStats != nil {
-                        let missingCount = topBreakoutVideos.filter {
-                            $0.likes == nil || $0.publishedAt == nil || $0.views == nil
-                                || (!$0.handle.isPlaceholder && library.followerCount(platform: $0.platform, handle: $0.handle, in: dataScope) == nil)
-                        }.count
+                        let batch = DashboardVideoSelection.statsTargets(ranked: ranked, scopedVideos: slice, library: library, scope: dataScope)
                         Button {
-                            syncBreakoutStats()
+                            syncBreakoutStats(batch.videos)
                         } label: {
                             if syncingStats {
                                 HStack(spacing: 5) {
@@ -989,11 +1000,11 @@ struct SearchTermDashboardView: View {
                                     Text("Syncing stats…")
                                 }
                             } else {
-                                Text(missingCount > 0 ? "Sync Stats (\(missingCount))" : "Sync Stats")
+                                Text(batch.incompleteCount > 0 ? "Sync Stats (\(batch.incompleteCount))" : "Sync Stats")
                             }
                         }
                         .buttonStyle(SwissOutlineButtonStyle(compact: true))
-                        .disabled(syncingStats || deconstructionRunner.state.isRunning)
+                        .disabled(batch.videos.isEmpty || syncingStats || deconstructionRunner.state.isRunning)
                         .help("Fetch exact views, likes, publish dates, velocity, and missing follower counts for Breakout & Top Videos")
                     }
 
@@ -1003,7 +1014,7 @@ struct SearchTermDashboardView: View {
                         }
                         .buttonStyle(SwissOutlineButtonStyle(destructive: true, compact: true))
                     } else {
-                        let pendingCount = topBreakoutVideos.filter { $0.deconstruction == nil }.prefix(5).count
+                        let pendingCount = ranked.filter { $0.deconstruction == nil }.prefix(5).count
                         Button(pendingCount > 0 ? "Deconstruct Top \(pendingCount)" : "Sync Lesson Files") {
                             runBatchDeconstructTop5()
                         }
@@ -1021,14 +1032,14 @@ struct SearchTermDashboardView: View {
                                 Text("Scraping comments…")
                             }
                         } else {
-                            Text("Scrape Top Comments (\(topBreakoutVideos.count))")
+                            Text("Scrape Top Comments (\(ranked.count))")
                         }
                     }
                     .buttonStyle(SwissOutlineButtonStyle(compact: true))
                     .disabled(scrapingTopComments || deconstructionRunner.state.isRunning)
                     .help("Scrape comment sections ONLY for these Breakout & Top Videos to mine frustration, request, and mention opportunities")
 
-                    Button("Explore all \(scopedVideos.count) →") {
+                    Button("Explore all \(slice.count) →") {
                         onOpenNicheExplorer(term, platformFilter)
                     }
                     .buttonStyle(SwissLinkButtonStyle())
@@ -1085,8 +1096,8 @@ struct SearchTermDashboardView: View {
                     Text("").frame(width: 138, alignment: .trailing)
                 }
 
-                ForEach(topBreakoutVideos) { video in
-                    let outlier = outliers[video.id]
+                ForEach(ranked) { video in
+                    let outlier = signals[video.id]
                     let tracking = library.trackingState(platform: video.platform, handle: video.handle)
                     let paw = library.punchAboveWeight(views: video.views, platform: video.platform, handle: video.handle, in: dataScope)
                     let vpd = effectiveViewsPerDay(for: video)
@@ -1836,14 +1847,8 @@ struct SearchTermDashboardView: View {
         }
     }
 
-    private func syncBreakoutStats() {
+    private func syncBreakoutStats(_ targets: [Video]) {
         guard let onSyncStats, !syncingStats else { return }
-        // Prioritize all visible Breakout & Top Videos plus any other slice videos missing likes/publish dates (up to 24).
-        let incompleteOthers = scopedVideos.filter { v in
-            !topBreakoutVideos.contains(where: { $0.postKey == v.postKey })
-                && (v.likes == nil || v.publishedAt == nil || v.views == nil)
-        }
-        let targets = Array((topBreakoutVideos + incompleteOthers).prefix(24))
         guard !targets.isEmpty else { return }
         syncingStats = true
         statusMessage = nil

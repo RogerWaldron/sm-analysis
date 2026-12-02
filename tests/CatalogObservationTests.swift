@@ -1755,3 +1755,92 @@ extension CatalogTests {
         }
     }
 }
+
+extension CatalogTests {
+    @MainActor static func testWatchResponseBeforeStatWrite() async throws {
+        let good = Data(player(#","title":"Measured","viewCount":"42""#).utf8)
+        let mobile = "https://m.youtube.com/shorts/" + focusID
+        let cases: [(Int, String?, [String: String], Data, Bool)] = [
+            (206, nil, [:], good, false), (202, nil, [:], good, false), (200, nil, ["Content-Range": "bytes 0-1/20"], good, false),
+            (200, "https://www.youtube.com/watch?v=other000001", [:], good, false),
+            (200, "https://example.org/watch?v=" + focusID, [:], good, false),
+            (200, "https://www.youtube.com/watch?v=" + focusID + "&v=other", [:], good, false),
+            (200, nil, [:], good + Data([255]), false), (203, mobile, [:], good, true)
+        ]
+        try await withCatalog { _, runner in
+            _ = try await CatalogClient.recordChecks(posts: [observedPost("Seed", views: 7)], topic: searchTopic, source: "fixture",
+                session: .anonymous, now: Date(timeIntervalSince1970: 1000), runner: runner)
+            let suite = UUID().uuidString, defaults = UserDefaults(suiteName: suite)!
+            defer { defaults.removePersistentDomain(forName: suite) }
+            for (status, final, headers, data, accepted) in cases {
+                let store = CatalogStore(cliRunner: runner, httpLoader: { req in
+                    let url = try require(req.url)
+                    guard url.path == "/watch" else { return (Data(), makeHTTPResponse(url: url, status: 404)) }
+                    return (data, HTTPURLResponse(url: final.flatMap(URL.init(string:)) ?? url, statusCode: status, httpVersion: nil, headerFields: headers)!)
+                }, defaults: defaults, now: { Date(timeIntervalSince1970: 2000) })
+                try await store.reload()
+                let result = try await store.enrichVideoStats(videos: store.library.videos, topic: searchTopic)
+                try expectEqual(result.videosUpdated, accepted ? 1 : 0)
+                let video = try require(try await CatalogClient.fetchLibrary(runner: runner).videos.first)
+                try expectEqual(video.title, accepted ? "Measured" : "Seed")
+                try expectEqual(video.views, accepted ? 42 : 7)
+            }
+        }
+    }
+
+    @MainActor static func testWatchOwnerProfileRoute() async throws {
+        try await withCatalog { _, runner in
+            let seed = observedPost("Seed", views: 7).updating(handle: CreatorHandle("youtube_creator"))
+            _ = try await CatalogClient.recordChecks(posts: [seed], topic: searchTopic, source: "fixture",
+                session: .anonymous, now: Date(timeIntervalSince1970: 1000), runner: runner)
+            let suite = UUID().uuidString, defaults = UserDefaults(suiteName: suite)!
+            defer { defaults.removePersistentDomain(forName: suite) }
+            for (time, path, expected) in [(2000.0, "/unrelated/@wrong", "youtube_creator"), (3000, "/@Alice", "alice")] {
+                let watch = #"<script>var ytInitialPlayerResponse={"videoDetails":{"videoId":"first000001","viewCount":"42"},"microformat":{"playerMicroformatRenderer":{"ownerProfileUrl":"https://www.youtube.com\#(path)"}}};</script>"#
+                let store = CatalogStore(cliRunner: runner, httpLoader: try fixtureLoader(search: "", watch: watch),
+                    defaults: defaults, now: { Date(timeIntervalSince1970: time) })
+                try await store.reload()
+                _ = try await store.enrichVideoStats(videos: store.library.videos, topic: searchTopic)
+                let video = try require(try await CatalogClient.fetchLibrary(runner: runner).videos.first)
+                try expectEqual(video.handle.canonical, expected)
+                try expectEqual(video.views, 42)
+            }
+        }
+    }
+
+    static func testOEmbedResponseIdentity() async throws {
+        let endpoint = "https://www.youtube.com/oembed?url="
+        let right = "https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D" + focusID
+        let body = #"{"author_url":"https://www.youtube.com/@Alice"}"#
+        for loader in [followerLoader(body, status: 206), followerLoader(body, headers: ["Content-Range": "bytes 0-3/40"]),
+                       followerLoader(body, finalURL: URL(string: endpoint + right + "x")),
+                       followerLoader(body, finalURL: URL(string: endpoint + right + "&url=" + right + "x")),
+                       followerLoader(body, finalURL: URL(string: "https://example.org/oembed?url=" + right))] {
+            try expectEqual(await YouTubeLocalScraper.resolveCreatorHandles(for: [focusID], httpLoader: loader)[focusID], nil)
+        }
+        let valid = await YouTubeLocalScraper.resolveCreatorHandles(for: [focusID], httpLoader: followerLoader(body, status: 203))
+        try expectEqual(valid[focusID]?.rawValue, "Alice")
+    }
+
+    @MainActor static func testFollowerResponseEncoding() async throws {
+        for platform in Platform.allCases {
+            let html = platform == .youtube
+                ? #"<script>var ytInitialData={"header":{"c4TabbedHeaderRenderer":{"subscriberCountText":{"simpleText":"77 subscribers"}}}};</script>"#
+                : #"<script type="application/json">{"userInfo":{"user":{"uniqueId":"alice"},"stats":{"followerCount":77}}}</script>"#
+            let bytes = Data(html.utf8) + Data([255])
+            let fallback = try metadataLoader(markdown: "42 followers")
+            let invalid: HTTPDataLoader = { req in
+                guard req.httpMethod != "POST" else { throw URLError(.badServerResponse) }
+                return (bytes, makeHTTPResponse(url: try require(req.url)))
+            }
+            try await checkFollowerWrites(platform, cases: [(invalid, nil)])
+            if platform == .tiktok {
+                let recovered: HTTPDataLoader = { req in
+                    if req.httpMethod == "POST" { return try await fallback(req) }
+                    return try await invalid(req)
+                }
+                try await checkFollowerWrites(platform, cases: [(recovered, 42)])
+            }
+        }
+    }
+}

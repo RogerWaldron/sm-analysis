@@ -886,3 +886,14 @@ Verify the repaired paths with local provider fixtures, temporary SQLite catalog
 | FP-615 | Index the latest valid estimates by account and research scope, keeping direct measurements shared. Carry the scope through dashboard ranking, display, export, brief selection and follower backfill. Verify session-specific ordering, missing values, all authenticated accounts and authoritative zero. |
 | FP-616 | Serialize exact TikTok discovery counts as decimal digits with their unit. Scrape a large exact count and read it back from SQLite. |
 | FP-617 | Read complete follower fields from the linked profile block. Check prose, standalone counts, agreement and contradictions while preserving the creator row. |
+
+## Dashboard stats sync at 7ca944b
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-618 | Build the dashboard batch once from ranked, scoped videos. Prefer incomplete eligible rows, count them within the 24-row cap, and preserve manual refresh of complete ranked rows. Exercise rank, frozen and duplicate posts, scope, cap, and empty input. |
+| FP-619 | Resolve Own DB’s ordered visible keys to projected rows and apply the same eligibility and missing-data checks. Preserve its incomplete-only mode and 40-row cap. Test reversed display order, title placeholders, missing audience, frozen rows and count. |
+| FP-620 | Check completed status, Content-Range, UTF-8 and final video identity on watch loads. Read back a seeded SQLite record after partial, misdirected, malformed and valid responses. |
+| FP-621 | Read the owner from a complete YouTube profile route. Verify a nested route cannot replace a placeholder and a valid profile does. |
+| FP-622 | Verify the final oEmbed route and its single nested video URL, and require a complete response and valid author profile. Test partial and wrong-video responses and a valid resolution through the real lookup. |
+| FP-623 | Reject invalid UTF-8 from direct follower measurements on both platforms and verify a valid TikTok fallback can recover. |

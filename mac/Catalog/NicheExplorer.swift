@@ -953,14 +953,13 @@ extension Library {
         return current
     }
 
-    func nicheStatsTargets(for visible: Set<PostKey>) -> (videos: [Video], incompleteCount: Int) {
-        let candidates = videos.filter { visible.contains($0.postKey) }
-        let incomplete = candidates.filter { video in
-            video.handle.isPlaceholder || video.views == nil || video.likes == nil ||
-            video.publishedAt == nil || video.title == nil || video.title?.hasPrefix("Post ") == true
-        }
-        let targets = incomplete.isEmpty ? candidates : incomplete
-        return (Array(targets.prefix(40)), incomplete.count)
+    func nicheStatsTargets(for visible: [PostKey]) -> (videos: [Video], incompleteCount: Int) {
+        let keys = Set(visible)
+        let matches = videos.filter { keys.contains($0.postKey) && !$0.isDroppedFavorite() }
+        let byKey = Dictionary(matches.map { ($0.postKey, $0) }, uniquingKeysWith: { first, _ in first })
+        let candidates = visible.uniqued().compactMap { byKey[$0] }
+        let incomplete = Array(candidates.lazy.filter { needsStats($0) }.prefix(40))
+        return incomplete.isEmpty ? (Array(candidates.prefix(40)), 0) : (incomplete, incomplete.count)
     }
 }
 
@@ -2225,12 +2224,12 @@ struct NicheExplorerView: View {
                 subtitle: resultsSubtitle
             ) {
                 if sourceMode == .ownDB, onSyncStats != nil, !list.visible.isEmpty {
-                    let refresh = library.nicheStatsTargets(for: Set(list.visible.map(\.postKey)))
+                    let refresh = library.nicheStatsTargets(for: list.visible.map(\.postKey))
                     Button(refresh.incompleteCount == 0 ? "Sync Stats" : "Sync Stats (\(refresh.incompleteCount))") {
                         syncExplorerStats(refresh.videos)
                     }
                     .buttonStyle(SwissOutlineButtonStyle(compact: true))
-                    .disabled(status.isBusy)
+                    .disabled(status.isBusy || refresh.videos.isEmpty)
                     .help("Fetch real creator handles, titles, exact views, likes, publish dates, and follower counts for these results")
                 }
             }
