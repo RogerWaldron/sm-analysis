@@ -583,7 +583,8 @@ struct CatalogView: View {
         case .nicheExplorer:
             NicheExplorerWorkspace(library: library) { results, mode, scope in
                 NicheExplorerView(
-                    library: results, sourceLibrary: library, sourceMode: mode, dataScope: scope,
+                    library: results, sourceLibrary: library, savedQueries: store.topics.active,
+                    sourceMode: mode, dataScope: scope,
                     query: $nicheQuery,
                     catalogPlatform: $nichePlatform,
                     onImport: { posts, topic, source, session in

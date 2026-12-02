@@ -43,12 +43,52 @@ enum CatalogLoadState: Equatable, Sendable {
     }
 }
 
+struct CatalogTopics {
+    let savedKeys: Set<String>
+    let archivedKeys: Set<String>
+    let all: [String]
+    let active: [String]
+    let kept: [String]
+    let research: [String]
+    let archived: [String]
+
+    init(library: Library) {
+        let saved = library.savedNiches ?? []
+        let archived = library.archivedTopics ?? []
+        let savedKeys = Set(saved.map(AnalyticsCore.normalizedTerm))
+        let archivedKeys = Set(archived.map(AnalyticsCore.normalizedTerm))
+        let evidence = library.videos.flatMap(\.searchTerms)
+            + library.nicheSuggestions.map(\.query)
+            + library.nicheCreators.map(\.query)
+        let all = (evidence + saved + archived)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .uniqued(by: AnalyticsCore.normalizedTerm)
+            .sorted { lhs, rhs in
+                let order = lhs.localizedCaseInsensitiveCompare(rhs)
+                if order == .orderedSame { return AnalyticsCore.normalizedTerm(lhs) < AnalyticsCore.normalizedTerm(rhs) }
+                return order == .orderedAscending
+            }
+        let active = all.filter { !archivedKeys.contains(AnalyticsCore.normalizedTerm($0)) }
+        self.savedKeys = savedKeys
+        self.archivedKeys = archivedKeys
+        self.all = all
+        self.active = active
+        self.kept = active.filter { savedKeys.contains(AnalyticsCore.normalizedTerm($0)) }
+        self.research = active.filter { !savedKeys.contains(AnalyticsCore.normalizedTerm($0)) }
+        self.archived = all.filter { archivedKeys.contains(AnalyticsCore.normalizedTerm($0)) }
+    }
+}
+
 /// Testable `@MainActor` store that owns `Library`, `CatalogLoadState`, CLI/HTTP orchestration,
 /// legacy UserDefaults migration, and quiet background auto-refresh.
 @MainActor
 @Observable
 final class CatalogStore {
-    var library = Library()
+    var library = Library() {
+        didSet { topics = CatalogTopics(library: library) }
+    }
+    private(set) var topics = CatalogTopics(library: Library())
     var loadState: CatalogLoadState = .uninitialized
     var error: String?
     var localFirecrawlOnline: Bool? = nil
@@ -77,43 +117,12 @@ final class CatalogStore {
         self.now = now
     }
 
-    /// Single source of truth derived directly from SQLite (`library.savedNiches` / `library.archivedTopics`).
-    var savedNiches: Set<String> {
-        Set((library.savedNiches ?? []).map(AnalyticsCore.normalizedTerm))
-    }
-
-    var archivedTopics: Set<String> {
-        Set((library.archivedTopics ?? []).map(AnalyticsCore.normalizedTerm))
-    }
-
-    var allSearchTerms: [String] {
-        let candidates = GalleryFilter().searchTerms(in: library)
-            + library.nicheSuggestions.map(\.query)
-            + library.nicheCreators.map(\.query)
-        return candidates
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .uniqued { $0.lowercased() }
-            .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
-    }
-
-    var keptNiches: [String] {
-        allSearchTerms.filter {
-            let key = AnalyticsCore.normalizedTerm($0)
-            return savedNiches.contains(key) && !archivedTopics.contains(key)
-        }
-    }
-
-    var researchSearchTerms: [String] {
-        allSearchTerms.filter {
-            let key = AnalyticsCore.normalizedTerm($0)
-            return !savedNiches.contains(key) && !archivedTopics.contains(key)
-        }
-    }
-
-    var archivedSearchTerms: [String] {
-        allSearchTerms.filter { archivedTopics.contains(AnalyticsCore.normalizedTerm($0)) }
-    }
+    var savedNiches: Set<String> { topics.savedKeys }
+    var archivedTopics: Set<String> { topics.archivedKeys }
+    var allSearchTerms: [String] { topics.all }
+    var keptNiches: [String] { topics.kept }
+    var researchSearchTerms: [String] { topics.research }
+    var archivedSearchTerms: [String] { topics.archived }
 
     func cancelAll() {
         activeTask?.cancel()

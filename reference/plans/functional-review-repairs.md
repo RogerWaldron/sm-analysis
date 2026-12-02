@@ -684,3 +684,16 @@ Run the Swift catalog suite and build and verify the signed macOS app.
 | FP-537 | Choose Markdown fences from literal backtick runs, including runs ending in a combining character. | Parse an exported hashtag and trigger and compare text and inline code styling. |
 
 Run the Swift catalog suite, build the macOS app and verify its signature.
+
+## Command palette at 8d11961
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-538 | Combine persisted saved and archived terms with evidence-derived display names. Exercise saved, archived and deleted topics in a temporary SQLite catalog, including the zero-video palette result. |
+| FP-539 | Use normalized topic identity as the secondary order when two display names collate equally. Reverse the catalog evidence at the sixteenth palette slot and compare IDs. |
+| FP-540 | Derive the lists and membership sets in one immutable value at catalog replacement. Test repeated reads, replacement and an empty replacement, and compare classification work against the old loop. |
+| FP-541 | Give the explorer the ordered active choices from the store. Check that an archived topic with evidence is excluded and an explicitly kept empty topic remains visible. |
+
+Run the Swift catalog suite, build the macOS app and check its signature.
+
+FP-542 extends the plan following the first SQLite regression run. Add a version 34 migration replacing the status-change trigger. Exercise upgrade from the version 33 trigger, unchanged revision on reopening and repeated save, a new revision after archive and re-save, and stale refresh rejection. Run the CLI integration suite alongside the Swift suite.

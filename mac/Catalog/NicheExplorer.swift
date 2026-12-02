@@ -1205,6 +1205,7 @@ struct NicheExplorerWorkspace: View {
 struct NicheExplorerView: View {
     let library: Library
     let sourceLibrary: Library
+    let savedQueries: [String]
     @Binding var sourceMode: NicheSourceMode
     @Binding var dataScope: SessionDataScope
     @Binding var query: String
@@ -1243,13 +1244,6 @@ struct NicheExplorerView: View {
         Set(library.creators.filter(\.isTracked).flatMap { $0.accounts.map(\.accountKey) })
     }
     private var normalizedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-
-    private var savedQueries: [String] {
-        let s = sourceLibrary.nicheSuggestions.map(\.query)
-        let u = sourceLibrary.nicheCreators.map(\.query)
-        let t = sourceLibrary.videos.flatMap(\.searchTerms).map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
-        return Array(Set(s + u + t)).sorted()
-    }
 
     private var platformProfiles: [ResearchSessionProfile] {
         sessionProfiles.filter { $0.platform == platformFilter }

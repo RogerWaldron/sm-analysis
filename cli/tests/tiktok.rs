@@ -1492,7 +1492,7 @@ fn upgrading_v11_preserves_scope_and_recovers_chronological_rank() {
     assert_eq!(db.json(&["library"])["nicheCreators"].as_array().unwrap().len(), 2);
     let conn = rusqlite::Connection::open(path).unwrap();
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 33);
+    assert_eq!(version, 34);
 }
 
 #[test]
@@ -4816,6 +4816,36 @@ fn historical_recovery_respects_cleared_and_untouched_tags() {
 }
 
 #[test]
+fn upgrading_topic_revision_trigger_preserves_current_refresh() {
+    let db = Catalog::new();
+    let set = |state| db.ok(&["set-topic-state", "coffee", "--state", state]);
+    let revision = || db.json(&["library"])["savedTopicRevisions"]["coffee"].clone();
+    set("saved");
+    let original = revision();
+    assert!(original.is_string());
+    let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+    conn.execute_batch(
+        "DROP TRIGGER change_topic_revision;
+         CREATE TRIGGER change_topic_revision AFTER UPDATE OF status ON topic_state
+         WHEN NEW.status <> OLD.status BEGIN
+             INSERT OR REPLACE INTO topic_refresh_revision(term) VALUES (NEW.term);
+         END;
+         PRAGMA user_version=33;",
+    ).unwrap();
+    drop(conn);
+
+    assert_eq!(revision(), original);
+    set("saved");
+    assert_eq!(revision(), original);
+    set("archived");
+    assert!(revision().is_null());
+    set("saved");
+    let restored = revision();
+    assert!(restored.is_string());
+    assert_ne!(restored, original);
+}
+
+#[test]
 fn quiet_import_requires_the_original_saved_topic_revision() {
     let db = Catalog::new();
     let rev = || db.json(&["library"])["savedTopicRevisions"]["coffee"].as_str().unwrap().to_owned();
@@ -4825,11 +4855,15 @@ fn quiet_import_requires_the_original_saved_topic_revision() {
     fs::write(&path, json!([{"platform":"tiktok","creator":"author","checkedAt":250,"source":"auto","singlePost":true,
         "status":"complete","videos":[{"postId":"1","topic":"Coffee","views":25}]}]).to_string()).unwrap();
     let write = |revision: &str| db.json(&["record-checks",path.to_str().unwrap(),"--saved-topic-revision",revision]);
-    db.ok(&["delete-topic","coffee"]);
-    assert_eq!(write(&old)["saved"], 0);
+    db.ok(&["set-topic-state","coffee","--state","archived"]);
     db.ok(&["set-topic-state","coffee","--state","saved"]);
-    assert_ne!(rev(), old);
     assert_eq!(write(&old)["saved"], 0);
+    let before_delete = rev();
+    db.ok(&["delete-topic","coffee"]);
+    assert_eq!(write(&before_delete)["saved"], 0);
+    db.ok(&["set-topic-state","coffee","--state","saved"]);
+    assert_ne!(rev(), before_delete);
+    assert_eq!(write(&before_delete)["saved"], 0);
     assert!(db.json(&["library"])["videos"].as_array().unwrap().is_empty());
     assert_eq!(write(&rev())["saved"], 1);
 }

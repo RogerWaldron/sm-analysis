@@ -1748,6 +1748,64 @@ extension CatalogTests {
         try expectEqual(rebuilt.results(for: "Topic 1").items.first?.detail, "3 videos")
     }
 
+    @MainActor static func testPalettePersistedTopics() async throws {
+        try await withCatalog { store, runner in
+            try await CatalogClient.setTopicState(term: "Cocoa", state: .saved, runner: runner)
+            try await store.reload()
+            let index = CommandPaletteIndex(allTerms: store.keptNiches + store.researchSearchTerms,
+                                            savedNiches: store.savedNiches, creators: []) { term in
+                AnalyticsCore.videos(in: store.library, matchingTerm: term).count
+            }
+            let first = index.results(for: "COCOA").selected(nil)
+            try expectEqual(first?.id, .topic("cocoa"))
+            try expectEqual(first?.kicker, "NICHE")
+            try expectEqual(first?.detail, "0 videos")
+            try await CatalogClient.setTopicState(term: "Cocoa", state: .archived, runner: runner)
+            try await store.reload()
+            try expectEqual(store.keptNiches + store.researchSearchTerms, [])
+            try expectEqual(store.archivedSearchTerms, ["cocoa"])
+            await store.deleteTopic("Cocoa")?.value
+            try expectEqual(store.allSearchTerms, [])
+        }
+    }
+
+    @MainActor static func testPaletteCollationTies() throws {
+        let leading = (1...6).map { "Alpha \($0)" }
+        func results(_ tail: [String]) throws -> [CommandPaletteAction.ID] {
+            let videos = try (leading + tail).enumerated().map { index, term in
+                try metricVideo("video-\(index)", ["topic": term])
+            }
+            let store = CatalogStore()
+            store.library = Library(videos: videos)
+            let index = CommandPaletteIndex(allTerms: store.researchSearchTerms, savedNiches: [], creators: []) { _ in 1 }
+            return index.results(for: "").items.map(\.id)
+        }
+        let first = try results(["Maße", "Masse"])
+        try expectEqual(first.count, 16)
+        try expectEqual(first, try results(["Masse", "Maße"]))
+        try expect(first.last == .topic("masse") || first.last == .topic("maße"), "The cutoff must divide the tied pair")
+    }
+
+    @MainActor static func testExplorerTopicChoices() throws {
+        let store = CatalogStore()
+        let videos = try ["Coffee", "TeA", "tea"].enumerated().map { index, term in
+            try metricVideo("video-\(index)", ["topic": term])
+        }
+        store.library = Library(videos: videos, savedNiches: ["cocoa", "tea"])
+        let previous = store.topics
+        try expectEqual(previous.active, ["cocoa", "Coffee", "TeA"])
+        try expectEqual(previous.kept, ["cocoa", "TeA"])
+        store.library = Library(videos: videos, savedNiches: ["cocoa"], archivedTopics: ["tea"])
+        try expectEqual(store.topics.active, ["cocoa", "Coffee"])
+        try expectEqual(store.archivedSearchTerms, ["TeA"])
+        try expectEqual(store.researchSearchTerms, ["Coffee"])
+        store.library = Library()
+        try expectEqual(store.topics.active, [])
+        try expectEqual(store.savedNiches, [])
+        try expectEqual(store.archivedTopics, [])
+        try expectEqual(previous.active, ["cocoa", "Coffee", "TeA"])
+    }
+
     static func testCommandPaletteHashtagCount() throws {
         let matching = try metricVideo("tagged", ["hashtags": ["CoFfEe"]])
         let other = try metricVideo("other", ["hashtags": ["Cocoa"]])
