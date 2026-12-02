@@ -1379,3 +1379,94 @@ extension CatalogTests {
         }
     }
 }
+
+private func youtubeTerms(publicPage: @escaping HTTPDataLoader, searchPage: @escaping HTTPDataLoader,
+                          calls: RecordingBox<String> = RecordingBox()) async throws -> [String] {
+    try await YouTubeLocalScraper.scrapeSuggestedSearches(keyword: searchTopic, localBaseURL: "http://fixture.invalid") { request in
+        let payload = try JSONSerialization.jsonObject(with: try require(request.httpBody)) as? [String: Any]
+        let host = try require((payload?["url"] as? String).flatMap { URL(string: $0)?.host })
+        await calls.append(host)
+        switch host {
+        case "suggestqueries.google.com": return try await publicPage(request)
+        case "www.youtube.com": return try await searchPage(request)
+        default: throw TestFailure(description: "Unexpected suggestion request")
+        }
+    }
+}
+
+extension CatalogTests {
+    static func testYouTubeAutocompleteDocument() async throws {
+        let empty = #"["coffee",[]]"#
+        let list = #"["coffee",["iced coffee","cold brew"]]"#
+        let fallback = try metadataLoader(markdown: "No suggestions found")
+        for (publicPage, expected, requestCount) in [
+            (try metadataLoader(html: "<template>\(list)</template>"), [], 2),
+            (try metadataLoader(html: list, markdown: empty), [], 2),
+            (try metadataLoader(html: list, markdown: #"["tea",[]]"#), [], 2),
+            (try metadataLoader(markdown: "Example: \(list)"), [], 2),
+            (try metadataLoader(html: "<html><body><pre>\(list)</pre></body></html>", markdown: list), ["iced coffee", "cold brew"], 1),
+            (try metadataLoader(markdown: "```json\n\(list)\n```"), ["iced coffee", "cold brew"], 1),
+            (try metadataLoader(markdown: empty), [], 1)
+        ] {
+            let calls = RecordingBox<String>()
+            try expectEqual(try await youtubeTerms(publicPage: publicPage, searchPage: fallback, calls: calls), expected)
+            try expectEqual(await calls.snapshot().count, requestCount)
+        }
+    }
+
+    static func testYouTubeAutocompleteCancellation() async throws {
+        let fallback = try metadataLoader(markdown: "No suggestions found")
+        for error in [CancellationError() as any Error, URLError(.cancelled), URLError(.timedOut)] {
+            let calls = RecordingBox<String>()
+            let shouldRetry = (error as? URLError)?.code == .timedOut
+            do {
+                let terms = try await youtubeTerms(publicPage: { _ in throw error }, searchPage: fallback, calls: calls)
+                try expect(shouldRetry, "Cancelled autocomplete returned suggestions")
+                try expectEqual(terms, [])
+            } catch is CancellationError {
+                try expect(!shouldRetry, "Timeout prevented a recoverable search")
+            }
+            let hosts = await calls.snapshot()
+            try expectEqual(hosts, shouldRetry ? ["suggestqueries.google.com", "www.youtube.com"] : ["suggestqueries.google.com"])
+        }
+    }
+
+    @MainActor static func testYouTubeSearchRefinementReplacement() async throws {
+        func document(_ rows: String, secondary: String = "[]") -> String {
+            #"<script>var ytInitialData={"contents":{"twoColumnSearchResultsRenderer":{"primaryContents":{"itemSectionRenderer":{"contents":\#(rows)}},"secondaryContents":\#(secondary)}}};</script>"#
+        }
+        let card = #"{"refinementCardRenderer":{"query":{"simpleText":"iced coffee"}}}"#
+        let runs = #"{"refinementCardRenderer":{"query":{"runs":[{"text":"coffee "},{"text":"\"beans\""}]}}}"#
+        let message = #"{"messageRenderer":{"text":{"runs":[{"text":"No results found"}]}}}"#
+        let video = #"{"videoRenderer":{"title":{"simpleText":"other title"}}}"#
+        let missing = #"{"refinementCardRenderer":{}}"#
+        let nested = #"[{"horizontalCardListRenderer":{"cards":[\#(card),\#(runs)]}}]"#
+        let unavailable = try metadataLoader(markdown: "Autocomplete unavailable")
+        try await withCatalog { _, runner in
+            func save(_ terms: [String]?) async throws {
+                try await CatalogClient.saveNicheMetadata(query: searchTopic, platform: .youtube, session: .anonymous,
+                                                         suggestions: terms, users: nil, runner: runner)
+            }
+            try await save(["seed term"])
+            for (html, expected) in [
+                (document("[\(missing),\(video)]"), nil as [String]?),
+                ("<template>\(document("[\(card)]"))</template>", nil),
+                (document("[\(video)]", secondary: "[\(card),\(message)]"), nil),
+                (document("[\(message),\(video)]"), nil),
+                ("<p>Search unavailable</p><aside>No suggestions found</aside>", nil),
+                ("<script>var ytInitialData={</script><p>No suggestions found</p>", nil),
+                (document("[\(card)]") + document("[\(message)]"), nil),
+                (document(nested, secondary: "[\(message)]"), ["iced coffee", "coffee \"beans\""]),
+                (document("[\(message)]"), [])
+            ] {
+                let page = try metadataLoader(html: html)
+                let outcome = await NicheExplorerView.refreshMetadata(platform: .youtube, suggestions: {
+                    try await youtubeTerms(publicPage: unavailable, searchPage: page)
+                }, creators: { [] }, save: { terms, _ in try await save(terms) })
+                try expectEqual(outcome.failures.count, expected == nil ? 1 : 0)
+                let saved = try await CatalogClient.fetchLibrary(runner: runner).nicheSuggestions
+                try expectEqual(saved.sorted { $0.position < $1.position }.map(\.suggestion), expected ?? ["seed term"])
+            }
+        }
+    }
+}

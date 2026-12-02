@@ -51,6 +51,26 @@ enum CatalogHTML {
         if templateDepth == 0, !remaining.isEmpty { _ = stop(.text(remaining)) }
     }
 
+    static func preformattedDocument(in html: String) -> String? {
+        var preText: String?
+        var closed = false
+        visitPageElements(in: html) { element in
+            switch element {
+            case .tag(name: "pre", attributes: _, inHead: _):
+                guard preText == nil else { preText = nil; return true }
+                preText = ""
+            case .tag(name: "/pre", attributes: _, inHead: _): closed = true
+            case .text(let part):
+                if preText != nil && !closed { preText?.append(contentsOf: part) }
+                else if part.contains(where: { !$0.isWhitespace }) { preText = nil; return true }
+            default: break
+            }
+            return false
+        }
+        guard closed, let preText else { return nil }
+        return decodeHTMLEntities(preText).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     static func decodeHTMLEntities(_ raw: String) -> String {
         raw.replacingOccurrences(of: "&amp;", with: "&")
             .replacingOccurrences(of: "&quot;", with: "\"")

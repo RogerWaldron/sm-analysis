@@ -851,3 +851,11 @@ For FP-597, apply the generic type check at the list's own container. Use a seed
 | FP-602 | Propagate cancellation from the first request. Count requests for cancellation, successful empty, recoverable failure and successful fallback. |
 
 Verify the repaired paths with local provider fixtures, temporary SQLite catalogs and the repository checks.
+
+## YouTube suggestion replacement at 9bef03d
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-603 | Read the complete public autocomplete response from raw JSON, rendered preformatted JSON or Markdown. Check its echoed query and agreement across available JSON representations. Test valid lists, explicit empty, conflicting responses and embedded examples through the scraper. |
+| FP-604 | Propagate task and URL cancellation. Count public and fallback requests for cancellation, recoverable failure and a valid public response. |
+| FP-605 | Follow primary search containers in display order and extract each refinement’s own text. Preserve saved suggestions on incomplete or unrelated results. Exercise adjacent renderers, escaped text, sidebar content and scoped empty evidence using a temporary SQLite catalog. |

@@ -2479,3 +2479,21 @@ Scoped inspection complete. FP-598, FP-599, FP-600 and FP-602 concern function c
 | FP-602 · Closed | The baseline returned replacement terms after cancellation. Both Swift and URL cancellation now stop after one request. A timeout reached the fallback exactly once, and a confirmed empty result required one request. [Fallback](../../../mac/Catalog/NicheExplorer.swift#L3052) · [Regression](../../../tests/CatalogObservationTests.swift#L1353) |
 
 All five regression groups failed against 6d45d5e and passed after repair. The playlist probe, 125 Rust integration tests and all 310 Swift catalog tests passed. The macOS catalog app built and passed strict signature verification. The provider responses came from fixtures, and persistence checks used temporary SQLite catalogs.
+
+## YouTube suggestion replacement at 9bef03d
+
+Inspect provider response selection, query identity, ordering and the catalog replacement effect on local main. The working tree was clean at entry.
+
+- **FP-603 · Autocomplete document ownership.** The first bracket pair spanning a serialized page can supply a matching query and empty list from a script example. The first representation also wins when HTML and Markdown disagree. Require a complete autocomplete document for the requested query and check agreement before using it.
+- **FP-604 · Cancellation before fallback.** The first fetch uses `try?`. A loader that signals cancellation can trigger a second request with the YouTube session and return replacement data. Preserve cancellation through the public operation.
+- **FP-605 · Refinement ownership.** The fallback regex can read a neighboring renderer’s simpleText or inactive HTML, and an unrelated rendered notice can clear the saved suggestions. Select ordered search refinement cards from active search results, decode their own text, and require explicit evidence for an empty replacement.
+
+The scraper supplies successful arrays to the refresh. An absent array skips suggestion replacement, and an empty array deletes the existing rows for the query and session. The existing language filter and case-insensitive deduplication operate in provider order before the final prefix. The operation has no clock or arithmetic decision. All three findings concern function composition at the parse, retry and persistence boundaries. [Scraper](../../../mac/Catalog/YouTubeScraper.swift#L54) · [Refresh](../../../mac/Catalog/NicheExplorer.swift#L2718) · [Catalog transaction](../../../cli/src/tiktok/mod.rs#L595)
+
+| Finding | Verified result |
+| --- | --- |
+| FP-603 · Closed | The baseline returned two suggestions from an inactive template. The repair recognizes whole JSON documents, checks the echoed query, and uses the search fallback when representations disagree. Valid preformatted and fenced responses and a confirmed empty list each required one request. [Autocomplete decoder](../../../mac/Catalog/YouTubeScraper.swift#L99) · [Regression](../../../tests/CatalogObservationTests.swift#L1398) |
+| FP-604 · Closed | The baseline returned suggestions after cancellation. Swift cancellation and URL cancellation now end after one public request. A timeout still reaches the YouTube search fallback exactly once. [Request handling](../../../mac/Catalog/YouTubeScraper.swift#L75) · [Regression](../../../tests/CatalogObservationTests.swift#L1417) |
+| FP-605 · Closed | The baseline treated a neighboring video title as a successful refinement. The repaired refresh retained seeded suggestions for incomplete cards, inert scripts, sidebar-only results, malformed assignments and conflicting notices. Ordered cards saved their own text, including quoted words split across runs. A sole primary empty notice cleared the saved rows. [Refinement decoder](../../../mac/Catalog/YouTubeScraper.swift#L126) · [Catalog regression](../../../tests/CatalogObservationTests.swift#L1434) |
+
+All three regression groups failed on 9bef03d and passed after repair. The playlist probe, all 313 Swift catalog tests and 125 Rust integration tests passed. The macOS app built and passed strict signature verification. Provider responses were local fixtures. Catalog assertions used the CLI and temporary SQLite databases.

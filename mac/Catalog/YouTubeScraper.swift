@@ -72,36 +72,125 @@ enum YouTubeLocalScraper {
             URLQueryItem(name: "gl", value: "us"),
             URLQueryItem(name: "q", value: trimmed),
         ]
-        var suggestions: [String] = []
-        if let url = components.url?.absoluteString,
-           let page = try? await FirecrawlLocalScraper.scrapePage(url: url, localBaseURL: localBaseURL, authHeader: nil, httpLoader: httpLoader) {
-            for combined in [page.markdown, page.html] {
-                if let start = combined.firstIndex(of: "["),
-                   let end = combined.lastIndex(of: "]"), start < end,
-                   let arr = try? JSONSerialization.jsonObject(with: Data(combined[start...end].utf8)) as? [Any],
-                   arr.count >= 2, (arr[0] as? String)?.caseInsensitiveCompare(trimmed) == .orderedSame,
-                   let list = arr[1] as? [String] {
-                    if list.isEmpty { return [] }
-                    suggestions = list
-                    break
-                }
+        guard let url = components.url?.absoluteString else { throw FirecrawlError.invalidResponse("Invalid autocomplete URL.") }
+        do {
+            let page = try await FirecrawlLocalScraper.scrapePage(url: url, localBaseURL: localBaseURL, authHeader: nil, httpLoader: httpLoader)
+            if let terms = autocompleteTerms(from: page, keyword: trimmed) {
+                return dedupe(terms.filter { SwissLanguageFilter.isEnglishSuggestion($0) }, excluding: trimmed, limit: 15)
             }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch {
+            // A public endpoint failure can still be recovered from the search results.
         }
-        if suggestions.isEmpty {
-            var search = URLComponents()
-            search.scheme = "https"
-            search.host = "www.youtube.com"
-            search.path = "/results"
-            search.queryItems = [URLQueryItem(name: "search_query", value: trimmed)]
-            if let url = search.url?.absoluteString {
-                let page = try await FirecrawlLocalScraper.scrapePage(url: url, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
-                for match in page.html.matches(of: /"refinementCardRenderer".*?"simpleText"\s*:\s*"([^"\\]{2,80})"/) {
-                    suggestions.append(String(match.1))
+        try Task.checkCancellation()
+        var search = URLComponents()
+        search.scheme = "https"
+        search.host = "www.youtube.com"
+        search.path = "/results"
+        search.queryItems = [URLQueryItem(name: "search_query", value: trimmed)]
+        guard let url = search.url?.absoluteString else { throw FirecrawlError.invalidResponse("Invalid YouTube search URL.") }
+        let page = try await FirecrawlLocalScraper.scrapePage(url: url, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
+        let terms = try refinementTerms(from: page)
+        return dedupe(terms.filter { SwissLanguageFilter.isEnglishSuggestion($0) }, excluding: trimmed, limit: 15)
+    }
+
+    private static func autocompleteTerms(from page: FirecrawlLocalScraper.PageResult, keyword: String) -> [String]? {
+        var documents: [String] = []
+        let html = page.html.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !html.isEmpty {
+            guard let document = html.hasPrefix("[") ? html : CatalogHTML.preformattedDocument(in: html) else { return nil }
+            documents.append(document)
+        }
+        let markdown = page.markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lines = markdown.components(separatedBy: .newlines)
+        if lines.count >= 3, ["```", "```json"].contains(lines[0].lowercased()), lines.last == "```" {
+            documents.append(lines.dropFirst().dropLast().joined(separator: "\n"))
+        } else if markdown.hasPrefix("[") {
+            documents.append(markdown)
+        }
+        var selected: [String]?
+        for document in documents {
+            guard let response = (try? JSONSerialization.jsonObject(with: Data(document.utf8))) as? [Any],
+                  response.count >= 2, let echoed = response[0] as? String,
+                  echoed.caseInsensitiveCompare(keyword) == .orderedSame, let terms = response[1] as? [String],
+                  terms.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
+                  selected == nil || selected == terms else { return nil }
+            selected = terms
+        }
+        return selected
+    }
+
+    private static func refinementTerms(from page: FirecrawlLocalScraper.PageResult) throws -> [String] {
+        let invalid = FirecrawlError.invalidResponse("Could not verify YouTube search refinements.")
+        let roots = scriptObjects(from: page.html, assignment: "ytInitialData", includeMalformed: true)
+        if roots.isEmpty {
+            guard page.hasStandaloneNotice(for: .suggestions, rejecting: { link in
+                guard let url = URLComponents(string: link) else { return false }
+                return url.path == "/results" || videoDestination(link) != nil
+            }) else { throw invalid }
+            return []
+        }
+
+        func rendererText(_ value: Any?) -> String? {
+            guard let fields = value as? [String: Any] else { return nil }
+            if let text = fields["simpleText"] as? String { return text }
+            guard let runs = fields["runs"] as? [[String: Any]] else { return nil }
+            let parts = runs.compactMap { $0["text"] as? String }
+            return parts.count == runs.count ? parts.joined() : nil
+        }
+
+        func terms(in contents: Any) throws -> [String] {
+            var terms: [String] = []
+            var emptyNotice = false
+            var otherRow = false
+            func visit(_ value: Any) throws {
+                if let rows = value as? [Any] {
+                    for row in rows { try visit(row) }
+                    return
                 }
-                suggestions = try page.verified(suggestions, kind: .suggestions)
+                guard let object = value as? [String: Any] else { throw invalid }
+                if let card = object["refinementCardRenderer"] {
+                    guard let fields = card as? [String: Any],
+                          let text = rendererText(fields["query"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !text.isEmpty else { throw invalid }
+                    terms.append(text)
+                    return
+                }
+                if let message = object["messageRenderer"] as? [String: Any], let text = rendererText(message["text"]),
+                   ["no results", "no results found", "no suggestions found"].contains(text.lowercased()) {
+                    emptyNotice = true
+                    return
+                }
+                if let columns = object["twoColumnSearchResultsRenderer"] as? [String: Any] {
+                    guard let primary = columns["primaryContents"] else { throw invalid }
+                    try visit(primary)
+                    return
+                }
+                for key in ["singleColumnSearchResultsRenderer", "sectionListRenderer", "itemSectionRenderer",
+                            "horizontalCardListRenderer", "shelfRenderer", "horizontalListRenderer", "verticalListRenderer",
+                            "contents", "content", "cards", "items"] {
+                    if let child = object[key] { try visit(child); return }
+                }
+                otherRow = true
             }
+            try visit(contents)
+            if emptyNotice && !otherRow && terms.isEmpty { return [] }
+            guard !emptyNotice, !terms.isEmpty else { throw invalid }
+            return terms
         }
-        return dedupe(suggestions.filter { SwissLanguageFilter.isEnglishSuggestion($0) }, excluding: trimmed, limit: 15)
+        var selected: [String]?
+        for value in roots {
+            guard let root = value as? [String: Any], root["error"] == nil else { throw invalid }
+            guard let contents = root["contents"] else { continue }
+            let rows = try terms(in: contents)
+            guard selected == nil || selected == rows else { throw invalid }
+            selected = rows
+        }
+        guard let selected else { throw invalid }
+        return selected
     }
 
     static func scrapeTopCreators(
@@ -1360,7 +1449,7 @@ enum YouTubeLocalScraper {
         return (ids.isEmpty ? !needsDocumentID : ids == [expectedID]) ? title : nil
     }
 
-    static func scriptObjects(from html: String, assignment name: String, firstOnly: Bool = false) -> [Any] {
+    static func scriptObjects(from html: String, assignment name: String, firstOnly: Bool = false, includeMalformed: Bool = false) -> [Any] {
         // Tokenize only inline JavaScript. The first alternative consumes strings and comments
         // so assignment-like examples inside them never enter the JSON decoder.
         let assignment = #"(?<![\w.$])(?:(?:window\s*\.\s*)?\#(name)|window\s*\[\s*["']\#(name)["']\s*\])\s*=\s*(?=[{\[])"#
@@ -1375,9 +1464,14 @@ enum YouTubeLocalScraper {
                 "text/ecmascript", "application/ecmascript"].contains(type) else { return false }
             let source = String(script)
             tokens.enumerateMatches(in: source, range: NSRange(source.startIndex..., in: source)) { match, _, stop in
-                guard let match, let range = Range(match.range(at: 1), in: source),
-                      let object = jsonObject(at: range.upperBound, in: source) else { return }
-                objects.append(object)
+                guard let match, let range = Range(match.range(at: 1), in: source) else { return }
+                if let object = jsonObject(at: range.upperBound, in: source) {
+                    objects.append(object)
+                } else if includeMalformed {
+                    objects.append(NSNull())
+                } else {
+                    return
+                }
                 if firstOnly { stop.pointee = true }
             }
             return firstOnly && !objects.isEmpty

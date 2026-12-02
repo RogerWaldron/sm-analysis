@@ -3080,23 +3080,7 @@ enum FirecrawlLocalScraper {
             var document = page.markdown.trimmingCharacters(in: .whitespacesAndNewlines)
             let html = page.html.trimmingCharacters(in: .whitespacesAndNewlines)
             if !html.isEmpty {
-                // JSON endpoints can be rendered as a single preformatted document.
-                var preText: String?
-                var closed = false
-                CatalogHTML.visitPageElements(in: html) { element in
-                    switch element {
-                    case .tag(name: "pre", attributes: _, inHead: _):
-                        guard preText == nil else { preText = nil; return true }
-                        preText = ""
-                    case .tag(name: "/pre", attributes: _, inHead: _): closed = true
-                    case .text(let part):
-                        if preText != nil && !closed { preText?.append(contentsOf: part) }
-                        else if part.contains(where: { !$0.isWhitespace }) { preText = nil; return true }
-                    default: break
-                    }
-                    return false
-                }
-                document = closed ? CatalogHTML.decodeHTMLEntities(preText ?? "").trimmingCharacters(in: .whitespacesAndNewlines) : ""
+                document = CatalogHTML.preformattedDocument(in: html) ?? ""
             }
             if document.hasPrefix("{") {
                 guard let object = (try? JSONSerialization.jsonObject(with: Data(document.utf8))) as? MetadataObject else { throw invalid }
