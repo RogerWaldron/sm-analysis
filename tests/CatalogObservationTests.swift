@@ -1224,3 +1224,158 @@ extension CatalogTests {
         }
     }
 }
+
+private func metadataLoader(html: String = "", markdown: String = "", links: [String] = []) throws -> HTTPDataLoader {
+    let bytes = try JSONSerialization.data(withJSONObject: ["data": ["rawHtml": html, "markdown": markdown, "links": links]])
+    return { request in (bytes, makeHTTPResponse(url: try require(request.url))) }
+}
+
+private func metadataUsers(_ loader: @escaping HTTPDataLoader) async throws -> [ScrapedNicheUser] {
+    try await FirecrawlLocalScraper.scrapeTopUsers(topic: searchTopic, localBaseURL: "http://fixture.invalid", httpLoader: loader)
+}
+
+private func metadataSuggestions(_ loader: @escaping HTTPDataLoader) async throws -> [String] {
+    try await FirecrawlLocalScraper.scrapeSuggestedSearches(keyword: searchTopic, localBaseURL: "http://fixture.invalid", httpLoader: loader)
+}
+
+extension CatalogTests {
+    @MainActor static func testTikTokMetadataReplacementEvidence() async throws {
+        let stale = #"{"user_list":[{"uniqueId":"other"}],"sug_list":[{"content":"wrong term"}]}"#
+        let empty = #"{"user_list":[],"sug_list":[]}"#
+        let valid = try tikHTML(["userList": [["uniqueId": "alice"]], "sugList": [["content": "iced coffee"]]])
+        try await withCatalog { _, runner in
+            func save(_ terms: [String]?, _ users: [ScrapedNicheUser]?) async throws {
+                try await CatalogClient.saveNicheMetadata(query: searchTopic, platform: .tiktok, session: .anonymous,
+                                                         suggestions: terms, users: users, runner: runner)
+            }
+            let initial = ScrapedNicheUser(handle: "seed", displayName: nil, followers: nil, bio: nil)
+            try await save(["seed term"], [initial])
+            for html in [
+                #"<script type="application/json">{"statusCode":1,"data":\#(stale)}</script>"#,
+                "<template><script type='application/json'>\(stale)</script></template>",
+                "<script>\(empty)</script>",
+                (try tikHTML(["userList": [7], "sugList": [7]])) + "<p>No results found</p>",
+                (try tikHTML(["userList": [], "sugList": []])) + valid,
+                #"<script type="application/json">{"type":"recommendation","data":\#(stale)}</script>"#,
+                #"<script type="application/json">{"user_list":[</script><p>No results found</p>"#,
+                "<pre></pre><p>\(empty)</p>",
+                "<p>No results found</p><a href='/@alice'></a><a href='/search?q=iced'></a>",
+                "<header>Search unavailable</header><aside>No results found</aside>"
+            ] {
+                let loader = try metadataLoader(html: html)
+                let report = await NicheExplorerView.refreshMetadata(platform: .tiktok, suggestions: { try await metadataSuggestions(loader) },
+                    creators: { try await metadataUsers(loader) }, save: save)
+                try expectEqual(report.failures.count, 2)
+                let library = try await CatalogClient.fetchLibrary(runner: runner)
+                try expectEqual(library.nicheCreators.map(\.handle.rawValue), ["seed"])
+                try expectEqual(library.nicheSuggestions.map(\.suggestion), ["seed term"])
+            }
+            let scoped = try tikHTML(["__DEFAULT_SCOPE__": [
+                "webapp.search-user": ["data": [["uniqueId": "alice"]]],
+                "webapp.search-sug": ["data": [["word": "iced coffee"]]]
+            ]])
+            for (loader, handles, terms) in [(try metadataLoader(html: valid), ["alice"], ["iced coffee"]),
+                                             (try metadataLoader(markdown: empty), [], []),
+                                             (try metadataLoader(html: scoped + (try tikHTML(["userList": [], "sugList": []]))), ["alice"], ["iced coffee"]),
+                                             (try metadataLoader(markdown: "No results found"), [], [])] {
+                let report = await NicheExplorerView.refreshMetadata(platform: .tiktok, suggestions: { try await metadataSuggestions(loader) },
+                    creators: { try await metadataUsers(loader) }, save: save)
+                try expectEqual(report.failures, [])
+                let library = try await CatalogClient.fetchLibrary(runner: runner)
+                try expectEqual(library.nicheCreators.map(\.handle.rawValue), handles)
+                try expectEqual(library.nicheSuggestions.map(\.suggestion), terms)
+            }
+        }
+    }
+
+    @MainActor static func testTikTokCreatorRowAttribution() async throws {
+        let alice = #"{"uniqueId":"alice"}"#
+        let bob = #"{"user":{"nickname":"Bob \"B\"","signature":"Coffee\nfarmer","uniqueId":"bob"},"stats":{"followerCount":42}}"#
+        let zero = #"{"user_info":{"unique_id":"zero","follower_count":"0"}}"#
+        let fraction = #"{"uniqueId":"fraction","followerCount":1.5}"#
+        try await withCatalog { _, runner in
+            for order in [[alice, bob], [bob, alice]] {
+                let document = #"{"data":{"user_list":["# + (order + [zero, fraction]).joined(separator: ",") + "]}}"
+                let users = try await metadataUsers(metadataLoader(html: document))
+                try await CatalogClient.saveNicheMetadata(query: searchTopic, platform: .tiktok, session: .anonymous,
+                                                         suggestions: nil, users: users, runner: runner)
+                let saved = try await CatalogClient.fetchLibrary(runner: runner).nicheCreators
+                let sparse = try require(saved.first { $0.handle.rawValue == "alice" })
+                try expectEqual([sparse.displayName, sparse.followers, sparse.bio], [nil, nil, nil])
+                let complete = try require(saved.first { $0.handle.rawValue == "bob" })
+                try expectEqual([complete.displayName, complete.followers, complete.bio], ["Bob \"B\"", "42 followers", "Coffee\nfarmer"])
+                try expectEqual(saved.first { $0.handle.rawValue == "zero" }?.followers, "0 followers")
+                try expectEqual(saved.first { $0.handle.rawValue == "fraction" }?.followers, nil)
+                try expectEqual(users.map(\.handle), (order.first == alice ? ["alice", "bob"] : ["bob", "alice"]) + ["zero", "fraction"])
+            }
+        }
+    }
+
+    static func testTikTokRenderedMetadataDestinations() async throws {
+        let a = "[Alice](https://www.tiktok.com/@alice)"
+        let b = "[Bob](/@bob)\n1,234 followers"
+        for rows in [[a,b], [b,a], [a], [b]] {
+            let text = (["[Clip](https://www.tiktok.com/@wrong/video/123456)", "[Album](https://m.tiktok.com/@wrong/photo/234567)"] + rows).joined(separator: "\n")
+            let users = try await metadataUsers(metadataLoader(markdown: text,
+                links: ["https://tiktok.com.example.org/@foreign", "https://www.tiktok.com/@other/playlist/123"]))
+            try expectEqual(users.map(\.handle), rows.map { $0 == a ? "alice" : "bob" })
+            try expectEqual(users.map(\.followers), rows.map { $0 == a ? nil : "1,234 followers" })
+        }
+        let separated = try await metadataUsers(metadataLoader(markdown: a + "\n  \n59 followers"))
+        try expectEqual(separated.map(\.followers), [nil])
+        let suggestions = try await metadataSuggestions(metadataLoader(links: [
+            "https://example.org/search?q=wrong", "https://www.tiktok.com/not/search?q=wrong",
+            "https://www.tiktok.com/search?q=first&q=second", "/search?q=iced%20coffee",
+            "https://www.tiktok.com/search/video?q=cold%20brew"
+        ]))
+        try expectEqual(suggestions, ["iced coffee","cold brew"])
+    }
+
+    @MainActor static func testTikTokSuggestionEligibilityOrder() async throws {
+        let ineligible = (0..<20).map { ["content": "茶\($0)"] }
+        let ordered = (0..<18).map { i in [i.isMultiple(of: 2) ? "word" : "content": "coffee idea \(i)"] }
+        let first = ineligible + [["content":"coffee"]] + Array(ordered.prefix(2))
+        let rest = [["word":"COFFEE IDEA 0"]] + Array(ordered.dropFirst(2))
+        let html = try tikHTML(["sug_list": first + rest])
+        let suggestions = try await metadataSuggestions(metadataLoader(html: html))
+        let expected = (0..<15).map { "coffee idea \($0)" }
+        try expectEqual(suggestions, expected)
+        let grouped = try metadataLoader(html: "<pre>{&quot;sug_words&quot;:[{&quot;words&quot;:[{&quot;word&quot;:&quot;iced coffee&quot;}]}]}</pre>")
+        try expectEqual(try await metadataSuggestions(grouped), ["iced coffee"])
+        try await withCatalog { _, runner in
+            try await CatalogClient.saveNicheMetadata(query: searchTopic, platform: .tiktok, session: .anonymous,
+                                                     suggestions: suggestions, users: nil, runner: runner)
+            let saved = try await CatalogClient.fetchLibrary(runner: runner).nicheSuggestions
+            try expectEqual(saved.sorted { $0.position < $1.position }.map(\.suggestion), expected)
+        }
+    }
+
+    static func testTikTokSuggestionFallbackCancellation() async throws {
+        let valid = try metadataLoader(links: ["/search?q=iced%20coffee"])
+        let empty = try metadataLoader(markdown: #"{"sug_list":[]}"#)
+        for failure in ["cancel", "urlCancel", "timeout", "empty"] {
+            let calls = RecordingBox<String>()
+            do {
+                let suggestions = try await metadataSuggestions { request in
+                    let body = try JSONSerialization.jsonObject(with: try require(request.httpBody)) as? [String: Any]
+                    let path = try require((body?["url"] as? String).flatMap { URL(string: $0)?.path })
+                    await calls.append(path)
+                    if path.contains("/api/") {
+                        switch failure {
+                        case "cancel": throw CancellationError()
+                        case "urlCancel": throw URLError(.cancelled)
+                        case "timeout": throw URLError(.timedOut)
+                        default: return try await empty(request)
+                        }
+                    }
+                    return try await valid(request)
+                }
+                try expect(failure == "timeout" || failure == "empty", "Cancelled fetch returned replacement metadata")
+                try expectEqual(suggestions, failure == "timeout" ? ["iced coffee"] : [])
+            } catch is CancellationError {
+                try expect(failure == "cancel" || failure == "urlCancel", "Unexpected cancellation")
+            }
+            try expectEqual(await calls.snapshot().count, failure == "timeout" ? 2 : 1)
+        }
+    }
+}

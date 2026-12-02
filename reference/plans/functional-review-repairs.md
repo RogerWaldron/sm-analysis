@@ -839,3 +839,15 @@ For FP-592, use the discovery operation's start instant and the saved-video refr
 Run the catalog regressions and repository checks. Record observed outcomes in the audit.
 
 For FP-597, apply the generic type check at the list's own container. Use a seeded 100-post window to check rejected nested recommendations and a genuine nested search replay. Verify the original members and pruning count.
+
+## TikTok metadata replacement at 6d45d5e
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-598 | Select the requested list from a successful response and decode its rows together. Exercise raw JSON, active and inert scripts, mixed aliases, failure, malformed rows, truncated scripts, standalone preformatted JSON and empty notices with conflicting destinations. Seed both metadata lists and verify retention or clearing through the real writer. |
+| FP-599 | Project identity and metadata from one user entry. Check adjacent sparse and complete users in both orders, escaped text, integral zero and invalid follower counts. Verify persisted values. |
+| FP-600 | Use the same full TikTok destination rules for Markdown and extracted links. Reject non-profile routes, foreign hosts and unrelated search paths. Bound following text at the next card and compare neighboring cards alone and together, including comma-grouped counts and whitespace-only separators. |
+| FP-601 | Select suggestions in provider order, with eligibility before the 15 distinct results. Place early ineligible terms before eligible results, mix key spellings, and check the saved order and limit. |
+| FP-602 | Propagate cancellation from the first request. Count requests for cancellation, successful empty, recoverable failure and successful fallback. |
+
+Verify the repaired paths with local provider fixtures, temporary SQLite catalogs and the repository checks.

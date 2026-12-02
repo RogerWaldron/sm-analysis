@@ -2877,32 +2877,33 @@ enum FirecrawlLocalScraper {
             return fields.values.contains(where: hasEmptyResultRenderer)
         }
 
-        func hasEmptyList(keys: [String]) -> Bool {
-            func confirmsEmpty(_ text: Substring) -> Bool {
-                guard let root = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
-                      successfulEnvelope(root) else { return false }
-                let body = root["data"] as? [String: Any] ?? root
-                return successfulEnvelope(body) && keys.contains { (body[$0] as? [Any])?.isEmpty == true }
-            }
-            if confirmsEmpty(markdown[...]) || confirmsEmpty(html[...]) { return true }
-            var confirmed = false
+        func hasStandaloneNotice(for kind: ResultKind, rejecting rejectsLink: (String) -> Bool) -> Bool {
+            guard !links.contains(where: rejectsLink) else { return false }
+            var visible: [String] = []
+            var hasRejectedLink = false
             CatalogHTML.visitPageElements(in: html) { element in
                 switch element {
-                case .script(_, let body), .text(let body): confirmed = confirmsEmpty(body)
+                case let .text(text): visible.append(String(text))
+                case let .tag(name, attributes, _) where name == "a":
+                    hasRejectedLink = CatalogHTML.attributes(in: attributes)["href"].map(rejectsLink) == true
                 default: break
                 }
-                return confirmed
+                return hasRejectedLink
             }
-            return confirmed
+            guard !hasRejectedLink else { return false }
+            let texts = [markdown, visible.joined(separator: " ")].map {
+                $0.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                    .trimmingCharacters(in: CharacterSet(charactersIn: ".!")).lowercased()
+            }.filter { !$0.isEmpty }
+            return !texts.isEmpty && texts.allSatisfy { ["no results", "no results found", "no \(kind.rawValue) found"].contains($0) }
         }
 
-        func verified<T>(_ results: [T], kind: ResultKind = .videos, emptyKeys: [String] = []) throws -> [T] {
-            guard !results.isEmpty || showsNoResults(for: kind) || hasEmptyList(keys: emptyKeys) else {
+        func verified<T>(_ results: [T], kind: ResultKind = .videos) throws -> [T] {
+            guard !results.isEmpty || showsNoResults(for: kind) else {
                 throw FirecrawlError.invalidResponse("Could not identify the requested results in the scraped page.")
             }
             return results
         }
-
     }
 
     static func scrapePage(
@@ -3038,7 +3039,6 @@ enum FirecrawlLocalScraper {
         guard !trimmed.isEmpty else {
             throw FirecrawlError.apiError("Enter a keyword to scrape suggested searches.")
         }
-        var suggestions: [String] = []
         let sugURL = tiktokURL(path: "/api/search/general/sug/", queryItems: [
             URLQueryItem(name: "keyword", value: trimmed),
             URLQueryItem(name: "aid", value: "1988"),
@@ -3046,47 +3046,157 @@ enum FirecrawlLocalScraper {
             URLQueryItem(name: "region", value: "US"),
             URLQueryItem(name: "priority_region", value: "US"),
         ])
-        if let sugPage = try? await scrapePage(url: sugURL, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader) {
-            suggestions.append(contentsOf: extractSuggestions(from: sugPage, original: trimmed))
-            if suggestions.isEmpty && sugPage.hasEmptyList(keys: ["sug_list", "sugList", "sug_words", "sugWords"]) { return [] }
+        do {
+            let page = try await scrapePage(url: sugURL, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
+            return try suggestions(from: page, original: trimmed)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
         }
-        if suggestions.isEmpty {
-            let ts = String(Int(Date().timeIntervalSince1970 * 1000))
-            let searchURL = tiktokURL(path: "/search", queryItems: [
-                URLQueryItem(name: "lang", value: "en-US"),
-                URLQueryItem(name: "q", value: trimmed),
-                URLQueryItem(name: "t", value: ts),
-            ])
-            let page = try await scrapePage(url: searchURL, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
-            suggestions += try page.verified(extractSuggestions(from: page, original: trimmed), kind: .suggestions)
-        }
-        return dedupeStrings(
-            suggestions.filter { SwissLanguageFilter.isEnglishSuggestion($0) },
-            excluding: trimmed,
-            limit: 15
-        )
+        let ts = String(Int(Date().timeIntervalSince1970 * 1000))
+        let searchURL = tiktokURL(path: "/search", queryItems: [
+            URLQueryItem(name: "lang", value: "en-US"),
+            URLQueryItem(name: "q", value: trimmed),
+            URLQueryItem(name: "t", value: ts),
+        ])
+        let page = try await scrapePage(url: searchURL, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
+        return try suggestions(from: page, original: trimmed)
     }
 
-    private static func extractSuggestions(from page: PageResult, original: String) -> [String] {
+    private typealias MetadataObject = [String: Any]
+
+    /// An absent list permits rendered evidence. A malformed or disputed list cannot authorize replacement.
+    private static func metadataRows(in page: PageResult, keys: [String], scopeKey: String) throws -> [Any]? {
+        let invalid = FirecrawlError.invalidResponse("Could not verify the requested TikTok metadata list.")
+        let blobs = extractEmbeddedJSONBlobs(from: page.html)
+        var roots = try blobs.compactMap { blob -> MetadataObject? in
+            guard let json = try? JSONSerialization.jsonObject(with: Data(blob.utf8)) else { throw invalid }
+            return json as? MetadataObject
+        }
+        if blobs.isEmpty {
+            var document = page.markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+            let html = page.html.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !html.isEmpty {
+                // JSON endpoints can be rendered as a single preformatted document.
+                var preText: String?
+                var closed = false
+                CatalogHTML.visitPageElements(in: html) { element in
+                    switch element {
+                    case .tag(name: "pre", attributes: _, inHead: _):
+                        guard preText == nil else { preText = nil; return true }
+                        preText = ""
+                    case .tag(name: "/pre", attributes: _, inHead: _): closed = true
+                    case .text(let part):
+                        if preText != nil && !closed { preText?.append(contentsOf: part) }
+                        else if part.contains(where: { !$0.isWhitespace }) { preText = nil; return true }
+                    default: break
+                    }
+                    return false
+                }
+                document = closed ? CatalogHTML.decodeHTMLEntities(preText ?? "").trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            }
+            if document.hasPrefix("{") {
+                guard let object = (try? JSONSerialization.jsonObject(with: Data(document.utf8))) as? MetadataObject else { throw invalid }
+                roots = [object]
+            }
+        }
+        var matches: [[Any]] = []
+        func collect(_ object: MetadataObject, scoped: Bool) throws {
+            guard object["type"] == nil || object["type"] as? String == "search" else { return }
+            guard successfulEnvelope(object) else { throw invalid }
+            for container in [object, object["data"] as? MetadataObject].compactMap({ $0 }) {
+                guard container["type"] == nil || container["type"] as? String == "search" else { continue }
+                guard successfulEnvelope(container) else { throw invalid }
+                for key in keys where container[key] != nil {
+                    guard let list = container[key] as? [Any] else { throw invalid }
+                    matches.append(list)
+                }
+            }
+            if scoped, let rows = object["data"] as? [Any] { matches.append(rows) }
+        }
+        let scoped = roots.filter { ($0["__DEFAULT_SCOPE__"] as? MetadataObject)?[scopeKey] != nil }
+        if scoped.isEmpty {
+            for root in roots { try collect(root, scoped: false) }
+        } else {
+            for root in scoped {
+                guard successfulEnvelope(root), let scope = root["__DEFAULT_SCOPE__"] as? MetadataObject,
+                      successfulEnvelope(scope), let search = scope[scopeKey] as? MetadataObject else { throw invalid }
+                try collect(search, scoped: true)
+            }
+            guard !matches.isEmpty else { throw invalid }
+        }
+        guard let first = matches.first else { return nil }
+        guard matches.dropFirst().allSatisfy({ sameJSON(first, $0) }) else { throw invalid }
+        return first
+    }
+
+    private static func metadataURL(_ link: String) -> URLComponents? {
+        guard let url = URLComponents(string: link), url.user == nil, url.password == nil else { return nil }
+        if url.host == nil {
+            guard url.scheme == nil, link.hasPrefix("/"), !link.hasPrefix("//") else { return nil }
+        } else {
+            guard let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+                  let host = url.host?.lowercased(), ["tiktok.com", "www.tiktok.com", "m.tiktok.com"].contains(host) else { return nil }
+        }
+        return url
+    }
+
+    private static func suggestions(from page: PageResult, original: String) throws -> [String] {
+        let rows = try metadataRows(in: page, keys: ["sug_list", "sugList", "sug_words", "sugWords"],
+                                    scopeKey: "webapp.search-sug")
         var results: [String] = []
-        let combined = page.html + "\n" + page.markdown
-        for match in combined.matches(of: /"content"\s*:\s*"([^"\\]{2,80})"/) {
-            let text = String(match.1).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !text.isEmpty && !text.hasPrefix("http") { results.append(text) }
+        var seen = Set([original.lowercased()])
+        func add(_ raw: String) {
+            let term = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = term.lowercased()
+            guard !seen.contains(key), !key.hasPrefix("http"), SwissLanguageFilter.isEnglishSuggestion(term) else { return }
+            seen.insert(key)
+            results.append(term)
         }
-        for match in combined.matches(of: /"(?:sug_word|word|keyword|query_word)"\s*:\s*"([^"\\]{2,80})"/) {
-            let text = String(match.1).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !text.isEmpty && !text.hasPrefix("http") { results.append(text) }
+        if let rows {
+            let fields = ["content", "sug_word", "word", "keyword", "query_word"]
+            let invalid = FirecrawlError.invalidResponse("Invalid TikTok suggestion entry.")
+            for row in rows {
+                let words: [Any]
+                if let grouped = (row as? MetadataObject)?["words"] {
+                    guard let entries = grouped as? [Any] else { throw invalid }
+                    words = entries
+                } else {
+                    words = [row]
+                }
+                for entry in words {
+                    let object = entry as? MetadataObject
+                    let aliases = [entry as? String] + fields.map { object?[$0] as? String }
+                    guard let term = aliases.compactMap({ $0 }).first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+                    else { throw invalid }
+                    add(term)
+                    if results.count == 15 { return results }
+                }
+            }
+            return results
         }
-        for link in page.links {
-            guard let components = URLComponents(string: link),
-                  components.path.contains("/search"),
-                  let q = components.queryItems?.first(where: { $0.name == "q" })?.value?
-                    .trimmingCharacters(in: .whitespacesAndNewlines),
-                  !q.isEmpty else { continue }
-            results.append(q)
+        func searchTerm(_ link: String) -> String? {
+            guard let url = metadataURL(link), ["/search", "/search/", "/search/video", "/search/video/"].contains(url.path) else { return nil }
+            let query = (url.queryItems ?? []).filter { $0.name == "q" }
+            guard query.count == 1, let term = query.first?.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !term.isEmpty, term.lowercased() != original.lowercased() else { return nil }
+            return term
         }
-        return dedupeStrings(results, excluding: original, limit: 20)
+        let links = page.links + page.markdown.components(separatedBy: .newlines).flatMap { markdownDestinations($0).map(\.url) }
+        var foundSuggestion = false
+        for link in links {
+            guard let term = searchTerm(link) else { continue }
+            foundSuggestion = true
+            add(term)
+            if results.count == 15 { return results }
+        }
+        guard foundSuggestion || page.hasStandaloneNotice(for: .suggestions, rejecting: { searchTerm($0) != nil }) else {
+            throw FirecrawlError.invalidResponse("Could not identify TikTok search suggestions.")
+        }
+        return results
     }
 
     static func scrapeTopUsers(
@@ -3106,71 +3216,69 @@ enum FirecrawlLocalScraper {
             URLQueryItem(name: "t", value: ts),
         ])
         let page = try await scrapePage(url: url, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
-        return try page.verified(parseUsers(from: page, limit: 10), kind: .users, emptyKeys: ["user_list", "userList"])
+        return try parseUsers(from: page, limit: 10)
     }
 
-    private static func parseUsers(from page: PageResult, limit: Int) -> [ScrapedNicheUser] {
+    private static func parseUsers(from page: PageResult, limit: Int) throws -> [ScrapedNicheUser] {
+        let rows = try metadataRows(in: page, keys: ["user_list", "userList"], scopeKey: "webapp.search-user")
         var users: [ScrapedNicheUser] = []
         var seen = Set<String>()
-
-        func add(handle raw: String, displayName: String? = nil, followers: String? = nil, bio: String? = nil) {
-            guard users.count < limit else { return }
-            let clean = raw
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .trimmingCharacters(in: CharacterSet(charactersIn: "@"))
-                .lowercased()
-            guard !clean.isEmpty,
-                  clean.utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || [46, 95].contains($0) }),
-                  !["tiktok", "explore", "discover", "search", "foryou", "following"].contains(clean),
-                  seen.insert(clean).inserted else { return }
-            let cleanName = displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let cleanFollowers = followers?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let cleanBio = bio?.trimmingCharacters(in: .whitespacesAndNewlines)
-            users.append(ScrapedNicheUser(
-                handle: clean,
-                displayName: (cleanName?.isEmpty == false) ? cleanName : nil,
-                followers: (cleanFollowers?.isEmpty == false) ? cleanFollowers : nil,
-                bio: (cleanBio?.isEmpty == false) ? cleanBio : nil
-            ))
+        func nonblank(_ raw: String?) -> String? {
+            guard let text = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+            return text
         }
-
-        for match in page.html.matches(of: /"uniqueId"\s*:\s*"([A-Za-z0-9._]{2,40})"/) {
-            let handle = String(match.1)
-            let start = match.range.lowerBound
-            let end = page.html.index(match.range.upperBound, offsetBy: 450, limitedBy: page.html.endIndex) ?? page.html.endIndex
-            let snippet = String(page.html[start..<end])
-            let nickname = snippet.firstMatch(of: /"nickname"\s*:\s*"([^"\\]{1,80})"/).map { String($0.1) }
-            let followers = snippet.firstMatch(of: /"followerCount"\s*:\s*(\d+)/).map {
-                (Int($0.1).map { $0.formatted(.number.notation(.compactName)) + " followers" }) ?? String($0.1)
-            }
-            let bio = snippet.firstMatch(of: /"signature"\s*:\s*"([^"\\]{1,140})"/).map { String($0.1) }
-            add(handle: handle, displayName: nickname, followers: followers, bio: bio)
-            if users.count >= limit { return users }
+        func handle(_ raw: String?) -> String? {
+            guard let name = nonblank(raw)?.trimmingPrefix("@").lowercased(), !name.isEmpty,
+                  name.utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || [46, 95].contains($0) }) else { return nil }
+            return name
         }
-
-        let mdLines = page.markdown.components(separatedBy: .newlines)
-        for (idx, line) in mdLines.enumerated() {
-            for match in line.matches(of: /https?:\/\/(?:www\.|m\.)?tiktok\.com\/@([A-Za-z0-9._]{2,40})(?:[\/?#)\s]|$)/) {
-                let fullMatch = String(match.0)
-                if fullMatch.contains("/video/") || fullMatch.contains("/photo/") || fullMatch.contains("/playlist/") {
-                    continue
+        func add(_ name: String, displayName: String? = nil, followers: String? = nil, bio: String? = nil) {
+            guard !["tiktok", "explore", "discover", "search", "foryou", "following"].contains(name),
+                  seen.insert(name).inserted else { return }
+            users.append(ScrapedNicheUser(handle: name, displayName: nonblank(displayName), followers: followers, bio: nonblank(bio)))
+        }
+        if let rows {
+            for row in rows {
+                guard let entry = row as? MetadataObject else { throw FirecrawlError.invalidResponse("Invalid TikTok user entry.") }
+                let person = (entry["user_info"] ?? entry["user"] ?? entry) as? MetadataObject
+                guard let person, let name = handle((person["uniqueId"] ?? person["unique_id"]) as? String) else {
+                    throw FirecrawlError.invalidResponse("TikTok user entry is missing a valid handle.")
                 }
-                let handle = String(match.1)
-                let contextLines = mdLines[idx..<min(mdLines.count, idx + 4)].joined(separator: " ")
-                let followers = contextLines.firstMatch(of: /([0-9]+(?:\.[0-9]+)?[KMBkmb]?\s*[Ff]ollowers)/).map { String($0.1) }
-                add(handle: handle, followers: followers)
-                if users.count >= limit { return users }
+                let stats = entry["stats"] as? MetadataObject
+                let count = exactCount(stats?["followerCount"]) ?? exactCount(person["followerCount"]) ?? exactCount(person["follower_count"])
+                add(name, displayName: person["nickname"] as? String,
+                    followers: count.map { $0.formatted(.number.notation(.compactName)) + " followers" }, bio: person["signature"] as? String)
+                if users.count == limit { break }
             }
+            return users
         }
 
+        func profile(_ link: String) -> String? {
+            guard let path = metadataURL(link)?.path,
+                  let match = path.wholeMatch(of: /\/@([A-Za-z0-9._]+)\/?/) else { return nil }
+            return handle(String(match.1))
+        }
+        let lines = page.markdown.components(separatedBy: .newlines)
+        let destinations = lines.map(markdownDestinations)
+        for (index, links) in destinations.enumerated() {
+            for link in links {
+                guard let name = profile(link.url) else { continue }
+                var followers: String?
+                if links.count == 1 {
+                    let next = lines.indices.dropFirst(index + 1).prefix(3).prefix { nonblank(lines[$0]) != nil && destinations[$0].isEmpty }
+                    let context = ([String(lines[index][link.end...])] + next.map { lines[$0] }).joined(separator: " ")
+                    followers = context.firstMatch(of: /(?i)(?:^|[^\w.,+\-])((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?[kmb]?\s*followers)\b/).map { String($0.1) }
+                }
+                add(name, followers: followers)
+                if users.count == limit { return users }
+            }
+        }
         for link in page.links {
-            guard let url = URL(string: link),
-                  let host = url.host?.lowercased(),
-                  host.contains("tiktok.com") else { continue }
-            let parts = url.pathComponents.filter { $0 != "/" }
-            guard parts.count == 1, parts[0].hasPrefix("@") else { continue }
-            add(handle: String(parts[0].dropFirst()))
-            if users.count >= limit { break }
+            if let name = profile(link) { add(name) }
+            if users.count == limit { break }
+        }
+        guard !users.isEmpty || page.hasStandaloneNotice(for: .users, rejecting: { profile($0) != nil }) else {
+            throw FirecrawlError.invalidResponse("Could not identify TikTok search users.")
         }
         return users
     }
@@ -3829,24 +3937,7 @@ enum FirecrawlLocalScraper {
                     guard let url = URL(string: link, relativeTo: URL(string: "https://www.tiktok.com")) else { return false }
                     return tikTokPermalink(url.absoluteURL) != nil
                 }
-                guard !page.links.contains(where: linksToPost) else { return false }
-                var visible: [String] = []
-                var hasPostLink = false
-                CatalogHTML.visitPageElements(in: page.html) { element in
-                    switch element {
-                    case let .text(text): visible.append(String(text))
-                    case let .tag(name, attributes, _) where name == "a":
-                        hasPostLink = CatalogHTML.attributes(in: attributes)["href"].map(linksToPost) == true
-                    default: break
-                    }
-                    return hasPostLink
-                }
-                guard !hasPostLink else { return false }
-                let texts = [page.markdown, visible.joined(separator: " ")].map {
-                    $0.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-                        .trimmingCharacters(in: CharacterSet(charactersIn: ".!")).lowercased()
-                }.filter { !$0.isEmpty }
-                return !texts.isEmpty && texts.allSatisfy { ["no results", "no results found", "no videos found"].contains($0) }
+                return page.hasStandaloneNotice(for: .videos, rejecting: linksToPost)
             }
         }
     }
@@ -4137,15 +4228,4 @@ enum FirecrawlLocalScraper {
         }
     }
 
-    private static func dedupeStrings(_ items: [String], excluding: String, limit: Int) -> [String] {
-        var out: [String] = []
-        var seen = Set<String>([excluding.lowercased()])
-        for item in items {
-            let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, seen.insert(trimmed.lowercased()).inserted else { continue }
-            out.append(trimmed)
-            if out.count >= limit { break }
-        }
-        return out
-    }
 }
