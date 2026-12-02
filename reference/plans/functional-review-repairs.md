@@ -646,3 +646,19 @@ FP-511 adjustment after local inference. Ignore an unused number on a recognized
 | FP-522 | Resolve the row’s binding getters against the current board using the same identity rule as writes. Check immediate native focus loss after editing each field, before SwiftUI has rendered the row again. |
 
 Run the Swift catalog suite, build the macOS app and verify its signature.
+
+## Video Creator HTML compilation at b101d5e
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-523 | Use sorted keys for embedded JSON and share the encoded cues across both documents. Check the encoded records and compare staged export HTML with independently exported HTML. |
+| FP-524 | Preserve markup text across the HTML and JSON parsing stages. Load preview and export in WebKit and inspect visible caption text. |
+| FP-525 | Build URL references from the actual staged asset name while keeping the filename on disk. Compare resolved preview and export assets against fixture bytes. |
+| FP-526 | Normalize and encode timed words only for a requested rail. Check enabled and disabled compilations of the same transcript. |
+| FP-527 | Use one normalized source per output for styling and markup. Reuse the preview render when the export source matches. Check nil, empty, equal and distinct references. |
+| FP-528 | Update caption markup when its active index changes, including transitions into silence. Test repeated and backward seeks in a real document. |
+| FP-529 | Share source file validation between preview staging and folder export. Exercise failure, recovery and detachment with temporary files. |
+
+Run the Swift catalog suite, build the app and verify its signature.
+
+For FP-523, extend the sorted-key check to the published storyboard manifest, including its nested beat, word and cue records.

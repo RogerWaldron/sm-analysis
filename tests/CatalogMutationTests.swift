@@ -4570,3 +4570,170 @@ extension CatalogTests {
         try expectEqual(edited.subtitle, "Steep gently")
     }
 }
+
+extension CatalogTests {
+    static func testStableStoryboardPublication() throws {
+        try withDirectory { root in
+            let source = root.appending(path: "clip.mp4")
+            try Data([1]).write(to: source)
+            let board = HyperframesStoryboardGenerator.deterministicStoryboard(
+                script: "Brew green tea", prompt: "6s captions and punch-ins", sourceVideoPath: source.path
+            )
+            let preview = try VideoCreatorWorkspaceIO.stagePreview(storyboard: board)
+            defer { try? FileManager.default.removeItem(at: preview.readAccessURL) }
+            let project = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: root)
+            let html = try String(contentsOf: project.appending(path: "index.html"), encoding: .utf8)
+            try expectEqual(preview.bundle.exportHTML, html)
+            let canonical = JSONEncoder()
+            canonical.outputFormatting = [.sortedKeys]
+            let manifest = try Data(contentsOf: project.appending(path: "storyboard.json"))
+            try expectEqual(manifest, try canonical.encode(board))
+            try expect(!board.punchIns.isEmpty && !board.timedWords.isEmpty, "Fixture must exercise both embedded payloads")
+            let words = String(decoding: try canonical.encode(board.timedWords), as: UTF8.self)
+            let cues = String(decoding: try canonical.encode(board.punchIns), as: UTF8.self)
+            for document in [preview.bundle.previewHTML, html] {
+                try expect(document.contains("const WORDS = \(words);"), "Embedded words have unstable field order")
+                try expect(document.contains("const PUNCH_INS = \(cues);"), "Embedded cues have unstable field order")
+            }
+        }
+    }
+
+    @MainActor private static func loadPlayerHTML(_ html: String, baseURL: URL? = nil) async throws -> WKWebView {
+        let view = WKWebView()
+        _ = view.loadHTMLString(html, baseURL: baseURL)
+        let deadline = ContinuousClock.now + .seconds(10)
+        while view.isLoading && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        try expect(!view.isLoading, "Timed out loading the compiled HTML")
+        try expectEqual(try await view.evaluateJavaScript("typeof window.hfPlayer") as? String, "object")
+        return view
+    }
+
+    @MainActor static func testLiteralHTMLCaptions() async throws {
+        let words = ["<!--", "<script>", "Café", "&", "tea"]
+        let board = HyperframesStoryboardGenerator.deterministicStoryboard(
+            script: "Reading markup", prompt: "6s captions and punch-ins", transcribedWords: words.enumerated().map {
+                TimedWord(word: $0.element, start: Double($0.offset), duration: 0.9)
+            }
+        )
+        let bundle = HyperframesHTMLCompiler.compile(board, previewVideoSrc: "source.mov", exportVideoRelativeSrc: "assets/source.mov")
+        for html in [bundle.previewHTML, bundle.exportHTML] {
+            let view = try await loadPlayerHTML(html)
+            let visible = try await view.evaluateJavaScript("""
+                window.hfPlayer.seek(1);
+                Array.from(document.querySelectorAll('.hf-word'), node => node.textContent)
+                """) as? [String]
+            try expectEqual(visible, words)
+            try expectEqual(try await view.evaluateJavaScript("document.querySelector('.hf-word.active').textContent") as? String, "<script>")
+        }
+    }
+
+    @MainActor static func testPublishedAssetURLs() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        for (ext, stagedName) in [("mp4", "source.mp4"), ("x#1", "source.x#1"), ("x?tag", "source.x?tag"),
+                                  ("%41", "source.%41"), ("café&tea", "source.café&tea"), ("two words", "source.mp4")] {
+            let data = Data(ext.utf8)
+            let source = root.appending(path: "input." + ext)
+            try data.write(to: source)
+            let board = HyperframesStoryboardGenerator.deterministicStoryboard(script: "Tea", prompt: "", sourceVideoPath: source.path)
+            let stage = try VideoCreatorWorkspaceIO.stagePreview(storyboard: board)
+            defer { try? fm.removeItem(at: stage.readAccessURL) }
+            let project = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: root)
+            let index = project.appending(path: "index.html")
+            for url in [stage.htmlURL, index] {
+                let view = try await loadPlayerHTML(try String(contentsOf: url, encoding: .utf8), baseURL: url)
+                let src = try require(try await view.evaluateJavaScript("document.querySelector('video').src") as? String)
+                let resolved = try require(URL(string: src))
+                try expectEqual(resolved.query, nil)
+                try expectEqual(resolved.fragment, nil)
+                try expectEqual(resolved.lastPathComponent, stagedName)
+                try expectEqual(try Data(contentsOf: resolved), data)
+            }
+        }
+    }
+
+    static func testCaptionDataDemand() throws {
+        let speech = TimedWord(word: "speechOnlyMarker", start: 0, duration: 1)
+        for captions in [false, true] {
+            let board = HyperframesStoryboardGenerator.deterministicStoryboard(script: "Show the recipe",
+                prompt: captions ? "6s captions" : "6s without captions", transcribedWords: [speech])
+            try expectEqual(board.timedWords, [speech])
+            let bundle = HyperframesHTMLCompiler.compile(board, previewVideoSrc: "source.mp4", exportVideoRelativeSrc: "assets/source.mp4")
+            for html in [bundle.previewHTML, bundle.exportHTML] {
+                try expectEqual(html.contains("speechOnlyMarker"), captions)
+                try expectEqual(html.contains(#"<div id="hf-caption-rail""#), captions)
+            }
+        }
+    }
+
+    static func testEquivalentMediaReferences() throws {
+        for style in TeaserVisualStyle.allCases {
+            let board = HyperframesStoryboardGenerator.deterministicStoryboard(script: "Tea", prompt: "", style: style)
+            let studio = HyperframesHTMLCompiler.compile(board)
+            for (preview, export) in [(nil as String?, ""), ("", nil), ("", "")] {
+                try expectEqual(HyperframesHTMLCompiler.compile(board, previewVideoSrc: preview, exportVideoRelativeSrc: export), studio)
+            }
+            let same = HyperframesHTMLCompiler.compile(board, previewVideoSrc: "source.mov", exportVideoRelativeSrc: "source.mov")
+            try expectEqual(same.previewHTML, same.exportHTML)
+            try expect(same.previewHTML.contains(#"src="source.mov""#), "Equal movie references must keep the video")
+            let different = HyperframesHTMLCompiler.compile(board, previewVideoSrc: "", exportVideoRelativeSrc: "source.mov")
+            try expectEqual(different.previewHTML, studio.previewHTML)
+            try expectEqual(different.exportHTML, same.exportHTML)
+        }
+    }
+
+    @MainActor static func testCaptionDOMTransitions() async throws {
+        let board = HyperframesStoryboardGenerator.deterministicStoryboard(script: "Tea", prompt: "6s captions",
+            transcribedWords: [TimedWord(word: "first", start: 0, duration: 0.5), TimedWord(word: "second", start: 1, duration: 0.5)])
+        let bundle = HyperframesHTMLCompiler.compile(board)
+        let view = try await loadPlayerHTML(bundle.exportHTML)
+        let result = try await view.evaluateJavaScript("""
+            (() => {
+                const rail = document.querySelector('#hf-caption-rail');
+                const active = () => rail.querySelector('.active');
+                const first = active();
+                hfPlayer.seek(0.25);
+                const retained = first === active() && first.textContent === 'first';
+                hfPlayer.seek(1);
+                const second = active().textContent;
+                hfPlayer.seek(2);
+                const silent = !rail.firstChild && rail.style.opacity === '0';
+                hfPlayer.seek(0);
+                return [retained, second === 'second', silent, active().textContent === 'first'];
+            })()
+            """) as? [Bool]
+        try expectEqual(result, [true, true, true, true])
+    }
+
+    @MainActor static func testAttachmentAdmission() throws {
+        try withDirectory { root in
+            let source = root.appending(path: "original.mov")
+            var board = HyperframesStoryboardGenerator.deterministicStoryboard(script: "Tea", prompt: "", sourceVideoPath: source.path)
+            defer { removeTestPreview(board.id) }
+            let coordinator = VideoCreatorCoordinator()
+            for path in [source.path, root.path] {
+                board.sourceVideoPath = path
+                var cleared = false
+                let result = coordinator.stagePreview(success: .succeeded("Ready")) {
+                    _ = try VideoCreatorWorkspaceIO.stagePreview(storyboard: board)
+                } clearPreview: { cleared = true }
+                guard case .failed = result, cleared else { throw TestFailure(description: "Unavailable attachment staged successfully") }
+                do {
+                    _ = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: root)
+                    throw TestFailure(description: "Unavailable attachment exported successfully")
+                } catch is CocoaError {}
+            }
+            board.sourceVideoPath = source.path
+            try Data([1]).write(to: source)
+            let recovered = try VideoCreatorWorkspaceIO.stagePreview(storyboard: board)
+            try expect(recovered.bundle.previewHTML.contains(#"src="source.mov""#), "Restored file must stage")
+            _ = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: root)
+            board.sourceVideoPath = nil
+            let detached = try VideoCreatorWorkspaceIO.stagePreview(storyboard: board)
+            try expect(detached.bundle.previewHTML.contains(#"<div class="hf-studio-backdrop""#), "Detachment must select the studio")
+            _ = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: root)
+        }
+    }
+}

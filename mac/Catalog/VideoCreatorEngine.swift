@@ -1214,9 +1214,16 @@ enum HyperframesHTMLCompiler {
         exportVideoRelativeSrc: String? = nil
     ) -> HyperframesBundle {
         let slug = slugify(storyboard.title)
-        let wordsJSON = encodeJSON(TimedWord.timeline(storyboard.timedWords, within: storyboard.durationSeconds))
-        let previewHTML = renderHTML(storyboard: storyboard, wordsJSON: wordsJSON, videoSrc: previewVideoSrc, includeInteractiveBridge: true)
-        let exportHTML = renderHTML(storyboard: storyboard, wordsJSON: wordsJSON, videoSrc: exportVideoRelativeSrc, includeInteractiveBridge: true)
+        let wordsJSON = storyboard.directives.keywordTitlesTimedToWords
+            ? encodeJSON(TimedWord.timeline(storyboard.timedWords, within: storyboard.durationSeconds)) : "[]"
+        let punchInsJSON = encodeJSON(storyboard.punchIns)
+        func document(_ videoSrc: String?) -> String {
+            renderHTML(storyboard: storyboard, slug: slug, wordsJSON: wordsJSON, punchInsJSON: punchInsJSON, videoSrc: videoSrc)
+        }
+        let previewSrc = previewVideoSrc == "" ? nil : previewVideoSrc
+        let exportSrc = exportVideoRelativeSrc == "" ? nil : exportVideoRelativeSrc
+        let previewHTML = document(previewSrc)
+        let exportHTML = previewSrc == exportSrc ? previewHTML : document(exportSrc)
 
         let configObject: [String: Any] = [
             "compositionId": slug,
@@ -1269,11 +1276,11 @@ enum HyperframesHTMLCompiler {
 
     private static func renderHTML(
         storyboard: HyperframesStoryboard,
+        slug: String,
         wordsJSON: String,
-        videoSrc: String?,
-        includeInteractiveBridge: Bool
+        punchInsJSON: String,
+        videoSrc: String?
     ) -> String {
-        let slug = slugify(storyboard.title)
         let w = storyboard.aspect.width
         let h = storyboard.aspect.height
         let dur = formatSeconds(storyboard.durationSeconds)
@@ -1326,7 +1333,7 @@ enum HyperframesHTMLCompiler {
         }.joined(separator: "\n")
 
         let videoLayer: String
-        if let videoSrc, !videoSrc.isEmpty {
+        if let videoSrc {
             videoLayer = """
             <video id="hf-source-video" class="hf-media-layer" data-start="0" data-duration="\(dur)" data-track-index="0" src="\(escapeAttr(videoSrc))" playsinline preload="auto"></video>
             <div class="hf-scrim"></div>
@@ -1341,14 +1348,13 @@ enum HyperframesHTMLCompiler {
             """
         }
 
-        let punchInsJSON = encodeJSON(storyboard.punchIns)
         let isVertical = storyboard.aspect == .vertical9x16
         let headlineSize = isVertical ? 82 : 72
         let pointTitleSize = isVertical ? 64 : 56
         let subSize = isVertical ? 36 : 32
         let safePadX = isVertical ? 84 : 112
 
-        let runtimeScript = includeInteractiveBridge ? """
+        let runtimeScript = """
         <script>
         (function() {
           const DURATION = \(dur);
@@ -1365,6 +1371,7 @@ enum HyperframesHTMLCompiler {
           let playing = false;
           let lastFrameTs = null;
           let rafId = null;
+          let displayedCaptionIndex = null;
 
           function fitStage() {
             const vw = window.innerWidth || \(w);
@@ -1441,7 +1448,10 @@ enum HyperframesHTMLCompiler {
               }
               const activeIdx = lo - 1;
               const word = WORDS[activeIdx];
-              if (word && currentTime < DURATION && currentTime < word.start + word.duration + 0.18) {
+              const visibleIdx = word && currentTime < DURATION && currentTime < word.start + word.duration + 0.18 ? activeIdx : -1;
+              if (visibleIdx === displayedCaptionIndex) return;
+              displayedCaptionIndex = visibleIdx;
+              if (visibleIdx >= 0) {
                 const chunkStart = Math.floor(activeIdx / 6) * 6;
                 const slice = WORDS.slice(chunkStart, chunkStart + 6);
                 captionRail.innerHTML = slice.map((w, idx) => {
@@ -1540,7 +1550,7 @@ enum HyperframesHTMLCompiler {
           renderFrame(0);
         })();
         </script>
-        """ : ""
+        """
 
         return """
         <!DOCTYPE html>
@@ -1952,11 +1962,13 @@ enum HyperframesHTMLCompiler {
     }
 
     private static func encodeJSON<T: Encodable>(_ value: T) -> String {
-        guard let data = try? JSONEncoder().encode(value),
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(value),
               let raw = String(data: data, encoding: .utf8) else {
             return "[]"
         }
-        return raw.replacingOccurrences(of: "</script>", with: "<\\/script>")
+        return raw.replacingOccurrences(of: "<", with: #"\u003C"#)
     }
 }
 
@@ -2095,11 +2107,9 @@ enum VideoCreatorWorkspaceIO {
 
         var previewVideoSrc: String? = nil
         var exportVideoSrc: String? = nil
-        if let path = storyboard.sourceVideoPath, fileManager.isReadableFile(atPath: path),
-           (try? URL(fileURLWithPath: path).resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
-            let srcURL = URL(fileURLWithPath: path)
-            let ext = srcURL.pathExtension.isEmpty ? "mp4" : srcURL.pathExtension
-            let stagedName = "source.\(ext)"
+        if let path = storyboard.sourceVideoPath {
+            let srcURL = try readableSource(path, fileManager: fileManager)
+            let stagedName = sourceAssetName(path)
             let stagedURL = root.appending(path: stagedName)
             let link = root.appending(path: UUID().uuidString)
             defer { try? fileManager.removeItem(at: link) }
@@ -2107,8 +2117,9 @@ enum VideoCreatorWorkspaceIO {
             guard rename(link.path, stagedURL.path) == 0 else {
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
             }
-            previewVideoSrc = stagedName
-            exportVideoSrc = "assets/\(stagedName)"
+            let reference = assetURLPath(stagedName)
+            previewVideoSrc = reference
+            exportVideoSrc = "assets/\(reference)"
         }
 
         let bundle = HyperframesHTMLCompiler.compile(
@@ -2119,6 +2130,25 @@ enum VideoCreatorWorkspaceIO {
         let htmlURL = root.appending(path: "index.html")
         try bundle.previewHTML.write(to: htmlURL, atomically: true, encoding: .utf8)
         return (htmlURL, root, bundle)
+    }
+
+    private static func readableSource(_ path: String, fileManager: FileManager) throws -> URL {
+        let source = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        guard try source.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+            throw CocoaError(.fileReadUnknown, userInfo: [
+                NSFilePathErrorKey: path, NSLocalizedDescriptionKey: "The attached video must be a regular file at \(path)."
+            ])
+        }
+        guard fileManager.isReadableFile(atPath: source.path) else {
+            throw CocoaError(.fileReadNoPermission, userInfo: [NSFilePathErrorKey: path])
+        }
+        return source
+    }
+
+    private static func assetURLPath(_ filename: String) -> String {
+        var components = URLComponents()
+        components.path = filename
+        return components.percentEncodedPath
     }
 
     private static func sourceAssetName(_ path: String) -> String {
@@ -2211,14 +2241,10 @@ enum VideoCreatorWorkspaceIO {
         if let path = storyboard.sourceVideoPath {
             let assetsDir = projectDir.appending(path: "assets", directoryHint: .isDirectory)
             try fileManager.createDirectory(at: assetsDir, withIntermediateDirectories: true)
-            let source = URL(fileURLWithPath: path).resolvingSymlinksInPath()
-            guard try source.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true,
-                  fileManager.isReadableFile(atPath: source.path) else {
-                throw CocoaError(.fileReadNoSuchFile, userInfo: [NSFilePathErrorKey: path])
-            }
+            let source = try readableSource(path, fileManager: fileManager)
             let name = sourceAssetName(path)
             try fileManager.copyItem(at: source, to: assetsDir.appending(path: name))
-            exportVideoRel = "assets/\(name)"
+            exportVideoRel = "assets/\(assetURLPath(name))"
         }
 
         let bundle = HyperframesHTMLCompiler.compile(
@@ -2230,7 +2256,9 @@ enum VideoCreatorWorkspaceIO {
         try bundle.configJSON.write(to: projectDir.appending(path: "hyperframes.json"), atomically: true, encoding: .utf8)
         try bundle.readmeMarkdown.write(to: projectDir.appending(path: "README.md"), atomically: true, encoding: .utf8)
         try storyboard.prompt.write(to: projectDir.appending(path: "PROMPT.txt"), atomically: true, encoding: .utf8)
-        let storyboardData = try JSONEncoder().encode(storyboard)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let storyboardData = try encoder.encode(storyboard)
         try storyboardData.write(to: projectDir.appending(path: "storyboard.json"), options: .atomic)
         let flags = UInt32(template == destination ? RENAME_SWAP : RENAME_EXCL)
         guard renamex_np(projectDir.path, destination.path, flags) == 0 else {
