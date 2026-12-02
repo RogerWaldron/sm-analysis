@@ -3843,3 +3843,97 @@ extension CatalogTests {
         try expectEqual(labeled.subtitle, "Bring coffee")
     }
 }
+
+extension CatalogTests {
+    static func testEditDirectiveWords() throws {
+        let prose = "Entitled to a photographic viewpoint on unhooking a piano terminal. A zoomorphic design."
+        try expectEqual(HyperframesPromptParser.parse(prose).badgeLabels, ["30s Teaser"])
+        try expectEqual(HyperframesPromptParser.parse(" \t\n ").badgeLabels,
+                        ["30s Teaser", "Timed Keyword Titles", "Numbered Graphics"])
+
+        let durations = [30.0, 15, 30, 25]
+        let graphics = [true, false, true, true]
+        try expectEqual(HyperframesPromptPreset.all.count, durations.count)
+        for (index, preset) in HyperframesPromptPreset.all.enumerated() {
+            let expected = HyperframesPromptDirectives(
+                targetDurationSeconds: durations[index], keywordTitlesTimedToWords: true,
+                numberedPointGraphics: graphics[index], punchInsEnabled: true, noTerminalMode: true, isOpener: true
+            )
+            try expectEqual(HyperframesPromptParser.parse(preset.prompt), expected, preset.name)
+        }
+        let affirmative = HyperframesPromptParser.parse("An introduction with captions, steps and PUSH‑INS.")
+        try expectEqual(affirmative.badgeLabels, ["30s Opener", "Timed Keyword Titles", "Numbered Graphics", "Punch-Ins"])
+    }
+
+    static func testEditDirectiveNegation() throws {
+        let script = "Ready?\n1. Pour slowly.\nSave this recipe."
+        func board(_ prompt: String) -> HyperframesStoryboard {
+            HyperframesStoryboardGenerator.deterministicStoryboard(script: script, prompt: prompt, id: "directive-negation")
+        }
+        for prompt in [
+            "skip captions, without callouts, no punchins, no opener",
+            "No titles or zooms. Do not add any point graphics.",
+            "No captions, numbered point graphics, or punch-ins.",
+            "A teaser, not an opener. Without a push-in. Disable the captions and graphics.",
+            "Don't use captions and numbered graphics or push ins.",
+            "Use captions, callouts and punch-ins. Without keywords or steps or zooms."
+        ] {
+            let result = board(prompt)
+            try expectEqual(result.directives.badgeLabels, ["30s Teaser"], prompt)
+            try expect(result.punchIns.isEmpty, prompt)
+            try expect(!result.beats.contains { $0.kind == .numberedPoint }, prompt)
+            let html = HyperframesHTMLCompiler.compile(result)
+            for page in [html.previewHTML, html.exportHTML] {
+                try expect(!page.contains(#"<div id="hf-caption-rail""#), prompt)
+            }
+        }
+        try expectEqual(board("no captions, punch-ins").directives.badgeLabels, ["30s Teaser", "Punch-Ins"])
+        let mixed = board("No captions or zooms, but add numbered graphics. Skip renders.")
+        try expectEqual(mixed.directives.badgeLabels, ["30s Teaser", "Numbered Graphics", "No Terminal"])
+        try expectEqual(mixed.beats.compactMap(\.pointNumber), [1])
+        let positive = board("Skip titles. Add punch-ins with graphics and captions.")
+        try expect(!positive.punchIns.isEmpty, "The independent punch-in request must emit cues")
+        try expectEqual(positive.directives.badgeLabels, ["30s Teaser", "Numbered Graphics", "Punch-Ins"])
+    }
+
+    static func testEditNumericSeconds() throws {
+        for (prompt, seconds) in [
+            ("a 15-second teaser", 15.0), ("10.5 seconds", 10.5), ("10.5s", 10.5), ("7.125 sec", 7.13),
+            ("4s", 6), ("0 seconds", 6), ("-10 seconds", 6), (".75 sec", 6), ("6 secs", 6),
+            ("120s", 120), ("181 seconds", 120), ("1,000 seconds", 120), ("no duration here", 30)
+        ] {
+            try expectEqual(HyperframesPromptParser.parse(prompt).targetDurationSeconds, seconds, prompt)
+        }
+        let words = [TimedWord(id: "crossing", word: "finish", start: 10.25, duration: 1),
+                     TimedWord(id: "outside", word: "later", start: 10.5, duration: 1)]
+        let board = HyperframesStoryboardGenerator.deterministicStoryboard(
+            script: "Start now.\nFinish here.", prompt: "edit the first 10.5 seconds", transcribedWords: words, id: "duration"
+        )
+        try expectEqual(board.durationSeconds, 10.5)
+        try expectEqual(board.directives.badgeLabels.first, "10.5s Opener")
+        try expectEqual(board.timedWords.map(\.id), ["crossing"])
+        try expectEqual(board.timedWords.first?.duration, 0.25)
+        let last = try require(board.beats.last)
+        try expectEqual(last.start + last.duration, board.durationSeconds)
+        let bundle = HyperframesHTMLCompiler.compile(board)
+        let config = try require(try JSONSerialization.jsonObject(with: Data(bundle.configJSON.utf8)) as? [String: Any])
+        try expectEqual(config["duration"] as? Double, board.durationSeconds)
+    }
+
+    static func testEditDurationContext() throws {
+        for (prompt, seconds, opening) in [
+            ("edit fifteen seconds with a cut at 8s", 15.0, false),
+            ("twenty seconds with a cut at sixty seconds", 20, false),
+            ("first twenty-five seconds with a cut at 10s", 25, true),
+            ("first thirty five secs", 35, true), ("edit the first forty", 40, true),
+            ("the first twenty into a teaser", 20, true), ("first twenty points", 30, false),
+            ("first ten captions, then make a 12s clip", 12, false),
+            ("wait often seconds", 30, false), ("the first tenfold increase", 30, false),
+            ("one hundred and fifteen seconds", 115, false), ("first shot with a 9s cut", 9, true)
+        ] {
+            let parsed = HyperframesPromptParser.parse(prompt)
+            try expectEqual(parsed.targetDurationSeconds, seconds, prompt)
+            try expectEqual(parsed.isOpener, opening, prompt)
+        }
+    }
+}

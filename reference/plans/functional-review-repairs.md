@@ -577,3 +577,16 @@ Run the Swift catalog suite, build the macOS app and verify its code signature.
 | FP-496 | Split a heading at a colon followed by whitespace. Test times, URLs and a genuine heading separator, including one after an embedded colon. |
 
 Run the Swift catalog suite, build the app and verify its code signature.
+
+## Video Creator prompt directives at c7ee355
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-497 | Recognize complete effect and mode aliases. Exercise unrelated prose, supported inflections, blank input and the four preset directive values. |
+| FP-498 | Bind an explicit negator to the feature phrase or coordinated list it governs. Preserve independent affirmative commands and negative precedence for repeated instructions. Check numbered beats, punch-ins and the compiled caption rail. |
+| FP-499 | Parse the complete numeric seconds expression before clamping. Exercise decimal, hyphenated, short and long requests, including the composition duration and clipped speech. |
+| FP-500 | Select the first explicit seconds expression regardless of spelling. Restrict implicit “first” duration to opening time or legacy shorthand. Check conflicting durations, embedded words and counted items. |
+
+Run the Swift catalog tests, build the macOS app and verify its signature.
+
+For FP-499, round once to the timeline's hundredth-of-a-second precision and display significant fractional digits in the badge. Verify that an integer keeps its existing label and that the inspector, board and export agree for a fractional request.

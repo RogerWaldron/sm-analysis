@@ -76,7 +76,8 @@ struct HyperframesPromptDirectives: Codable, Equatable, Sendable {
     static let defaultOpenerPrompt = "edit the first thirty seconds into a finished opener using Hyperframes. Keyword titles timed to my words. a graphic for each numbered point. Punch-ins where they help. no terminal: no preview, no renders"
 
     var badgeLabels: [String] {
-        var labels: [String] = ["\(Int(targetDurationSeconds.rounded()))s \(isOpener ? "Opener" : "Teaser")"]
+        let seconds = targetDurationSeconds.formatted(.number.locale(Locale(identifier: "en_US_POSIX")).precision(.fractionLength(0...2)))
+        var labels: [String] = ["\(seconds)s \(isOpener ? "Opener" : "Teaser")"]
         if keywordTitlesTimedToWords { labels.append("Timed Keyword Titles") }
         if numberedPointGraphics { labels.append("Numbered Graphics") }
         if punchInsEnabled { labels.append("Punch-Ins") }
@@ -410,76 +411,136 @@ enum DiscoveredCopyCollector {
 // MARK: - Pure Prompt Parser
 
 enum HyperframesPromptParser {
-    private static let numberWords: [(String, Double)] = [
-        ("ninety", 90), ("sixty", 60), ("forty-five", 45), ("forty five", 45),
-        ("forty", 40), ("thirty-five", 35), ("thirty five", 35), ("thirty", 30),
-        ("twenty-five", 25), ("twenty five", 25), ("twenty", 20),
-        ("fifteen", 15), ("twelve", 12), ("ten", 10),
-    ]
+    private enum Feature: Hashable {
+        case titles, graphics, punchIns, terminal, opener
+    }
 
     static func parse(_ prompt: String) -> HyperframesPromptDirectives {
-        let lower = prompt.lowercased()
-        let isEmpty = prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let duration = parseDuration(from: lower) ?? 30.0
-
-        let keywordTitles = matchDirective(
-            in: lower,
-            positiveTerms: ["keyword", "title", "timed to", "caption", "kinetic"],
-            negativeTerms: ["no keyword", "without keyword", "no title", "without title", "no caption", "without caption", "skip title"],
-            defaultWhenEmpty: isEmpty
-        )
-        let numberedGraphics = matchDirective(
-            in: lower,
-            positiveTerms: ["numbered", "graphic", "point", "callout", "step"],
-            negativeTerms: ["no numbered", "without numbered", "no graphic", "without graphic", "skip graphic", "no callout"],
-            defaultWhenEmpty: isEmpty
-        )
-        let punchIns = matchDirective(
-            in: lower,
-            positiveTerms: ["punch-in", "punch in", "punchin", "zoom", "push-in", "push in"],
-            negativeTerms: ["no punch-in", "no punch in", "without punch-in", "without punch in", "no zoom", "without zoom", "no push-in", "without push-in", "skip zoom"],
-            defaultWhenEmpty: false
-        )
-        let noTerminal = lower.contains("no terminal")
-            || lower.contains("no preview")
-            || lower.contains("no render")
-        let isOpener = lower.contains("opener")
-            || lower.contains("hook")
-            || lower.contains("intro")
-            || lower.contains("first ")
+        let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let (requested, excluded) = features(in: text)
+        let enabled = requested.subtracting(excluded)
+        let duration = durationRequest(in: text)
+        let boundedSeconds = min(max(duration?.seconds ?? 30, 6), 120)
 
         return HyperframesPromptDirectives(
-            targetDurationSeconds: min(max(duration, 6.0), 120.0),
-            keywordTitlesTimedToWords: keywordTitles,
-            numberedPointGraphics: numberedGraphics,
-            punchInsEnabled: punchIns,
-            noTerminalMode: noTerminal,
-            isOpener: isOpener
+            targetDurationSeconds: (boundedSeconds * 100).rounded() / 100,
+            keywordTitlesTimedToWords: text.isEmpty || enabled.contains(.titles),
+            numberedPointGraphics: text.isEmpty || enabled.contains(.graphics),
+            punchInsEnabled: enabled.contains(.punchIns),
+            noTerminalMode: excluded.contains(.terminal),
+            isOpener: !excluded.contains(.opener) && (enabled.contains(.opener) || duration?.isOpening == true)
         )
     }
 
-    private static func matchDirective(
-        in lower: String,
-        positiveTerms: [String],
-        negativeTerms: [String],
-        defaultWhenEmpty: Bool
-    ) -> Bool {
-        if defaultWhenEmpty { return true }
-        if negativeTerms.contains(where: { lower.contains($0) }) { return false }
-        return positiveTerms.contains(where: { lower.contains($0) })
-    }
+    private static func features(in text: String) -> (requested: Set<Feature>, excluded: Set<Feature>) {
+        let terms = #/
+            \b(?:
+                (?<negator> no | without | skip | omit | avoid | disable
+                           | (?:not|do\s+not|don['’]t)(?:\s+(?:add|use|include))? )
+                (?:\s+(?:any|the|an?))?
+              | (?<title> keywords? | titles? | timed\s+to | caption(?:s|ed|ing)? | kinetic )
+              | (?<graphic> numbered | graphics? | points? | callouts? | steps? )
+              | (?<punch> (?:punch|push)(?:\s+|\p{Pd})?ins? | zoom(?:s|ed|ing)? )
+              | (?<terminal> terminals? | preview(?:s|ing)? | render(?:s|ing)? )
+              | openers? | hooks? | intros? | introductions? | first\s+(?:scene|shot|frame|segment|clip|beat)
+            )\b
+            /#
+        var requested: Set<Feature> = []
+        var excluded: Set<Feature> = []
+        var phrase: Set<Feature> = []
+        var nextStart = text.endIndex
+        var hasConjunction = false
 
-    private static func parseDuration(from lower: String) -> Double? {
-        if let match = lower.firstMatch(of: /\b(\d{1,3})\s*(?:seconds?|secs?|s)\b/),
-           let seconds = Double(match.1), seconds >= 5, seconds <= 180 {
-            return seconds
-        }
-        for (word, value) in numberWords {
-            if lower.contains("\(word) second") || lower.contains("\(word) sec") || lower.contains("first \(word)") {
-                return value
+        // Reading back from “or zooms” distinguishes “no titles, graphics or zooms”
+        // from separate commands such as “no titles, graphics”.
+        for match in text.matches(of: terms).reversed() {
+            let gap = text[match.range.upperBound..<nextStart].trimmingCharacters(in: .whitespacesAndNewlines)
+            nextStart = match.range.lowerBound
+            if gap.wholeMatch(of: /,?\s*(?:and|or)/) != nil {
+                hasConjunction = true
+            } else if !gap.isEmpty && !(gap == "," && hasConjunction) {
+                requested.formUnion(phrase)
+                phrase.removeAll()
+                hasConjunction = false
+            }
+
+            if match.negator != nil {
+                excluded.formUnion(phrase)
+                phrase.removeAll()
+                hasConjunction = false
+            } else if match.title != nil {
+                phrase.insert(.titles)
+            } else if match.graphic != nil {
+                phrase.insert(.graphics)
+            } else if match.punch != nil {
+                phrase.insert(.punchIns)
+            } else if match.terminal != nil {
+                phrase.insert(.terminal)
+            } else {
+                phrase.insert(.opener)
             }
         }
-        return nil
+        requested.formUnion(phrase)
+        return (requested, excluded)
+    }
+
+    private static let smallNumbers: [Substring: Int] = [
+        "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
+        "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13,
+        "fourteen": 14, "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18,
+        "nineteen": 19, "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
+        "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90
+    ]
+
+    private static func durationRequest(in text: String) -> (seconds: Double, isOpening: Bool)? {
+        // Keep punctuation so a count cannot acquire a seconds unit from the next sentence.
+        let tokens = text.matches(of: /[+-]?(?:(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?|\.[0-9]+)|[\w]+|\S/).map(\.output)
+        var shorthand: (Double, Bool)?
+        var remaining = tokens[...]
+        while !remaining.isEmpty {
+            let start = remaining.startIndex
+            guard let amount = readAmount(remaining) else {
+                remaining = remaining.dropFirst()
+                continue
+            }
+            remaining = amount.remainder
+            let isOpening = start > 0 && tokens[start - 1] == "first"
+            let tail = remaining.first?.wholeMatch(of: /\p{Pd}/) == nil ? remaining : remaining.dropFirst()
+            if let unit = tail.first, ["s", "sec", "secs", "second", "seconds"].contains(unit) {
+                return (amount.seconds, isOpening)
+            }
+            if isOpening, shorthand == nil,
+               remaining.first.map({ [".", ",", "!", "?", "into", "as", "with"].contains($0) }) ?? true {
+                shorthand = (amount.seconds, true)
+            }
+        }
+        return shorthand
+    }
+
+    private static func readAmount(_ tokens: ArraySlice<Substring>) -> (seconds: Double, remainder: ArraySlice<Substring>)? {
+        guard let token = tokens.first else { return nil }
+        var rest = tokens.dropFirst()
+        if token.first?.isLetter == false, let numeric = Double(token.replacingOccurrences(of: ",", with: "")) {
+            return (numeric, rest)
+        }
+        guard var value = smallNumbers[token] else { return nil }
+        if (1...9).contains(value), rest.first == "hundred" {
+            value *= 100
+            rest = rest.dropFirst()
+            let remainder = rest.first == "and" ? rest.dropFirst() : rest
+            if let next = remainder.first, let small = smallNumbers[next] {
+                value += small
+                rest = remainder.dropFirst()
+            }
+        }
+        if value % 100 >= 20, value % 10 == 0 {
+            let ones = rest.first?.wholeMatch(of: /\p{Pd}/) == nil ? rest : rest.dropFirst()
+            if let next = ones.first, let digit = smallNumbers[next], (1...9).contains(digit) {
+                value += digit
+                rest = ones.dropFirst()
+            }
+        }
+        return (Double(value), rest)
     }
 }
 

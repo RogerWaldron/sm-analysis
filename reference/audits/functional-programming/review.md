@@ -1876,3 +1876,31 @@ Scoped inspection is complete. The empty-script fallback, explicit graphics pref
 | FP-496 | An embedded time and an HTTPS URL each stayed in the headline. A time followed by a colon and whitespace split at that later separator and preserved the time. [Regression](../../../tests/CatalogMutationTests.swift#L3835) |
 
 All 238 Swift catalog tests passed, including six new regressions. The macOS app built and passed strict code-signature verification. FP-491 through FP-496 are closed in the working tree. The tests exercised deterministic beat generation and inspected the generated preview and export HTML. Live model refinement and rendered video playback were outside this run.
+
+## Video Creator prompt directives at c7ee355
+
+Trace the edit prompt and built-in presets into duration, effect decisions and the generated storyboard. Check units, token boundaries, negative instructions and fallback.
+
+The prompt editor and preset menu supply the same text to the inspector and storyboard generator. The parsed duration bounds word timing and beat placement. The effect flags select numbered beats, punch-in cues and the caption rail. The opener and terminal flags supply labels and export metadata. The parser needs only the supplied text. Draft storage, optional model refinement and export execution have separate owners. The function-composition review traced recognition, negation and duration selection into these consumers.
+
+| ID | Confirmed on the reviewed revision | Proposed correction and check |
+| --- | --- | --- |
+| FP-497 | Substring tests let “entitled to a photographic viewpoint on unhooking a piano terminal” enable titles, graphics, opener and no-terminal mode. | Match whole directive words and their supported forms. Compare ordinary prose, affirmative commands, empty input and all presets. |
+| FP-498 | “skip captions, without callouts, no punchins, no opener” enabled all four features. “no titles or zooms” still produced a punch-in request. Each feature maintained a different list of negative spellings. | Apply the same negation rule to recognized aliases and joined lists. Exercise affirmative and negative commands together through compiled output. |
+| FP-499 | The numeric duration reader returned the 30-second fallback for “10.5 seconds”, “15-second teaser”, “4s” and “181 seconds”. The storyboard already supports fractional seconds and clamps the target to 6–120 seconds. | Read the whole numeric amount, accept the adjectival seconds separator and apply the existing composition bounds once. Check the board and speech cutoff. |
+| FP-500 | “fifteen seconds with a cut at 8s” selected 8 seconds. “twenty seconds with a cut at sixty seconds” selected 60. “often seconds” matched ten, and “first twenty points” set a 20-second opener. | Select explicit seconds in source order with word boundaries. Distinguish first-duration shorthand from a count of items. Verify duration and opener decisions together. |
+
+These cases were run against the parser extracted from the reviewed Swift source. The four built-in prompts, the blank-prompt defaults and the existing negative-over-positive precedence for each effect are compatibility checks. Scoped inspection is complete.
+
+Follow-up for FP-499. With decimal parsing in place, the existing inspector badge rounded a 10.5-second composition to “11s”. HTML and beat timing use hundredths of a second. Include the inspector and the export duration in the numeric verification.
+
+| ID | Verified outcome |
+| --- | --- |
+| FP-497 | Incidental substrings leave the effects off. The four presets retain their original duration and every directive flag, and blank input retains its default titles and graphics. [Regression](../../../tests/CatalogMutationTests.swift#L3848) |
+| FP-498 | Explicit exclusions suppress punch-in cues, numbered beats and the caption rail in preview and export HTML. A separately requested effect still appears. The cases distinguish a comma-separated list ending in “or” from two independent comma-separated commands. [Recognition](../../../mac/Catalog/VideoCreatorEngine.swift#L435) · [Regression](../../../tests/CatalogMutationTests.swift#L3868) |
+| FP-499 | A 10.5-second request ends the final beat at 10.5, clips speech crossing that boundary, omits speech starting there, displays “10.5s Opener” and exports a duration of 10.5. Short and long requests reach 6 and 120 seconds respectively. [Regression](../../../tests/CatalogMutationTests.swift#L3899) |
+| FP-500 | An earlier written duration wins over a later timing cue. “First twenty points” keeps the 30-second teaser default, and “edit the first forty” retains the existing shorthand. [Duration selection](../../../mac/Catalog/VideoCreatorEngine.swift#L495) · [Regression](../../../tests/CatalogMutationTests.swift#L3923) |
+
+All 242 Swift catalog tests passed. A separate parser check passed 722 combinations spanning numeric and written durations from 0 through 240 seconds, coordinated exclusions and independently requested effects.
+
+The macOS app built and passed strict code-signature verification. FP-497 through FP-500 are closed in the working tree. Verification covered the deterministic generation path and compiled artifacts. Live model refinement and video playback were outside this pass.
