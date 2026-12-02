@@ -3906,10 +3906,9 @@ enum FirecrawlLocalScraper {
         let caption: String? = html.firstMatch(of: /"desc"\s*:\s*"([^"\\]{3,280})"/).map {
             String($0.1).trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping
         }
-        let captionTags = (caption ?? "").matches(of: /#([\p{L}\p{M}\p{N}_]+)/).map { String($0.1).lowercased() }
         return TikTokVideoStats(
             caption: caption,
-            hashtags: Array(Set(captionTags)).sorted(),
+            hashtags: ContentClassifier.titleTags(caption ?? "").sorted(),
             views: views,
             likes: likes,
             comments: comments,

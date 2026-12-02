@@ -370,9 +370,7 @@ enum ContentClassifier {
     ]
 
     static func normalizedHashtag(_ raw: String) -> String? {
-        let tag = raw.trimmingCharacters(in: .whitespacesAndNewlines).drop(while: { $0 == "#" }).lowercased()
-        guard !tag.isEmpty, !tag.contains("#"), !tag.contains(where: \.isWhitespace) else { return nil }
-        return tag.precomposedStringWithCanonicalMapping
+        HashtagText.structuredName(raw)?.lowercased().precomposedStringWithCanonicalMapping
     }
 
     static func organicTagCounts(in organicPostTags: some Sequence<[String]>, query: String) -> [(tag: String, count: Int)] {
@@ -390,7 +388,7 @@ enum ContentClassifier {
     }
 
     static func titleTags(_ title: String) -> Set<String> {
-        Set(title.matches(of: /#([\p{L}\p{M}\p{N}_]+)/).map { $0.1.lowercased().precomposedStringWithCanonicalMapping })
+        Set(HashtagText.names(in: title).map { $0.lowercased().precomposedStringWithCanonicalMapping })
     }
 
     static func isConfirmedAd(

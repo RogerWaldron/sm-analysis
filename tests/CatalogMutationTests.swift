@@ -3544,7 +3544,11 @@ extension CatalogTests {
             let html = "<script type=\"application/json\">" + String(decoding: data, as: UTF8.self) + "</script>"
             return FirecrawlLocalScraper.parseTikTokVideoStats(html: html, expectedID: id).hashtags
         }
-        let mixed: [Any] = [42, ["hashtagName": " #Tea "]]
+        let caption = "Offer #ad\u{200D}🙂 and \u{0600}#Tea"
+        try expectEqual(ContentClassifier.isConfirmedAd(title: caption, hashtags: []), true)
+        let fallback = FirecrawlLocalScraper.parseTikTokVideoStats(html: "\"desc\":\"" + caption + "\"")
+        try expectEqual(fallback.hashtags, ["ad", "tea"])
+        let mixed: [Any] = [42, ["hashtagName": "bad#\u{301}tag"], ["hashtagName": " #Tea "]]
         let invalid: [Any] = [["hashtagName": "#"]]
         try expectEqual(try parse([mixed]), ["caption", "tea"])
         try expectEqual(try parse([invalid, mixed]), ["caption", "tea"])

@@ -163,6 +163,21 @@ private func availabilityPage(_ mix: String) -> [String: Any]? {
   return page
 }
 
+private func hashtagPage() -> [String: Any] {
+  let fields: [[String: Any]] = [
+    ["desc": " \n\t"], [:], ["desc": "", "challenges": [String]()],
+    ["desc": "  Plain caption\n"],
+    ["desc": "Try #AD\u{200D}🙂 #हिन्दी and \u{0600}#Tea",
+     "textExtra": [["hashtagName": "bad#\u{301}tag"], ["hashtagName": " ##Garden "],
+                   ["hashtagName": "\u{200B}tea\u{200B}"]]],
+    ["challenges": [["title": "bad#\u{FE0F}\u{20E3}tag"]]], ["desc": ""],
+  ]
+  let rows = fields.enumerated().map { index, fields in
+    fields.merging(["id": String(index + 1), "author": ["uniqueId": "example"]]) { _, added in added }
+  }
+  return ["statusCode": 0, "hasMore": false, "itemList": rows]
+}
+
 // Exercise metadata and caption requests. The Rust transfer owns movie bytes.
 private final class Transport: URLProtocol, @unchecked Sendable {
   static let heldRequest = AsyncStream<Void>.makeStream()
@@ -178,6 +193,10 @@ private final class Transport: URLProtocol, @unchecked Sendable {
       case "/api/mix/item_list", "/api/mix/item_list/":
         let query = URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!
         let mix = query.first { $0.name == "mixId" }!.value!
+        if mix == "154" {
+          data = try JSONSerialization.data(withJSONObject: hashtagPage())
+          break
+        }
         if let page = itemNumberPage(mix) {
           data = page
           break
@@ -350,6 +369,16 @@ private func checkSaveAvailability(configuration: URLSessionConfiguration, direc
       preconditionFailure("Invalid selection prepared")
     } catch let error as PlaylistError { precondition(error.message.contains(errorText)) }
   }
+}
+
+private func checkPlaylistHashtags(configuration: URLSessionConfiguration) async throws {
+  let playlist = try TikTokPlaylist("https://www.tiktok.com/@example/playlist/Study-154", configuration: configuration)
+  let posts = try await playlist.list().entries.map(\.post)
+  precondition(posts.map(\.postId) == ["1", "2", "3", "4", "5", "6", "7"])
+  for index in [0, 1, 5, 6] { precondition(posts[index].title == nil && posts[index].hashtags == nil) }
+  precondition(posts[2].title == nil && posts[2].hashtags == [])
+  precondition(posts[3].title == "  Plain caption\n" && posts[3].hashtags == [])
+  precondition(posts[4].hashtags == ["Garden", "\u{200B}tea\u{200B}", "AD", "हिन्दी", "Tea"])
 }
 
 private func checkItemNumbers(configuration: URLSessionConfiguration, directory: URL) async throws {
@@ -535,6 +564,7 @@ private func checkCaptionPreparation(configuration: URLSessionConfiguration, roo
     try await checkSaveAvailability(configuration: cfg, directory: dir)
     try await checkPageResponses(configuration: cfg, directory: dir)
     try await checkItemNumbers(configuration: cfg, directory: dir)
+    try await checkPlaylistHashtags(configuration: cfg)
     try checkCueParsing()
     try await checkCaptionPreparation(configuration: cfg, root: dir)
     let blocked = try await client.prepare(post: "30", cursor: "0", directory: dir)

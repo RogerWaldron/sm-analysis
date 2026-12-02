@@ -288,24 +288,24 @@ struct TikTokPlaylist {
       return nonnegativeInteger(statsV2?[key]) ?? nonnegativeInteger(stats?[key])
     }
     let video = item["video"] as? Fields
-    let title = item["desc"] as? String
+    let title = (item["desc"] as? String).flatMap { caption in
+      caption.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : caption
+    }
     var tags: [String] = []
     var seen = Set<String>()
     var hasTagEvidence = title != nil
-    func addTag(_ raw: String) {
-      let name = raw.trimmingCharacters(in: .whitespacesAndNewlines).drop(while: { $0 == "#" })
-      guard !name.isEmpty, !name.contains("#"), !name.contains(where: \.isWhitespace) else { return }
+    func addTag(_ name: String) {
       hasTagEvidence = true
-      if seen.insert(name.lowercased()).inserted { tags.append(String(name)) }
+      if seen.insert(name.lowercased()).inserted { tags.append(name) }
     }
     for (key, field) in [("textExtra", "hashtagName"), ("challenges", "title")] {
       guard let entries = item[key] as? [Any] else { continue }
       if entries.isEmpty { hasTagEvidence = true }
       for entry in entries {
-        if let name = (entry as? Fields)?[field] as? String { addTag(name) }
+        if let raw = (entry as? Fields)?[field] as? String, let name = HashtagText.structuredName(raw) { addTag(name) }
       }
     }
-    for match in (title ?? "").matches(of: /#([\p{L}\p{M}\p{N}_]+)/) { addTag(String(match.1)) }
+    for name in HashtagText.names(in: title ?? "") { addTag(name) }
     let post = PlaylistPost(
       postId: id, title: title, publishedAt: nonnegativeInteger(item["createTime"]).flatMap { $0 > 0 ? $0 : nil },
       thumbnailUrl: mediaURL(video?["cover"])?.absoluteString,

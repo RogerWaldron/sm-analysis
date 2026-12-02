@@ -802,3 +802,13 @@ FP-580 extends the page-boundary checks. Preserve discrete Boolean, integer and 
 | FP-583 | Filter floating-point measurements before Int64 conversion. Test preferred and fallback counts, an absent fallback, an invalid publication time, and exact signed-integer boundaries. |
 
 Use literal JSON responses with the production helper and local URL transport. Compare the fixtures with the baseline, then build the helper and run the playlist regression suite.
+
+## Playlist hashtag observations at 2f04ede
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-584 | Admit a caption as evidence only if it contains nonblank text. Check missing, blank, nonblank tag-free and explicit empty sources through list. Seed a catalog title and hashtag, then verify retention on a sparse import and replacement on a measured refresh. |
+| FP-585 | Share a pure scalar-based structured hashtag validator between the playlist helper and catalog. Match Rust's trimming and prefix order. Verify mixed valid and malformed entries, combining marks adjacent to hashes, and preservation of zero-width space. Pass the resulting listing through the Rust importer. |
+| FP-586 | Share caption tokenization with explicit Unicode scalar semantics. Preserve order and first-seen spelling for playlists and the classifier's canonical lowercase keys. Check actual listing, catalog classification and offline export for a joiner after a disclosure tag, a prepend before the hash and ordinary international hashtags. |
+
+Build both Swift targets, run the public playlist probe and the repository tests, and record the observed outcomes.
