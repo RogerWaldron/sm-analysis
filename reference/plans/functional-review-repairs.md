@@ -728,3 +728,15 @@ FP-547 extends the plan after inspection of the shared navigation function used 
 | FP-553 | Track acknowledged downloads and attach the phase to failures. Test an ordinary item failure between successful rows, reload failure, cancellation before or during a command, and competing foreground admission while the batch is suspended. |
 | FP-554 | Reuse the catalog playback decision in the offline index. Regenerate the index with different bytes at a recorded movie path, restore the original and regenerate again. |
 | FP-555 | Derive the playlist's available count with the checkbox eligibility rule, using all playlist members for the header and visible members for selection. Test both counts before and after filtering. |
+
+## Playlist import at e49a131
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-556 | Return ID and optional offline index warning for report-mode import. Retain default string output and error status. Exercise a real index conflict and a rejected listing. |
+| FP-557 | Track admission and acknowledged writes through reload. Preserve initial load state on failure, reconcile cancelled work, and navigate only after the playlist is present and the request is still active. Test failed read, successful read, rejected write and cancellation. |
+| FP-558 | Parse actual nonnegative counts before choosing between modern and legacy evidence. Reject JSON Booleans as numeric fields. Exercise the normal listing parser with false settings, malformed counts and identifiers. |
+| FP-559 | Read structured tags element by element, merge with caption tags and discard malformed names. Exercise mixed arrays, repeated tags, absence and explicit empty evidence in the playlist probe. |
+| FP-560 | Compare same-second membership and metadata under the writer transaction before accepting a retry. Exercise competing equal-time listings and a strictly newer update using injected observation times. |
+
+For FP-558, apply the same exact nonnegative integer parser to createTime and emit only positive seconds. Cover zero and a valid timestamp through the listing probe.

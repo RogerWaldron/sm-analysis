@@ -73,7 +73,18 @@ private final class Redirects: NSObject, URLSessionTaskDelegate {
 private typealias Fields = [String: Any]
 
 private func stringValue(_ value: Any?) -> String? {
-  (value as? String) ?? (value as? NSNumber)?.stringValue
+  if let text = value as? String { return text }
+  guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+  return number.stringValue
+}
+
+private func nonnegativeInteger(_ raw: Any?) -> Int64? {
+  if let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+    let value = Int64(exactly: number), value >= 0 { return value }
+  guard let text = raw as? String,
+    let value = Int64(text.trimmingCharacters(in: .whitespacesAndNewlines)), value >= 0
+  else { return nil }
+  return value
 }
 
 struct PlaylistPost: Encodable {
@@ -193,7 +204,7 @@ struct TikTokPlaylist {
 
   private func entry(_ item: Fields, cursor: String) throws -> PlaylistEntry {
     guard let id = stringValue(item["id"]), digits(id),
-      stringValue(item["playlistId"]).map({ $0 == link.id }) ?? true,
+      item["playlistId"] == nil || stringValue(item["playlistId"]) == link.id,
       ((item["author"] as? Fields)?["uniqueId"] as? String)?.lowercased() == link.channel
     else {
       throw PlaylistError("A playlist entry has an unexpected post ID, creator or playlist.")
@@ -201,21 +212,31 @@ struct TikTokPlaylist {
     let stats = item["stats"] as? Fields
     let statsV2 = item["statsV2"] as? Fields
     func count(_ key: String) -> Int64? {
-      stringValue(statsV2?[key] ?? stats?[key]).flatMap(Int64.init)
+      return nonnegativeInteger(statsV2?[key]) ?? nonnegativeInteger(stats?[key])
     }
     let video = item["video"] as? Fields
     let title = item["desc"] as? String
-    let structured = (item["textExtra"] as? [Fields])?.compactMap { $0["hashtagName"] as? String }
-    let challenges = (item["challenges"] as? [Fields])?.compactMap { $0["title"] as? String }
-    let tags =
-      structured ?? challenges
-      ?? title.map {
-        $0.matches(of: /#([\p{L}\p{M}\p{N}_]+)/).map { String($0.1) }
+    var tags: [String] = []
+    var seen = Set<String>()
+    var hasTagEvidence = title != nil
+    func addTag(_ raw: String) {
+      let name = raw.trimmingCharacters(in: .whitespacesAndNewlines).drop(while: { $0 == "#" })
+      guard !name.isEmpty, !name.contains("#"), !name.contains(where: \.isWhitespace) else { return }
+      hasTagEvidence = true
+      if seen.insert(name.lowercased()).inserted { tags.append(String(name)) }
+    }
+    for (key, field) in [("textExtra", "hashtagName"), ("challenges", "title")] {
+      guard let entries = item[key] as? [Any] else { continue }
+      if entries.isEmpty { hasTagEvidence = true }
+      for entry in entries {
+        if let name = (entry as? Fields)?[field] as? String { addTag(name) }
       }
+    }
+    for match in (title ?? "").matches(of: /#([\p{L}\p{M}\p{N}_]+)/) { addTag(String(match.1)) }
     let post = PlaylistPost(
-      postId: id, title: title, publishedAt: stringValue(item["createTime"]).flatMap(Int64.init),
+      postId: id, title: title, publishedAt: nonnegativeInteger(item["createTime"]).flatMap { $0 > 0 ? $0 : nil },
       thumbnailUrl: mediaURL(video?["cover"])?.absoluteString,
-      hashtags: tags?.filter { !$0.isEmpty }, likes: count("diggCount"),
+      hashtags: hasTagEvidence ? tags : nil, likes: count("diggCount"),
       comments: count("commentCount"), shares: count("shareCount"), views: count("playCount"))
     return PlaylistEntry(post: post, cursor: cursor, saveAvailable: downloadURL(item) != nil)
   }

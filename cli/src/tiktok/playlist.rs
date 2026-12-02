@@ -211,6 +211,17 @@ fn save_listing(
         positions.push((item.post.post_id.clone(), item.cursor, item.save_available));
         videos.push(item.post);
     }
+    if previous == Some(checked_at) {
+        let same_metadata: bool = tx.query_row(
+            "SELECT handle=?2 AND name=?3 AND url=?4 FROM playlist WHERE platform='tiktok' AND id=?1",
+            params![listing.id, listing.channel, listing.name, listing.url], |row| row.get(0),
+        )?;
+        let mut stmt = tx.prepare("SELECT post,cursor,save_available FROM playlist_entry
+            WHERE platform='tiktok' AND playlist=? ORDER BY position")?;
+        let existing = stmt.query_map([&listing.id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<(String, String, bool)>>>()?;
+        ensure!(same_metadata && existing == positions, "different playlist data already exists for this check time");
+    }
     store_check(
         &tx,
         Check {
@@ -238,7 +249,6 @@ fn save_listing(
         )?;
     }
     tx.commit()?;
-    index(db, database, &listing.id).context("playlist stored; writing its offline index")?;
     Ok(listing.id)
 }
 
@@ -1744,6 +1754,37 @@ pub(super) fn write_all_hashtag_metrics_for_topic(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equal_time_playlist_replays_preserve_order_and_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.db");
+        let mut db = super::super::connect(&path).unwrap();
+        let original = json!({"id":"123","name":"Tea","channel":"author",
+            "url":"https://www.tiktok.com/@author/playlist/Tea-123","entries":[
+                {"post":{"postId":"10"},"cursor":"0","saveAvailable":true},
+                {"post":{"postId":"20"},"cursor":"0","saveAvailable":false}]});
+        let save = |db: &mut Connection, at, listing: &Value| {
+            save_listing(db, &path, at, serde_json::from_value(listing.clone()).unwrap())
+        };
+        save(&mut db, 1000, &original).unwrap();
+        save(&mut db, 1000, &original).unwrap();
+        let mut reversed = original.clone();
+        reversed["entries"].as_array_mut().unwrap().reverse();
+        let mut cursor = original.clone();
+        cursor["entries"][1]["cursor"] = json!("30");
+        let mut offered = original.clone();
+        offered["entries"][0]["saveAvailable"] = json!(false);
+        let mut renamed = original.clone();
+        renamed["name"] = json!("Coffee");
+        for change in [&reversed, &cursor, &offered, &renamed] {
+            assert!(save(&mut db, 1000, change).unwrap_err().to_string().contains("different playlist data"));
+            save(&mut db, 1000, &original).unwrap();
+        }
+        save(&mut db, 1001, &reversed).unwrap();
+        assert!(save(&mut db, 1000, &original).is_err());
+        assert_eq!(members(&db, "123").unwrap()[0].post_id, "20");
+    }
 
     #[test]
     fn youtube_url_parsing_supports_watch_shorts_and_short_links() {

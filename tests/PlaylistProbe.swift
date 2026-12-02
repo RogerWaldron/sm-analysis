@@ -12,7 +12,7 @@ private final class Transport: URLProtocol, @unchecked Sendable {
       switch url.path {
       case "/api/mix/item_list", "/api/mix/item_list/":
         let query = URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!
-        precondition(query.first { $0.name == "mixId" }?.value == "123")
+        let mix = query.first { $0.name == "mixId" }!.value!
         let next = query.first { $0.name == "cursor" }?.value == "20"
         func item(_ id: String, setting: Int) -> [String: Any] {
           [
@@ -31,11 +31,29 @@ private final class Transport: URLProtocol, @unchecked Sendable {
             ],
           ]
         }
+        var first = item("88", setting: 0)
+        first["createTime"] = 0
+        first["textExtra"] = [["userId": "123"], ["hashtagName": "Food"], "unusable"] as [Any]
+        first["challenges"] = [["title": "Tea"], ["title": "bad tag"], ["title": "food"]]
+        first["statsV2"] = ["diggCount": "bad", "commentCount": 0, "shareCount": true, "playCount": -1] as [String: Any]
+        first["stats"] = ["diggCount": "10", "commentCount": 4, "playCount": 80]
+        var second = item("30", setting: 3)
+        second["author"] = ["uniqueId": "example", "downloadSetting": false] as [String: Any]
+        second["createTime"] = "100"
+        second["desc"] = nil
+        second["textExtra"] = [["userId": "123"]]
+        var last = item("10", setting: 3)
+        last["desc"] = nil
+        last["challenges"] = [] as [String]
+        switch mix {
+        case "123": break
+        case "124": first["id"] = true; first["playlistId"] = mix
+        case "125": first["playlistId"] = ["invalid"]
+        default: preconditionFailure("Unexpected playlist")
+        }
         data = try JSONSerialization.data(withJSONObject: [
-          "statusCode": 0, "cursor": next ? 40 : 20, "hasMore": !next,
-          "itemList": next
-            ? [item("30", setting: 3), item("10", setting: 3)]
-            : [item("88", setting: 0), item("30", setting: 3)],
+          "statusCode": 0, "cursor": next ? 40 : 20, "hasMore": !next && mix == "123",
+          "itemList": mix != "123" ? [first] : next ? [second, last] : [first, second],
         ])
       case "/cues":
         data = Data("WEBVTT\n\nintro\n00:01.250 --> 00:02.500 align:start\nHello there\n".utf8)
@@ -65,7 +83,17 @@ private final class Transport: URLProtocol, @unchecked Sendable {
     precondition(listing.entries.map(\.post.postId) == ["88", "30", "10"])
     let first = listing.entries[0].post
     precondition(
-      first.likes == 10 && first.comments == 0 && first.shares == nil && first.hashtags == ["ASL"])
+      first.likes == 10 && first.comments == 0 && first.shares == nil && first.views == 80
+        && first.hashtags == ["Food", "Tea", "ASL"])
+    precondition(first.publishedAt == nil && listing.entries[1].post.publishedAt == 100)
+    precondition(listing.entries[1].post.hashtags == nil && listing.entries[2].post.hashtags == [])
+    for invalidID in ["124", "125"] {
+      let invalid = try TikTokPlaylist("https://www.tiktok.com/@example/playlist/Example-" + invalidID, configuration: cfg)
+      do {
+        _ = try await invalid.list()
+        preconditionFailure("An invalid post or playlist identifier was accepted")
+      } catch let error as PlaylistError { precondition(error.message.contains("unexpected post ID")) }
+    }
     precondition(listing.entries.map(\.saveAvailable) == [true, false, false])
     let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

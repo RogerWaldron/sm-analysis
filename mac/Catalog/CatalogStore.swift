@@ -250,23 +250,51 @@ final class CatalogStore {
         onImported: @escaping @MainActor (String) -> Void
     ) -> Task<Void, Never>? {
         guard !loadState.isBusy else { return nil }
+        let wasLoaded = loadState.isLoaded
+        let previousRevision = publishedRevision
         loadState = .busy("Reading playlist metadata…")
         let task = Task { [weak self] in
             guard let self else { return }
             defer {
                 self.activeTask = nil
-                self.loadState = .ready
+                self.loadState = wasLoaded || self.publishedRevision > previousRevision ? .ready : .uninitialized
+            }
+            guard !Task.isCancelled else { return }
+            let data: Data
+            do {
+                data = try await self.cliRunner(["import-playlist", link, "--report"])
+            } catch is CancellationError where Task.isCancelled {
+                // The child process may have committed before its caller observed cancellation.
+                do { try await Task { try await self.reload() }.value }
+                catch { self.error = "Could not reload the catalog. " + error.localizedDescription }
+                return
+            } catch {
+                self.error = error.localizedDescription
+                return
+            }
+            struct ImportReport: Decodable {
+                let id: String
+                let publicationError: String?
+            }
+            var issues: [String] = []
+            let report: ImportReport?
+            do {
+                report = try JSONDecoder().decode(ImportReport.self, from: data)
+                if let warning = report?.publicationError { issues.append(warning) }
+            } catch {
+                report = nil
+                issues.append("Could not read the import result. " + error.localizedDescription)
             }
             do {
-                let data = try await self.cliRunner(["import-playlist", link])
-                let id = try JSONDecoder().decode(String.self, from: data)
-                try await self.reload()
-                onImported(id)
-            } catch {
-                if !(error is CancellationError) {
-                    self.error = error.localizedDescription
+                try await Task { try await self.reload() }.value
+                if let id = report?.id, !Task.isCancelled {
+                    if self.library.playlists.contains(where: { $0.id == id }) { onImported(id) }
+                    else { issues.append("The playlist is absent from the refreshed catalog.") }
                 }
+            } catch {
+                issues.append("Could not reload the catalog. " + error.localizedDescription)
             }
+            if !issues.isEmpty { self.error = "Playlist saved. " + issues.joined(separator: "\n") }
         }
         activeTask = task
         return task

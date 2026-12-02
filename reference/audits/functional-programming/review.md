@@ -2215,3 +2215,31 @@ Review complete. The store owns the task and completion callbacks. It admits one
 The Rust attachment assertion initially compared two spellings of the same temporary path on macOS. It now compares the committed path with the canonical movie path. The final run passed all seven Rust unit tests, 124 CLI integration tests and 292 Swift catalog tests.
 
 The macOS app built and passed strict signature verification. Download tests used a local server and temporary media. Native button interaction and live TikTok downloads were outside this verification.
+
+## Playlist import at e49a131
+
+Review the import sheet, link parsing, CLI listing and save, offline index, library reload and gallery destination. Local main began clean.
+
+**FP-556 · Open.** save_listing commits membership before writing the offline index. If an existing index belongs to another playlist, the ordinary command exits with an error, CatalogStore skips reload, and the newly saved playlist does not appear. Expose the playlist ID and publication warning together to the app while preserving the default CLI contract. Test committed and rejected imports independently.
+
+**FP-557 · Open.** CatalogStore.importPlaylist handles a failed final reload as a failed import and always sets loadState to ready, even when the first load failed. The returned task also runs the command when cancelled before starting, and can navigate after cancellation if the runner finishes normally. Separate admission, commit, reload and navigation. Reconcile an attempted import on cancellation, suppress its navigation, and report any acknowledged commit when refresh fails.
+
+**FP-558 · Open.** TikTokPlaylist.entry chooses the raw statsV2 value before parsing it. A malformed preferred count hides a valid legacy count. NSNumber also turns JSON true into one and false into zero for counts, post IDs and downloadSetting. A false setting therefore advertises Save. Parse counts independently, keep genuine zero, reject Boolean values wherever a string or number is required, and validate a present playlist ID even when its representation is malformed.
+
+**FP-559 · Open.** Playlist hashtag extraction casts whole arrays of objects, then takes the first non-nil source. A non-hashtag mention in textExtra masks tags in challenges and in the caption. One malformed array element can discard its valid siblings, and a structured tag containing whitespace can reject the entire catalog import. Collect usable tags from all three sources while preserving absent versus explicitly empty evidence.
+
+**FP-560 · Open.** save_listing accepts equal check timestamps. store_check sorts posts for its observation digest, so two snapshots with identical observations and opposite playlist order pass the replay check. The later completion silently overwrites the committed ordering, cursor and Save flags. At equal timestamps require the same playlist metadata and ordered membership before accepting a replay. Test exact replay, changed order, cursor or availability, and a newer accepted listing.
+
+Scoped review complete. The Swift helper owns URL normalization and pagination, the CLI owns the membership transaction and index, and the main-actor store owns reload and navigation. Repeated page cursors fail explicitly and duplicate post IDs retain first-seen order. FP-556 through FP-559 concern function composition. FP-560 concerns the persistence decision at equal timestamps.
+
+FP-558 also affects the optional publication time. The helper emits zero or negative createTime as a timestamp, which the catalog rejects during observation validation. Treat a nonpositive creation time as missing metadata and verify that a positive timestamp is retained.
+
+| Finding | Verification |
+| --- | --- |
+| FP-556 | With a conflicting offline index on first import, the CLI returned playlist 123 and its publication warning. A fresh library read found all three members. Default mode reported the conflict, then returned its original JSON string after the index was repaired. [Command](../../../cli/src/tiktok/mod.rs#L2826) · [Integration test](../../../cli/tests/tiktok.rs#L276) |
+| FP-557 | A rejected import made no library read. A failed first reload retained the saved-playlist warning and left the store eligible for initial loading. A successful reload opened the imported playlist. Cancelling before admission issued no command. With cancellation during a command, both an acknowledged save and a runner cancellation reconciled the catalog without opening a destination. [Store](../../../mac/Catalog/CatalogStore.swift#L248) · [Publication test](../../../tests/CatalogMutationTests.swift#L5282) · [Cancellation test](../../../tests/CatalogMutationTests.swift#L5313) |
+| FP-558 | The production listing parser fell back to valid older counts, kept a measured zero, omitted a Boolean count, and declined a Boolean Save setting. It rejected a Boolean post ID and a malformed supplied playlist ID. A zero creation time was omitted and a positive time was retained. [Parser](../../../mac/Playlist/TikTokPlaylist.swift#L205) · [Playlist probe](../../../tests/PlaylistProbe.swift) |
+| FP-559 | A mixture of mentions, tags and malformed fields retained Food, Tea and the caption tag ASL. Duplicate case variants collapsed. The probe distinguished an unknown tag set from an explicit empty one. [Tag extraction](../../../mac/Playlist/TikTokPlaylist.swift#L222) · [Playlist probe](../../../tests/PlaylistProbe.swift) |
+| FP-560 | At a fixed second, an exact replay succeeded and four conflicting listings were rejected, preserving the original state. A reversed order at the next second succeeded and the subsequent older replay was refused. [Transaction](../../../cli/src/tiktok/playlist.rs#L214) · [Controlled-time test](../../../cli/src/tiktok/playlist.rs#L1759) |
+
+FP-556 through FP-560 are verified over e49a131. All 294 Swift catalog tests, eight Rust unit tests, 124 CLI integration tests and the playlist probe passed. The macOS app built and passed strict signature verification. The probe supplied local TikTok responses. Store tests exercised the import callback below the native sheet.

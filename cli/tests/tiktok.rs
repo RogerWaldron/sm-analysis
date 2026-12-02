@@ -273,7 +273,19 @@ esac
         );
         output.stdout
     };
-    ok(&["import-playlist", list_url]);
+    let root = dir.path().join("catalog.db.playlists/123");
+    fs::create_dir_all(&root).unwrap();
+    let index_path = root.join("index.json");
+    fs::write(&index_path, r#"{"playlistId":"another"}"#).unwrap();
+    let report: Value = serde_json::from_slice(&ok(&["import-playlist", list_url, "--report"])).unwrap();
+    assert_eq!(report["id"], "123");
+    assert!(report["publicationError"].as_str().unwrap().contains("existing index belongs to another playlist"));
+    assert_eq!(serde_json::from_slice::<Value>(&ok(&["library"])).unwrap()["playlists"][0]["entries"].as_array().unwrap().len(), 3);
+    let legacy = run(&["import-playlist", list_url]);
+    assert!(!legacy.status.success());
+    assert!(String::from_utf8_lossy(&legacy.stderr).contains("playlist stored"));
+    fs::remove_file(&index_path).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&ok(&["import-playlist", list_url])).unwrap(), "123");
     let lib: Value = serde_json::from_slice(&ok(&["library"])).unwrap();
     assert!(
         lib["creators"]
@@ -286,7 +298,6 @@ esac
     assert_eq!(entries[0]["postId"], "81");
     assert_eq!(entries[0]["saveAvailable"], false);
     assert_eq!(entries[1]["postId"], "25");
-    let root = dir.path().join("catalog.db.playlists/123");
     assert!(!root.join("81").exists());
     let unavailable = run(&["download", "123", "25"]);
     assert!(!unavailable.status.success());

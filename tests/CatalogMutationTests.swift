@@ -5277,3 +5277,70 @@ extension CatalogTests {
         try expectEqual(store.loadState, .ready)
     }
 }
+
+extension CatalogTests {
+    @MainActor static func testPlaylistImportPublication() async throws {
+        let suite = UUID().uuidString
+        let defaults = try require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let link = "https://www.tiktok.com/@author/playlist/Tea-123"
+        let library = Data(#"{"playlists":[{"id":"123","name":"Tea","channel":"author","url":"link","entries":[]}]}"#.utf8)
+        for (rejectWrite, rejectRead) in [(true, false), (false, true), (false, false)] {
+            let calls = RecordingBox<[String]>()
+            let store = CatalogStore(cliRunner: { args in
+                await calls.append(args)
+                if args == ["import-playlist", link, "--report"] {
+                    if rejectWrite { throw CocoaError(.fileWriteNoPermission) }
+                    return Data(#"{"id":"123","publicationError":"Offline index unavailable."}"#.utf8)
+                }
+                if rejectRead { throw CocoaError(.fileReadUnknown) }
+                return library
+            }, defaults: defaults)
+            var opened = [String]()
+            await store.importPlaylist(link: link) { opened.append($0) }?.value
+            try expectEqual(await calls.snapshot(), [["import-playlist", link, "--report"]] + (rejectWrite ? [] : [["library"]]))
+            try expectEqual(opened, rejectWrite || rejectRead ? [] : ["123"])
+            try expectEqual(store.loadState, opened.isEmpty ? .uninitialized : .ready)
+            if rejectWrite {
+                try expectEqual(store.error, CocoaError(.fileWriteNoPermission).localizedDescription)
+            } else {
+                try expectEqual(store.error, "Playlist saved. Offline index unavailable." +
+                    (rejectRead ? "\nCould not reload the catalog. " + CocoaError(.fileReadUnknown).localizedDescription : ""))
+            }
+        }
+    }
+
+    @MainActor static func testPlaylistImportCancellation() async throws {
+        let suite = UUID().uuidString
+        let defaults = try require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        for acknowledgesWrite in [true, false] {
+            let calls = RecordingBox<[String]>()
+            let gate = AsyncGate()
+            let store = CatalogStore(cliRunner: { args in
+                await calls.append(args)
+                if args == ["library"] {
+                    try Task.checkCancellation()
+                    return Data(#"{"playlists":[{"id":"1","name":"Tea","channel":"author","url":"link","entries":[]}]}"#.utf8)
+                }
+                do { try await gate.signalStartedAndWait() }
+                catch is CancellationError where acknowledgesWrite { }
+                return Data(#"{"id":"1"}"#.utf8)
+            }, defaults: defaults)
+            var opened = [String]()
+            let early = try require(store.importPlaylist(link: "link") { opened.append($0) })
+            early.cancel()
+            await early.value
+            try expectEqual(await calls.snapshot(), [])
+            try expectEqual(store.loadState, .uninitialized)
+            let task = try require(store.importPlaylist(link: "link") { opened.append($0) })
+            await gate.waitUntilStarted()
+            task.cancel()
+            await task.value
+            try expectEqual(await calls.snapshot(), [["import-playlist", "link", "--report"], ["library"]])
+            try expectEqual(store.library.playlists.map(\.id), ["1"])
+            try expectEqual(opened, [])
+            try expectEqual(store.error, nil)
+        }
+    }
+}

@@ -229,7 +229,12 @@ pub struct CatalogArgs {
 #[derive(Subcommand)]
 enum CatalogCommand {
     /// Import a public TikTok creator playlist in its current order, fetching metadata only.
-    ImportPlaylist { url: String },
+    ImportPlaylist {
+        url: String,
+        /// Report the stored playlist ID and any offline index warning as JSON.
+        #[arg(long)]
+        report: bool,
+    },
     /// Download one selected post from an imported TikTok playlist.
     Download {
         playlist_id: String,
@@ -2818,9 +2823,16 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             let error = finish_catalog_publication(&mut db).err().map(|e| e.to_string());
             println!("{}", serde_json::json!({"publicationError":error}));
         }
-        CatalogCommand::ImportPlaylist { url } => {
+        CatalogCommand::ImportPlaylist { url, report } => {
             let id = playlist::import(&mut db, &path, &url)?;
-            println!("{}", serde_json::to_string(&id)?);
+            let publication = playlist::index(&mut db, &path, &id).context("playlist stored; writing its offline index");
+            if report {
+                let warning = publication.err().map(|error| format!("{error:#}"));
+                println!("{}", serde_json::json!({"id":id,"publicationError":warning}));
+            } else {
+                publication?;
+                println!("{}", serde_json::to_string(&id)?);
+            }
         }
         CatalogCommand::Download {
             playlist_id,
