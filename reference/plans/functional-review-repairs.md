@@ -768,3 +768,15 @@ For FP-564, extend the existing CLI publication test to provide a prepared capti
 Run the playlist probe, Rust suites, repository Swift tests and bundled app build. Record the helper link contract in the value-object registry.
 
 FP-571 extends the round-trip cases. Split the slug at the last ASCII hyphen using Unicode scalars. Verify that a display name ending in U+0600 survives URL reconstruction and keeps its original ID.
+
+## Playlist Save availability at c2993eb
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-572 | Share one decision for the three restriction fields. Accept absence or explicit false/zero, withhold the offer for active or unreadable restrictions, and retain the creator setting and download-address checks. Test list and prepare on the same rows, including denial before caption work. |
+| FP-573 | Normalize only the scheme for comparison and reject a syntactically present port before accepting a media URL. Test an uppercase HTTPS offer, a malformed primary with a valid fallback, and absence of both offers. Assert the emitted URL preserves the provider's query. |
+| FP-574 | Extract post identity validation. Project observation metadata only for rows kept in the listing. Verify the listing's order and metadata, and reject a selected row with the wrong creator or playlist before reading captions. |
+| FP-575 | Publish the current index on a denied download even when the database already records the denial. Include the Save denial when index publication fails. Break publication during a revocation, restore a stale valid index, retry, and check the catalog and offline outcomes. |
+| FP-576 | Let list own its continuation and whole-list checks. Let prepare search the selected page while retaining status, row identity and offer validation. Compare the two entry points on malformed siblings, missing continuation and failed provider status. |
+
+Run the playlist probe, the CLI tests and the production helper build.

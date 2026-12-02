@@ -64,8 +64,9 @@ struct PlaylistLink {
 }
 
 private func mediaURL(_ raw: Any?) -> URL? {
-  guard let raw = raw as? String, let url = URL(string: raw), url.scheme == "https",
-    let host = url.host?.lowercased(), url.user == nil, url.password == nil, url.port == nil,
+  guard let raw = raw as? String, let parts = URLComponents(string: raw),
+    parts.scheme?.lowercased() == "https", parts.rangeOfPort == nil,
+    let url = parts.url, let host = url.host?.lowercased(), url.user == nil, url.password == nil,
     [
       "tiktok.com", "tiktokcdn.com", "tiktokcdn-us.com", "tiktokcdn-eu.com", "tiktokv.com",
       "tiktokv.us", "tiktokv.eu",
@@ -85,6 +86,26 @@ private final class Redirects: NSObject, URLSessionTaskDelegate {
 }
 
 private typealias Fields = [String: Any]
+
+private struct PlaylistPage {
+  let items: [Any]
+  let hasMore: Bool?
+  let cursor: String?
+
+  func nextCursor() throws -> String? {
+    guard let hasMore else { throw PlaylistError("TikTok omitted the playlist pagination flag.") }
+    guard hasMore else { return nil }
+    guard let cursor, digits(cursor) else { throw PlaylistError("TikTok omitted the next playlist page.") }
+    return cursor
+  }
+}
+
+private func restrictionIsClear(_ value: Any?) -> Bool {
+  guard let value else { return true }
+  if let number = value as? NSNumber { return number == 0 }
+  if let text = value as? String { return text == "0" || text.lowercased() == "false" }
+  return false
+}
 
 private func stringValue(_ value: Any?) -> String? {
   if let text = value as? String { return text }
@@ -209,7 +230,7 @@ struct TikTokPlaylist {
     }
   }
 
-  private func page(_ cursor: String) async throws -> (items: [Fields], next: String?) {
+  private func page(_ cursor: String) async throws -> PlaylistPage {
     var components = URLComponents(string: "https://www.tiktok.com/api/mix/item_list/")!
     components.queryItems = [
       URLQueryItem(name: "mixId", value: link.id), URLQueryItem(name: "count", value: "30"),
@@ -219,27 +240,23 @@ struct TikTokPlaylist {
     try requireSuccess(response)
     guard let object = (try? JSONSerialization.jsonObject(with: data)) as? Fields,
       stringValue(object["statusCode"] ?? object["status_code"]) == "0",
-      let items = object["itemList"] as? [Fields], let more = object["hasMore"] as? Bool
+      let items = object["itemList"] as? [Any]
     else {
       throw PlaylistError("TikTok did not return a public playlist listing for @\(link.channel).")
     }
-    let next = stringValue(object["cursor"])
-    if more && !(next.map(digits) ?? false) {
-      throw PlaylistError("TikTok omitted the next playlist page.")
-    }
-    return (items, more ? next : nil)
+    return PlaylistPage(items: items, hasMore: object["hasMore"] as? Bool, cursor: stringValue(object["cursor"]))
   }
 
   private func downloadURL(_ item: Fields) -> URL? {
     let author = item["author"] as? Fields
-    let blocked = ["privateItem", "isProhibited", "secret"].contains { item[$0] as? Bool == true }
-    guard !blocked, stringValue(author?["downloadSetting"]) == "0",
+    guard ["privateItem", "isProhibited", "secret"].allSatisfy({ restrictionIsClear(item[$0]) }),
+      stringValue(author?["downloadSetting"]) == "0",
       let video = item["video"] as? Fields
     else { return nil }
     return mediaURL(video["downloadAddr"]) ?? mediaURL((video["download"] as? Fields)?["url"])
   }
 
-  private func entry(_ item: Fields, cursor: String) throws -> PlaylistEntry {
+  private func validatedPostID(_ item: Fields) throws -> String {
     guard let id = stringValue(item["id"]), digits(id),
       item["playlistId"] == nil || stringValue(item["playlistId"]) == link.id,
       let author = (item["author"] as? Fields)?["uniqueId"] as? String,
@@ -247,6 +264,10 @@ struct TikTokPlaylist {
     else {
       throw PlaylistError("A playlist entry has an unexpected post ID, creator or playlist.")
     }
+    return id
+  }
+
+  private func entry(_ item: Fields, id: String, cursor: String) -> PlaylistEntry {
     let stats = item["stats"] as? Fields
     let statsV2 = item["statsV2"] as? Fields
     func count(_ key: String) -> Int64? {
@@ -289,11 +310,14 @@ struct TikTokPlaylist {
         throw PlaylistError("TikTok repeated a playlist page.")
       }
       let page = try await page(current)
-      for item in page.items {
-        let value = try entry(item, cursor: current)
-        if ids.insert(value.post.postId).inserted { entries.append(value) }
+      guard let items = page.items as? [Fields] else {
+        throw PlaylistError("TikTok returned a malformed playlist entry.")
       }
-      cursor = page.next
+      cursor = try page.nextCursor()
+      for item in items {
+        let id = try validatedPostID(item)
+        if ids.insert(id).inserted { entries.append(entry(item, id: id, cursor: current)) }
+      }
     }
     return Listing(
       id: link.id, name: link.name, channel: link.channel, url: link.url.absoluteString,
@@ -305,10 +329,10 @@ struct TikTokPlaylist {
     try Task.checkCancellation()
     let page = try await page(cursor)
     try Task.checkCancellation()
-    guard let item = page.items.first(where: { stringValue($0["id"]) == post }) else {
+    guard let item = page.items.lazy.compactMap({ $0 as? Fields }).first(where: { stringValue($0["id"]) == post }) else {
       throw PlaylistError("The playlist order changed. Import the playlist again and retry.")
     }
-    _ = try entry(item, cursor: cursor)
+    _ = try validatedPostID(item)
     guard let url = downloadURL(item) else { return PreparedDownload() }
     let tracks = ((item["video"] as? Fields)?["subtitleInfos"] as? [Any]) ?? []
     var emptyTrack: CaptionTrack?

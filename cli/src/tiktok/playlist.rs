@@ -290,11 +290,17 @@ pub(super) fn download(db: &mut Connection, database: &Path, id: &str, post: &st
                 params![offered, id, post],
             )?;
             tx.commit()?;
+        }
+        let Some(offered_url) = prepared.download_url else {
+            const DENIED: &str = "TikTok does not offer Save video for this post";
+            // A previous attempt can commit the revocation before publishing its index.
+            index(db, database, id)
+                .with_context(|| format!("{DENIED}. Could not refresh the offline index"))?;
+            anyhow::bail!(DENIED);
+        };
+        if !previously_offered {
             index(db, database, id)?;
         }
-        let offered_url = prepared
-            .download_url
-            .context("TikTok does not offer Save video for this post")?;
         let staged_movie = staging.path().join("source.mp4");
         super::transfer::download(&offered_url, &url, &staged_movie)?;
         helper::<()>(&["verify"], Some(&staged_movie)).context("checking the downloaded movie")?;

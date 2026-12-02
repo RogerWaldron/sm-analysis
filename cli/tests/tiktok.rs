@@ -402,6 +402,17 @@ esac
     );
     fs::rename(&movie, &staged).unwrap();
     fs::write(&movie, b"replacement").unwrap();
+    let before_revocation = fs::read(&index_path).unwrap();
+    let previous_index: Value = serde_json::from_slice(&before_revocation).unwrap();
+    assert_eq!(previous_index["entries"][2]["outcome"], "available");
+    fs::write(&index_path, r#"{"playlistId":"another"}"#).unwrap();
+    let failed_publication = run(&["download", "123", "83"]);
+    assert!(!failed_publication.status.success());
+    let message = String::from_utf8_lossy(&failed_publication.stderr);
+    assert!(message.contains("does not offer Save video") && message.contains("another playlist"), "{message}");
+    let library: Value = serde_json::from_slice(&ok(&["library"])).unwrap();
+    assert_eq!(library["playlists"][0]["entries"][2]["saveAvailable"], false);
+    fs::write(&index_path, before_revocation).unwrap();
     let revoked = run(&["download", "123", "83"]);
     assert!(!revoked.status.success());
     assert!(String::from_utf8_lossy(&revoked.stderr).contains("does not offer Save video"));

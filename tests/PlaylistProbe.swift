@@ -32,6 +32,47 @@ private let timedVTT = Data("""
   second line
   """.utf8)
 
+private func availabilityPage(_ mix: String) -> [String: Any]? {
+  guard ["132", "133", "134", "135", "136"].contains(mix) else { return nil }
+  let primary = "https://media.tiktok.com/movie?token=A%2FB"
+  let fallback = "https://media.tiktok.com/alternate?token=C%2BD"
+  let invalidPort = "https://media.tiktok.com:99999999999999999999999999/movie"
+  func row(_ id: String, flags: [String: Any] = [:], address: String? = nil,
+           alternate: String? = nil, forbiddenCaption: Bool = false) -> [String: Any] {
+    var item = flags
+    item["id"] = id
+    item["playlistId"] = mix
+    item["author"] = ["uniqueId": "example", "downloadSetting": 0] as [String: Any]
+    var video: [String: Any] = ["downloadAddr": address ?? primary]
+    if let alternate { video["download"] = ["url": alternate] }
+    if forbiddenCaption {
+      video["subtitleInfos"] = [["LanguageCodeName": "en", "Format": "webvtt", "Url": "https://media.tiktok.com/unused"]]
+    }
+    item["video"] = video
+    return item
+  }
+  var page: [String: Any] = ["statusCode": 0, "hasMore": false, "itemList": [row("1")]]
+  switch mix {
+  case "132":
+    page["itemList"] = [
+      row("1", flags: ["privateItem": false, "isProhibited": "0", "secret": 0],
+          address: "HTTPS://media.tiktok.com/movie?token=A%2FB", alternate: fallback),
+      row("2", flags: ["privateItem": "true"], forbiddenCaption: true),
+      row("3", flags: ["isProhibited": ["unknown"]], forbiddenCaption: true),
+      row("4", flags: ["secret": 2], forbiddenCaption: true),
+      row("5", flags: ["secret": "false"], address: invalidPort, alternate: fallback),
+      row("6", address: invalidPort, forbiddenCaption: true),
+      row("7", flags: ["secret": NSNull()], forbiddenCaption: true),
+    ]
+  case "133": page["itemList"] = ["malformed", row("1")] as [Any]
+  case "134": page["hasMore"] = true
+  case "135": page["statusCode"] = 1
+  case "136": page["hasMore"] = nil
+  default: break
+  }
+  return page
+}
+
 // Exercise metadata and caption requests. The Rust transfer owns movie bytes.
 private final class Transport: URLProtocol, @unchecked Sendable {
   static let heldRequest = AsyncStream<Void>.makeStream()
@@ -46,6 +87,10 @@ private final class Transport: URLProtocol, @unchecked Sendable {
       case "/api/mix/item_list", "/api/mix/item_list/":
         let query = URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!
         let mix = query.first { $0.name == "mixId" }!.value!
+        if let page = availabilityPage(mix) {
+          data = try JSONSerialization.data(withJSONObject: page)
+          break
+        }
         let next = query.first { $0.name == "cursor" }?.value == "20"
         func item(_ id: String, setting: Int) -> [String: Any] {
           [
@@ -165,6 +210,43 @@ private func checkPlaylistLinks(configuration: URLSessionConfiguration) async th
   precondition(stored.url == client.link.url && stored.name == listing.name && stored.id == listing.id)
 }
 
+private func checkSaveAvailability(configuration: URLSessionConfiguration, directory: URL) async throws {
+  func client(_ mix: String, creator: String = "example") throws -> TikTokPlaylist {
+    try TikTokPlaylist("https://www.tiktok.com/@" + creator + "/playlist/Example-" + mix, configuration: configuration)
+  }
+  let offers = try client("132")
+  let listing = try await offers.list()
+  let expected: [String?] = ["HTTPS://media.tiktok.com/movie?token=A%2FB", nil, nil, nil,
+                             "https://media.tiktok.com/alternate?token=C%2BD", nil, nil]
+  precondition(listing.entries.map(\.saveAvailable) == expected.map { $0 != nil })
+  for (entry, url) in zip(listing.entries, expected) {
+    let prepared = try await offers.prepare(post: entry.post.postId, cursor: entry.cursor, directory: directory)
+    precondition(prepared.downloadURL?.absoluteString == url && prepared.subtitleTracks.isEmpty)
+  }
+  for (mix, errorText) in [("133", "malformed playlist entry"), ("134", "next playlist page"),
+                           ("136", "pagination flag")] {
+    let partial = try client(mix)
+    do {
+      _ = try await partial.list()
+      preconditionFailure("Incomplete listing accepted")
+    } catch let error as PlaylistError { precondition(error.message.contains(errorText)) }
+    let prepared = try await partial.prepare(post: "1", cursor: "0", directory: directory)
+    precondition(prepared.downloadURL?.absoluteString == "https://media.tiktok.com/movie?token=A%2FB")
+  }
+  do {
+    _ = try await client("135").list()
+    preconditionFailure("Failed provider status accepted")
+  } catch let error as PlaylistError { precondition(error.message.contains("public playlist listing")) }
+  for (mix, creator, post, errorText) in [("125", "example", "88", "unexpected post ID"),
+      ("130", "k", "88", "unexpected post ID"), ("135", "example", "1", "public playlist listing"),
+      ("133", "example", "99", "playlist order changed")] {
+    do {
+      _ = try await client(mix, creator: creator).prepare(post: post, cursor: "0", directory: directory)
+      preconditionFailure("Invalid selection prepared")
+    } catch let error as PlaylistError { precondition(error.message.contains(errorText)) }
+  }
+}
+
 private func checkCueParsing() throws {
   let invalid = [
     "01::02.000", "00:60.000", "60:00.000", "00:60:00.000", "-01:00.000",
@@ -278,6 +360,7 @@ private func checkCaptionPreparation(configuration: URLSessionConfiguration, roo
     let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: dir) }
+    try await checkSaveAvailability(configuration: cfg, directory: dir)
     try checkCueParsing()
     try await checkCaptionPreparation(configuration: cfg, root: dir)
     let blocked = try await client.prepare(post: "30", cursor: "0", directory: dir)
