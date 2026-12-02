@@ -1221,7 +1221,7 @@ extension CatalogTests {
             let video = try researchVideo(id: "one", topic: "Tea", comments: ["Please add " + term])
             let report = CommentOpportunityAnalyzer.analyze(videos: [video])
             let expected = "\"Please add " + quoted.dropFirst()
-            try expect(ResearchExporter.opportunityReportCSV(report).hasSuffix("," + expected),
+            try expect(ResearchExporter.opportunityReportCSV(report).hasSuffix("," + expected + ","),
                        "The comment must retain its delimiter and combining mark")
         }
     }
@@ -1258,7 +1258,7 @@ extension CatalogTests {
             try expectEqual(opportunityLines.first, "# Opportunity Signals — Tea Times")
             try expectEqual(opportunityLines.filter { $0.hasPrefix("## ") }.count, 1)
             let match = opportunityLines.first { $0.contains("Encore") } ?? ""
-            try expectEqual(try rendered(match), "- taste`test \"taste`test " + punctuation + " ## Encore\" — @author [Tea]")
+            try expectEqual(try rendered(match), "- taste`test \"taste`test " + punctuation + " ## Encore\" on @author [Tea]")
         }
     }
 
@@ -5662,5 +5662,137 @@ extension CatalogTests {
         let valid = "We use \(limit) and visit Foo.Bar app or @team.tools."
         try expectEqual(Set(CommentOpportunityAnalyzer.extractMentionedEntities(from: valid)),
                         ["@team.tools", limit, "Foo.Bar"])
+    }
+}
+
+extension CatalogTests {
+    static func testHookBankEntitySelection() throws {
+        let comments = (1...17).map { String(format: "Please add support for @tool%02d", $0) }
+        let videos = try [researchVideo(id: "coffee", topic: "Coffee", comments: comments),
+                          researchVideo(id: "tea", topic: "Tea", comments: ["Please add mint tea"])]
+        func selection(topic: String, entity: String?) -> HookBankOpportunities {
+            HookBankOpportunities(library: Library(videos: videos), selectedTopic: topic,
+                selectedEntity: entity, category: .request, search: "")
+        }
+        let first = selection(topic: "Coffee", entity: nil)
+        try expectEqual(first.entityChoices.count, 16)
+        let last = try require(first.report.mentionRollup.last)
+        let retained = selection(topic: "Coffee", entity: last.id)
+        try expectEqual(retained.entity, last.id)
+        try expectEqual(retained.entityChoices.last?.id, last.id)
+        try expectEqual(retained.matches.map(\.mentionedEntities), [[last.displayName]])
+        let changed = selection(topic: "Tea", entity: last.id)
+        try expectEqual(changed.entity, nil)
+        try expectEqual(changed.entityChoices, [])
+        try expectEqual(changed.matches.map(\.commentText), ["Please add mint tea"])
+    }
+
+    @MainActor static func testHookBankQuoteAttribution() throws {
+        let comments: [[String: Any]] = [
+            ["commentId":"a", "author":"Val, \"V\" *Lee*", "text":"Please add captions", "scrapedAt":1000],
+            ["commentId":"b", "text":"Please add translations", "scrapedAt":1000],
+        ]
+        let video = try metricVideo("Maker", ["topic":"Film", "savedComments":comments])
+        let report = CommentOpportunityAnalyzer.analyze(videos: [video], selectedTopic: "Film")
+        try withDirectory { root in
+            let csv = root.appending(path: "comments.csv")
+            let md = root.appending(path: "comments.md")
+            try expectEqual(ResearchExporter.saveText({ ResearchExporter.opportunityReportCSV(report) },
+                defaultFilename: "comments.csv", fileType: .commaSeparatedText, chooseDestination: { _, _ in csv }), "comments.csv")
+            try expectEqual(ResearchExporter.saveText({ ResearchExporter.opportunityReportMarkdown(report, scopeLabel: "Film") },
+                defaultFilename: "comments.md", fileType: .plainText, chooseDestination: { _, _ in md }), "comments.md")
+            let rows = try String(contentsOf: csv, encoding: .utf8).components(separatedBy: "\n")
+            try expectEqual(rows.first, "Category,Trigger,Entities,Topic,Creator,Video,Likes,Comment,Comment Author")
+            try expect(rows.contains { $0.contains(",@Maker,") && $0.hasSuffix(#",Please add captions,"Val, ""V"" *Lee*""#) }, "Missing known quote attribution")
+            try expect(rows.contains { $0.hasSuffix(",Please add translations,") }, "Expected empty author field")
+            let markdown = try String(contentsOf: md, encoding: .utf8)
+            try expect(markdown.contains(#""Please add captions" by *Val, "V" \*Lee\** on *@Maker*"#), "Missing commenter or source post")
+            try expect(markdown.contains(#""Please add translations" on *@Maker*"#), "An anonymous quote acquired an author")
+        }
+    }
+
+    static func testHookBankCreatorSearch() throws {
+        let videos = try ["Maker", "Other"].map { try researchVideo(id: $0, topic: "Film", comments: ["Please add captions"]) }
+        let report = CommentOpportunityAnalyzer.analyze(videos: videos)
+        for query in [" maker ", "@MAKER", "@mak"] {
+            try expectEqual(report.filteredMatches(category: .request, entity: nil, search: query).map(\.videoHandle.rawValue), ["Maker"])
+        }
+        try expectEqual(report.filteredMatches(category: .request, entity: nil, search: "@absent"), [])
+    }
+
+    static func testHookBankTopicChoices() throws {
+        let shared = try researchVideo(id: "shared", topic: "Tea", membership: "Maße", comments: ["Please add cups"])
+        let other = try researchVideo(id: "other", topic: "Masse", comments: ["Please add spoons"])
+        let library = Library(videos: [shared, other])
+        func selection(_ raw: String) -> HookBankOpportunities {
+            HookBankOpportunities(library: library, selectedTopic: raw, selectedEntity: nil, category: nil, search: "")
+        }
+        let renamed = selection(" maße ")
+        try expectEqual(renamed.topic, "Maße")
+        try expectEqual(renamed.matches.map(\.videoTopic), ["Maße"])
+        try expectEqual(renamed.matches.map(\.videoPostKey), [shared.postKey])
+        try expectEqual(selection("MASSE").matches.map(\.videoPostKey), [other.postKey])
+        let removed = selection("Deleted")
+        try expectEqual(removed.topic, nil)
+        try expectEqual(Set(removed.matches.map(\.videoPostKey)), [shared.postKey, other.postKey])
+    }
+
+    static func testHookBankFeedbackExpiry() throws {
+        var export = HookBankFeedback<String>()
+        var copy = HookBankFeedback<HookBankCopyResult>()
+        let row = HookBankCopyTarget.comment(.init(platform: .tiktok, postId: "123"), "same")
+        let other = HookBankCopyTarget.comment(.init(platform: .youtube, postId: "123"), "same")
+        export.show("Exported report.md.")
+        copy.show(.copied(row))
+        let oldExport = try require(export.id), oldCopy = try require(copy.id)
+        export.show("Exported report.md.")
+        copy.show(.copied(row))
+        let newCopy = try require(copy.id), newExport = try require(export.id)
+        export.expire(oldExport)
+        copy.expire(oldCopy)
+        try expectEqual(export.value, "Exported report.md.")
+        try expectEqual(copy.value, .copied(row))
+        try expect(copy.value != .copied(other), "Same comment ID marked another post as copied")
+        copy.expire(newCopy)
+        try expectEqual(copy.value, nil)
+        try expectEqual(export.value, "Exported report.md.")
+        export.expire(newExport)
+        try expectEqual(export.value, nil)
+    }
+
+    static func testHookBankCopyReceipt() throws {
+        for target in [HookBankCopyTarget.opportunity("signal"), .comment(.init(platform: .youtube, postId: "123"), "c1")] {
+            var writes: [String] = []
+            var notice = HookBankFeedback<HookBankCopyResult>()
+            for accepted in [true, false, true] {
+                notice.show(HookBankCopyResult(text: "Please add captions", target: target) { text in
+                    writes.append(text)
+                    return accepted
+                })
+                try expectEqual(notice.value, accepted ? .copied(target) : .failed(target))
+            }
+            try expectEqual(writes, Array(repeating: "Please add captions", count: 3))
+        }
+    }
+
+    static func testHookBankCategoryCounts() throws {
+        let videos = try [researchVideo(id: "maker", topic: "Film", comments: ["@tool is broken", "Please add captions @tool"]),
+                          researchVideo(id: "other", topic: "Film", comments: ["Please add subtitles @other"])]
+        func selection(_ category: OpportunityCategory?) -> HookBankOpportunities {
+            HookBankOpportunities(library: Library(videos: videos), selectedTopic: "Film",
+                selectedEntity: "@tool", category: category, search: "captions")
+        }
+        let all = selection(nil)
+        try expectEqual(all.report.totalSignals, 6)
+        try expectEqual(all.allCount, 2)
+        try expectEqual(all.categoryCounts, [.request: 1, .mention: 1])
+        for category in OpportunityCategory.allCases {
+            let subset = selection(category)
+            try expectEqual(subset.categoryCounts, all.categoryCounts)
+            try expectEqual(subset.matches, all.matches.filter { $0.category == category })
+            try expectEqual(subset.matches.count, all.categoryCounts[category, default: 0])
+        }
+        try expect(ResearchExporter.opportunityReportCSV(all.report).contains("Please add subtitles @other"),
+                   "Topic export dropped a quote hidden by the search and entity filters")
     }
 }

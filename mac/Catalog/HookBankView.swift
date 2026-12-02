@@ -10,6 +10,68 @@ private enum HookBankTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+struct HookBankOpportunities {
+    let topics: [String]
+    let topic: String?
+    let report: OpportunityAnalysisReport
+    let entity: String?
+    let entityChoices: [MentionEntityRollup]
+    let categoryCounts: [OpportunityCategory: Int]
+    let allCount: Int
+    let matches: [OpportunityCommentMatch]
+
+    init(library: Library, selectedTopic: String?, selectedEntity: String?, category: OpportunityCategory?, search: String) {
+        let choices = library.videos.searchTermChoices
+        topics = choices
+        topic = selectedTopic.flatMap { selected in
+            let key = AnalyticsCore.normalizedTerm(selected)
+            return choices.first { AnalyticsCore.normalizedTerm($0) == key }
+        }
+        report = CommentOpportunityAnalyzer.analyze(videos: library.researchVideos(for: topic),
+            customKeywords: library.opportunityKeywords, selectedTopic: topic)
+        let selected = report.mentionRollup.first { $0.id == selectedEntity }
+        entity = selected?.id
+        var leaders = Array(report.mentionRollup.prefix(16))
+        if let selected, !leaders.contains(where: { $0.id == selected.id }) { leaders.append(selected) }
+        entityChoices = leaders
+        let filtered = report.filteredMatches(category: nil, entity: entity, search: search)
+        allCount = filtered.count
+        categoryCounts = filtered.reduce(into: [:]) { $0[$1.category, default: 0] += 1 }
+        matches = category.map { selected in filtered.filter { $0.category == selected } } ?? filtered
+    }
+}
+
+struct HookBankFeedback<Value> {
+    private(set) var value: Value?
+    private(set) var id: UUID?
+
+    mutating func show(_ value: Value) {
+        self.value = value
+        id = UUID()
+    }
+
+    mutating func expire(_ receipt: UUID) {
+        if id == receipt {
+            value = nil
+            id = nil
+        }
+    }
+}
+
+enum HookBankCopyTarget: Equatable {
+    case comment(PostKey, String)
+    case opportunity(String)
+}
+
+enum HookBankCopyResult: Equatable {
+    case copied(HookBankCopyTarget)
+    case failed(HookBankCopyTarget)
+
+    init(text: String, target: HookBankCopyTarget, write: (String) -> Bool) {
+        self = write(text) ? .copied(target) : .failed(target)
+    }
+}
+
 struct HookBankView: View {
     let library: Library
     let onOpenVideo: (Video) -> Void
@@ -22,17 +84,13 @@ struct HookBankView: View {
     @State private var selectedOpportunityCategory: OpportunityCategory? = nil
     @State private var selectedEntityFilter: String? = nil
     @State private var searchText = ""
-    @State private var copiedCommentID: String? = nil
-    @State private var exportStatus: String? = nil
+    @State private var copyFeedback = HookBankFeedback<HookBankCopyResult>()
+    @State private var exportFeedback = HookBankFeedback<String>()
 
     private var hookVideos: [Video] {
         library.videos.filter {
             $0.hookType != nil || $0.parsedDeconstruction != nil || $0.ctaText != nil || $0.brand != nil
         }
-    }
-
-    private var allTopics: [String] {
-        library.videos.searchTermChoices
     }
 
     private var allHookTypes: [String] {
@@ -42,15 +100,15 @@ struct HookBankView: View {
         return Array(Set(types)).sorted()
     }
 
-    private var filteredHookVideos: [Video] {
+    private func filteredHookVideos(for topic: String?) -> [Video] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return hookVideos.filter { v in
-            if let selectedTopic, !v.hasSearchTerm(selectedTopic) { return false }
+            if let topic, !v.hasSearchTerm(topic) { return false }
             let hType = v.hookType ?? v.parsedDeconstruction?.hookType
             if let selectedHookType, hType?.caseInsensitiveCompare(selectedHookType) != .orderedSame { return false }
             if q.isEmpty { return true }
             let haystack = [
-                v.name, v.handle.rawValue, v.brand ?? "", hType ?? "", v.ctaText ?? "",
+                v.name, v.handle.display, v.brand ?? "", hType ?? "", v.ctaText ?? "",
                 v.parsedDeconstruction?.hookSummary ?? "",
                 v.parsedDeconstruction?.marketingAngle ?? "",
                 v.parsedDeconstruction?.onScreenHookText.joined(separator: " ") ?? "",
@@ -60,12 +118,12 @@ struct HookBankView: View {
         .sorted { ($0.views ?? -1) > ($1.views ?? -1) }
     }
 
-    private var filteredComments: [(video: Video, comment: SavedComment)] {
+    private func filteredComments(for topic: String?) -> [(video: Video, comment: SavedComment)] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         var results: [(video: Video, comment: SavedComment)] = []
-        for video in library.researchVideos(for: selectedTopic) {
+        for video in library.researchVideos(for: topic) {
             for comment in video.usableComments {
-                if !q.isEmpty && !comment.text.lowercased().contains(q) && !video.handle.canonical.contains(q) {
+                if !q.isEmpty && !comment.text.lowercased().contains(q) && !video.handle.display.lowercased().contains(q) {
                     continue
                 }
                 results.append((video: video, comment: comment))
@@ -75,12 +133,11 @@ struct HookBankView: View {
     }
 
     var body: some View {
-        let report = CommentOpportunityAnalyzer.analyze(
-            videos: library.researchVideos(for: selectedTopic),
-            customKeywords: library.opportunityKeywords,
-            selectedTopic: selectedTopic
-        )
-        let matches = report.filteredMatches(category: selectedOpportunityCategory, entity: selectedEntityFilter, search: searchText)
+        let opportunities = HookBankOpportunities(library: library, selectedTopic: selectedTopic,
+            selectedEntity: selectedEntityFilter, category: selectedOpportunityCategory, search: searchText)
+        let report = opportunities.report
+        let hooks = filteredHookVideos(for: opportunities.topic)
+        let comments = filteredComments(for: opportunities.topic)
         return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(alignment: .bottom, spacing: 12) {
@@ -99,18 +156,18 @@ struct HookBankView: View {
                                     { ResearchExporter.opportunityReportCSV(report) },
                                     defaultFilename: "opportunities.csv", fileType: .commaSeparatedText
                                 ) {
-                                    flashExportStatus("Exported \(name).")
+                                    exportFeedback.show("Exported \(name).")
                                 }
                             }
                             .buttonStyle(SwissOutlineButtonStyle(compact: true))
 
                             Button("Export topic Markdown") {
-                                let label = selectedTopic ?? "All Niches"
+                                let label = opportunities.topic ?? "All Niches"
                                 if let name = ResearchExporter.saveText(
                                     { ResearchExporter.opportunityReportMarkdown(report, scopeLabel: label) },
                                     defaultFilename: "opportunities.md", fileType: .plainText
                                 ) {
-                                    flashExportStatus("Exported \(name).")
+                                    exportFeedback.show("Exported \(name).")
                                 }
                             }
                             .buttonStyle(SwissOutlineButtonStyle(compact: true))
@@ -128,14 +185,14 @@ struct HookBankView: View {
                 HStack(alignment: .bottom, spacing: 16) {
                     SwissUnderlineTabs(
                         items: [
-                            SwissUnderlineTabItem(HookBankTab.hooks, label: "Deconstructed Hooks", count: filteredHookVideos.count),
-                            SwissUnderlineTabItem(HookBankTab.opportunities, label: "Opportunities", count: matches.count),
-                            SwissUnderlineTabItem(HookBankTab.voc, label: "Voice of Customer", count: filteredComments.count),
+                            SwissUnderlineTabItem(HookBankTab.hooks, label: "Deconstructed Hooks", count: hooks.count),
+                            SwissUnderlineTabItem(HookBankTab.opportunities, label: "Opportunities", count: opportunities.matches.count),
+                            SwissUnderlineTabItem(HookBankTab.voc, label: "Voice of Customer", count: comments.count),
                         ],
                         selection: $activeTab
                     )
                     Spacer()
-                    if let exportStatus {
+                    if let exportStatus = exportFeedback.value {
                         Text(exportStatus)
                             .font(SwissFont.micro)
                             .foregroundStyle(SwissColor.positive)
@@ -143,10 +200,10 @@ struct HookBankView: View {
                             .transition(SwissMotion.transition(reduceMotion: reduceMotion))
                     }
                     HStack(spacing: 8) {
-                        if !allTopics.isEmpty {
-                            Picker("Topic", selection: $selectedTopic) {
+                        if !opportunities.topics.isEmpty {
+                            Picker("Topic", selection: Binding(get: { opportunities.topic }, set: { selectedTopic = $0 })) {
                                 Text("All topics").tag(String?.none)
-                                ForEach(allTopics, id: \.self) { Text($0).tag(Optional($0)) }
+                                ForEach(opportunities.topics, id: \.self) { Text($0).tag(Optional($0)) }
                             }
                             .labelsHidden()
                             .controlSize(.small)
@@ -172,7 +229,7 @@ struct HookBankView: View {
             SwissHairline()
 
             if activeTab == .hooks {
-                if filteredHookVideos.isEmpty {
+                if hooks.isEmpty {
                     emptyState(
                         kicker: "NO HOOKS YET",
                         title: "No deconstructed or tagged hooks yet",
@@ -189,7 +246,7 @@ struct HookBankView: View {
                                 Text("").frame(width: 54, alignment: .trailing)
                             }
 
-                            ForEach(filteredHookVideos) { video in
+                            ForEach(hooks) { video in
                                 let decon = video.parsedDeconstruction
                                 let hookLabel = video.hookType ?? decon?.hookType
                                 let cta = video.ctaText ?? decon?.cta
@@ -274,9 +331,9 @@ struct HookBankView: View {
                     }
                 }
             } else if activeTab == .opportunities {
-                opportunitiesTabBody(report: report, matches: matches)
+                opportunitiesTabBody(opportunities)
             } else {
-                if filteredComments.isEmpty {
+                if comments.isEmpty {
                     emptyState(
                         kicker: "NO COMMENTS YET",
                         title: "No mined comments yet",
@@ -285,7 +342,7 @@ struct HookBankView: View {
                 } else {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 12) {
-                            ForEach(Array(filteredComments.prefix(100).enumerated()), id: \.offset) { _, entry in
+                            ForEach(Array(comments.prefix(100).enumerated()), id: \.offset) { _, entry in
                                 HStack(alignment: .top, spacing: 12) {
                                     Rectangle()
                                         .fill(SwissColor.hairline)
@@ -322,28 +379,7 @@ struct HookBankView: View {
                                         }
                                         .buttonStyle(SwissOutlineButtonStyle(compact: true))
                                     }
-                                    let isCopied = copiedCommentID == entry.comment.id
-                                    Button {
-                                        NSPasteboard.general.clearContents()
-                                        NSPasteboard.general.setString(entry.comment.text, forType: .string)
-                                        let id = entry.comment.id
-                                        withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
-                                            copiedCommentID = id
-                                        }
-                                        Task { @MainActor in
-                                            try? await Task.sleep(for: .milliseconds(1600))
-                                            if copiedCommentID == id {
-                                                withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
-                                                    copiedCommentID = nil
-                                                }
-                                            }
-                                        }
-                                    } label: {
-                                        Text(isCopied ? "Copied" : "Copy")
-                                            .frame(minWidth: 42)
-                                            .contentTransition(.opacity)
-                                    }
-                                    .buttonStyle(SwissOutlineButtonStyle(active: isCopied, compact: true))
+                                    copyButton(entry.comment.text, target: .comment(entry.video.postKey, entry.comment.id))
                                 }
                                 .padding(.vertical, 4)
                                 .swissRowHover()
@@ -361,20 +397,45 @@ struct HookBankView: View {
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         .background(SwissColor.canvas)
         .navigationTitle("Hook & Opportunity Bank")
-        .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: exportStatus)
-    }
-
-    private func flashExportStatus(_ message: String) {
-        exportStatus = message
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(3000))
-            if exportStatus == message {
-                exportStatus = nil
+        .onChange(of: opportunities.topic, initial: true) { _, topic in selectedTopic = topic }
+        .onChange(of: opportunities.entity, initial: true) { _, entity in selectedEntityFilter = entity }
+        .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: exportFeedback.id)
+        .task(id: exportFeedback.id) { [receipt = exportFeedback.id] in
+            guard let receipt else { return }
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            exportFeedback.expire(receipt)
+        }
+        .task(id: copyFeedback.id) { [receipt = copyFeedback.id] in
+            guard let receipt else { return }
+            do { try await Task.sleep(for: .milliseconds(1600)) } catch { return }
+            withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
+                copyFeedback.expire(receipt)
             }
         }
     }
 
-    private func opportunitiesTabBody(report: OpportunityAnalysisReport, matches: [OpportunityCommentMatch]) -> some View {
+    private func copyButton(_ text: String, target: HookBankCopyTarget) -> some View {
+        let copied = copyFeedback.value == .copied(target)
+        let failed = copyFeedback.value == .failed(target)
+        return Button {
+            let result = HookBankCopyResult(text: text, target: target) {
+                NSPasteboard.general.clearContents()
+                return NSPasteboard.general.setString($0, forType: .string)
+            }
+            withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
+                copyFeedback.show(result)
+            }
+        } label: {
+            Text(copied ? "Copied" : failed ? "Retry copy" : "Copy")
+                .frame(minWidth: 42)
+                .contentTransition(.opacity)
+        }
+        .buttonStyle(SwissOutlineButtonStyle(active: copied, compact: true))
+    }
+
+    private func opportunitiesTabBody(_ opportunities: HookBankOpportunities) -> some View {
+        let report = opportunities.report
+        let matches = opportunities.matches
         return Group {
             if report.totalSignals == 0 {
                 emptyState(
@@ -386,14 +447,14 @@ struct HookBankView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
                         SwissFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-                            Button("All (\(report.totalSignals))") {
+                            Button("All (\(opportunities.allCount))") {
                                 withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
                                     selectedOpportunityCategory = nil
                                 }
                             }
                             .buttonStyle(SwissOutlineButtonStyle(active: selectedOpportunityCategory == nil, compact: true))
                             ForEach(OpportunityCategory.allCases) { category in
-                                Button("\(category.rawValue) (\(report.matches(for: category).count))") {
+                                Button("\(category.rawValue) (\(opportunities.categoryCounts[category, default: 0]))") {
                                     withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
                                         selectedOpportunityCategory = (selectedOpportunityCategory == category) ? nil : category
                                     }
@@ -406,7 +467,7 @@ struct HookBankView: View {
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack(spacing: 8) {
                                     SwissKicker("Competitor & Product Mentions Leaderboard")
-                                    if selectedEntityFilter != nil {
+                                    if opportunities.entity != nil {
                                         Button("Clear filter") {
                                             withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
                                                 selectedEntityFilter = nil
@@ -421,8 +482,8 @@ struct HookBankView: View {
                                 .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: selectedEntityFilter)
 
                                 SwissFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-                                    ForEach(report.mentionRollup.prefix(16)) { entity in
-                                        let isSelected = selectedEntityFilter == entity.id
+                                    ForEach(opportunities.entityChoices) { entity in
+                                        let isSelected = opportunities.entity == entity.id
                                         let painTag = entity.frustrationCount > 0 ? " · \(entity.frustrationCount) pain" : ""
                                         let reqTag = entity.requestCount > 0 ? " · \(entity.requestCount) req" : ""
                                         Button("\(entity.displayName) · \(entity.mentionCount)\(painTag)\(reqTag)") {
@@ -461,7 +522,6 @@ struct HookBankView: View {
                                     case .request: SwissColor.caution
                                     case .mention: SwissColor.positive
                                     }
-                                    let isCopied = copiedCommentID == match.id
 
                                     HStack(alignment: .top, spacing: 12) {
                                         Rectangle()
@@ -507,27 +567,7 @@ struct HookBankView: View {
                                                 Button("View") { onOpenVideo(video) }
                                                     .buttonStyle(SwissOutlineButtonStyle(compact: true))
                                             }
-                                            Button {
-                                                NSPasteboard.general.clearContents()
-                                                NSPasteboard.general.setString(match.commentText, forType: .string)
-                                                let id = match.id
-                                                withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
-                                                    copiedCommentID = id
-                                                }
-                                                Task { @MainActor in
-                                                    try? await Task.sleep(for: .milliseconds(1600))
-                                                    if copiedCommentID == id {
-                                                        withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
-                                                            copiedCommentID = nil
-                                                        }
-                                                    }
-                                                }
-                                            } label: {
-                                                Text(isCopied ? "Copied" : "Copy")
-                                                    .frame(minWidth: 42)
-                                                    .contentTransition(.opacity)
-                                            }
-                                            .buttonStyle(SwissOutlineButtonStyle(active: isCopied, compact: true))
+                                            copyButton(match.commentText, target: .opportunity(match.id))
                                         }
                                     }
                                     .padding(.vertical, 8)

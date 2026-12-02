@@ -156,7 +156,7 @@ enum ResearchExporter {
     }
 
     static func opportunityReportCSV(_ report: OpportunityAnalysisReport) -> String {
-        var lines = ["Category,Trigger,Entities,Topic,Creator,Video,Likes,Comment"]
+        var lines = ["Category,Trigger,Entities,Topic,Creator,Video,Likes,Comment,Comment Author"]
         for match in report.allMatches {
             let row = [
                 match.category.rawValue,
@@ -167,6 +167,7 @@ enum ResearchExporter {
                 match.videoTitle,
                 match.likes.map(String.init) ?? "",
                 match.commentText,
+                match.author ?? "",
             ].map(csvEscape).joined(separator: ",")
             lines.append(row)
         }
@@ -200,7 +201,9 @@ enum ResearchExporter {
             lines.append("")
             for m in items.prefix(30) {
                 let topicTag = m.videoTopic.map { " [\(inlineText($0))]" } ?? ""
-                lines.append("- \(codeSpan(m.matchedTrigger)) \"\(inlineText(m.commentText))\" — *@\(inlineText(m.videoHandle.rawValue))*\(topicTag)")
+                let author = m.author?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let byline = author.isEmpty ? "" : " by *\(inlineText(author))*"
+                lines.append("- \(codeSpan(m.matchedTrigger)) \"\(inlineText(m.commentText))\"\(byline) on *@\(inlineText(m.videoHandle.rawValue))*\(topicTag)")
             }
             lines.append("")
         }

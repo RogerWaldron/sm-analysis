@@ -921,3 +921,15 @@ Verify the repaired paths with local provider fixtures, temporary SQLite catalog
 | FP-635 | Normalize apostrophes and whitespace for comparison and reuse that input across trigger categories. Test typographic equivalents, custom precedence, the reported trigger and the original quote. |
 | FP-636 | Track recognized name ranges during extraction, normalize interword spacing and skip a suffix match already covered by a handle or usage name. Verify a separate occurrence still counts and inspect rollups and brief mentions. |
 | FP-637 | Validate complete handle and product tokens, including both words of a usage name, before publishing an ASCII identity. Test overlong and non-ASCII tokens alongside valid dotted names and boundary lengths. |
+
+## Hook Bank opportunity filters and export at aee04df
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-638 | Resolve the entity against the current topic. Keep a still-valid selection visible below the usual leaderboard cutoff and clear a missing entity. Exercise topic replacement, empty rollups and rank 17. |
+| FP-639 | Append the comment author to CSV and distinguish commenter from source account in Markdown. Export known, missing and punctuated authors while preserving column order and escaping. |
+| FP-640 | Include the displayed creator handle in the shared search paths. Check bare and prefixed searches for a creator whose handle appears only in the attribution. |
+| FP-641 | Resolve the selected topic using normalized catalog identity before applying it to the picker, rows and exports. Test renamed casing, removal and distinct normalized terms. |
+| FP-642 | Give copy and export feedback independent receipt identities and expire only the current receipt. Include the post in raw-comment copy identity. Simulate repeated actions and cross-post ID reuse. |
+| FP-643 | Use the pasteboard acknowledgement to choose the row feedback. Exercise success, failed repeat and retry. |
+| FP-644 | Count categories after entity and search filtering and before category selection. Test switching categories and check that CSV still contains the full topic. |

@@ -2644,3 +2644,54 @@ The scoped review traced dashboard and Hook Bank calls through the saved-comment
 | FP-637 | The original extractor published “Caf” from “Café”. The regression checks complete tokens for non-ASCII and overlong names, including an overlong second word, and verifies valid dotted names and the supported maximum length. [Entity extraction](../../../mac/Catalog/CommentMiner.swift#L235) · [Token regression](../../../tests/CatalogMutationTests.swift#L5654) |
 
 FP-634 through FP-637 are verified. Each regression group failed against the original classifier. All 344 Swift catalog tests passed on the final implementation, and the macOS app built and passed strict code-signature verification. Verification used decoded saved comments, filtered reports and deterministic brief content. Live scraping and manual UI interaction were outside the scope of this pass.
+
+## Hook Bank opportunity filters and export at aee04df
+
+This pass traces the Hook Bank topic, category, entity and search controls through visible matches, export content and save feedback.
+
+**FP-638 · Open.** A selected entity survives a topic or catalog change even when it disappears from the 16 selectable leaderboard entries. If the new topic has requests and no entities, those requests disappear and the entity control is hidden. Reconcile the selection with the displayed entity choices before filtering.
+
+**FP-639 · Open.** The Markdown export puts the source video's handle immediately after a quoted customer statement. A quote written by “viewer” on “@creator” reads as though the creator said it. The CSV identifies the video creator but drops the available comment author. Carry both roles through the two topic exports, including comments whose author is unknown.
+
+**FP-640 · Open.** The opportunity rows display “on @maker”, but their search predicate checks the handle without its sigil. Searching the displayed “@maker” hides the row unless that text also appears in the comment or another field. The shared search field has the same mismatch in the hooks and raw-comments tabs.
+
+**FP-641 · Open.** The topic picker stores its display spelling. If a reload removes the selected topic or changes its spelling, the old value is no longer a picker tag. The stale value can leave the bank empty or appear as the wrong topic label in an export. Resolve against current choices using the catalog's term identity.
+
+**FP-642 · Open.** Export success and copy feedback expire by comparing the displayed filename or row ID. A first timer can erase a second confirmation for the same target. Raw-comment rows also compare comment IDs without the post, so copying one can mark two rows copied. Use a distinct confirmation per action and the post-qualified comment identity.
+
+**FP-643 · Open.** Both Copy actions ignore the pasteboard write result and display “Copied” after a failed write. Base confirmation on the actual write result. A failed repeat must also clear the previous success for that row.
+
+**FP-644 · Open.** The category buttons count the full topic while clicking a category applies the entity and search filters too. A request button can advertise two results and open an empty list. Derive the button counts from matches to the active entity and query, before selecting the category. Keep the topic export based on the full report.
+
+The scoped inspection is complete. The category, entity and search controls drill into a topic, while the explicitly labeled exports consume its full report (FP-367). The save dialog already distinguishes cancellation and write failure. FP-638–641 and FP-644 concern composition between picker choices, predicates and export fields. FP-642–643 concern the view-owned confirmation lifetime.
+
+| Confirmation event | Result |
+| --- | --- |
+| Successful export or copy | Show a fresh receipt for that action. |
+| Rejected copy | Show failure for the affected row. |
+| Current receipt expires | Clear that confirmation. |
+| Earlier receipt expires | Preserve the current confirmation. |
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Showing: action result
+    Showing --> Showing: new result or obsolete expiry
+    Showing --> Idle: current expiry
+```
+
+The diagram describes the planned copy and export feedback transitions. The notices are independent. Hook deconstruction and comment collection are outside this pass.
+
+### Verification
+
+| Finding | Verified result |
+| --- | --- |
+| FP-638 | A selected entity in 17th place remains visible and filters to its own request. Switching to a topic with one request and no entities clears the selection and shows that request. [Projection](../../../mac/Catalog/HookBankView.swift#L13) · [Regression](../../../tests/CatalogMutationTests.swift#L5669) |
+| FP-639 | The test wrote both exports to disk and read them back. CSV preserves the existing eight columns and appends the comment author. Markdown distinguishes the named commenter from @Maker and identifies only the source account for an anonymous quote. Quotes, commas and Markdown punctuation survive. [Exports](../../../mac/Catalog/ResearchExporter.swift#L158) · [File regression](../../../tests/CatalogMutationTests.swift#L5690) |
+| FP-640 | Bare, mixed-case and prefixed searches return the source creator's request. An absent handle returns no match. The hooks and raw-comments predicates also search the displayed handle. [Shared search bindings](../../../mac/Catalog/HookBankView.swift#L103) · [Opportunity regression](../../../tests/CatalogMutationTests.swift#L5714) |
+| FP-641 | A stored selection of “ maße ” resolves to the current “Maße” picker tag and report topic, including a post retained through membership. “Masse” selects the other post. Removing the selected topic restores the all-topic result. [Projection](../../../mac/Catalog/HookBankView.swift#L23) · [Regression](../../../tests/CatalogMutationTests.swift#L5723) |
+| FP-642 | Earlier copy and export expirations leave repeat confirmations visible. Expiring the latest copy leaves the export confirmation intact. Raw comment IDs repeated across platforms identify distinct copy targets. [Confirmation state](../../../mac/Catalog/HookBankView.swift#L44) · [Regression](../../../tests/CatalogMutationTests.swift#L5740) |
+| FP-643 | For each kind of copy row, three presses submitted the original quote three times. The injected writer returned success, failure and success. Feedback followed each result, including the failed repeat. [Copy button](../../../mac/Catalog/HookBankView.swift#L417) · [Regression](../../../tests/CatalogMutationTests.swift#L5763) |
+| FP-644 | An entity and text query narrowed six signals to two. Each category's count agreed with the rows produced by selecting it, including a category with zero results. The topic CSV still included the other creator's quote. [Category controls](../../../mac/Catalog/HookBankView.swift#L436) · [Regression](../../../tests/CatalogMutationTests.swift#L5778) |
+
+FP-638 through FP-644 are verified. All 351 Swift catalog tests passed. The macOS app built and passed strict code-signature verification. Tests used real export files, an injected clipboard writer and explicit receipt-expiry events. Native picker interaction, the system pasteboard and elapsed display time were checked in source only.

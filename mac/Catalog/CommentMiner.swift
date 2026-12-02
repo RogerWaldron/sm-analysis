@@ -99,7 +99,7 @@ struct OpportunityAnalysisReport: Equatable, Sendable {
             if q.isEmpty { return true }
             return match.commentText.lowercased().contains(q)
                 || match.matchedTrigger.lowercased().contains(q)
-                || match.videoHandle.canonical.contains(q)
+                || match.videoHandle.display.lowercased().contains(q)
                 || (match.videoTopic?.lowercased().contains(q) == true)
                 || match.mentionedEntities.contains { $0.lowercased().contains(q) }
         }

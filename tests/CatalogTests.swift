@@ -138,6 +138,13 @@ actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Hook Bank entity selection follows the topic leaderboard", testHookBankEntitySelection),
+            ("Topic exports retain customer quote attribution", testHookBankQuoteAttribution),
+            ("Creator searches accept displayed handles", testHookBankCreatorSearch),
+            ("Hook Bank topic choices survive refresh", testHookBankTopicChoices),
+            ("Repeated copy and export confirmations", testHookBankFeedbackExpiry),
+            ("Hook Bank copy follows the pasteboard result", testHookBankCopyReceipt),
+            ("Hook Bank category counts follow active filters", testHookBankCategoryCounts),
             ("Research export save, cancellation and failure", testResearchSaveOutcomes),
             ("Exact scorecard medians and measured ad shares", testResearchScorecardCSV),
             ("CSV preserves delimiters with combining marks", testResearchCSVCombiningMarks),
