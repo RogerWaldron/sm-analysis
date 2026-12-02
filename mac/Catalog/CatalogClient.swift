@@ -193,19 +193,10 @@ enum CreatorAccountCommand {
     }
 }
 
-enum CreatorOutreachEdit {
+enum CreatorOutreachEdit: Sendable {
     case stage(CreatorOutreachStatus)
     case notes(String)
     case contacted(subject: String)
-
-    func arguments(for creatorID: String) -> [String] {
-        let command = ["set-outreach", creatorID]
-        switch self {
-        case .stage(let status): return command + ["--status", status.rawValue]
-        case .notes(let text): return command + ["--notes=\(text)"]
-        case .contacted(let subject): return command + ["--status", "contacted", "--notes-if-empty=DM drafted: \(subject)"]
-        }
-    }
 }
 
 /// Imperative shell boundary for all typed Rust CLI & temp-file JSON operations.
@@ -233,6 +224,26 @@ enum CatalogClient {
         defer { try? FileManager.default.removeItem(at: file) }
         try data.write(to: file)
         return try await operation(file)
+    }
+
+    static func updateOutreach(_ edit: CreatorOutreachEdit, for creatorID: String, runner: CLICommandRunner) async throws {
+        struct Update: Encodable {
+            let creatorID: String
+            var status: String?
+            var notes: String?
+            var notesIfEmpty: String?
+        }
+        var update = Update(creatorID: creatorID)
+        switch edit {
+        case .stage(let status): update.status = status.rawValue
+        case .notes(let text): update.notes = text
+        case .contacted(let subject):
+            update.status = CreatorOutreachStatus.contacted.rawValue
+            update.notesIfEmpty = "DM drafted: \(subject)"
+        }
+        try await withTempJSONFile(update) { file in
+            _ = try await runner(["edit-outreach", file.path])
+        }
     }
 
     static func fetchLibrary(

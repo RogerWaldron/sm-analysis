@@ -1088,3 +1088,13 @@ FP-679 verification refinement: seed the shorter YouTube ID “clip” using the
 | FP-722 | Render the topic editor independently of ranked videos and comment availability. | Manage and list rules on a real catalog with no videos. Check that the dashboard mounts the editor outside the video and comment guards. |
 
 FP-720 verification amendment. Foundation Process normalizes argument strings on macOS. Add a JSON-file edit command carrying the complete stored key and action, sharing validation and SQL with the original commands. Exercise both byte spellings through the real app runner and read back each removal. Keep the original commands available to shell callers.
+
+## Outreach note editing at 6791ee7
+
+| Finding | Repair | Verification |
+| --- | --- | --- |
+| FP-723 | Carry app outreach edits through a temporary JSON file and route the existing shell command and app command to the same atomic writer. Preserve foreground admission, post-write refresh and contact-specific warnings. | Save accents in both forms, embedded NUL and option-like text. Compare the reloaded UTF-8 bytes for notes and generated contact notes. Check direct CLI compatibility. |
+| FP-724 | Use Rust's Unicode whitespace predicate when evaluating the existing note inside the conditional SQL update. | Seed legacy blank and nonblank rows directly in SQLite. Mark contacted and retry through the CLI and verify the first subject and any existing meaningful text. |
+| FP-725 | Compare the draft and persisted spelling by UTF-8, including the observed SwiftUI change key. | Replace each accent spelling with the other and verify a reload of the old spelling leaves the editor dirty until the exact write arrives. |
+| FP-726 | Use the writer's Unicode scalar trim rule when reconciling and keep a submitted edit until a matching projection arrives. | Submit a zero-width-space suffix, reject the write, refresh a different value, retry and verify acknowledgement against the saved text. |
+| FP-727 | Derive the pending write from the normalized draft and current displayed note. Use the same decision for Return and Save CRM. | Correct a loaded note independently, submit padding around the old value and verify no command ran and the correction survives. Exercise a real edit and explicit clear. |

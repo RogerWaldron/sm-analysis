@@ -138,6 +138,10 @@ actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Outreach notes and contact subjects preserve UTF-8", testOutreachTextRoundTrip),
+            ("CRM edits acknowledge the exact saved spelling", testOutreachDraftExactSpelling),
+            ("Rejected CRM notes retain a zero-width-space suffix", testOutreachDraftRejectedSuffix),
+            ("Padding-only CRM edits preserve intervening writes", testOutreachPaddingPreservesConcurrentNote),
             ("Keyword editor retains rejected drafts", testTriggerDraftRetry),
             ("Keyword writes distinguish save from refresh", testTriggerWriteOutcomes),
             ("Keyword feedback belongs to its topic", testTriggerTopicCompletion),

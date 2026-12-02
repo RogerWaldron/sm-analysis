@@ -406,7 +406,7 @@ struct CatalogView: View {
             CreatorPipelineView(
                 library: library,
                 onOpenCreator: { navigate(to: .creator($0)) },
-                onChangeStage: { id, stage in run(CreatorOutreachEdit.stage(stage).arguments(for: id)) },
+                onChangeStage: { id, stage in store.updateOutreach(.stage(stage), for: id, onReloaded: pruneStaleFilters) },
                 onMarkContacted: { id, subject in try await store.markCreatorContacted(id, subject: subject) }
             )
         case .hookBank:
@@ -620,7 +620,7 @@ struct CatalogView: View {
                     CreatorCRMHeader(
                         creator: creator,
                         videos: library.videos.filter { $0.creatorId == creator.id },
-                        onUpdateOutreach: { edit in run(edit.arguments(for: creator.id)) },
+                        onUpdateOutreach: { edit in store.updateOutreach(edit, for: creator.id, onReloaded: pruneStaleFilters) },
                         onLinkPlatform: {
                             activeSheet = .linkAccount(creator)
                         },

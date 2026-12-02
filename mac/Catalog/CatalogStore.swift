@@ -152,6 +152,26 @@ final class CatalogStore {
 
     @discardableResult
     func run(_ command: [String] = [], onReloaded: (@MainActor () -> Void)? = nil) -> Task<Void, Never>? {
+        startCatalogTask { store in
+            if command.isEmpty {
+                try await store.reload()
+                onReloaded?()
+            } else {
+                try await store.performCatalogChange(command) { onReloaded?() }
+            }
+        }
+    }
+
+    @discardableResult
+    func updateOutreach(_ edit: CreatorOutreachEdit, for creatorID: String,
+                        onReloaded: @escaping @MainActor () -> Void = {}) -> Task<Void, Never>? {
+        startCatalogTask { store in
+            try await CatalogClient.updateOutreach(edit, for: creatorID, runner: store.cliRunner)
+            await store.reloadAfterCatalogWrite(onReloaded: onReloaded)
+        }
+    }
+
+    private func startCatalogTask(_ operation: @escaping @MainActor (CatalogStore) async throws -> Void) -> Task<Void, Never>? {
         guard !loadState.isBusy else { return nil }
         loadState = loadState.isLoaded ? .busy(nil) : .initialLoading
         let task = Task { [weak self] in
@@ -168,12 +188,7 @@ final class CatalogStore {
                 }
             }
             do {
-                if command.isEmpty {
-                    try await self.reload()
-                    onReloaded?()
-                } else {
-                    try await self.performCatalogChange(command) { onReloaded?() }
-                }
+                try await operation(self)
             } catch {
                 if !(error is CancellationError) { self.error = error.localizedDescription }
             }
@@ -757,7 +772,7 @@ final class CatalogStore {
     }
 
     func markCreatorContacted(_ id: String, subject: String) async throws {
-        _ = try await cliRunner(CreatorOutreachEdit.contacted(subject: subject).arguments(for: id))
+        try await CatalogClient.updateOutreach(.contacted(subject: subject), for: id, runner: cliRunner)
         do {
             try await Task { try await reload() }.value
         } catch {

@@ -409,15 +409,9 @@ enum CatalogCommand {
         platform: Platform,
     },
     /// Update a creator's UGC outreach CRM status and notes.
-    SetOutreach {
-        creator_id: String,
-        #[arg(long, value_enum, required_unless_present = "notes")]
-        status: Option<OutreachStatus>,
-        #[arg(long, conflicts_with = "notes_if_empty")]
-        notes: Option<String>,
-        #[arg(long)]
-        notes_if_empty: Option<String>,
-    },
+    SetOutreach(OutreachUpdate),
+    /// Apply an outreach update from a UTF-8 JSON file.
+    EditOutreach { file: PathBuf },
     /// Save marketing metadata (brand, format, hook, CTA, deconstruction JSON) for a video or ad.
     TagVideo {
         post_id: String,
@@ -1027,6 +1021,36 @@ struct SyncWindowReport {
 
 const TOP_VISIBLE_RANK: i64 = 50;
 const TOP_TRACKED_RANK: i64 = 100;
+
+#[derive(Args, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct OutreachUpdate {
+    #[serde(rename = "creatorID")]
+    creator_id: String,
+    #[arg(long, value_enum, required_unless_present = "notes")]
+    status: Option<OutreachStatus>,
+    #[arg(long, conflicts_with = "notes_if_empty")]
+    notes: Option<String>,
+    #[arg(long)]
+    notes_if_empty: Option<String>,
+}
+
+impl OutreachUpdate {
+    fn apply(&self, db: &Connection) -> Result<()> {
+        ensure!(self.status.is_some() || self.notes.is_some(), "expected outreach status or notes");
+        ensure!(self.notes.is_none() || self.notes_if_empty.is_none(), "conflicting note edits");
+        let updated = db.execute(
+            "UPDATE creator SET outreach_status=COALESCE(?1, outreach_status),
+                outreach_notes=CASE WHEN ?2 IS NOT NULL THEN NULLIF(?2,'')
+                    WHEN ?3 IS NOT NULL AND catalog_blank_note(outreach_notes) THEN NULLIF(?3,'')
+                    ELSE outreach_notes END WHERE id=?4",
+            params![self.status.map(OutreachStatus::as_str), self.notes.as_deref().map(str::trim),
+                self.notes_if_empty.as_deref().map(str::trim), self.creator_id],
+        )?;
+        ensure!(updated == 1, "unknown creator ID: {}", self.creator_id);
+        Ok(())
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -2523,6 +2547,9 @@ fn connect(path: &Path) -> Result<Connection> {
     }
     let mut db = Connection::open(path)?;
     db.busy_timeout(Duration::from_secs(5))?;
+    db.create_scalar_function("catalog_blank_note", 1, rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+        Ok(ctx.get::<Option<String>>(0)?.is_none_or(|text| text.trim().is_empty()))
+    })?;
     db.create_scalar_function("catalog_media_path", 1, rusqlite::functions::FunctionFlags::SQLITE_UTF8, |ctx| {
         Ok(ctx.get::<Option<String>>(0)?.map(|raw| media::file_location(Path::new(&raw))
             .and_then(|path| path.into_os_string().into_string().ok()).unwrap_or(raw)))
@@ -3256,22 +3283,8 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             let error = publish_pending_exports(&mut db).err().map(|e| e.to_string());
             println!("{}", serde_json::json!({"exportError":error}));
         }
-        CatalogCommand::SetOutreach {
-            creator_id,
-            status,
-            notes,
-            notes_if_empty,
-        } => {
-            let updated = db.execute(
-                "UPDATE creator SET outreach_status=COALESCE(?1, outreach_status),
-                    outreach_notes=CASE WHEN ?2 IS NOT NULL THEN NULLIF(?2,'')
-                        WHEN ?3 IS NOT NULL AND NULLIF(TRIM(outreach_notes),'') IS NULL THEN NULLIF(?3,'')
-                        ELSE outreach_notes END WHERE id=?4",
-                params![status.map(OutreachStatus::as_str), notes.as_deref().map(str::trim),
-                    notes_if_empty.as_deref().map(str::trim), creator_id],
-            )?;
-            ensure!(updated == 1, "unknown creator ID: {creator_id}");
-        }
+        CatalogCommand::SetOutreach(update) => update.apply(&db)?,
+        CatalogCommand::EditOutreach { file } => crate::read::<OutreachUpdate>(&file)?.apply(&db)?,
         CatalogCommand::TagVideo {
             post_id,
             platform,

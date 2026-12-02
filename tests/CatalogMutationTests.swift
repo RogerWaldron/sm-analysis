@@ -2032,18 +2032,18 @@ extension CatalogTests {
         try expectEqual(notes.edit, nil)
         try await withCatalog { store, sqlite in
             _ = try await sqlite(["track", "@alice"])
-            _ = try await sqlite(CreatorOutreachEdit.stage(.negotiating).arguments(for: "alice"))
-            _ = try await sqlite(CreatorOutreachEdit.notes("- revised rate").arguments(for: "alice"))
+            await store.updateOutreach(.stage(.negotiating), for: "alice")?.value
+            await store.updateOutreach(.notes("- revised rate"), for: "alice")?.value
             try await store.reload()
             try expectEqual(store.library.creators.first?.effectiveOutreach, .negotiating)
             try await store.markCreatorContacted("alice", subject: "First")
             try expectEqual(store.library.creators.first?.effectiveOutreach, .contacted)
             try expectEqual(store.library.creators.first?.outreachNotes, "- revised rate")
-            _ = try await sqlite(CreatorOutreachEdit.notes("").arguments(for: "alice"))
+            await store.updateOutreach(.notes(""), for: "alice")?.value
             try await store.markCreatorContacted("alice", subject: "Second")
             try await store.markCreatorContacted("alice", subject: "Retry")
             try expectEqual(store.library.creators.first?.outreachNotes, "DM drafted: Second")
-            _ = try await sqlite(CreatorOutreachEdit.stage(.active).arguments(for: "alice"))
+            await store.updateOutreach(.stage(.active), for: "alice")?.value
             try await store.reload()
             try expectEqual(store.library.creators.first?.outreachNotes, "DM drafted: Second")
         }
@@ -7195,7 +7195,7 @@ extension CatalogTests {
             catch { try expect(error.localizedDescription.contains("unknown creator"), error.localizedDescription) }
             try expectEqual(failing.error, nil)
             let commands = await calls.snapshot()
-            try expectEqual(commands, ["set-outreach", "library", "set-outreach"])
+            try expectEqual(commands, ["edit-outreach", "library", "edit-outreach"])
         }
     }
 
@@ -7385,12 +7385,12 @@ extension CatalogTests {
             try expect(unavailable.error?.contains("Catalog change saved") == true, "Missing tracking acknowledgement")
             unavailable.error = nil
             var refreshed = false
-            await unavailable.run(CreatorOutreachEdit.stage(.negotiating).arguments(for: "maker")) { refreshed = true }?.value
+            await unavailable.updateOutreach(.stage(.negotiating), for: "maker") { refreshed = true }?.value
             try expectEqual(refreshed, false)
             try expect(unavailable.error?.contains("Catalog change saved") == true, "Missing stage acknowledgement")
-            await unavailable.run(CreatorOutreachEdit.notes("rate").arguments(for: "missing"))?.value
+            await unavailable.updateOutreach(.notes("rate"), for: "missing")?.value
             try expect(unavailable.error?.contains("unknown creator") == true, "Expected a write rejection")
-            try expectEqual(await calls.snapshot(), ["set-tracking", "library", "set-outreach", "library", "set-outreach"])
+            try expectEqual(await calls.snapshot(), ["set-tracking", "library", "edit-outreach", "library", "edit-outreach"])
             try await reader.reload()
             let creator = try require(reader.library.creators.first)
             try expectEqual(creator.trackingSummary, "Content")

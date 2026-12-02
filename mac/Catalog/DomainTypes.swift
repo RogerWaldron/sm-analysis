@@ -1,6 +1,16 @@
 import Foundation
 import SwiftUI
 
+extension String {
+    /// Matches Rust str::trim at catalog write boundaries.
+    var trimmingUnicodeWhitespace: String {
+        let scalars = unicodeScalars
+        guard let first = scalars.firstIndex(where: { !$0.properties.isWhitespace }),
+              let last = scalars.lastIndex(where: { !$0.properties.isWhitespace }) else { return "" }
+        return String(scalars[first...last])
+    }
+}
+
 /// Supported social platforms as a strongly-typed domain value.
 enum Platform: String, CaseIterable, Codable, Hashable, Identifiable, Sendable {
     case tiktok

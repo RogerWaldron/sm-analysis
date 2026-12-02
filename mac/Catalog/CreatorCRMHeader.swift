@@ -6,11 +6,25 @@ struct CreatorNotesDraft {
     func text(saved: String?) -> String { edit ?? saved ?? "" }
 
     mutating func change(_ value: String, saved: String?) {
-        edit = value == (saved ?? "") ? nil : value
+        edit = value.utf8.elementsEqual((saved ?? "").utf8) ? nil : value
     }
 
-    mutating func reconcile(saved: String?) {
-        if edit?.trimmingCharacters(in: .whitespacesAndNewlines) == (saved ?? "") { edit = nil }
+    func pendingWrite(saved: String?) -> String? {
+        guard let value = edit?.trimmingUnicodeWhitespace,
+              !value.utf8.elementsEqual((saved ?? "").utf8) else { return nil }
+        return value
+    }
+
+    mutating func submit(saved: String?, write: (CreatorOutreachEdit) -> Void) {
+        if let value = pendingWrite(saved: saved) { write(.notes(value)) }
+        else { edit = nil }
+    }
+
+    mutating func reconcile(saved: String?, previous: Data? = nil) {
+        guard let value = edit?.trimmingUnicodeWhitespace else { return }
+        if value.utf8.elementsEqual((saved ?? "").utf8) || previous?.elementsEqual(value.utf8) == true {
+            edit = nil
+        }
     }
 }
 
@@ -41,10 +55,7 @@ struct CreatorCRMHeader: View {
     @State private var notes = CreatorNotesDraft()
 
     private func saveNotes() {
-        if let edit = notes.edit {
-            onUpdateOutreach(.notes(edit))
-            notes.reconcile(saved: creator.outreachNotes)
-        }
+        notes.submit(saved: creator.outreachNotes, write: onUpdateOutreach)
     }
 
     var body: some View {
@@ -122,12 +133,14 @@ struct CreatorCRMHeader: View {
 
                 Button("Save CRM", action: saveNotes)
                     .buttonStyle(SwissPrimaryButtonStyle(compact: true))
-                    .disabled(notes.edit == nil)
+                    .disabled(notes.pendingWrite(saved: creator.outreachNotes) == nil)
 
                 Spacer()
             }
         }
-        .onChange(of: creator.outreachNotes) { _, value in notes.reconcile(saved: value) }
+        .onChange(of: Data((creator.outreachNotes ?? "").utf8)) { previous, _ in
+            notes.reconcile(saved: creator.outreachNotes, previous: previous)
+        }
     }
 }
 

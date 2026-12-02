@@ -4827,6 +4827,48 @@ fn crm_clear_and_stage_only_edits_are_distinct() {
 }
 
 #[test]
+fn contact_defaults_respect_unicode_whitespace_in_legacy_notes() {
+    let db = Catalog::new();
+    db.ok(&["track", "maker"]);
+    let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+    for (legacy, expected) in [
+        (None, "First"),
+        (Some(" \t\n\u{85}\u{a0}\u{2003}"), "First"),
+        (Some(" \tQuoted 400\n"), " \tQuoted 400\n"),
+        (Some("\u{200b}"), "\u{200b}"),
+        (Some("\0after"), "\0after"),
+    ] {
+        conn.execute("UPDATE creator SET outreach_notes=?1 WHERE id='maker'", [legacy]).unwrap();
+        for subject in ["First", "Retry"] {
+            db.ok(&["set-outreach", "maker", "--status", "contacted", "--notes-if-empty", subject]);
+            let creator = &db.json(&["library"])["creators"][0];
+            assert_eq!(creator["outreachStatus"], "contacted");
+            assert_eq!(creator["outreachNotes"], expected);
+        }
+    }
+}
+
+#[test]
+fn invalid_outreach_files_preserve_the_saved_stage_and_note() {
+    let db = Catalog::new();
+    db.ok(&["track", "maker"]);
+    db.ok(&["set-outreach", "maker", "--status", "active", "--notes", "rate"]);
+    let file = db.0.path().join("outreach.json");
+    for invalid in [
+        json!({"creatorID":"maker"}),
+        json!({"creatorID":"maker","status":"passed","notes":"one","notesIfEmpty":"two"}),
+        json!({"creatorID":"maker","status":"passed","note":"typo"}),
+        json!({"creatorID":"maker","status":"unknown","notes":"two"}),
+    ] {
+        fs::write(&file, invalid.to_string()).unwrap();
+        assert!(!db.cmd(&["edit-outreach", file.to_str().unwrap()]).status.success());
+        let creator = &db.json(&["library"])["creators"][0];
+        assert_eq!(creator["outreachStatus"], "active");
+        assert_eq!(creator["outreachNotes"], "rate");
+    }
+}
+
+#[test]
 fn clearing_tags_preserves_unedited_fields_and_rejected_deconstruction_preserves_analysis() {
     let db = Catalog::new();
     db.save(&check(1000, json!([{"postId":"42","views":10}])));

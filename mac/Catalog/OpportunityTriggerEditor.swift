@@ -12,12 +12,7 @@ final class OpportunityTriggerDraft {
 
     init(term: String) { self.term = term }
 
-    private var trimmedPhrase: String {
-        let scalars = phrase.unicodeScalars
-        guard let first = scalars.firstIndex(where: { !$0.properties.isWhitespace }),
-              let last = scalars.lastIndex(where: { !$0.properties.isWhitespace }) else { return "" }
-        return String(scalars[first...last])
-    }
+    private var trimmedPhrase: String { phrase.trimmingUnicodeWhitespace }
 
     var canAdd: Bool { !saving && !trimmedPhrase.dropFirst().isEmpty }
 
