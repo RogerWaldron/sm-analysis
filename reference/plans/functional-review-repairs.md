@@ -710,3 +710,12 @@ FP-542 extends the plan following the first SQLite regression run. Add a version
 Run the Swift catalog and Rust integration suites, build the macOS app and verify its signature.
 
 FP-547 extends the plan after inspection of the shared navigation function used in FP-543 and FP-544. Pass an optional initial topic into explorer navigation so the route and filter change together. Exercise a specific topic and the default sidebar entry for each explorer, and compile the Hook Bank, dashboard and palette callers.
+
+## Gallery selection and filters at 8088116
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-548 | Resolve the displayed term by catalog identity and the hashtag against that term's scoped rows. Use the resolved filters for rendering and update the picker state. Test a changed term, a shared hashtag and a replacement library with changed spelling. |
+| FP-549 | Share playlist eligibility between checkbox, selection pruning, button count and batch input. Test the same post IDs across changes to downloaded status, permission and visibility. |
+| FP-550 | Search the handle and hashtag with their display prefixes and all topic memberships. Check prefixed input, ordinary partials, a membership-only topic and an unrelated post. |
+| FP-551 | Bind a single scoped and filtered gallery result to gallery consumers. Defer outlier index construction until filtering needs it. Verify outlier demand and result order, run the Swift suite and build the app. |

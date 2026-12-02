@@ -912,6 +912,25 @@ extension Collection where Element == Video {
     }
 }
 
+struct PlaylistDownloadChoices {
+    let availability: [String: Bool]
+    let eligible: Set<PostKey>
+
+    init(playlist: CatalogPlaylist?, visible: [Video]) {
+        let entries = playlist?.entries ?? []
+        let availability = Dictionary(entries.map { ($0.postId, $0.saveAvailable) }, uniquingKeysWith: { _, latest in latest })
+        self.availability = availability
+        eligible = availability.isEmpty ? [] : Set(visible.lazy.filter {
+            $0.platform == .tiktok && !$0.downloaded && availability[$0.postId] == true
+        }.map(\.id))
+    }
+
+    func selectedPosts(from visible: [Video], chosen: Set<PostKey>) -> [Video] {
+        guard !chosen.isEmpty, !eligible.isEmpty else { return [] }
+        return visible.filter { eligible.contains($0.id) && chosen.contains($0.id) }
+    }
+}
+
 struct GalleryFilter {
     var playlistID: String?
     var creatorID: String?
@@ -941,12 +960,35 @@ struct GalleryFilter {
         scope(library).searchTermChoices
     }
 
+    struct PickerChoices: Equatable {
+        let terms, tags: [String]
+        let term, tag: String?
+    }
+
+    func pickerChoices(in rows: [Video]) -> PickerChoices {
+        let terms = rows.searchTermChoices
+        let key = searchTerm.map(AnalyticsCore.normalizedTerm)
+        let term = key.flatMap { key in terms.first { AnalyticsCore.normalizedTerm($0) == key } }
+        let matchingRows = term.map { term in rows.filter { $0.hasSearchTerm(term) } } ?? rows
+        let tags = Set(matchingRows.flatMap(\.hashtags)).sorted()
+        return PickerChoices(terms: terms, tags: tags, term: term, tag: hashtag.flatMap { tags.contains($0) ? $0 : nil })
+    }
+
+    mutating func reconcile(_ choices: PickerChoices) {
+        searchTerm = choices.term
+        hashtag = choices.tag
+    }
+
     func apply(to library: Library) -> [Video] {
-        let flagged = Set(library.outliers.flatMap { outlier in
+        apply(to: scope(library), outliers: library.outliers)
+    }
+
+    func apply(to rows: [Video], outliers: @autoclosure () -> [Outlier]) -> [Video] {
+        let flagged = outliersOnly ? Set(outliers().flatMap { outlier in
             outlier.posts.map { PostKey(platform: outlier.platform, postId: $0) }
-        })
+        }) : []
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return scope(library).filter { video in
+        return rows.filter { video in
             let formatMatches: Bool = switch formatFilter {
             case .all: true
             case .tiktok: video.platform == .tiktok
@@ -959,11 +1001,11 @@ struct GalleryFilter {
                 queryMatches = true
             } else {
                 let inName = video.name.lowercased().contains(query)
-                let inTopic = video.topic?.lowercased().contains(query) == true
-                let inHandle = video.handle.canonical.contains(query)
+                let inTopic = video.searchTerms.contains { $0.lowercased().contains(query) }
+                let inHandle = !video.handle.isEmpty && video.handle.display.lowercased().contains(query)
                 let inBrand = video.brand?.lowercased().contains(query) == true
                 let inHook = video.hookType?.lowercased().contains(query) == true
-                let inTags = video.hashtags.contains { $0.lowercased().contains(query) }
+                let inTags = video.hashtags.contains { ("#" + $0.lowercased()).contains(query) }
                 queryMatches = inName || inTopic || inHandle || inBrand || inHook || inTags
             }
             return formatMatches

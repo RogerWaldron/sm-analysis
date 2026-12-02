@@ -5140,3 +5140,75 @@ extension CatalogTests {
         try expect(elapsed < .seconds(4), "Operation waited for an inherited writer after wrapper exit")
     }
 }
+
+extension CatalogTests {
+    static func testGalleryPickerChanges() throws {
+        let tea = try metricVideo("tea", ["topic": "Tea", "hashtags": ["green", "shared"]])
+        let coffee = try metricVideo("coffee", ["topic": "Coffee", "hashtags": ["roast", "shared"]])
+        let library = Library(videos: [tea, coffee])
+        var filter = GalleryFilter(searchTerm: "Tea", hashtag: "green")
+        filter.searchTerm = "coffee"
+        let choices = filter.pickerChoices(in: filter.scope(library))
+        filter.reconcile(choices)
+        try expectEqual(filter.hashtag, nil)
+        try expectEqual(filter.searchTerm, "Coffee")
+        try expectEqual(choices.tags, ["roast", "shared"])
+        try expectEqual(filter.apply(to: library).map(\.id), [coffee.id])
+        filter.hashtag = "shared"
+        filter.searchTerm = "Tea"
+        filter.reconcile(filter.pickerChoices(in: library.videos))
+        try expectEqual(filter.hashtag, "shared")
+        let renamed = try metricVideo("tea", ["topic": "TEA", "hashtags": ["shared"]])
+        filter.reconcile(filter.pickerChoices(in: [renamed]))
+        try expectEqual(filter.searchTerm, "TEA")
+        try expectEqual(filter.hashtag, "shared")
+    }
+
+    static func testGalleryDownloadEligibility() throws {
+        func playlist(_ allowed: Bool) -> CatalogPlaylist {
+            CatalogPlaylist(id: "p", channel: "author", name: "playlist", url: "", entries: [
+                .init(postId: "first", saveAvailable: true), .init(postId: "second", saveAvailable: allowed)])
+        }
+        let first = try metricVideo("first", [:]), second = try metricVideo("second", [:])
+        let chosen = Set([first.id, second.id])
+        let visible = [second, first]
+        let initial = PlaylistDownloadChoices(playlist: playlist(true), visible: visible)
+        try expectEqual(initial.selectedPosts(from: visible, chosen: chosen).map(\.id), [second.id, first.id])
+        let saved = try metricVideo("first", ["downloaded": true, "moviePath": "/tmp/catalog/first.mp4"])
+        let refreshed = [second, saved]
+        let changed = PlaylistDownloadChoices(playlist: playlist(false), visible: refreshed)
+        try expect(changed.eligible.isEmpty, "Downloaded and unavailable rows cannot be checked")
+        try expect(changed.selectedPosts(from: refreshed, chosen: chosen).isEmpty, "Stale checks cannot be submitted")
+        let filtered = PlaylistDownloadChoices(playlist: playlist(true), visible: [second])
+        try expectEqual(filtered.selectedPosts(from: [second], chosen: chosen).map(\.id), [second.id])
+    }
+
+    static func testGallerySearchEvidence() throws {
+        let post = try metricVideo("one", ["handle": "SignCoach", "title": "Lesson", "hashtags": ["asl"],
+            "windowMemberships": [["term": "practice", "window": "tiktok", "status": "top50",
+                                    "firstSeenAt": 1000, "lastSeenAt": 1000, "daysSeen": 1]]])
+        let other = try metricVideo("two", ["title": "A separate lesson"])
+        let library = Library(videos: [other, post])
+        for query in [" @SignCo ", "#ASL", "signcoach", "ASL", "pract"] {
+            try expectEqual(GalleryFilter(searchText: query).apply(to: library).map(\.id), [post.id], query)
+        }
+        try expectEqual(GalleryFilter(searchText: "lesson").apply(to: library).map(\.id), [other.id, post.id])
+    }
+
+    static func testGalleryOutlierDemand() throws {
+        let rows = try ["b", "a", "c"].map { try metricVideo($0, [:]) }
+        var reads = 0
+        func outliers() -> [Outlier] {
+            reads += 1
+            return [Outlier(platform: .tiktok, creatorId: "a", topic: "Tea", kind: "topic", metric: "views",
+                            age: "all", handle: CreatorHandle("author"), median: 4, peerMedian: 1,
+                            peerCount: 5, posts: ["c", "b"])]
+        }
+        var filter = GalleryFilter()
+        try expectEqual(filter.apply(to: rows, outliers: outliers()).map(\.postId), ["b", "a", "c"])
+        try expectEqual(reads, 0)
+        filter.outliersOnly = true
+        try expectEqual(filter.apply(to: rows, outliers: outliers()).map(\.postId), ["b", "c"])
+        try expectEqual(reads, 1)
+    }
+}

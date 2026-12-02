@@ -2163,3 +2163,30 @@ Scoped inspection complete. The store serializes writes per normalized key. The 
 | FP-547 · Closed | Hook Bank, dashboard and palette now pass the initial topic into the same explorer navigation function. Tests verified each explorer retained an explicitly supplied topic and cleared it on an ordinary visit. [Hook Bank binding](../../../mac/Catalog/CatalogApp.swift#L489) · [Explorer regression](../../../tests/CatalogMutationTests.swift#L1751) |
 
 All 286 Swift catalog tests, 124 Rust CLI integration tests and seven Rust unit tests passed. The macOS app built and passed strict signature verification. Swift tests exercised the navigation decisions, the store and the CLI. Verification of the native buttons and sidebar bindings was limited to source inspection and compilation.
+
+## Gallery selection and filters at 8088116
+
+Trace gallery navigation, row selection, detail presentation and actions on selected rows. Review began on clean local main.
+
+**FP-548 · Open.** The gallery topic picker writes directly to GalleryFilter.searchTerm. Choosing a hashtag available only under Tea and then choosing Coffee removes the hashtag from the picker but leaves it active in apply(to:), hiding every Coffee video. The existing cleanup also retains a topic's old display spelling after a reload, even when the picker tags now use a new spelling for that same key. Reconcile the selected topic and its dependent hashtag with the choices whenever those choices change. Verify valid shared hashtags and equivalent renamed terms survive.
+
+**FP-549 · Open.** A playlist row's download checkbox disappears when a reload marks the post downloaded or revokes saveAvailable. The post ID can remain visible, so the visible-ID observer retains the selection. The button still counts it and downloadSelection submits the post. Derive the checkboxes, actionable selection and submitted posts from current eligibility. Verify a reload that keeps IDs stable while changing availability.
+
+**FP-550 · Open.** The search field advertises @handle and #tag. GalleryFilter.apply compares the input including its sigil with a canonical handle or bare hashtag. A neutral title with handle SignCoach and tag asl cannot be found with @signcoach or #asl. Free-text topic search also reads only video.topic even though the picker includes memberships. Match the displayed handle and hashtag spellings and search the same topic evidence, preserving ordinary substring search and literal title matches.
+
+**FP-551 · Open.** The workspace evaluates the full gallery filter to observe visible IDs even on other screens. On a nonempty gallery, the count, empty-state check, grid and inspector request that same computed property separately. Every call builds all outlier post keys even with the outlier filter off. Give the gallery one filtered result per view evaluation and construct outlier keys only when requested. Primary specialist is rw-lazy-evaluation.
+
+Review complete. FP-548 through FP-550 concern function composition between controls, display and action. The inspector and row selection use platform-qualified post IDs. The playlist supplies row order and only admits TikTok posts. These operations have finite traversal, no numeric boundaries or clock-dependent rules, and perform writes only through the catalog store.
+
+Repair checkpoint. The gallery resolves the term and hashtag from one scoped set of rows, then uses the resulting visible rows for the count, cards and inspector. Playlist checkbox eligibility and the submitted batch now read those rows together with the current playlist permissions. Search includes display prefixes and topic memberships. All four fixes are applied over 8088116 and await verification.
+
+The first verification run passed the topic and hashtag regression. The download fixture supplied a downloaded flag without the movie path required by LocalMedia and therefore represented a remote post. The fixture now supplies both fields and uses the same post IDs before and after reload.
+
+| Finding | Verification |
+| --- | --- |
+| FP-548 | Changing Tea to Coffee removed the Tea-only tag and displayed the Coffee post. A shared tag survived the topic change, and reloading a differently capitalized topic selected its current picker spelling. [Picker decisions](../../../mac/Catalog/Library.swift#L968) · [Regression](../../../tests/CatalogMutationTests.swift#L5145) |
+| FP-549 | With the same two visible IDs, marking one downloaded and revoking permission on the other produced zero eligible rows and an empty batch. Filtering one eligible row out retained only the visible selection. [Playlist eligibility](../../../mac/Catalog/Library.swift#L915) · [Regression](../../../tests/CatalogMutationTests.swift#L5167) |
+| FP-550 | Prefixed handle and hashtag, ordinary partials and a membership-only topic found the matching post. A shared title fragment still returned both posts in source order. [Gallery filter](../../../mac/Catalog/Library.swift#L988) · [Regression](../../../tests/CatalogMutationTests.swift#L5186) |
+| FP-551 | The ordinary filter read outlier evidence zero times. Enabling the filter read it once and returned the matching posts in gallery order. The gallery view binds its count, cards, selection and inspector to the same filtered array. [Gallery](../../../mac/Catalog/CatalogApp.swift#L619) · [Demand regression](../../../tests/CatalogMutationTests.swift#L5198) |
+
+FP-548 through FP-551 are verified. All 290 Swift catalog tests passed and the macOS app built and passed strict signature verification. Native control wiring was inspected and compiled. The regression suite exercised selection and filtering below the native control layer.

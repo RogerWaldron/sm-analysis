@@ -61,20 +61,11 @@ struct CatalogView: View {
     private var archivedTopics: Set<String> { store.archivedTopics }
 
     private var playlist: CatalogPlaylist? { library.playlists.first { $0.id == filter.playlistID } }
-    private var visible: [Video] { filter.apply(to: library) }
     private var creator: Creator? { library.creators.first { $0.id == filter.creatorID } }
-    private var searchTerms: [String] { filter.searchTerms(in: library) }
 
     private var keptNiches: [String] { store.keptNiches }
     private var researchSearchTerms: [String] { store.researchSearchTerms }
     private var archivedSearchTerms: [String] { store.archivedSearchTerms }
-
-    private var tags: [String] {
-        let base = filter.searchTerm.map { term in
-            filter.scope(library).filter { $0.hasSearchTerm(term) }
-        } ?? filter.scope(library)
-        return Set(base.flatMap(\.hashtags)).sorted()
-    }
 
     private func workspace(now: Date) -> some View {
         let scope = risingScope ?? .anonymous
@@ -275,10 +266,6 @@ struct CatalogView: View {
         }
         .onChange(of: firecrawlURL, initial: true) { _, url in
             store.checkFirecrawlHealth(baseURL: url)
-        }
-        .onChange(of: visible.map(\.id)) { _, ids in
-            chosen.formIntersection(ids)
-            if let selected, !ids.contains(selected) { self.selected = nil }
         }
         .sheet(item: $activeSheet, onDismiss: {
             if let next = pendingSheet {
@@ -629,8 +616,15 @@ struct CatalogView: View {
         }
     }
 
-    @ViewBuilder private var galleryDetailView: some View {
-        VStack(alignment: .leading, spacing: 0) {
+    private var galleryDetailView: some View {
+        let rows = filter.scope(library)
+        let choices = filter.pickerChoices(in: rows)
+        var resolved = filter
+        resolved.reconcile(choices)
+        let visible = resolved.apply(to: rows, outliers: library.outliers)
+        let downloads = PlaylistDownloadChoices(playlist: playlist, visible: visible)
+        let selectedPosts = downloads.selectedPosts(from: visible, chosen: chosen)
+        return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(alignment: .bottom) {
                     VStack(alignment: .leading, spacing: 4) {
@@ -659,18 +653,18 @@ struct CatalogView: View {
                             .buttonStyle(SwissOutlineButtonStyle(active: filter.formatFilter == format, compact: true))
                     }
 
-                    if !searchTerms.isEmpty {
-                        Picker("Search term", selection: $filter.searchTerm) {
+                    if !choices.terms.isEmpty {
+                        Picker("Search term", selection: Binding(get: { choices.term }, set: { filter.searchTerm = $0 })) {
                             Text("All search terms").tag(String?.none)
-                            ForEach(searchTerms, id: \.self) { Text($0).tag(Optional($0)) }
+                            ForEach(choices.terms, id: \.self) { Text($0).tag(Optional($0)) }
                         }
                         .labelsHidden()
                         .controlSize(.small)
                         .frame(width: 175)
                     }
-                    Picker("Hashtag", selection: $filter.hashtag) {
+                    Picker("Hashtag", selection: Binding(get: { choices.tag }, set: { filter.hashtag = $0 })) {
                         Text("All hashtags").tag(String?.none)
-                        ForEach(tags, id: \.self) { Text("#\($0)").tag(Optional($0)) }
+                        ForEach(choices.tags, id: \.self) { Text("#\($0)").tag(Optional($0)) }
                     }
                     .labelsHidden()
                     .controlSize(.small)
@@ -722,11 +716,11 @@ struct CatalogView: View {
                             .font(SwissFont.microTabular)
                             .foregroundStyle(SwissColor.inkSecondary)
                         Spacer()
-                        Button(chosen.isEmpty ? "Download selected" : "Download (\(chosen.count))") {
-                            downloadSelection(playlist)
+                        Button(selectedPosts.isEmpty ? "Download selected" : "Download (\(selectedPosts.count))") {
+                            store.downloadSelection(playlistID: playlist.id, posts: selectedPosts) { chosen.remove($0) }
                         }
                         .buttonStyle(SwissPrimaryButtonStyle(compact: true))
-                        .disabled(chosen.isEmpty)
+                        .disabled(selectedPosts.isEmpty)
                     }
                 }
 
@@ -742,10 +736,19 @@ struct CatalogView: View {
             .background(SwissColor.surface)
 
             SwissHairline()
-            gallery
+            gallery(visible: visible, downloads: downloads)
         }
         .background(SwissColor.canvas)
         .navigationTitle(playlist?.name ?? creator?.displayName ?? filter.searchTerm ?? "All Videos")
+        .onChange(of: choices, initial: true) { _, choices in
+            filter.reconcile(choices)
+        }
+        .onChange(of: downloads.eligible, initial: true) { _, eligible in
+            chosen.formIntersection(eligible)
+        }
+        .onChange(of: visible.map(\.id), initial: true) { _, ids in
+            if let selected, !ids.contains(selected) { self.selected = nil }
+        }
         .inspector(isPresented: Binding(get: { selected != nil }, set: { if !$0 { selected = nil } })) {
             if let video = visible.first(where: { $0.id == selected }) {
                 Inspector(video: video,
@@ -780,7 +783,7 @@ struct CatalogView: View {
         }
     }
 
-    @ViewBuilder private var gallery: some View {
+    @ViewBuilder private func gallery(visible: [Video], downloads: PlaylistDownloadChoices) -> some View {
         if loadState.isInitialLoading {
             ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if visible.isEmpty {
@@ -798,13 +801,12 @@ struct CatalogView: View {
             .padding(28)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         } else {
-            let availability = Dictionary((playlist?.entries ?? []).map { ($0.postId, $0.saveAvailable) }, uniquingKeysWith: { _, latest in latest })
             ScrollView {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 205, maximum: 290), spacing: 18)], spacing: 18) {
                     ForEach(visible) { video in
-                        VideoCard(video: video, selected: selected == video.id, saveAvailable: availability[video.postId]) { selected = video.id }
+                        VideoCard(video: video, selected: selected == video.id, saveAvailable: downloads.availability[video.postId]) { selected = video.id }
                             .overlay(alignment: .topLeading) {
-                                if availability[video.postId] == true && !video.downloaded {
+                                if downloads.eligible.contains(video.id) {
                                     Toggle(isOn: Binding(get: { chosen.contains(video.id) }, set: { enabled in
                                         if enabled { chosen.insert(video.id) } else { chosen.remove(video.id) }
                                     })) { Text("Select \(video.name) for download") }
@@ -842,7 +844,6 @@ struct CatalogView: View {
         default:
             break
         }
-        if let tag = filter.hashtag, !tags.contains(tag) { filter.hashtag = nil }
     }
 
     private func toggleSavedNiche(_ term: String) {
@@ -952,13 +953,6 @@ struct CatalogView: View {
         }
     }
 
-    private func downloadSelection(_ playlist: CatalogPlaylist) {
-        let posts = visible.filter { chosen.contains($0.id) }
-        store.downloadSelection(playlistID: playlist.id, posts: posts) { key in
-            chosen.remove(key)
-        }
-    }
-
     private func track() {
         guard !handle.isEmpty else { return }
         activeSheet = nil
@@ -974,10 +968,8 @@ struct CatalogView: View {
     }
 
     private func pruneStaleFilters() {
-        if let term = filter.searchTerm, !searchTerms.contains(where: { AnalyticsCore.normalizedTerm($0) == AnalyticsCore.normalizedTerm(term) }) {
-            filter.searchTerm = nil
-        }
-        if let tag = filter.hashtag, !tags.contains(tag) { filter.hashtag = nil }
+        let choices = filter.pickerChoices(in: filter.scope(library))
+        filter.reconcile(choices)
     }
 
     private func record(_ data: Data) async throws {
