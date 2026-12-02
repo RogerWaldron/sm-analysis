@@ -18,7 +18,8 @@ enum SessionDataScope: Hashable, Sendable {
     }
 
     static func accountKey(_ label: String) -> String {
-        label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = label.trimmingUnicodeWhitespace
+        return (trimmed.isEmpty ? "Logged in" : trimmed)
             .folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX"))
             .precomposedStringWithCanonicalMapping
     }
@@ -47,9 +48,7 @@ enum SessionDataScope: Hashable, Sendable {
             return session.isAuthenticated
         case .account(let name):
             guard session.isAuthenticated else { return false }
-            let trimmed = session.label?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let label = trimmed.flatMap { $0.isEmpty ? nil : $0 } ?? "Logged in"
-            return Self.accountKey(label) == Self.accountKey(name)
+            return Self.accountKey(session.label ?? "") == Self.accountKey(name)
         }
     }
 
@@ -98,7 +97,7 @@ enum SessionDataScope: Hashable, Sendable {
             }
         }
         for rawName in assignedAccountNames {
-            let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = rawName.trimmingUnicodeWhitespace
             guard !trimmed.isEmpty else { continue }
             let key = accountKey(trimmed)
             if accountCounts[key] == nil {
@@ -130,7 +129,7 @@ enum SessionDataScope: Hashable, Sendable {
         matching: ((Video, SessionDataScope) -> Bool)? = nil
     ) -> SessionDataScope {
         let cleanAssigned = assignedAccountNames
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .map(\.trimmingUnicodeWhitespace)
             .filter { !$0.isEmpty }
             .uniqued { accountKey($0) }
         if allowAllAccounts && cleanAssigned.count >= 2 {
@@ -578,8 +577,7 @@ enum ResearchSessionStore {
     // MARK: - Per-Topic & Per-Creator Account Assignments
 
     private static func assignmentKey(platform: Platform, rawKey: String) -> String {
-        let clean = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return "\(platform.rawValue):\(clean)"
+        return "\(platform.rawValue):\(rawKey)"
     }
 
     private static func loadMap(forKey key: String, defaults: UserDefaults) -> [String: String] {
@@ -1385,14 +1383,14 @@ struct ResearchSessionManagerSheet: View {
                                 addAndSignIn()
                             }
                             .buttonStyle(SwissPrimaryButtonStyle())
-                            .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .disabled(name.trimmingUnicodeWhitespace.isEmpty)
 
                             if !authFilePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                 Button("Add with File") {
                                     addWithExistingFile()
                                 }
                                 .buttonStyle(SwissOutlineButtonStyle())
-                                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                .disabled(name.trimmingUnicodeWhitespace.isEmpty)
                             }
                         }
                         .padding(.top, 2)
@@ -1556,7 +1554,7 @@ struct ResearchSessionManagerSheet: View {
     }
 
     private func addAndSignIn() {
-        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedName = name.trimmingUnicodeWhitespace
         guard !trimmedName.isEmpty else { return }
         let keywords = ResearchSessionProfile.parseKeywordsCSV(keywordsCSV)
         let profile = ResearchSessionProfile(
@@ -1577,7 +1575,7 @@ struct ResearchSessionManagerSheet: View {
     }
 
     private func addWithExistingFile() {
-        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedName = name.trimmingUnicodeWhitespace
         let trimmedPath = authFilePath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty, !trimmedPath.isEmpty else { return }
         let keywords = ResearchSessionProfile.parseKeywordsCSV(keywordsCSV)

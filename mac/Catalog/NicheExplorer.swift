@@ -352,7 +352,7 @@ enum FirecrawlAlexandriaClient {
         now: @Sendable () -> Date = { Date() },
         httpLoader: HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async throws -> NicheSearchResponse {
-        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedQuery = query.trimmingUnicodeWhitespace
         guard !trimmedQuery.isEmpty else {
             throw FirecrawlError.apiError("Enter a niche keyword or phrase to search.")
         }
@@ -1250,14 +1250,14 @@ struct NicheExplorerView: View {
     private var trackedHandles: Set<AccountKey> {
         Set(library.creators.filter(\.isTracked).flatMap { $0.accounts.map(\.accountKey) })
     }
-    private var normalizedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+    private var normalizedQuery: String { AnalyticsCore.normalizedTerm(query) }
 
     private var platformProfiles: [ResearchSessionProfile] {
         sessionProfiles.filter { $0.platform == platformFilter }
     }
 
     private func resolvedSession(for platform: Platform, queryOverride: String? = nil) -> ResolvedResearchSession {
-        let term = (queryOverride ?? query).trimmingCharacters(in: .whitespacesAndNewlines)
+        let term = (queryOverride ?? query).trimmingUnicodeWhitespace
         if platform == platformFilter,
            let id = activeSessionID,
            let manual = sessionProfiles.first(where: { $0.id == id && $0.platform == platform }) {
@@ -1322,7 +1322,7 @@ struct NicheExplorerView: View {
         let sourceVideos = split.listedVideos(favoritesOnly: favoritesOnly)
         let posts = sourceVideos.map { NichePost.catalogResult($0, term: q, window: selectedWindow, scope: dataScope) }
         return NicheSearchResponse(
-            query: query.trimmingCharacters(in: .whitespacesAndNewlines),
+            query: query.trimmingUnicodeWhitespace,
             posts: posts,
             totalIndexed: library.videos.count,
             fetchedAt: Date()
@@ -1590,7 +1590,7 @@ struct NicheExplorerView: View {
                         runSearch()
                     }
                     .buttonStyle(SwissPrimaryButtonStyle())
-                    .disabled(status.isBusy || query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(status.isBusy || query.trimmingUnicodeWhitespace.isEmpty)
                 } else {
                     Button(status.isScraping ? "Scraping…" : "Scrape \(selectedWindow.shortLabel) Top 100") {
                         scrapeAllForTopic()
@@ -2477,7 +2477,7 @@ struct NicheExplorerView: View {
 
     private func syncExplorerStats(_ videos: [Video]) {
         guard let onSyncStats, !videos.isEmpty else { return }
-        let topic = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let topic = query.trimmingUnicodeWhitespace
         let effectiveTopic = topic.isEmpty ? (videos.first?.topic ?? "research") : topic
         let scope = dataScope
         coordinator.runOperation(initialStatus: .scraping("Syncing creators & stats for \(videos.count) \(platformFilter.displayName) video(s)…")) {
@@ -2503,7 +2503,7 @@ struct NicheExplorerView: View {
     }
 
     private func scrapeSuggestionsOnly() {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let q = query.trimmingUnicodeWhitespace
         guard !q.isEmpty else { return }
         let base = localURLInput
         let platform = platformFilter
@@ -2527,7 +2527,7 @@ struct NicheExplorerView: View {
     }
 
     private func scrapeTopUsersOnly() {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let q = query.trimmingUnicodeWhitespace
         guard !q.isEmpty else { return }
         let base = localURLInput
         let platform = platformFilter
@@ -2607,7 +2607,7 @@ struct NicheExplorerView: View {
     }
 
     private func scrapeVideosOnly() {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let q = query.trimmingUnicodeWhitespace
         guard !q.isEmpty else { return }
         let base = localURLInput
         let window = selectedWindow
@@ -2646,7 +2646,7 @@ struct NicheExplorerView: View {
     }
 
     private func scrapeAllForTopic() {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let q = query.trimmingUnicodeWhitespace
         guard !q.isEmpty else { return }
         let base = localURLInput
         let window = selectedWindow
@@ -2730,7 +2730,7 @@ struct NicheExplorerView: View {
     }
 
     private func scrapeBothPlatforms() {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let q = query.trimmingUnicodeWhitespace
         guard !q.isEmpty else { return }
         let base = localURLInput
         let ttResolved = resolvedSession(for: .tiktok, queryOverride: q)
@@ -3043,7 +3043,7 @@ enum FirecrawlLocalScraper {
         authHeader: String? = nil,
         httpLoader: HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async throws -> [String] {
-        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = keyword.trimmingUnicodeWhitespace
         guard !trimmed.isEmpty else {
             throw FirecrawlError.apiError("Enter a keyword to scrape suggested searches.")
         }
@@ -3197,7 +3197,7 @@ enum FirecrawlLocalScraper {
         authHeader: String? = nil,
         httpLoader: HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async throws -> [ScrapedNicheUser] {
-        let trimmed = topic.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = topic.trimmingUnicodeWhitespace
         guard !trimmed.isEmpty else {
             throw FirecrawlError.apiError("Enter a topic to scrape top users.")
         }
@@ -3346,7 +3346,7 @@ enum FirecrawlLocalScraper {
         topic: String,
         httpLoader: @escaping HTTPDataLoader
     ) async -> [String] {
-        let trimmed = topic.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = topic.trimmingUnicodeWhitespace
         guard !trimmed.isEmpty else { return [] }
         let wordCount = trimmed.split(whereSeparator: \.isWhitespace).count
         let queries = wordCount <= 2 ? ["\(trimmed) ", "learn \(trimmed) "] : ["\(trimmed) "]
@@ -3440,7 +3440,7 @@ enum FirecrawlLocalScraper {
         skipEnrichmentIDs: Set<String> = [],
         httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async throws -> TikTokScrapeOutcome {
-        let trimmed = topic.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = topic.trimmingUnicodeWhitespace
         guard !trimmed.isEmpty else {
             throw FirecrawlError.apiError("Enter a topic to scrape videos and tags.")
         }

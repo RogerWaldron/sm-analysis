@@ -217,7 +217,7 @@ impl MediaBucket {
     }
 }
 
-#[derive(Args)]
+#[derive(clap::Parser)]
 pub struct CatalogArgs {
     /// Defaults to the SM Analysis creator catalog in the current user's Application Support.
     #[arg(long, global = true)]

@@ -240,7 +240,7 @@ enum SessionContext: Hashable, Sendable {
 
     init(mode: String?, label: String?) {
         let normalizedMode = mode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let trimmedLabel = label?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedLabel = label?.trimmingUnicodeWhitespace
         let cleanLabel = (trimmedLabel?.isEmpty == false) ? trimmedLabel : nil
         if normalizedMode == "authenticated" {
             self = .authenticated(label: cleanLabel)

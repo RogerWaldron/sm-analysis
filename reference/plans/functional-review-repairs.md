@@ -1098,3 +1098,15 @@ FP-720 verification amendment. Foundation Process normalizes argument strings on
 | FP-725 | Compare the draft and persisted spelling by UTF-8, including the observed SwiftUI change key. | Replace each accent spelling with the other and verify a reload of the old spelling leaves the editor dirty until the exact write arrives. |
 | FP-726 | Use the writer's Unicode scalar trim rule when reconciling and keep a submitted edit until a matching projection arrives. | Submit a zero-width-space suffix, reject the write, refresh a different value, retry and verify acknowledgement against the saved text. |
 | FP-727 | Derive the pending write from the normalized draft and current displayed note. Use the same decision for Return and Save CRM. | Correct a loaded note independently, submit padding around the old value and verify no command ran and the correction survives. Exercise a real edit and explicit clear. |
+
+## Catalog process arguments and manual observation transport at e831e97
+
+| Finding | Repair | Verification |
+| --- | --- | --- |
+| FP-728 | Pass arbitrary app argument strings to the existing catalog parser using JSON. Keep direct shell commands and their validation. | Write composed/decomposed text, an interior NUL, option-like text and a large field through the real app runner. Reject a malformed argument and inspect the saved state. |
+| FP-729 | Compare manual metadata by UTF-8 and use the catalog whitespace rule to identify absent text. | Replace both Unicode spellings through the form payload, then save counts from an untouched older draft and check independent readback. |
+| FP-730 | Compare tag fields and their acknowledgements by UTF-8, including the change SwiftUI observes. | Exercise field changes, stale and exact acknowledgements and an intervening local edit. |
+| FP-731 | Apply Unicode White_Space consistently in tag initialization, choices, editing and command construction. | Save and reopen edge characters on all four fields, omit another field, then explicitly clear one. |
+| FP-732 | Compare the proposed date at catalog precision before adding evidence. | Submit a stale fractional edit over a correction, then a genuine change and an invalid date. |
+| FP-733 | Use the persisted whitespace rule when constructing and matching observation sessions and account choices. | Record separate counts for two almost-identical labels and check each scope, the unnamed account and Anonymous. |
+| FP-734 | Match the database's topic trim on state commands, catalog lists and video membership. | Create neighboring topics, archive and delete one, and check the surviving row and relevant observations. |

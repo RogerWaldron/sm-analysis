@@ -1,11 +1,12 @@
 # Value object registry
 
-This registry records validated values examined in the functional programming audit. The entries cover the TikTok playlist helper and YouTube creator search. A covered entry has passing construction and reconstruction checks through its consumer. The TikTok listing response and database playlist row carry fields derived from the playlist link.
+This registry records validated values examined in the functional programming audit. The entries cover playlist links, YouTube channel destinations and catalog observation scopes. A covered entry has passing construction and reconstruction checks through its consumer. The TikTok listing response and database playlist row carry fields derived from the playlist link.
 
 | ID | Value | Status |
 | --- | --- | --- |
 | VO-PLAYLIST-001 | [PlaylistLink](../../mac/Playlist/TikTokPlaylist.swift#L14) | Covered |
 | VO-YT-001 | [ChannelDestination](../../mac/Catalog/YouTubeScraper.swift#L884) | Covered |
+| VO-CATALOG-001 | [SessionDataScope](../../mac/Catalog/ResearchSession.swift#L8) | Covered |
 
 ## VO-PLAYLIST-001 · PlaylistLink
 
@@ -22,3 +23,9 @@ YouTube creator search reads a profile handle or an opaque channel ID from a com
 The scraper constructs this value from the channel card’s navigation fields and rendered profile links. It passes only an agreed handle to the catalog writer. Credentials, foreign hosts, channel tabs and encoded path separators yield no destination. The type is private to the scraper and has no serialized or stored representation. [Creator audit](../audits/functional-programming/review.md#youtube-creator-replacement-at-9bf0586)
 
 The rendered-link regression checks equivalent profile forms, invalid routes, deduplication and order. The catalog regression checks that opaque IDs agree within the same card and the decoded handle survives the SQLite write. [Destination regression](../../tests/CatalogObservationTests.swift#L1523) · [Catalog regression](../../tests/CatalogObservationTests.swift#L1548)
+
+## VO-CATALOG-001 · SessionDataScope
+
+Anonymous, all logged-in accounts and one named account are distinct catalog scopes. An observation stores its session mode and optional label. The reader reconstructs the scope from those fields. A named scope compares and hashes the case-folded NFC label after trimming Unicode White_Space. An absent or blank authenticated label selects “Logged in”. A zero-width space is part of the label, including at its edges. Anonymous observations belong only to the anonymous scope. All Accounts combines authenticated series. The display spelling can differ between equal account keys.
+
+The manual observation regression records four series on a single post and checks the picker and the count returned by each scope. Existing case-fold coverage includes Straße and STRASSE. [Regression](../../tests/unit/ManualObservationTests.swift#L229) · [Case folding](../../tests/CatalogTests.swift#L1099) · [Audit](../audits/functional-programming/review.md#catalog-process-arguments-and-manual-observation-transport-at-e831e97)

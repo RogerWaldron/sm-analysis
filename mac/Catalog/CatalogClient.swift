@@ -215,7 +215,7 @@ enum CatalogClient {
         return seconds
     }
 
-    private static func withTempJSONFile<T: Encodable, R>(
+    static func withTempJSONFile<T: Encodable, R>(
         _ payload: T,
         operation: (URL) async throws -> R
     ) async throws -> R {
@@ -397,13 +397,13 @@ enum CatalogClient {
         runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
     ) async throws {
         var args = ["tag-video", "--platform", video.platform.rawValue]
-        if let brand { args.append("--brand=" + brand.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        if let brand { args.append("--brand=" + brand.trimmingUnicodeWhitespace) }
         if let format {
             let flag = video.platform == .youtube ? "--creative-style=" : "--format="
-            args.append(flag + format.trimmingCharacters(in: .whitespacesAndNewlines))
+            args.append(flag + format.trimmingUnicodeWhitespace)
         }
-        if let hook { args.append("--hook=" + hook.trimmingCharacters(in: .whitespacesAndNewlines)) }
-        if let cta { args.append("--cta=" + cta.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        if let hook { args.append("--hook=" + hook.trimmingUnicodeWhitespace) }
+        if let cta { args.append("--cta=" + cta.trimmingUnicodeWhitespace) }
         let post = ["--", video.postId]
         if let deconstruction {
             if let path = video.moviePath {

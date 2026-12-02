@@ -138,6 +138,13 @@ actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Catalog arguments preserve exact UTF-8 and large inputs", testCatalogArgumentRoundTrip),
+            ("Manual metadata preserves spelling corrections", testManualObservationTextSpelling),
+            ("Ad tag acknowledgements compare exact text", testAdTagExactAcknowledgement),
+            ("Ad tag drafts use persisted whitespace rules", testAdTagUnicodeWhitespace),
+            ("Manual posting dates compare at stored precision", testManualObservationDatePrecision),
+            ("Manual account labels match the stored scopes", testDistinctManualAccountLabels),
+            ("Manual topics retain independent state and membership", testDistinctManualTopics),
             ("Outreach notes and contact subjects preserve UTF-8", testOutreachTextRoundTrip),
             ("CRM edits acknowledge the exact saved spelling", testOutreachDraftExactSpelling),
             ("Rejected CRM notes retain a zero-width-space suffix", testOutreachDraftRejectedSuffix),

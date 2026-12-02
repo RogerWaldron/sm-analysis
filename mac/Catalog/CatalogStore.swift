@@ -61,7 +61,7 @@ struct CatalogTopics {
             + library.nicheSuggestions.map(\.query)
             + library.nicheCreators.map(\.query)
         let all = (evidence + library.activeTopics + saved + archived)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .map(\.trimmingUnicodeWhitespace)
             .filter { !$0.isEmpty }
             .uniqued(by: AnalyticsCore.normalizedTerm)
             .sorted { lhs, rhs in

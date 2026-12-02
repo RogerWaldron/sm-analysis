@@ -95,11 +95,12 @@ struct ManualObservationDraft {
             return value
         }
         func changedText(_ value: String, original: String?) -> String? {
-            guard value != original, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            guard !value.utf8.elementsEqual((original ?? "").utf8),
+                  !value.trimmingUnicodeWhitespace.isEmpty else { return nil }
             return value
         }
         var publishedAt: Int64?
-        if hasDate, published.timeIntervalSince1970 != original?.publishedAt {
+        if hasDate, published.timeIntervalSince1970.rounded(.towardZero) != original?.publishedAt {
             guard let seconds = CatalogClient.publicationTimestamp(published, observedAt: checkedAt) else {
                 throw CocoaError(.coderInvalidValue, userInfo: [
                     NSLocalizedDescriptionKey: "Choose a posting date after 1970-01-01 00:00 UTC and no later than the observation."

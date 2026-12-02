@@ -171,3 +171,114 @@ extension CatalogTests {
         }
     }
 }
+
+extension CatalogTests {
+    @MainActor static func testManualObservationTextSpelling() async throws {
+        try await withCatalog { store, _ in
+            let forms = ["caf\u{e9}", "cafe\u{301}", "caf\u{e9}"]
+            var draft = observationDraft()
+            for (index, form) in forms.enumerated() {
+                let untouched = draft
+                draft.title = form
+                draft.topic = form
+                try await store.recordRawCheck(observationData(draft, at: 100 + index * 2))
+                let saved = try require(store.library.videos.first)
+                try expectEqual(Data(try require(saved.title).utf8), Data(form.utf8))
+                try expectEqual(Data(try require(saved.topic).utf8), Data(form.utf8))
+                if index > 0 {
+                    var counts = untouched
+                    counts.views = "7"
+                    try await store.recordRawCheck(observationData(counts, at: 101 + index * 2))
+                    let afterCounts = try require(store.library.videos.first)
+                    try expectEqual(Data(try require(afterCounts.title).utf8), Data(form.utf8))
+                    try expectEqual(Data(try require(afterCounts.topic).utf8), Data(form.utf8))
+                }
+                draft = observationDraft(saved)
+                let payload = try require(try draft.check(observedAt: observationDate(101 + index * 2)).videos.first)
+                try expectEqual(payload.title, nil)
+                try expectEqual(payload.topic, nil)
+            }
+        }
+    }
+
+    @MainActor static func testManualObservationDatePrecision() async throws {
+        try await withCatalog { store, _ in
+            var draft = observationDraft()
+            draft.hasDate = true
+            draft.published = observationDate(10)
+            try await store.recordRawCheck(observationData(draft, at: 100))
+            var old = observationDraft(try require(store.library.videos.first))
+            draft.published = observationDate(20)
+            try await store.recordRawCheck(observationData(draft, at: 110))
+            old.published = Date(timeIntervalSince1970: 10.5)
+            old.views = "11"
+            try await store.recordRawCheck(observationData(old, at: 120))
+            try expectEqual(store.library.videos.first?.publishedAt, 20)
+            old.published = Date(timeIntervalSince1970: 11.5)
+            try await store.recordRawCheck(observationData(old, at: 121))
+            try expectEqual(store.library.videos.first?.publishedAt, 11)
+            old.published = observationDate(123)
+            do {
+                _ = try old.check(observedAt: observationDate(122))
+                throw TestFailure(description: "Accepted a future posting date")
+            } catch let failure as TestFailure { throw failure }
+            catch { try expect(error.localizedDescription.contains("posting date"), error.localizedDescription) }
+        }
+    }
+
+    @MainActor static func testDistinctManualAccountLabels() async throws {
+        try await withCatalog { store, _ in
+            var draft = observationDraft()
+            let marked = "Work\u{200B}"
+            let samples = [(true, marked, 41), (true, "Work", 42), (true, " ", 43), (false, marked, 44)]
+            for (loggedIn, label, views) in samples {
+                draft.loggedIn = loggedIn
+                draft.sessionLabel = " " + label + " "
+                draft.views = String(views)
+                try await store.recordRawCheck(observationData(draft, at: 100 + views))
+            }
+            let video = try require(store.library.videos.first)
+            let scopes: [SessionDataScope] = [.account(marked), .account("Work"), .account("Logged in"), .anonymous]
+            try expectEqual(Set(SessionDataScope.availableScopes(in: [video]).map(\.scope)), Set(scopes))
+            try expectEqual(video.projected(in: .account("\u{2003}"))?.views, 43)
+            for (index, scope) in scopes.enumerated() {
+                try expectEqual(video.projected(in: scope)?.views, 41 + index)
+                try expectEqual(video.projected(in: scope)?.observationCount, 1)
+            }
+        }
+    }
+
+    @MainActor static func testDistinctManualTopics() async throws {
+        try await withCatalog { store, _ in
+            let marked = "tea\u{200B}"
+            for (id, term) in [("42", "tea"), ("43", marked)] {
+                var draft = observationDraft()
+                draft.post = id
+                draft.topic = term
+                try await store.recordRawCheck(observationData(draft, at: 100))
+                await store.updateTopicState(term, to: .saved)?.value
+            }
+            try expectEqual(Set(store.allSearchTerms), Set(["tea", marked]))
+            try expectEqual(store.savedNiches, ["tea", marked])
+            try expectEqual(Set(AdTopics.choices(in: store.library.videos)), Set(["tea", marked]))
+            var filter = GalleryFilter()
+            filter.searchTerm = marked
+            try expectEqual(filter.apply(to: store.library).map(\.postId), ["43"])
+            await store.updateTopicState(marked, to: .archived)?.value
+            try expectEqual(store.savedNiches, ["tea"])
+            try expectEqual(store.archivedTopics, [marked])
+            let suite = UUID().uuidString
+            let defaults = try require(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            for (key, profile) in [("tea", "A"), (marked, "B")] {
+                ResearchSessionStore.setAssignedProfileID(profile, forTopic: key, platform: .tiktok, defaults: defaults)
+            }
+            try expectEqual(ResearchSessionStore.allTopicAssignments(for: .tiktok, defaults: defaults), ["tea": "A", marked: "B"])
+            await store.deleteTopic(marked)?.value
+            try expectEqual(store.error, nil)
+            try expectEqual(store.allSearchTerms, ["tea"])
+            filter.searchTerm = "tea"
+            try expectEqual(filter.apply(to: store.library).map(\.postId), ["42"])
+        }
+    }
+}

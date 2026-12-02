@@ -5214,3 +5214,20 @@ fn historical_single_character_opportunity_rules_remain_removable() {
     db.ok(&["remove-opportunity-keyword", "tea", "--category", "mention", "--phrase", "猫"]);
     assert_eq!(db.json(&["library"])["opportunityKeywords"], json!([]));
 }
+
+#[test]
+fn mac_app_request_rejects_invalid_arguments_before_opening_the_catalog() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = directory.path().join("unused.sqlite3");
+    let request = directory.path().join("args.json");
+    for payload in [json!({"database": db}), json!(["--database", db, "version"])] {
+        fs::write(&request, serde_json::to_vec(&payload).unwrap()).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_sm-analysis"))
+            .arg("creator-request")
+            .arg(&request)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(!db.exists());
+    }
+}

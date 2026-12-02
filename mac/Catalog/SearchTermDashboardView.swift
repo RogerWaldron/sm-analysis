@@ -7,7 +7,7 @@ enum SavedNicheStore {
 
     static func load(defaults: UserDefaults = .standard) -> Set<String> {
         let arr = defaults.stringArray(forKey: key) ?? []
-        return Set(arr.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
+        return Set(arr.map(AnalyticsCore.normalizedTerm).filter { !$0.isEmpty })
     }
 
     static func save(_ niches: Set<String>, defaults: UserDefaults = .standard) {
@@ -20,7 +20,7 @@ enum ArchivedTopicStore {
 
     static func load(defaults: UserDefaults = .standard) -> Set<String> {
         let arr = defaults.stringArray(forKey: key) ?? []
-        return Set(arr.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
+        return Set(arr.map(AnalyticsCore.normalizedTerm).filter { !$0.isEmpty })
     }
 
     static func save(_ topics: Set<String>, defaults: UserDefaults = .standard) {

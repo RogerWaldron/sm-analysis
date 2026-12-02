@@ -6,7 +6,7 @@ enum AdTopics {
     }
 
     static func choices(in ads: [Video], including selected: String? = nil) -> [String] {
-        (ads.flatMap(topics) + [selected].compactMap { $0 }).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        (ads.flatMap(topics) + [selected].compactMap { $0 }).map(\.trimmingUnicodeWhitespace)
             .filter { !$0.isEmpty }.sorted().uniqued(by: AnalyticsCore.normalizedTerm)
     }
 

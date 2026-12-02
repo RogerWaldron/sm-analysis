@@ -659,7 +659,7 @@ struct Video: Decodable, Identifiable, Sendable {
     private var scopedMetrics: [ScopedMetrics]
     var searchTerms: [String] {
         ([topic].compactMap { $0 } + scopedMetrics.filter { !$0.allAccounts }.compactMap(\.topic) + windowMemberships.map(\.term))
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .map(\.trimmingUnicodeWhitespace)
             .filter { !$0.isEmpty }
     }
 
@@ -1120,18 +1120,25 @@ struct GalleryFilter {
 
 enum CatalogTool {
     static func run(_ arguments: [String]) async throws -> Data {
+        let options = CommandLine.arguments
+        var catalogArguments: [String] = []
+        if let index = options.firstIndex(of: "--database"), options.indices.contains(index + 1) {
+            catalogArguments = ["--database", options[index + 1]]
+        }
+        // Foundation treats argv as filesystem strings. JSON preserves arbitrary catalog text.
+        return try await CatalogClient.withTempJSONFile(catalogArguments + arguments) { file in
+            try await runRequest(file)
+        }
+    }
+
+    private static func runRequest(_ file: URL) async throws -> Data {
         try await Task.detached(priority: .userInitiated) {
             guard let executable = Bundle.main.url(forAuxiliaryExecutable: "sm-analysis") else {
                 throw CocoaError(.executableNotLoadable)
             }
             let process = Process()
             process.executableURL = executable
-            let options = CommandLine.arguments
-            var catalogArguments = ["creator"]
-            if let index = options.firstIndex(of: "--database"), options.indices.contains(index + 1) {
-                catalogArguments += ["--database", options[index + 1]]
-            }
-            process.arguments = catalogArguments + arguments
+            process.arguments = ["creator-request", file.path]
             let output = Pipe()
             process.standardOutput = output
             process.standardError = output

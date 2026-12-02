@@ -516,23 +516,27 @@ struct AdTagDraft: Equatable {
 
     init(video: Video) {
         post = video.postKey
-        brand = CreativeDeconstruction.nonblank(video.brand) ?? ""
-        format = CreativeDeconstruction.nonblank(video.marketingFormat) ?? ""
-        hook = CreativeDeconstruction.nonblank(video.hookType) ?? ""
-        cta = CreativeDeconstruction.nonblank(video.ctaText) ?? ""
+        brand = video.brand?.trimmingUnicodeWhitespace ?? ""
+        format = video.marketingFormat?.trimmingUnicodeWhitespace ?? ""
+        hook = video.hookType?.trimmingUnicodeWhitespace ?? ""
+        cta = video.ctaText?.trimmingUnicodeWhitespace ?? ""
     }
 
     static func choices(_ suggestions: [String], saved: String?, current: String) -> [String] {
-        (suggestions + [saved, current].compactMap(CreativeDeconstruction.nonblank)).uniqued()
+        (suggestions + [saved, current].compactMap { $0?.trimmingUnicodeWhitespace }.filter { !$0.isEmpty }).uniqued()
     }
 
     typealias Field = WritableKeyPath<AdTagDraft, String>
     private static var fields: [Field] { [\.brand, \.format, \.hook, \.cta] }
 
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.post == rhs.post && fields.allSatisfy { lhs[keyPath: $0].utf8.elementsEqual(rhs[keyPath: $0].utf8) }
+    }
+
     var trimmed: Self {
         var result = self
         for field in Self.fields {
-            result[keyPath: field] = self[keyPath: field].trimmingCharacters(in: .whitespacesAndNewlines)
+            result[keyPath: field] = self[keyPath: field].trimmingUnicodeWhitespace
         }
         return result
     }
@@ -541,7 +545,7 @@ struct AdTagDraft: Equatable {
         guard post == original.post else { return [:] }
         let draft = trimmed
         var pending: [Field: String] = [:]
-        for field in Self.fields where draft[keyPath: field] != original[keyPath: field] {
+        for field in Self.fields where !draft[keyPath: field].utf8.elementsEqual(original[keyPath: field].utf8) {
             pending[field] = draft[keyPath: field]
         }
         return pending
@@ -555,10 +559,10 @@ struct AdTagDraft: Equatable {
             let edit = self[keyPath: field]
             let value = normalized[keyPath: field]
             if let submitted = pending[field] {
-                let acknowledged = saved[keyPath: field] == submitted
+                let acknowledged = saved[keyPath: field].utf8.elementsEqual(submitted.utf8)
                 if acknowledged { pending[field] = nil }
-                if !acknowledged || value != submitted { result[keyPath: field] = edit }
-            } else if value != original[keyPath: field] {
+                if !acknowledged || !value.utf8.elementsEqual(submitted.utf8) { result[keyPath: field] = edit }
+            } else if !value.utf8.elementsEqual(original[keyPath: field].utf8) {
                 result[keyPath: field] = edit
             }
         }

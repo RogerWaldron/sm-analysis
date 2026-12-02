@@ -57,7 +57,7 @@ enum YouTubeLocalScraper {
         authHeader: String? = nil,
         httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async throws -> [String] {
-        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = keyword.trimmingUnicodeWhitespace
         guard !trimmed.isEmpty else {
             throw FirecrawlError.apiError("Enter a keyword to scrape YouTube suggested searches.")
         }
@@ -216,7 +216,7 @@ enum YouTubeLocalScraper {
         authHeader: String? = nil,
         httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async throws -> [ScrapedNicheUser] {
-        let trimmed = topic.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = topic.trimmingUnicodeWhitespace
         guard !trimmed.isEmpty else {
             throw FirecrawlError.apiError("Enter a topic to scrape top YouTube creators.")
         }
@@ -241,7 +241,7 @@ enum YouTubeLocalScraper {
         now: Date = Date(),
         httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async throws -> [NichePost] {
-        let trimmed = topic.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = topic.trimmingUnicodeWhitespace
         guard !trimmed.isEmpty else {
             throw FirecrawlError.apiError("Enter a topic to scrape YouTube videos & Shorts.")
         }
@@ -269,7 +269,7 @@ enum YouTubeLocalScraper {
         now: Date = Date(),
         httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async throws -> RankingWindowScrape {
-        let trimmed = topic.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = topic.trimmingUnicodeWhitespace
         guard !trimmed.isEmpty else {
             throw FirecrawlError.apiError("Enter a topic to scrape YouTube videos.")
         }

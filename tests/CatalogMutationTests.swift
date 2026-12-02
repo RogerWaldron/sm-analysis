@@ -1328,7 +1328,7 @@ extension CatalogTests {
 }
 
 extension CatalogTests {
-    private static func metricVideo(_ id: String, _ fields: [String: Any]) throws -> Video {
+    static func metricVideo(_ id: String, _ fields: [String: Any]) throws -> Video {
         var raw: [String: Any] = ["platform": "tiktok", "postId": id, "creatorId": id, "handle": id, "checkedAt": 1000]
         raw.merge(fields) { _, value in value }
         return try JSONDecoder().decode(Video.self, from: JSONSerialization.data(withJSONObject: raw))
