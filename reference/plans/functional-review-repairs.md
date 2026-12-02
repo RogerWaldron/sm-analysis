@@ -674,3 +674,13 @@ For FP-523, extend the sorted-key check to the published storyboard manifest, in
 | FP-534 | Terminate the renderer’s active group on cancellation and consume queued bytes at process exit without waiting for inherited writers. Verify process completion, cleanup and the published artifact with controlled subprocesses. |
 
 Run the Swift catalog suite and build and verify the signed macOS app.
+
+## Research export formatting at 6a81c89
+
+| Finding | Repair | Verification |
+| --- | --- | --- |
+| FP-535 | Give saveText a nonescaping content producer. Capture selection values before showing the panel and invoke the producer only after a destination exists. | Count calls across cancel, accept and failed write. Check saved UTF-8 and existing error reporting. |
+| FP-536 | Detect CSV syntax characters as scalars and double every literal quotation mark. | Check accented commas and quotes in scorecard terms and opportunity comments against their expected CSV representation. |
+| FP-537 | Choose Markdown fences from literal backtick runs, including runs ending in a combining character. | Parse an exported hashtag and trigger and compare text and inline code styling. |
+
+Run the Swift catalog suite, build the macOS app and verify its signature.

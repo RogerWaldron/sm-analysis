@@ -95,19 +95,21 @@ struct HookBankView: View {
                     if activeTab == .opportunities && report.totalSignals > 0 {
                         HStack(spacing: 6) {
                             Button("Export topic CSV") {
-                                let csv = ResearchExporter.opportunityReportCSV(report)
-                                if let name = ResearchExporter.saveText(csv, defaultFilename: "opportunities.csv", fileType: .commaSeparatedText) {
+                                if let name = ResearchExporter.saveText(
+                                    { ResearchExporter.opportunityReportCSV(report) },
+                                    defaultFilename: "opportunities.csv", fileType: .commaSeparatedText
+                                ) {
                                     flashExportStatus("Exported \(name).")
                                 }
                             }
                             .buttonStyle(SwissOutlineButtonStyle(compact: true))
 
                             Button("Export topic Markdown") {
-                                let md = ResearchExporter.opportunityReportMarkdown(
-                                    report,
-                                    scopeLabel: selectedTopic ?? "All Niches"
-                                )
-                                if let name = ResearchExporter.saveText(md, defaultFilename: "opportunities.md", fileType: .plainText) {
+                                let label = selectedTopic ?? "All Niches"
+                                if let name = ResearchExporter.saveText(
+                                    { ResearchExporter.opportunityReportMarkdown(report, scopeLabel: label) },
+                                    defaultFilename: "opportunities.md", fileType: .plainText
+                                ) {
                                     flashExportStatus("Exported \(name).")
                                 }
                             }

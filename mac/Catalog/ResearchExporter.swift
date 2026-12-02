@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 enum ResearchExporter {
     @MainActor
     static func saveText(
-        _ content: String,
+        _ content: () -> String,
         defaultFilename: String,
         fileType: UTType,
         chooseDestination: @MainActor (String, UTType) -> URL? = saveDestination,
@@ -13,7 +13,7 @@ enum ResearchExporter {
     ) -> String? {
         guard let url = chooseDestination(defaultFilename, fileType) else { return nil }
         do {
-            try content.write(to: url, atomically: true, encoding: .utf8)
+            try content().write(to: url, atomically: true, encoding: .utf8)
             return url.lastPathComponent
         } catch {
             reportError(error)
@@ -29,9 +29,11 @@ enum ResearchExporter {
         return panel.runModal() == .OK ? panel.url : nil
     }
 
+    private static let csvDelimiters = CharacterSet(charactersIn: ",\"").union(.newlines)
+
     static func csvEscape(_ raw: String) -> String {
-        if raw.contains(",") || raw.contains("\"") || raw.rangeOfCharacter(from: .newlines) != nil {
-            return "\"\(raw.replacingOccurrences(of: "\"", with: "\"\""))\""
+        if raw.rangeOfCharacter(from: csvDelimiters) != nil {
+            return "\"\(raw.replacingOccurrences(of: "\"", with: "\"\"", options: .literal))\""
         }
         return raw
     }
@@ -60,7 +62,8 @@ enum ResearchExporter {
 
     private static func codeSpan(_ raw: String) -> String {
         let text = raw.replacing(/\R/, with: " ")
-        guard let longest = text.matches(of: /`+/).map({ $0.output.count }).max() else { return "`\(text)`" }
+        let runs = text.matches(of: /`+/.matchingSemantics(.unicodeScalar))
+        guard let longest = runs.lazy.map({ $0.output.utf8.count }).max() else { return "`\(text)`" }
         let fence = String(repeating: "`", count: longest + 1)
         return "\(fence) \(text) \(fence)"
     }

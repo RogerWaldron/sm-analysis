@@ -284,8 +284,12 @@ struct SearchTermDashboardView: View {
     }
 
     private var allTermVideos: [Video] {
-        library.videos.compactMap { $0.projected(in: dataScope) }
-            .filter { $0.matchesTerm(term, in: dataScope) }
+        termVideos(in: dataScope)
+    }
+
+    private func termVideos(in scope: SessionDataScope) -> [Video] {
+        library.videos.compactMap { $0.projected(in: scope) }
+            .filter { $0.matchesTerm(term, in: scope) }
     }
 
     private var platformVideos: [Video] {
@@ -309,9 +313,16 @@ struct SearchTermDashboardView: View {
     }
 
     private var windowSplit: WindowPartition {
-        let videos = platformVideos
-        if let window = activeRankingWindow { return partition(window, videos: videos) }
-        return partition(.youtubeShorts, videos: videos).combined(with: partition(.youtubeLong, videos: videos))
+        windowSplit(for: platformFilter, window: activeRankingWindow, scope: dataScope)
+    }
+
+    private func windowSplit(for platform: Platform, window: RankingWindow?, scope: SessionDataScope) -> WindowPartition {
+        let videos = termVideos(in: scope).filter { $0.platform == platform }
+        func split(_ window: RankingWindow) -> WindowPartition {
+            library.windowPartition(forTerm: term, window: window, videos: videos, scope: scope)
+        }
+        if let window { return split(window) }
+        return split(.youtubeShorts).combined(with: split(.youtubeLong))
     }
 
     private var videoSelection: DashboardVideoSelection {
@@ -690,12 +701,13 @@ struct SearchTermDashboardView: View {
                             onOpenAdExplorer(term, platformFilter)
                         }
                         Button("Export Report (.md)…") {
-                            let md = videoSelection.researchReport(
-                                in: windowSplit, library: library, platform: platformFilter,
-                                sliceLabel: activeSliceLabel, now: Date()
-                            )
+                            let report = { [videoSelection, platformFilter, dataScope, activeSliceLabel, now = Date()] in
+                                let split = windowSplit(for: platformFilter, window: videoSelection.window, scope: dataScope)
+                                return videoSelection.researchReport(in: split, library: library, platform: platformFilter,
+                                                                     sliceLabel: activeSliceLabel, now: now)
+                            }
                             let slug = term.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }.joined(separator: "-")
-                            if let name = ResearchExporter.saveText(md, defaultFilename: "\(slug.isEmpty ? "niche" : slug)-report.md", fileType: .plainText) {
+                            if let name = ResearchExporter.saveText(report, defaultFilename: "\(slug.isEmpty ? "niche" : slug)-report.md", fileType: .plainText) {
                                 statusMessage = "Exported \(name)."
                             }
                         }

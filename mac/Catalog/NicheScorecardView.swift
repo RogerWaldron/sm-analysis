@@ -396,7 +396,7 @@ struct NicheScorecardView: View {
     private func exportCSV(rows: [NicheScorecardRow]) {
         let active = formatFilter
         _ = ResearchExporter.saveText(
-            ResearchExporter.scorecardCSV(rows: rows, format: active),
+            { ResearchExporter.scorecardCSV(rows: rows, format: active) },
             defaultFilename: "niche-scorecard-\(active.rawValue.lowercased().replacingOccurrences(of: " ", with: "-")).csv",
             fileType: .commaSeparatedText
         )

@@ -2087,3 +2087,25 @@ All five findings are closed in the working tree.
 | FP-534 | Cancellation stops workers in the renderer's process group. Normal wrapper exit completes even when a helper holds a pipe writer. | [Group check](../../../mac/Catalog/VideoCreatorEngine.swift#L2382) · [Process lifetime test](../../../tests/CatalogMutationTests.swift#L4880) |
 
 All 276 Swift catalog tests passed. The macOS app built and its signature passed strict verification. A live HyperFrames render remains unverified.
+
+## Research export formatting at 6a81c89
+
+Scope the audit to the research export action, its captured inputs, the generated document and its file handoff. The working tree was clean at the start of inspection.
+
+**FP-535 · Open.** All four research export buttons build the complete report before presenting the save panel. Cancelling therefore still ranks and formats the dashboard report or serializes the selected scorecard or opportunity report on the main actor. In ResearchExporter.saveText the first consumer of content is the atomic write after destination selection. Defer formatting until selection succeeds while capturing the filter, clock and model inputs at the click. Count evaluations for cancellation, write failure and success. Primary specialist is rw-lazy-evaluation.
+
+**FP-536 · Open.** In ResearchExporter.csvEscape a comma or quotation mark followed by a combining acute accent belongs to a single Swift Character. A Swift probe on this revision returned false for both delimiter checks and left the accented quotation mark undoubled under Foundation replacement. A CSV reader still interprets the underlying ASCII delimiter. Quote and double delimiters by Unicode scalar and check the exact serialized fields in both CSV exports. Primary specialist is rw-function-composition.
+
+**FP-537 · Open.** ResearchExporter.codeSpan measures backtick runs with a grapheme-based regex. For the hashtag “tea” followed by a backtick, U+0301 and “cup”, the regex found zero runs. Foundation's Markdown parser closed the span after “tea” and displayed a stray closing backtick. Measure consecutive ASCII backticks as Unicode scalars and verify parsed text and code styling for hashtags and matched triggers. Primary specialist is rw-function-composition.
+
+Scoped inspection complete. The four actions take value snapshots and save UTF-8 through the shared modal picker and atomic writer. The report builders use local buffers, and CSV numeric columns have an explicit locale. The checks concern demand and delimiter handling. The save operation is synchronous with one optional destination and one write. No new state machine, calendar rule, arithmetic restriction or domain type is needed for these findings.
+
+Repair checkpoint. FP-535 through FP-537 are implemented in the working tree over 6a81c89. The save path accepts a synchronous content producer and the four actions capture their report inputs. The dashboard also defers computing the window partition. The delimiting functions now use literal CSV syntax characters and scalar-level Markdown backtick runs. An independent Python CSV reader recovered the expected three columns and values for four of six rows from the original formatter and all six from the repaired formatter. The Swift suite and app build are being repeated against the final dashboard source.
+
+| Finding | Disposition and final evidence |
+| --- | --- |
+| FP-535 | Verified. A cancelled save skipped rendering, successful writes rendered once each and a failed write rendered once and reported one error. The test selected destinations through the picker dependency and checked files on disk. [Writer](../../../mac/Catalog/ResearchExporter.swift#L7) · [Save test](../../../tests/CatalogMutationTests.swift#L1148) |
+| FP-536 | Verified. Both scorecard terms and opportunity comments retained their CSV field boundaries and literal punctuation with combining marks. [CSV escaping](../../../mac/Catalog/ResearchExporter.swift#L34) · [Export test](../../../tests/CatalogMutationTests.swift#L1214) |
+| FP-537 | Verified. Foundation parsed the complete hashtag and the opportunity trigger as a single code span each, including both adjacent backticks and the accent. [Fence selection](../../../mac/Catalog/ResearchExporter.swift#L63) · [Parser test](../../../tests/CatalogMutationTests.swift#L1264) |
+
+All 278 Swift catalog tests passed on the final source. The macOS app built and passed strict signature verification. The native save panel was exercised through its destination-selection dependency in the tests.

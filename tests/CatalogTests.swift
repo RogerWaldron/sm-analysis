@@ -140,6 +140,8 @@ struct CatalogTests {
         let suites: [(String, @Sendable () async throws -> Void)] = [
             ("Research export save, cancellation and failure", testResearchSaveOutcomes),
             ("Exact scorecard medians and measured ad shares", testResearchScorecardCSV),
+            ("CSV preserves delimiters with combining marks", testResearchCSVCombiningMarks),
+            ("Markdown preserves code spans with combining marks", testResearchMarkdownCombiningMarks),
             ("Research Markdown preserves rows and literal text", testResearchMarkdownStructure),
             ("Research comment accounting", testIgnoredResearchComments),
             ("Topic membership and custom opportunity rules", testResearchTopicSignals),

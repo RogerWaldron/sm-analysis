@@ -1149,8 +1149,9 @@ extension CatalogTests {
         try withDirectory { root in
             let destination = root.appending(path: "Research.md")
             var failures: [any Error] = []
+            var renders: [String] = []
             @MainActor func save(_ text: String, to url: URL?) -> String? {
-                ResearchExporter.saveText(text, defaultFilename: "Research.md", fileType: .plainText,
+                ResearchExporter.saveText({ renders.append(text); return text }, defaultFilename: "Research.md", fileType: .plainText,
                     chooseDestination: { _, _ in url }, reportError: { failures.append($0) })
             }
             try expectEqual(save("Coffee ☕", to: destination), "Research.md")
@@ -1161,6 +1162,7 @@ extension CatalogTests {
             try expectEqual(failures.count, 1)
             try expectEqual(try String(contentsOf: destination, encoding: .utf8), "Coffee ☕")
             try expectEqual(save("Revised", to: destination), "Research.md")
+            try expectEqual(renders, ["Coffee ☕", "Failed", "Revised"])
             try expectEqual(try String(contentsOf: destination, encoding: .utf8), "Revised")
         }
     }
@@ -1209,6 +1211,20 @@ extension CatalogTests {
         return try JSONDecoder().decode(Video.self, from: JSONSerialization.data(withJSONObject: raw))
     }
 
+    static func testResearchCSVCombiningMarks() throws {
+        for (term, quoted) in [("a,\u{301}b", "\"a,\u{301}b\""), ("a\"\u{301}b", "\"a\"\"\u{301}b\"")] {
+            let row = AnalyticsCore.buildScorecardRow(for: term, library: Library(videos: []), savedNiches: [])
+            let csv = ResearchExporter.scorecardCSV(rows: [row], format: .all)
+            try expect(csv.contains("\n" + quoted + ","), "The term must occupy one quoted CSV column")
+
+            let video = try researchVideo(id: "one", topic: "Tea", comments: ["Please add " + term])
+            let report = CommentOpportunityAnalyzer.analyze(videos: [video])
+            let expected = "\"Please add " + quoted.dropFirst()
+            try expect(ResearchExporter.opportunityReportCSV(report).hasSuffix("," + expected),
+                       "The comment must retain its delimiter and combining mark")
+        }
+    }
+
     static func testResearchMarkdownStructure() throws {
         let punctuation = #"A \| B & <C> *D* [E] _F_ `G`"#
         func rendered(_ source: String) throws -> String {
@@ -1243,6 +1259,24 @@ extension CatalogTests {
             let match = opportunityLines.first { $0.contains("Encore") } ?? ""
             try expectEqual(try rendered(match), "- taste`test \"taste`test " + punctuation + " ## Encore\" — @author [Tea]")
         }
+    }
+
+    static func testResearchMarkdownCombiningMarks() throws {
+        func checkSpan(_ line: String, _ expected: String) throws {
+            let parsed = try AttributedString(markdown: line)
+            let code = parsed.runs.filter { $0.inlinePresentationIntent?.contains(.code) == true }
+            try expectEqual(code.map { String(parsed[$0.range].characters) }, [expected])
+        }
+        let tag = "tea``\u{301}cup"
+        let niche = ResearchExporter.nicheReportMarkdown(term: "Tea", platform: .tiktok, sliceLabel: "All",
+            scopedVideos: [], topVideos: [], outliers: [:], hashtags: [(tag, 1)], comments: [])
+        try checkSpan(niche.components(separatedBy: "\n").first { $0.contains("(1)") } ?? "", "#" + tag)
+
+        let video = try researchVideo(id: "author", topic: "Tea", comments: [tag + " please"])
+        let keyword = CustomOpportunityKeyword(term: "Tea", category: .request, phrase: tag)
+        let report = CommentOpportunityAnalyzer.analyze(videos: [video], customKeywords: [keyword])
+        let md = ResearchExporter.opportunityReportMarkdown(report, scopeLabel: "Tea")
+        try checkSpan(md.components(separatedBy: "\n").first { $0.contains("please") } ?? "", tag)
     }
 
     static func testIgnoredResearchComments() throws {
