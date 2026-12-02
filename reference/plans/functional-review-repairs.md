@@ -662,3 +662,15 @@ Run the Swift catalog suite, build the macOS app and verify its signature.
 Run the Swift catalog suite, build the app and verify its signature.
 
 For FP-523, extend the sorted-key check to the published storyboard manifest, including its nested beat, word and cue records.
+
+## MP4 rendering and project handoff at 7813d95
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-530 | Share cancellable directory-lock acquisition across render preparation and publication. Keep the existing synchronous export entry point for folder-only callers. Test cancellation before any export and while the lock is held, plus success and cancellation after preparation. |
+| FP-531 | Pass explicit search paths to executable lookup, preserve caller PATH precedence, follow executable file symlinks and use numeric NVM ordering for fallback. Test with disposable installations. |
+| FP-532 | Inspect staged media with AVFoundation before the exclusive rename. Update existing success and publication-race fixtures to use playable video, and verify rejection of invalid output and retry. |
+| FP-533 | Keep only a bounded suffix per stream while consuming large subprocess output. Exercise stderr preference, stdout fallback and a default exit-status message. |
+| FP-534 | Terminate the renderer’s active group on cancellation and consume queued bytes at process exit without waiting for inherited writers. Verify process completion, cleanup and the published artifact with controlled subprocesses. |
+
+Run the Swift catalog suite and build and verify the signed macOS app.

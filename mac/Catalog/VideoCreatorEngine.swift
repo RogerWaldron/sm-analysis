@@ -2183,6 +2183,12 @@ enum VideoCreatorWorkspaceIO {
         defer { close(fd) }
         guard flock(fd, LOCK_EX) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
 
+        return try publishProject(storyboard: storyboard, to: parentDirectory, fileManager: fileManager)
+    }
+
+    private static func publishProject(
+        storyboard: HyperframesStoryboard, to parentDirectory: URL, fileManager: FileManager
+    ) throws -> URL {
         let slug = HyperframesHTMLCompiler.slugify(storyboard.title)
         let caseSensitive = try parentDirectory.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames ?? true
         let entries = try fileManager.contentsOfDirectory(atPath: parentDirectory.path)
@@ -2260,6 +2266,7 @@ enum VideoCreatorWorkspaceIO {
         encoder.outputFormatting = [.sortedKeys]
         let storyboardData = try encoder.encode(storyboard)
         try storyboardData.write(to: projectDir.appending(path: "storyboard.json"), options: .atomic)
+        try Task.checkCancellation()
         let flags = UInt32(template == destination ? RENAME_SWAP : RENAME_EXCL)
         guard renamex_np(projectDir.path, destination.path, flags) == 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
@@ -2274,6 +2281,82 @@ enum VideoCreatorWorkspaceIO {
         }
         return fileManager.homeDirectoryForCurrentUser
             .appending(path: "Movies/SM Analysis/VideoCreator", directoryHint: .isDirectory)
+    }
+
+    private static func withRenderLock<T>(
+        in directory: URL, perform: () throws -> T
+    ) async throws -> T {
+        try Task.checkCancellation()
+        let fd = open(directory.path, O_RDONLY | O_DIRECTORY)
+        guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        defer { close(fd) }
+        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            guard errno == EWOULDBLOCK || errno == EINTR else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        try Task.checkCancellation()
+        return try perform()
+    }
+
+    @concurrent static func exportAndRenderMP4(
+        storyboard: HyperframesStoryboard, to parentDirectory: URL, npxURL: URL? = nil,
+        fileManager: FileManager = .default
+    ) async throws -> URL {
+        try Task.checkCancellation()
+        try fileManager.createDirectory(at: parentDirectory, withIntermediateDirectories: true)
+        let project = try await withRenderLock(in: parentDirectory) {
+            try publishProject(storyboard: storyboard, to: parentDirectory, fileManager: fileManager)
+        }
+        return try await renderMP4(projectDir: project, storyboard: storyboard, npxURL: npxURL, fileManager: fileManager)
+    }
+
+    /// Each queue owns its pipe reader and retains only the end of the renderer's log.
+    private final class RenderLog: @unchecked Sendable {
+        let pipe = Pipe()
+        private let queue = DispatchQueue(label: "VideoCreator.render.output", qos: .utility)
+        private let source: any DispatchSourceRead
+        private var tail: [UInt8] = []
+        private var finished = false
+
+        init() {
+            source = DispatchSource.makeReadSource(fileDescriptor: pipe.fileHandleForReading.fileDescriptor, queue: queue)
+            source.setEventHandler { [weak self] in
+                guard let self else { return }
+                if source.data == 0 { source.cancel() }
+                else { drain() }
+            }
+            source.resume()
+        }
+
+        deinit { source.cancel() }
+
+        private func drain() {
+            guard !finished else { return }
+            let reader = pipe.fileHandleForReading
+            // Darwin reports a pipe's queued byte count in st_size. This queue is its sole reader.
+            var info = stat()
+            guard fstat(reader.fileDescriptor, &info) == 0 else { return }
+            var available = Int(info.st_size)
+            while available > 0 {
+                guard let chunk = try? reader.read(upToCount: min(available, 16_384)), !chunk.isEmpty else { break }
+                let suffix = chunk.suffix(4096)
+                tail.removeFirst(max(0, tail.count + suffix.count - 4096))
+                tail.append(contentsOf: suffix)
+                available -= chunk.count
+            }
+        }
+
+        func finish() -> String {
+            queue.sync {
+                // Descendants may still hold a writer after npx exits. Read only queued bytes.
+                drain()
+                finished = true
+                source.cancel()
+                return String(decoding: tail, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
     }
 
     private final class ProcessBox: @unchecked Sendable {
@@ -2294,7 +2377,14 @@ enum VideoCreatorWorkspaceIO {
             cancelled = true
             let p = process
             lock.unlock()
-            if let p, p.isRunning { p.terminate() }
+            guard let p, p.isRunning else { return }
+            let pid = p.processIdentifier
+            if pid > 0, getpgid(pid) == pid {
+                // Foundation launches the renderer in its own group on macOS.
+                _ = killpg(pid, SIGKILL)
+            } else {
+                p.terminate()
+            }
         }
     }
 
@@ -2306,6 +2396,7 @@ enum VideoCreatorWorkspaceIO {
         npxURL: URL? = nil,
         fileManager: FileManager = .default
     ) async throws -> URL {
+        try Task.checkCancellation()
         let outputFilename = HyperframesHTMLCompiler.slugify(storyboard.title) + ".mp4"
         let outputURL = projectDir.appending(path: outputFilename)
         let projectFD = open(projectDir.path, O_RDONLY | O_DIRECTORY)
@@ -2320,7 +2411,12 @@ enum VideoCreatorWorkspaceIO {
         try fileManager.createDirectory(at: staging, withIntermediateDirectories: false)
         defer { try? fileManager.removeItem(at: staging) }
         let stagedMovie = staging.appending(path: outputFilename)
-        guard let npxPath = npxURL?.path ?? findExecutable("npx", fileManager: fileManager) else {
+        var env = ProcessInfo.processInfo.environment
+        let pathDirectories = (env["PATH"] ?? "").split(separator: ":").map(String.init).filter { $0.hasPrefix("/") }
+        let systemDirectories = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+        let nvmRoot = fileManager.homeDirectoryForCurrentUser.appending(path: ".nvm/versions/node")
+        guard let npxPath = npxURL?.path ?? findExecutable("npx", directories: pathDirectories + systemDirectories,
+                                                         nvmRoot: nvmRoot, fileManager: fileManager) else {
             throw NSError(
                 domain: "VideoCreator",
                 code: 1,
@@ -2335,48 +2431,26 @@ enum VideoCreatorWorkspaceIO {
             process.executableURL = URL(fileURLWithPath: npxPath)
             process.arguments = ["--yes", "hyperframes", "render", "--output", stagedMovie.path]
             process.currentDirectoryURL = projectDir
-            var env = ProcessInfo.processInfo.environment
-            let extraPaths = [
-                URL(fileURLWithPath: npxPath).deletingLastPathComponent().path,
-                "/opt/homebrew/bin",
-                "/usr/local/bin",
-                "/usr/bin",
-                "/bin",
-            ]
-            env["PATH"] = (extraPaths + [env["PATH"] ?? ""]).joined(separator: ":")
+            let toolDirectory = URL(fileURLWithPath: npxPath).deletingLastPathComponent().path
+            env["PATH"] = ([toolDirectory] + pathDirectories + systemDirectories).joined(separator: ":")
             process.environment = env
 
-            let outPipe = Pipe()
-            let errPipe = Pipe()
-            process.standardOutput = outPipe
-            process.standardError = errPipe
-
-            let exitStatus: Int32
-            let rawOut: Data
-            let rawErr: Data
-            do {
-                let outTask = Task.detached(priority: .utility) {
-                    outPipe.fileHandleForReading.readDataToEndOfFile()
+            let stdout = RenderLog(), stderr = RenderLog()
+            process.standardOutput = stdout.pipe
+            process.standardError = stderr.pipe
+            let exitStatus: Int32 = try await withCheckedThrowingContinuation { continuation in
+                process.terminationHandler = { proc in
+                    continuation.resume(returning: proc.terminationStatus)
                 }
-                let errTask = Task.detached(priority: .utility) {
-                    errPipe.fileHandleForReading.readDataToEndOfFile()
+                do {
+                    try box.start(process)
+                } catch {
+                    process.terminationHandler = nil
+                    continuation.resume(throwing: error)
                 }
-                exitStatus = try await withCheckedThrowingContinuation { continuation in
-                    process.terminationHandler = { proc in
-                        continuation.resume(returning: proc.terminationStatus)
-                    }
-                    do {
-                        try box.start(process)
-                    } catch {
-                        process.terminationHandler = nil
-                        outPipe.fileHandleForWriting.closeFile()
-                        errPipe.fileHandleForWriting.closeFile()
-                        continuation.resume(throwing: error)
-                    }
-                }
-                rawOut = await outTask.value
-                rawErr = await errTask.value
             }
+            let outText = stdout.finish()
+            let errText = stderr.finish()
 
             if Task.isCancelled {
                 throw CancellationError()
@@ -2386,53 +2460,57 @@ enum VideoCreatorWorkspaceIO {
                 guard movie.isRegularFile == true, (movie.fileSize ?? 0) > 0 else { throw CocoaError(.fileReadCorruptFile) }
                 // An export may replace the project while the renderer is running.
                 // Publish only into the directory this render started with.
-                let parentFD = open(parent.path, O_RDONLY | O_DIRECTORY)
-                guard parentFD >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
-                defer { close(parentFD) }
-                while flock(parentFD, LOCK_EX | LOCK_NB) != 0 {
-                    guard errno == EWOULDBLOCK || errno == EINTR else {
+                let asset = AVURLAsset(url: stagedMovie)
+                do {
+                    guard try await asset.load(.isPlayable),
+                          !(try await asset.loadTracks(withMediaType: .video)).isEmpty else {
+                        throw CocoaError(.fileReadCorruptFile)
+                    }
+                } catch {
+                    try Task.checkCancellation()
+                    throw error
+                }
+                return try await withRenderLock(in: parent) {
+                    var original = stat(), current = stat()
+                    guard fstat(projectFD, &original) == 0, lstat(projectDir.path, &current) == 0,
+                          original.st_dev == current.st_dev, original.st_ino == current.st_ino else {
+                        throw NSError(domain: "VideoCreator", code: 2, userInfo: [NSLocalizedDescriptionKey: "The project changed during rendering. Render the current edit again."])
+                    }
+                    try Task.checkCancellation()
+                    guard renamex_np(stagedMovie.path, outputURL.path, UInt32(RENAME_EXCL)) == 0 else {
                         throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
                     }
-                    try await Task.sleep(for: .milliseconds(25))
+                    return outputURL
                 }
-                var original = stat(), current = stat()
-                guard fstat(projectFD, &original) == 0, lstat(projectDir.path, &current) == 0,
-                      original.st_dev == current.st_dev, original.st_ino == current.st_ino else {
-                    throw NSError(domain: "VideoCreator", code: 2, userInfo: [NSLocalizedDescriptionKey: "The project changed during rendering. Render the current edit again."])
-                }
-                try Task.checkCancellation()
-                guard renamex_np(stagedMovie.path, outputURL.path, UInt32(RENAME_EXCL)) == 0 else {
-                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-                }
-                return outputURL
             }
-            let errText = String(decoding: rawErr, as: UTF8.self)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let outText = String(decoding: rawOut, as: UTF8.self)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
             let detail = errText.isEmpty ? outText : errText
             throw NSError(
                 domain: "VideoCreator",
                 code: Int(exitStatus),
-                userInfo: [NSLocalizedDescriptionKey: detail.isEmpty ? "HyperFrames render exited with status \(exitStatus)." : String(detail.prefix(320))]
+                userInfo: [NSLocalizedDescriptionKey: detail.isEmpty ? "HyperFrames render exited with status \(exitStatus)." : String(detail.suffix(320))]
             )
         } onCancel: {
             box.terminate()
         }
     }
 
-    static func findExecutable(_ name: String, fileManager: FileManager = .default) -> String? {
-        var candidates: [String] = [
-            "/opt/homebrew/bin/\(name)",
-            "/usr/local/bin/\(name)",
-            "/usr/bin/\(name)",
-        ]
-        let nvmRoot = fileManager.homeDirectoryForCurrentUser.appending(path: ".nvm/versions/node")
-        if let versions = try? fileManager.contentsOfDirectory(atPath: nvmRoot.path) {
-            for v in versions.sorted().reversed() {
-                candidates.append(nvmRoot.appending(path: "\(v)/bin/\(name)").path)
-            }
+    static func findExecutable(
+        _ name: String, directories: [String], nvmRoot: URL, fileManager: FileManager = .default
+    ) -> String? {
+        func executable(in directory: URL) -> String? {
+            let url = directory.appending(path: name)
+            guard fileManager.isExecutableFile(atPath: url.path),
+                  (try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+            else { return nil }
+            return url.path
         }
-        return candidates.first { fileManager.isExecutableFile(atPath: $0) }
+        for directory in directories where directory.hasPrefix("/") {
+            if let path = executable(in: URL(fileURLWithPath: directory)) { return path }
+        }
+        let versions = (try? fileManager.contentsOfDirectory(atPath: nvmRoot.path)) ?? []
+        for version in versions.sorted(by: { $0.compare($1, options: .numeric) == .orderedDescending }) {
+            if let path = executable(in: nvmRoot.appending(path: version).appending(path: "bin")) { return path }
+        }
+        return nil
     }
 }

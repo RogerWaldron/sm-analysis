@@ -222,6 +222,7 @@ final class VideoCreatorCoordinator {
         activeToken = token
         status = .busy(activity)
         activeTask = Task { @MainActor [weak self] in
+            guard !Task.isCancelled else { return }
             let outcome = await work()
             guard let self, self.activeToken == token else { return }
             self.activeTask = nil
@@ -1310,8 +1311,7 @@ struct VideoCreatorView: View {
 
         coordinator.runOperation(activity: "Exporting & running `npx hyperframes render`…") {
             do {
-                let projectDir = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: parentDir)
-                let mp4URL = try await VideoCreatorWorkspaceIO.renderMP4(projectDir: projectDir, storyboard: board)
+                let mp4URL = try await VideoCreatorWorkspaceIO.exportAndRenderMP4(storyboard: board, to: parentDir)
                 if Task.isCancelled { return .idle }
                 return .succeeded("Rendered MP4 to \(mp4URL.lastPathComponent)", artifact: mp4URL)
             } catch is CancellationError {

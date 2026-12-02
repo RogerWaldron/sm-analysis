@@ -2055,3 +2055,35 @@ The first suite run confirmed canonical publication and literal captions, then e
 | FP-529 | Both operations rejected a missing file and a directory. The staging coordinator cleared its old preview and reported failure. Restoring the file allowed staging and export, and detaching it enabled the studio backdrop. [Regression](../../../tests/CatalogMutationTests.swift#L4710) |
 
 FP-523 through FP-529 are closed in the working tree based on b101d5e. All 271 Swift catalog tests passed. The macOS app built and passed strict signature verification. WebKit exercised the generated documents and resolved local media references. The asset tests verified file bytes, with video decoding and MP4 rendering outside the scope of this pass.
+
+## MP4 rendering and project handoff at 7813d95
+
+Trace the Render MP4 action through project selection, process execution, cancellation and output publication. Check ownership and the evidence used to report a successful render.
+
+The button captures one storyboard and exports it in a main-actor task before awaiting renderMP4. Export publishes under a directory lock. The renderer checks the manifest, launches npx in the project, writes to a temporary sibling and takes the same lock before an exclusive rename. The existing directory identity check protects a project replaced by another app export. The following gaps are open.
+
+| ID | Evidence on the reviewed revision | Repair and distinguishing check |
+| --- | --- | --- |
+| FP-530 | The button calls synchronous export before checking cancellation. A cancelled queued operation still invokes its work, and an occupied export lock blocks the main actor during preparation. renderMP4 itself reads the manifest before checking cancellation. | Move one-click preparation into an async operation. Admit cancellation before effects, wait for the export lock cancellably and check again before committing the project. Exercise pre-cancel and lock contention through that operation. |
+| FP-531 | findExecutable claims to search PATH but only tests three absolute locations and NVM. A custom PATH installation is ignored. A searchable directory can pass isExecutableFile, and descending lexical order prefers v9 to v22. | Resolve executable regular files in configured absolute PATH directories first, then known installation locations and numerically ordered NVM versions. Keep the chosen tool’s directory first in its environment. Test lookup order and failure with isolated paths. |
+| FP-532 | The renderer accepts any nonempty regular output after exit zero. The existing success test actually publishes a single byte as coffee.mp4. | Require a playable movie with a video track before publication. Use the repository MP4 for successful publication and retain negative coverage for junk and empty output. |
+| FP-533 | Both pipes are read to EOF into unbounded Data values. A verbose render retains its entire stdout and stderr to display at most 320 characters. Early progress can also hide the final error. | Drain both streams concurrently with bounded diagnostic retention. Check large output, a final error and stdout fallback. |
+| FP-534 | Cancellation terminates only the npx process. A worker it starts can keep running and keep inherited pipe writers open. Waiting for EOF can also stall after a wrapper exits normally. A local Darwin launch probe confirmed Foundation gave the child its own process group. | Cancel the verified active renderer process group and finish diagnostic capture at wrapper termination. Check cancellation with a worker and normal completion with an inherited writer. |
+
+The function-composition checks cover preparation, executable selection and verification of the staged artifact. The lazy-evaluation check covers how much process output the error consumer actually needs. Lock ownership, cancellation, retry and exclusive publication are the relevant state transitions. The existing manifest comparison and directory identity check remain applicable. This scope covers the app's render handoff and local process lifetime. Scoped inspection complete.
+
+Verification checkpoint. A controlled runner returning one byte and exit zero published tea.mp4 on 7813d95. The repaired handoff rejected the same output. Another runner exited with an error and left a sleeping helper holding the pipe writers for two seconds. The old handoff returned after 2.43 seconds and the repaired one returned in 0.17 seconds with the final message. With 16 MiB on each stream, the original error showed progress while the repaired error retained the final diagnostic. These are observations of the local fixtures.
+
+A separate local runner invoked FFmpeg through the repaired export-and-render handoff. FFprobe identified the published file as H.264 with 180 frames and a six-second duration. The fixture tested the subprocess and publication boundaries independently of the HyperFrames package.
+
+All five findings are closed in the working tree.
+
+| Finding | Verified behavior | Implementation and regression |
+| --- | --- | --- |
+| FP-530 | Cancelling a queued render skips its work. Cancelling during lock contention leaves the project unpublished. | [Render preparation](../../../mac/Catalog/VideoCreatorEngine.swift#L2303) · [Cancellation test](../../../tests/CatalogMutationTests.swift#L4751) |
+| FP-531 | Executable lookup honors PATH order, follows executable file symlinks, skips directories and compares NVM versions numerically. | [Lookup](../../../mac/Catalog/VideoCreatorEngine.swift#L2497) · [Search order test](../../../tests/CatalogMutationTests.swift#L4801) |
+| FP-532 | Missing, empty, corrupt and playable audio-only outputs fail admission. A retry can publish playable video. | [Media validation](../../../mac/Catalog/VideoCreatorEngine.swift#L2465) · [Publication test](../../../tests/CatalogMutationTests.swift#L4823) |
+| FP-533 | The final stderr diagnostic survives verbose output. Empty stderr falls back to stdout and then the exit status. | [Pipe reader](../../../mac/Catalog/VideoCreatorEngine.swift#L2324) · [Diagnostics test](../../../tests/CatalogMutationTests.swift#L4859) |
+| FP-534 | Cancellation stops workers in the renderer's process group. Normal wrapper exit completes even when a helper holds a pipe writer. | [Group check](../../../mac/Catalog/VideoCreatorEngine.swift#L2382) · [Process lifetime test](../../../tests/CatalogMutationTests.swift#L4880) |
+
+All 276 Swift catalog tests passed. The macOS app built and its signature passed strict verification. A live HyperFrames render remains unverified.

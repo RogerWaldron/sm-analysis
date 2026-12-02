@@ -1,4 +1,5 @@
 import Foundation
+import AVFoundation
 import SwiftUI
 import JavaScriptCore
 import WebKit
@@ -659,7 +660,8 @@ extension CatalogTests {
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: root) }
         let source = root.appending(path:"input.mp4")
-        try Data([42]).write(to:source)
+        let playable = try Data(contentsOf: URL(fileURLWithPath: "fixtures/role-study.mp4"))
+        try playable.write(to: source)
         let npx = root.appending(path:"fixture-render")
         try "#!/bin/sh\ncp assets/source.mp4 \"$5\"\n".write(to:npx,atomically:true,encoding:.utf8)
         try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath:npx.path)
@@ -670,7 +672,7 @@ extension CatalogTests {
         try Data([1]).write(to:first.appending(path:"music.txt"))
         board.sourceVideoPath = nil
         let next = try VideoCreatorWorkspaceIO.exportProject(storyboard:board,to:root)
-        try expectEqual(try Data(contentsOf: rendered), Data([42]))
+        try expectEqual(try Data(contentsOf: rendered), playable)
         try expect(!fm.fileExists(atPath:next.appending(path:"coffee.mp4").path), "Detached render leaked")
         try expect(!fm.fileExists(atPath:next.appending(path:"assets/source.mp4").path), "Detached source leaked")
         try expectEqual(try Data(contentsOf: next.appending(path:"music.txt")), Data([1]))
@@ -682,10 +684,11 @@ extension CatalogTests {
         try expectEqual(try Data(contentsOf: changed.appending(path:"assets/source.mp4")), Data([17]))
 
         // Replace the project directory after the renderer reads the clip but before it publishes.
+        try playable.write(to: changed.appending(path: "fixture.mp4"))
         let lateRenderer = """
         #!/bin/sh
         set -e
-        cp assets/source.mp4 "$5"
+        cp fixture.mp4 "$5"
         mv "$PWD" "$PWD.previous"
         mkdir "$PWD"
         """
@@ -958,7 +961,8 @@ extension CatalogTests {
         guard fd >= 0 else { throw TestFailure(description: "Cannot open export root") }
         defer { close(fd) }
         try expectEqual(flock(fd, LOCK_EX), 0)
-        try script("echo $$ > render.pid\nprintf movie > \"$5\"")
+        try fm.copyItem(at: URL(fileURLWithPath: "fixtures/role-study.mp4"), to: root.appending(path: "fixture.mp4"))
+        try script("cp ../fixture.mp4 \"$5\"\necho $$ > render.pid")
         let cancelled = RecordingBox<Bool>()
         let publishing = Task {
             do { _ = try await render(); await cancelled.append(false) }
@@ -4735,5 +4739,183 @@ extension CatalogTests {
             try expect(detached.bundle.previewHTML.contains(#"<div class="hf-studio-backdrop""#), "Detachment must select the studio")
             _ = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: root)
         }
+    }
+}
+
+extension CatalogTests {
+    private static func writeRenderer(_ body: String, to url: URL) throws {
+        try ("#!/bin/sh\nset -e\n" + body + "\n").write(to: url, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+    }
+
+    static func testRenderPreparation() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let board = HyperframesStoryboardGenerator.deterministicStoryboard(script: "Tea", prompt: "")
+        let renderer = root.appending(path: "renderer")
+        let precancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await VideoCreatorWorkspaceIO.exportAndRenderMP4(storyboard: board, to: root, npxURL: renderer)
+        }
+        do { _ = try await precancelled.value; throw TestFailure(description: "Cancelled request exported a project") }
+        catch is CancellationError {}
+        try expect(!fm.fileExists(atPath: root.path), "Pre-cancelled request created its export directory")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        let fd = open(root.path, O_RDONLY | O_DIRECTORY)
+        guard fd >= 0 else { throw TestFailure(description: "Cannot open test export directory") }
+        defer { close(fd) }
+        try expectEqual(flock(fd, LOCK_EX), 0)
+        let (attempts, attempt) = AsyncStream<Void>.makeStream()
+        final class ObservedDirectory: FileManager, @unchecked Sendable {
+            let attempt: AsyncStream<Void>.Continuation
+            init(_ attempt: AsyncStream<Void>.Continuation) { self.attempt = attempt }
+            override func createDirectory(at url: URL, withIntermediateDirectories intermediates: Bool,
+                                          attributes: [FileAttributeKey: Any]? = nil) throws {
+                try super.createDirectory(at: url, withIntermediateDirectories: intermediates, attributes: attributes)
+                attempt.yield()
+            }
+        }
+        let cancelled = RecordingBox<Bool>()
+        let task = Task {
+            do {
+                _ = try await VideoCreatorWorkspaceIO.exportAndRenderMP4(storyboard: board, to: root, npxURL: renderer,
+                                                                        fileManager: ObservedDirectory(attempt))
+                await cancelled.append(false)
+            } catch is CancellationError { await cancelled.append(true) }
+        }
+        for await _ in attempts { break }
+        task.cancel()
+        let deadline = ContinuousClock.now + .seconds(3)
+        while await cancelled.snapshot().isEmpty && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        try expectEqual(await cancelled.snapshot(), [true], "Render must finish cancellation while the lock is held")
+        try await task.value
+        try expectEqual(try fm.contentsOfDirectory(atPath: root.path), [])
+        try expectEqual(flock(fd, LOCK_UN), 0)
+        try fm.copyItem(at: URL(fileURLWithPath: "fixtures/role-study.mp4"), to: root.appending(path: "fixture.mp4"))
+        try writeRenderer("cp ../fixture.mp4 \"$5\"", to: renderer)
+        let movie = try await VideoCreatorWorkspaceIO.exportAndRenderMP4(storyboard: board, to: root, npxURL: renderer)
+        try expectEqual(try Data(contentsOf: movie), try Data(contentsOf: root.appending(path: "fixture.mp4")))
+    }
+
+    static func testRendererLookup() throws {
+        try withDirectory { root in
+            let fm = FileManager.default
+            let first = root.appending(path: "first"), next = root.appending(path: "next"), nvm = root.appending(path: "nvm")
+            let nine = nvm.appending(path: "v9.10.1/bin"), newer = nvm.appending(path: "v22.12.0/bin")
+            for dir in [first, next, nine, newer] { try fm.createDirectory(at: dir, withIntermediateDirectories: true) }
+            func lookup() -> String? {
+                VideoCreatorWorkspaceIO.findExecutable("npx", directories: [first.path, next.path], nvmRoot: nvm)
+            }
+            try expectEqual(lookup(), nil)
+            for dir in [nine, newer, next] { try writeRenderer("exit 0", to: dir.appending(path: "npx")) }
+            let firstTool = first.appending(path: "npx"), nextTool = next.appending(path: "npx")
+            try fm.createDirectory(at: firstTool, withIntermediateDirectories: false)
+            try expectEqual(lookup(), nextTool.path, "A searchable directory cannot launch as npx")
+            try fm.removeItem(at: firstTool)
+            try fm.createSymbolicLink(at: firstTool, withDestinationURL: nextTool)
+            try expectEqual(lookup(), firstTool.path)
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: nextTool.path)
+            try expectEqual(lookup(), newer.appending(path: "npx").path)
+        }
+    }
+
+    static func testRenderArtifactAdmission() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let board = HyperframesStoryboardGenerator.deterministicStoryboard(script: "Tea", prompt: "")
+        let project = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: root)
+        let renderer = root.appending(path: "renderer"), output = project.appending(path: "tea.mp4")
+        let audioURL = root.appending(path: "audio.m4a")
+        let audio = try AVAudioFile(forWriting: audioURL, settings: [
+            AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 44100, AVNumberOfChannelsKey: 1
+        ])
+        let buffer = try require(AVAudioPCMBuffer(pcmFormat: audio.processingFormat, frameCapacity: 4410))
+        buffer.frameLength = buffer.frameCapacity
+        let samples = try require(buffer.floatChannelData)
+        samples[0].update(repeating: 0, count: Int(buffer.frameLength))
+        try audio.write(from: buffer)
+        audio.close()
+        let audioAsset = AVURLAsset(url: audioURL)
+        try expect(try await audioAsset.load(.isPlayable), "Exercise playable media without a video track")
+        for body in ["exit 0", ": > \"$5\"", "printf x > \"$5\"", "cp ../audio.m4a \"$5\""] {
+            try writeRenderer(body, to: renderer)
+            do {
+                _ = try await VideoCreatorWorkspaceIO.renderMP4(projectDir: project, storyboard: board, npxURL: renderer)
+                throw TestFailure(description: "Published an absent or invalid movie")
+            } catch let failure as TestFailure { throw failure } catch {}
+            try expect(!fm.fileExists(atPath: output.path), "An invalid output occupied the movie path")
+            try expect(try fm.contentsOfDirectory(atPath: root.path).allSatisfy { !$0.hasPrefix(".render-") }, "Staging leaked")
+        }
+        let fixture = URL(fileURLWithPath: "fixtures/role-study.mp4")
+        try fm.copyItem(at: fixture, to: root.appending(path: "fixture.mp4"))
+        try writeRenderer("cp ../fixture.mp4 \"$5\"", to: renderer)
+        let movie = try await VideoCreatorWorkspaceIO.renderMP4(projectDir: project, storyboard: board, npxURL: renderer)
+        try expectEqual(movie.path, output.path)
+        try expectEqual(try Data(contentsOf: movie), try Data(contentsOf: fixture))
+    }
+
+    static func testRenderDiagnostics() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let board = HyperframesStoryboardGenerator.deterministicStoryboard(script: "Tea", prompt: "")
+        let project = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: root)
+        let renderer = root.appending(path: "renderer")
+        let noisy = "/usr/bin/yes progress | /usr/bin/head -c 400000"
+        for (body, reason) in [(noisy + "\necho stdout-end\n" + noisy + " >&2\necho video-failed >&2", "video-failed"),
+                               (noisy + "\necho stdout-end\nprintf '  \\n' >&2", "stdout-end"), (":", "status 7.")] {
+            try writeRenderer(body + "\nexit 7", to: renderer)
+            do {
+                _ = try await VideoCreatorWorkspaceIO.renderMP4(projectDir: project, storyboard: board, npxURL: renderer)
+                throw TestFailure(description: "Expected renderer failure")
+            } catch let error as NSError where error.domain == "VideoCreator" && error.code == 7 {
+                try expect(error.localizedDescription.hasSuffix(reason), error.localizedDescription)
+                try expect(error.localizedDescription.count <= 320, "Displayed log exceeded its bound")
+            }
+        }
+    }
+
+    static func testRenderWorkerLifetime() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let board = HyperframesStoryboardGenerator.deterministicStoryboard(script: "Tea", prompt: "")
+        let project = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: root)
+        let renderer = root.appending(path: "renderer"), marker = project.appending(path: "worker.pid")
+        let spawn = "/bin/sleep 8 &\necho $! > worker.pid\n"
+        func waitFor(_ condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(4)
+            while !condition() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            try expect(condition(), "Timed out waiting for renderer worker")
+        }
+        try writeRenderer(spawn + "wait", to: renderer)
+        let running = Task { try await VideoCreatorWorkspaceIO.renderMP4(projectDir: project, storyboard: board, npxURL: renderer) }
+        func workerPID() -> Int32? {
+            (try? String(contentsOf: marker, encoding: .utf8)).flatMap { Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        }
+        try await waitFor { workerPID() != nil }
+        let pid = try require(workerPID())
+        running.cancel()
+        try await waitFor { kill(pid, 0) < 0 && errno == ESRCH }
+        do { _ = try await running.value; throw TestFailure(description: "Cancelled worker succeeded") }
+        catch is CancellationError {}
+
+        // The wrapper exits, but its helper keeps both pipe writers open until the test releases it.
+        let release = project.appending(path: "release")
+        defer { try? Data().write(to: release) }
+        try writeRenderer("(for i in 1 2 3 4 5 6 7 8; do [ -f release ] && break; /bin/sleep 1; done; touch finished) &\necho final-message >&2\nexit 9", to: renderer)
+        let start = ContinuousClock.now
+        do {
+            _ = try await VideoCreatorWorkspaceIO.renderMP4(projectDir: project, storyboard: board, npxURL: renderer)
+            throw TestFailure(description: "Failed wrapper returned success")
+        } catch let error as NSError where error.domain == "VideoCreator" && error.code == 9 {
+            try expectEqual(error.localizedDescription, "final-message")
+        }
+        let elapsed = start.duration(to: .now)
+        try Data().write(to: release)
+        try await waitFor { fm.fileExists(atPath: project.appending(path: "finished").path) }
+        try expect(elapsed < .seconds(4), "Operation waited for an inherited writer after wrapper exit")
     }
 }
