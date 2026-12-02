@@ -29,7 +29,7 @@ check-playlist: target/debug/playlist-probe
 	target/debug/playlist-probe
 	cargo test --test tiktok
 
-test-swift: target/debug/catalog-tests
+test-swift: target/debug/catalog-tests target/debug/sm-analysis-playlist
 	cargo build --locked --bin sm-analysis
 	target/debug/catalog-tests
 

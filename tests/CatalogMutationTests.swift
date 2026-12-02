@@ -96,7 +96,7 @@ extension CatalogTests {
         try await withCatalog { _, runner in
             let gate = AsyncGate()
             let store = CatalogStore(cliRunner: { args in
-                if args.first == "set-topic-state", args.last == "archived" { try await gate.signalStartedAndWait() }
+                if args == ["set-topic-state", "--state", "archived", "--", "coffee"] { try await gate.signalStartedAndWait() }
                 return try await runner(args)
             }, defaults: prefs)
             let archive = try require(store.updateTopicState("Coffee", to: .archived))
@@ -280,9 +280,9 @@ extension CatalogTests {
         var pending: [AdTagDraft.Field: String] = [:]
         try expectEqual(old.rebased(from: old, onto: current, pending: &pending), current)
         current.brand = "Acme"
-        let edits = current.changes(from: AdTagDraft(video: b))
-        try expectEqual(edits.brand, "Acme")
-        try expectEqual(edits.format, nil)
+        let edits = current.pendingFields(from: AdTagDraft(video: b))
+        try expectEqual(edits[\.brand], "Acme")
+        try expectEqual(edits[\.format], nil)
         try await withCatalog { _, runner in
             func save(_ format: String, at: Int) async throws {
                 let check: [String: Any] = ["platform":"youtube","creator":"alice","checkedAt":at,"singlePost":true,
@@ -303,8 +303,8 @@ extension CatalogTests {
             let rebased = draft.rebased(from: baseline, onto: refreshed, pending: &pending)
             try expectEqual(rebased.brand, "Acme")
             try expectEqual(rebased.format, "POV")
-            let changes = rebased.changes(from: refreshed)
-            try await CatalogClient.tagVideo(short, brand: changes.brand, format: changes.format, hook: changes.hook, cta: changes.cta, deconstruction: nil, runner: runner)
+            let changes = rebased.pendingFields(from: refreshed)
+            try await CatalogClient.tagVideo(short, brand: changes[\.brand], format: changes[\.format], hook: changes[\.hook], cta: changes[\.cta], deconstruction: nil, runner: runner)
             let updated = try require(try await CatalogClient.fetchLibrary(runner: runner).videos.first)
             try expectEqual(updated.creativeFormat, "YouTube Long-Form")
             try expectEqual(updated.marketingFormat, "POV")
@@ -608,7 +608,7 @@ extension CatalogTests {
         var acknowledged = external
         acknowledged.brand = "Acme"
         let next = undo.rebased(from: external, onto: acknowledged, pending: &pending)
-        try expectEqual(next.changes(from: acknowledged).brand, "")
+        try expectEqual(next.pendingFields(from: acknowledged)[\.brand], "")
         try expect(pending.isEmpty, "Acknowledged edit remained pending")
     }
 
@@ -5294,7 +5294,7 @@ extension CatalogTests {
             let calls = RecordingBox<[String]>()
             let store = CatalogStore(cliRunner: { args in
                 await calls.append(args)
-                if args == ["import-playlist", link, "--report"] {
+                if args == ["import-playlist", "--report", "--", link] {
                     if rejectWrite { throw CocoaError(.fileWriteNoPermission) }
                     return Data(#"{"id":"123","publicationError":"Offline index unavailable."}"#.utf8)
                 }
@@ -5303,7 +5303,7 @@ extension CatalogTests {
             }, defaults: defaults)
             var opened = [String]()
             await store.importPlaylist(link: link) { opened.append($0) }?.value
-            try expectEqual(await calls.snapshot(), [["import-playlist", link, "--report"]] + (rejectWrite ? [] : [["library"]]))
+            try expectEqual(await calls.snapshot(), [["import-playlist", "--report", "--", link]] + (rejectWrite ? [] : [["library"]]))
             try expectEqual(opened, rejectWrite || rejectRead ? [] : ["123"])
             try expectEqual(store.loadState, opened.isEmpty ? .uninitialized : .ready)
             if rejectWrite {
@@ -5342,7 +5342,7 @@ extension CatalogTests {
             await gate.waitUntilStarted()
             task.cancel()
             await task.value
-            try expectEqual(await calls.snapshot(), [["import-playlist", "link", "--report"], ["library"]])
+            try expectEqual(await calls.snapshot(), [["import-playlist", "--report", "--", "link"], ["library"]])
             try expectEqual(store.library.playlists.map(\.id), ["1"])
             try expectEqual(opened, [])
             try expectEqual(store.error, nil)
@@ -5933,5 +5933,200 @@ extension CatalogTests {
         let empty = HookBankRows(library: Library(videos: [other]), topic: "Coffee", selectedHookType: nil, search: "missing")
         try expect(empty.hooks.isEmpty && !empty.hooksHiddenByFilters, "A library without hooks should show collection guidance")
         try expect(empty.quotes.isEmpty && !empty.quotesHiddenByFilters, "A library without usable quotes should show mining guidance")
+    }
+}
+
+extension CatalogTests {
+    static func testAdTagPickerChoices() throws {
+        let saved = AdTagDraft(video: try metricVideo("one", ["hookType": " Cold open ", "creativeFormat": "Walkthrough"]))
+        for (suggestions, custom) in [(CreativeDeconstructor.hookTypes, saved.hook),
+                                      (CreativeDeconstructor.creativeFormats, saved.format)] {
+            for current in [custom, suggestions[0], ""] {
+                let choices = AdTagDraft.choices(suggestions, saved: custom, current: current)
+                try expectEqual(choices, suggestions + [custom])
+            }
+            try expectEqual(AdTagDraft.choices(suggestions, saved: nil, current: ""), suggestions)
+            try expectEqual(AdTagDraft.choices(suggestions, saved: custom, current: "Local edit"),
+                            suggestions + [custom, "Local edit"])
+        }
+        var draft = saved
+        draft.brand = "Acme"
+        try expectEqual(draft.pendingFields(from: saved), [\.brand: "Acme"])
+    }
+
+    static func testAdTagFieldOwnership() throws {
+        let original = AdTagDraft(video: try metricVideo("shared", ["ctaText": " Old CTA \n"]))
+        var edited = original
+        edited.brand = " Acme "
+        edited.cta += " "
+        try expectEqual(edited.pendingFields(from: original), [\.brand: "Acme"])
+        let refreshed = AdTagDraft(video: try metricVideo("shared", ["ctaText": "New CTA"]))
+        var pending: [AdTagDraft.Field: String] = [:]
+        var rebased = edited.rebased(from: original, onto: refreshed, pending: &pending)
+        try expectEqual(rebased.cta, "New CTA")
+        try expectEqual(rebased.brand, " Acme ")
+        try expectEqual(rebased.pendingFields(from: refreshed), [\.brand: "Acme"])
+        rebased.cta = " \n"
+        try expectEqual(rebased.pendingFields(from: refreshed), [\.brand: "Acme", \.cta: ""])
+    }
+
+    static func testAdTagNoChange() throws {
+        let saved = AdTagDraft(video: try metricVideo("one", ["brand": "Acme", "hookType": "Demo"]))
+        var draft = saved
+        try expect(draft.pendingFields(from: saved).isEmpty, "Untouched draft offered a save")
+        draft.hook = ""
+        try expectEqual(draft.pendingFields(from: saved), [\.hook: ""])
+        draft.hook = " Demo "
+        draft.cta = "\n"
+        try expect(draft.pendingFields(from: saved).isEmpty, "Reverted edits offered a save")
+    }
+
+    @MainActor static func testAdTagLiteralValues() async throws {
+        try await withCatalog { store, runner in
+            let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: file) }
+            let analysis = CreativeDeconstruction(hookType: "Demo", hookSummary: "Opening", creativeFormat: "Tutorial",
+                marketingAngle: "Speed", appRevealTiming: "Early", cta: "Join", onScreenHookText: [], transcriptExcerpt: "",
+                generatedByModel: false)
+            for (platform, id) in [("youtube", "-a123456789"), ("tiktok", "42")] {
+                let payload: [String: Any] = ["platform": platform, "creator": "alice", "checkedAt": 1000,
+                    "source": "test", "singlePost": true, "status": "complete", "videos": [["postId": id, "views": 42]]]
+                try JSONSerialization.data(withJSONObject: payload).write(to: file)
+                _ = try await runner(["record-check", file.path])
+                try await store.reload()
+                let video = try require(store.library.videos.first { $0.postId == id })
+                try await store.tagVideo(video, brand: "--help", format: "-split", hook: "--", cta: "-20% today", deconstruction: analysis)
+                let saved = try require(store.library.videos.first { $0.id == video.id })
+                let row = try require(HookBankHook(saved, topic: nil))
+                try expectEqual([row.brand, row.format, row.type, row.cta], ["--help", "-split", "--", "-20% today"])
+                try expectEqual(saved.deconstruction, analysis)
+                try await store.tagVideo(saved, brand: "", format: nil, hook: nil, cta: nil, deconstruction: nil)
+                let cleared = try require(store.library.videos.first { $0.id == video.id })
+                try expectEqual(cleared.brand, nil)
+                try expectEqual(cleared.ctaText, "-20% today")
+                try expectEqual(cleared.marketingFormat, "-split")
+            }
+        }
+    }
+}
+
+extension CatalogTests {
+    @MainActor static func testLiteralCatalogPostActions() async throws {
+        try await withCatalog(httpLoader: { request in
+            let url = try require(request.url)
+            try expectEqual(url.path, "/oembed")
+            return (Data(#"{"author_url":"https://www.youtube.com/@confirmed"}"#.utf8), makeHTTPResponse(url: url))
+        }) { store, _ in
+            let id = "-a123456789"
+            let check: [String: Any] = ["platform": "youtube", "creator": "youtube_creator", "checkedAt": 1000,
+                "source": "fixture", "singlePost": true, "status": "complete", "videos": [["postId": id, "views": 12]]]
+            try await store.recordRawCheck(JSONSerialization.data(withJSONObject: check))
+            let video = try require(store.library.videos.first)
+            try await store.setFavorite(video, favorite: true)
+            try await store.setAdOverride(video, state: .ad)
+            try expectEqual(try await store.resolveYouTubeCreators([video], topic: "coffee"), 1)
+            let movie = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString + ".mov")
+            defer { try? FileManager.default.removeItem(at: movie) }
+            try Data([42]).write(to: movie)
+            await store.run(CatalogClient.attachMovieArguments(to: video.postKey, file: movie))?.value
+            try expectEqual(store.error, nil)
+            let saved = try require(store.library.videos.first { $0.postKey == video.postKey })
+            try expectEqual(saved.favorite, true)
+            try expectEqual(saved.adOverrideState, .ad)
+            try expectEqual(saved.handle, CreatorHandle("confirmed"))
+            try expectEqual(saved.localMedia.fileURL?.resolvingSymlinksInPath().path, movie.resolvingSymlinksInPath().path)
+        }
+    }
+
+    @MainActor static func testLiteralCatalogTopic() async throws {
+        try await withCatalog { store, _ in
+            await store.updateTopicState("coffee", to: .saved)?.value
+            await store.updateTopicState("--help", to: .saved)?.value
+            try expectEqual(store.savedNiches, ["coffee", "--help"])
+            await store.updateTopicState("--help", to: .archived)?.value
+            try expectEqual(store.archivedTopics, ["--help"])
+            try expectEqual(store.savedNiches, ["coffee"])
+            await store.deleteTopic("--help")?.value
+            try expectEqual(store.allSearchTerms, ["coffee"])
+            try expectEqual(store.error, nil)
+        }
+    }
+
+    @MainActor static func testLiteralCatalogKeywords() async throws {
+        try await withCatalog { store, _ in
+            let term = "--"
+            try await store.addOpportunityKeyword(term: term, category: .frustration, phrase: "paywall")
+            try await store.addOpportunityKeyword(term: term, category: .frustration, phrase: "-cost")
+            try expectEqual(Set(store.library.customKeywords(forTerm: term).map(\.phrase)), ["paywall", "-cost"])
+            try await store.removeOpportunityKeyword(term: term, category: .frustration, phrase: "-cost")
+            try expectEqual(store.library.customKeywords(forTerm: term).map(\.phrase), ["paywall"])
+        }
+    }
+
+    @MainActor static func testLiteralCatalogDownload() async throws {
+        try await withCatalog { store, runner in
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appending(path: UUID().uuidString)
+            try fm.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: root) }
+            _ = try await runner(["media-folder", root.path])
+            let topic = "-sale", id = "first000001", handle = CreatorHandle("-maker")
+            let url = "https://www.youtube.com/shorts/" + id
+            do {
+                _ = try await store.downloadAd(url: url, topic: topic, cookieFile: "-missing-" + UUID().uuidString, handle: handle)
+                throw TestFailure(description: "Accepted a missing cookie file")
+            } catch {
+                try expect(error.localizedDescription.contains("opening cookie file"), error.localizedDescription)
+            }
+
+            _ = try await runner(["export-hashtags", "--platform", "youtube", "--", topic])
+            let folder = try require(fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+                .first { $0.lastPathComponent.hasPrefix("sale~") })
+            let lesson = folder.appending(path: "maker/youtube/Ads/" + id)
+            try fm.createDirectory(at: lesson, withIntermediateDirectories: true)
+            let movie = lesson.appending(path: "source.mp4")
+            try Data([1, 2, 3]).write(to: movie)
+            let check: [String: Any] = ["platform": "youtube", "creator": handle.rawValue, "source": "fixture",
+                "checkedAt": 1000, "status": "complete", "singlePost": true,
+                "videos": [["postId": id, "topic": "coffee", "moviePath": movie.path]]]
+            try await store.recordRawCheck(JSONSerialization.data(withJSONObject: check))
+            let saved = try await store.downloadAd(url: url, topic: topic, cookieFile: nil, handle: handle)
+            try expectEqual(URL(fileURLWithPath: saved).resolvingSymlinksInPath().path, movie.resolvingSymlinksInPath().path)
+            try expectEqual(store.library.videos.first?.creativeFormat, "YouTube Short")
+            try expectEqual(try Data(contentsOf: movie), Data([1, 2, 3]))
+        }
+    }
+
+    @MainActor static func testLiteralCatalogAccounts() async throws {
+        try await withCatalog { store, _ in
+            await store.run(CreatorAccountCommand.track("-maker").arguments)?.value
+            let creator = try require(store.library.creators.first)
+            try expectEqual(creator.primaryAccount?.handle, CreatorHandle("-maker"))
+            try await store.setTracking(handle: CreatorHandle("-maker"), platform: .tiktok, content: false, ads: true)
+            let tracked = try require(store.library.creators.first)
+            try expectEqual(tracked.tracksContent, false)
+            try expectEqual(tracked.tracksAds, true)
+            await store.run(CreatorAccountCommand.link(creatorID: creator.id, handle: "-studio", platform: .youtube).arguments)?.value
+            await store.run(CreatorAccountCommand.markChecked(CreatorHandle("-studio"), .youtube).arguments)?.value
+            try expectEqual(store.error, nil)
+            try expectEqual(store.library.creators.map(\.id), [creator.id])
+            let accounts = try require(store.library.creators.first).accounts
+            let checked = try require(accounts.first { $0.platform == .youtube })
+            try expectEqual(checked.handle, CreatorHandle("-studio"))
+            try expect(checked.lastAccountCheck != nil, "Expected a completed check on the linked account")
+            try expectEqual(accounts.first { $0.platform == .tiktok }?.lastAccountCheck, nil)
+        }
+    }
+
+    @MainActor static func testLiteralPlaylistInput() async throws {
+        try await withCatalog { store, runner in
+            var opened = [String]()
+            await store.importPlaylist(link: "--help") { opened.append($0) }?.value
+            let error = try require(store.error)
+            try expect(error.contains("Paste a TikTok creator playlist link."), error)
+            try expect(!error.contains("Playlist saved."), error)
+            try expectEqual(opened, [])
+            try expectEqual(try await CatalogClient.fetchLibrary(runner: runner).playlists.map(\.id), [])
+        }
     }
 }

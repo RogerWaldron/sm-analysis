@@ -34,7 +34,8 @@ private func shorts(_ search: String, _ watch: String, at seconds: Double) async
 }
 
 @MainActor
-func withCatalog(_ body: (CatalogStore, @escaping CLICommandRunner) async throws -> Void) async throws {
+func withCatalog(httpLoader: @escaping HTTPDataLoader = { _ in throw URLError(.notConnectedToInternet) },
+                 _ body: (CatalogStore, @escaping CLICommandRunner) async throws -> Void) async throws {
     let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: directory) }
@@ -43,7 +44,7 @@ func withCatalog(_ body: (CatalogStore, @escaping CLICommandRunner) async throws
     let suite = UUID().uuidString
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
-    let store = CatalogStore(cliRunner: runner, httpLoader: { _ in throw URLError(.notConnectedToInternet) }, defaults: defaults)
+    let store = CatalogStore(cliRunner: runner, httpLoader: httpLoader, defaults: defaults)
     try await body(store, runner)
 }
 

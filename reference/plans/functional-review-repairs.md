@@ -946,3 +946,29 @@ Verify the repaired paths with local provider fixtures, temporary SQLite catalog
 | FP-650 | Reflect whether the current empty result is scoped by a topic, type or search. Test both tabs with active and inactive filters, including whitespace-only search. |
 
 Run the catalog test suite, build the macOS app and verify its signature after the six repairs.
+
+## Ad Explorer creative tag editing at af549d5
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-651 | Build each picker from its suggestions plus the saved custom choice. Exercise custom and suggested choices, including switching away and back before saving. |
+| FP-652 | Normalize field values when calculating the edit delta. Use that delta for writes and acknowledgements. Verify a brand-only edit with an untouched padded CTA and a newer durable CTA, then verify an explicit clear. |
+| FP-653 | Use the same nonempty delta for save availability and dispatch. Exercise an untouched draft, an edit undone before saving, whitespace equivalence and a real clear. |
+| FP-654 | Pass tag options in the CLI's attached-value form and place the post ID after the option terminator. Exercise both platforms, a dash-prefixed ID, flag-like values, clearing and deconstruction JSON in a temporary catalog. |
+
+Run the Swift catalog suite, build the macOS app and verify the signature.
+
+Extend FP-652 through refresh. Normalize for comparison while retaining the user's visible text for substantive outstanding edits. Test a whitespace-only edit beside a substantive edit as a newer catalog value arrives.
+
+## Catalog command argument round trips at af549d5
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-655 | Put options before the end-of-options marker for favorites, classification, attachment and owner resolution. Share the attachment arguments between the two buttons. Test one dash-prefixed YouTube post through each action, reload it and check its favorite, classification, attachment and owner. |
+| FP-656 | Delimit topic names for state changes and deletion. Drive the store through save, archive and delete and assert the literal term's membership and neighboring data. |
+| FP-657 | Attach phrase values to the option and delimit topic names for both keyword operations. Add and remove a dash-prefixed phrase under an option-like topic and retain a control phrase. |
+| FP-658 | Attach download option values and delimit the submitted URL. Test the real command with a local, previously acquired movie and prove the cookie path reaches the cookie reader without network access. |
+| FP-659 | Centralize shared tracking arguments, delimit account handles for all affected actions and verify track, toggle, link and mark-checked through the bundled CLI and a catalog reload. |
+| FP-660 | Put the report flag before the delimited playlist link. Submit “--help” from the store and assert URL rejection with no success acknowledgement, navigation or new playlist. |
+
+Run the complete Swift catalog tests and compile and verify the signed macOS app. Native menu and button wiring will be inspected in source.

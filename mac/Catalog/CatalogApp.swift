@@ -245,7 +245,7 @@ struct CatalogView: View {
                 if let primary = creator?.primaryAccount {
                     Divider()
                     Button("Mark @\(primary.handle) Checked", systemImage: "checkmark.circle") {
-                        run(["mark-checked", primary.handle.rawValue, "--platform", primary.platform.rawValue])
+                        run(CreatorAccountCommand.markChecked(primary.handle, primary.platform).arguments)
                     }
                 }
             } label: {
@@ -364,7 +364,7 @@ struct CatalogView: View {
                         .buttonStyle(SwissOutlineButtonStyle())
                     Button("Link account") {
                         activeSheet = nil
-                        run(["link-account", targetCreator.id, linkHandle, "--platform", linkPlatform.rawValue])
+                        run(CreatorAccountCommand.link(creatorID: targetCreator.id, handle: linkHandle, platform: linkPlatform).arguments)
                     }
                     .buttonStyle(SwissPrimaryButtonStyle())
                     .disabled(linkHandle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -595,7 +595,7 @@ struct CatalogView: View {
                     try await downloadAd(url: url, topic: topic, cookieFile: cookiePath, handle: handle)
                 },
                 onAttachMovie: { key, movieURL in
-                    run(["attach-movie", key.postId, movieURL.path, "--platform", key.platform.rawValue])
+                    run(CatalogClient.attachMovieArguments(to: key, file: movieURL))
                 },
                 onTagVideo: { video, brand, format, hook, cta, deconstruction in
                     try await tagVideo(video, brand: brand, format: format, hook: hook, cta: cta, deconstruction: deconstruction)
@@ -694,12 +694,8 @@ struct CatalogView: View {
                         },
                         onSetTracking: { content, ads in
                             if let primary = creator.primaryAccount {
-                                run([
-                                    "set-tracking", primary.handle.rawValue,
-                                    "--platform", primary.platform.rawValue,
-                                    "--content", content ? "true" : "false",
-                                    "--ads", ads ? "true" : "false",
-                                ])
+                                run(CreatorAccountCommand.setTracking(primary.handle, primary.platform,
+                                                                      content: content, ads: ads).arguments)
                             }
                         },
                         onDraftDM: {
@@ -754,7 +750,7 @@ struct CatalogView: View {
                           evidence: library.outliers.filter { $0.platform == video.platform && $0.posts.contains(video.postId) },
                           selectTag: { filter.hashtag = $0 },
                           record: { activeSheet = .observation(video) },
-                          attach: { chooseFile(types: [.movie], startingIn: library.mediaFolder) { run(["attach-movie", video.postId, $0.path, "--platform", video.platform.rawValue]) } },
+                          attach: { chooseFile(types: [.movie], startingIn: library.mediaFolder) { run(CatalogClient.attachMovieArguments(to: video.postKey, file: $0)) } },
                           toggleAd: { state in
                               Task {
                                   do {
@@ -955,7 +951,7 @@ struct CatalogView: View {
     private func track() {
         guard !handle.isEmpty else { return }
         activeSheet = nil
-        run(["track", handle])
+        run(CreatorAccountCommand.track(handle).arguments)
     }
 
     private func chooseFile(types: [UTType], startingIn: String? = nil, then: (URL) -> Void) {

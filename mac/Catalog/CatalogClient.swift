@@ -143,6 +143,27 @@ enum MediaDownloadBucket: Sendable {
     case content
 }
 
+enum CreatorAccountCommand {
+    case track(String)
+    case setTracking(CreatorHandle, Platform, content: Bool, ads: Bool)
+    case markChecked(CreatorHandle, Platform)
+    case link(creatorID: String, handle: String, platform: Platform)
+
+    var arguments: [String] {
+        switch self {
+        case .track(let handle):
+            ["track", "--", handle]
+        case let .setTracking(handle, platform, content, ads):
+            ["set-tracking", "--platform", platform.rawValue, "--content", String(content),
+             "--ads", String(ads), "--", handle.rawValue]
+        case let .markChecked(handle, platform):
+            ["mark-checked", "--platform", platform.rawValue, "--", handle.rawValue]
+        case let .link(creatorID, handle, platform):
+            ["link-account", "--platform", platform.rawValue, "--", creatorID, handle]
+        }
+    }
+}
+
 enum CreatorOutreachEdit {
     case stage(CreatorOutreachStatus)
     case notes(String)
@@ -335,17 +356,21 @@ enum CatalogClient {
         deconstruction: CreativeDeconstruction?,
         runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
     ) async throws {
-        var args = ["tag-video", video.postId, "--platform", video.platform.rawValue]
-        if let brand = brand?.trimmingCharacters(in: .whitespacesAndNewlines) { args += ["--brand", brand] }
-        if let format = format?.trimmingCharacters(in: .whitespacesAndNewlines) { args += [video.platform == .youtube ? "--creative-style" : "--format", format] }
-        if let hook = hook?.trimmingCharacters(in: .whitespacesAndNewlines) { args += ["--hook", hook] }
-        if let cta = cta?.trimmingCharacters(in: .whitespacesAndNewlines) { args += ["--cta", cta] }
+        var args = ["tag-video", "--platform", video.platform.rawValue]
+        if let brand { args.append("--brand=" + brand.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        if let format {
+            let flag = video.platform == .youtube ? "--creative-style=" : "--format="
+            args.append(flag + format.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        if let hook { args.append("--hook=" + hook.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        if let cta { args.append("--cta=" + cta.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        let post = ["--", video.postId]
         if let deconstruction {
             try await withTempJSONFile(deconstruction) { file in
-                _ = try await runner(args + ["--deconstruction-file", file.path])
+                _ = try await runner(args + ["--deconstruction-file", file.path] + post)
             }
         } else {
-            _ = try await runner(args)
+            _ = try await runner(args + post)
         }
     }
 
@@ -356,12 +381,11 @@ enum CatalogClient {
         ads: Bool,
         runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
     ) async throws {
-        _ = try await runner([
-            "set-tracking", handle.rawValue,
-            "--platform", platform.rawValue,
-            "--content", content ? "true" : "false",
-            "--ads", ads ? "true" : "false",
-        ])
+        _ = try await runner(CreatorAccountCommand.setTracking(handle, platform, content: content, ads: ads).arguments)
+    }
+
+    static func attachMovieArguments(to post: PostKey, file: URL) -> [String] {
+        ["attach-movie", "--platform", post.platform.rawValue, "--", post.postId, file.path]
     }
 
     static func publicationWarning(_ data: Data) throws -> String? {
@@ -379,9 +403,9 @@ enum CatalogClient {
         runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
     ) async throws -> String? {
         let data = try await runner([
-            "set-ad-override", video.postId,
+            "set-ad-override",
             "--platform", video.platform.rawValue,
-            "--state", state.rawValue,
+            "--state", state.rawValue, "--", video.postId,
         ])
         return try publicationWarning(data)
     }
@@ -392,9 +416,9 @@ enum CatalogClient {
         runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
     ) async throws {
         _ = try await runner([
-            "set-favorite", video.postId,
+            "set-favorite",
             "--platform", video.platform.rawValue,
-            "--favorite", favorite ? "true" : "false",
+            "--favorite", String(favorite), "--", video.postId,
         ])
     }
 
@@ -467,8 +491,7 @@ enum CatalogClient {
         runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
     ) async throws {
         _ = try await runner([
-            "set-topic-state", term,
-            "--state", state.rawValue,
+            "set-topic-state", "--state", state.rawValue, "--", term,
         ])
     }
 
@@ -479,9 +502,8 @@ enum CatalogClient {
         runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
     ) async throws {
         _ = try await runner([
-            "add-opportunity-keyword", term,
-            "--category", category.cliKey,
-            "--phrase", phrase,
+            "add-opportunity-keyword", "--category", category.cliKey,
+            "--phrase=" + phrase, "--", term,
         ])
     }
 
@@ -492,9 +514,8 @@ enum CatalogClient {
         runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
     ) async throws {
         _ = try await runner([
-            "remove-opportunity-keyword", term,
-            "--category", category.cliKey,
-            "--phrase", phrase,
+            "remove-opportunity-keyword", "--category", category.cliKey,
+            "--phrase=" + phrase, "--", term,
         ])
     }
 
@@ -506,22 +527,22 @@ enum CatalogClient {
         bucket: MediaDownloadBucket = .auto,
         runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
     ) async throws -> String {
-        var args = ["download-url", url]
+        var args = ["download-url"]
         if let cookieFile = cookieFile?.trimmingCharacters(in: .whitespacesAndNewlines), !cookieFile.isEmpty {
-            args += ["--cookie-file", cookieFile]
+            args.append("--cookie-file=" + cookieFile)
         }
         if let handle, !handle.isPlaceholder {
-            args += ["--handle", handle.rawValue]
+            args.append("--handle=" + handle.rawValue)
         }
         if let topic = topic?.trimmingCharacters(in: .whitespacesAndNewlines), !topic.isEmpty {
-            args += ["--topic", topic]
+            args.append("--topic=" + topic)
         }
         switch bucket {
         case .auto: break
         case .ad: args.append("--ad")
         case .content: args.append("--content")
         }
-        let data = try await runner(args)
+        let data = try await runner(args + ["--", url])
         return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 

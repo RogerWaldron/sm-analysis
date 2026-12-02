@@ -226,6 +226,16 @@ struct CatalogTests {
             ("Channel discovery preserves subscriber units", testChannelCountUnits),
             ("Quiet refresh loses eligibility on topic deletion", testDeletedRefresh),
             ("Dashboard inspection and downloads use current scoped data", testDashboardPostResolution),
+            ("Creative tag pickers preserve custom choices", testAdTagPickerChoices),
+            ("Tag refresh preserves field ownership", testAdTagFieldOwnership),
+            ("Unchanged creative tags have no pending write", testAdTagNoChange),
+            ("Creative tag text survives the CLI and catalog reload", testAdTagLiteralValues),
+            ("Post actions round-trip a leading dash in the YouTube ID", testLiteralCatalogPostActions),
+            ("Option-like topic names survive state changes and deletion", testLiteralCatalogTopic),
+            ("Option-like keywords survive addition and removal", testLiteralCatalogKeywords),
+            ("Download options reach the cookie reader and cached movie", testLiteralCatalogDownload),
+            ("Creator controls round-trip dash-prefixed handles", testLiteralCatalogAccounts),
+            ("Playlist import returns the URL error for option-like input", testLiteralPlaylistInput),
             ("Ad save acknowledgements preserve later edits", testAdSaveAcknowledgement),
             ("Export rejects a directory attachment", testDirectoryAttachment),
             ("Case-only project rename and owner collision", testExportFolderCase),
@@ -964,7 +974,7 @@ struct CatalogTests {
         let yt = try JSONDecoder().decode(Video.self, from: Data(#"{"platform":"youtube","postId":"abcdefghijk","creatorId":"y","handle":"youtube_creator","sessionMode":"authenticated","sessionLabel":"Old","likes":17,"views":300,"checkedAt":1000}"#.utf8))
         let tt = try decodeVideo(platform:"tiktok",postId:"123456789012",handle:"creator",views:250,likes:11)
         try expectEqual(try await store.resolveYouTubeCreators([yt],topic:"coffee"),1)
-        try expectEqual(await issued.snapshot(),[["resolve-youtube-owner","abcdefghijk","confirmed"],["library"]])
+        try expectEqual(await issued.snapshot(),[["resolve-youtube-owner","--","abcdefghijk","confirmed"],["library"]])
         _ = try await store.enrichVideoStats(videos:[yt,tt],topic:"coffee")
         let payload = await payloads.snapshot()
         try expectEqual(payload.count,1)
@@ -1431,7 +1441,7 @@ struct CatalogTests {
             }
         )
         let allArgs = await recordedCommands.snapshot()
-        try expectEqual(allArgs.last, ["set-tracking", "Alice", "--platform", "tiktok", "--content", "true", "--ads", "false"])
+        try expectEqual(allArgs.last, ["set-tracking", "--platform", "tiktok", "--content", "true", "--ads", "false", "--", "Alice"])
     }
 
     @MainActor
@@ -1926,7 +1936,7 @@ struct CatalogTests {
         let allArgs = await recorded.snapshot()
         try expectEqual(
             allArgs.first,
-            ["download-url", "https://www.youtube.com/shorts/abc12345", "--handle", "DeafAcademy", "--topic", "asl", "--content"]
+            ["download-url", "--handle=DeafAcademy", "--topic=asl", "--content", "--", "https://www.youtube.com/shorts/abc12345"]
         )
     }
 
@@ -2176,8 +2186,8 @@ struct CatalogTests {
             return Data()
         })
         let allArgs = await recorded.snapshot()
-        try expectEqual(allArgs[0], ["add-opportunity-keyword", "asl", "--category", "frustration", "--phrase", "paywall"])
-        try expectEqual(allArgs[1], ["remove-opportunity-keyword", "asl", "--category", "frustration", "--phrase", "paywall"])
+        try expectEqual(allArgs[0], ["add-opportunity-keyword", "--category", "frustration", "--phrase=paywall", "--", "asl"])
+        try expectEqual(allArgs[1], ["remove-opportunity-keyword", "--category", "frustration", "--phrase=paywall", "--", "asl"])
     }
 
     @MainActor
@@ -2773,7 +2783,7 @@ struct CatalogTests {
         try expectEqual(syncReport.saved, 1)
         try expectEqual(syncReport.top50Count, 1)
         let recordedCLI = await cliCalls.snapshot()
-        try expect(recordedCLI.contains(["set-favorite", "v1", "--platform", "tiktok", "--favorite", "true"]), "Must invoke set-favorite CLI command")
+        try expect(recordedCLI.contains(["set-favorite", "--platform", "tiktok", "--favorite", "true", "--", "v1"]), "Must invoke set-favorite CLI command")
         try expect(recordedCLI.contains { $0.first == "sync-window" }, "Must invoke sync-window CLI command")
 
         // 3. YouTube Innertube continuation pagination across pages

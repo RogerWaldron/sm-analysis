@@ -750,15 +750,14 @@ struct AdTagDraft: Equatable {
 
     init(video: Video) {
         post = video.postKey
-        brand = video.brand ?? ""
-        format = video.marketingFormat ?? ""
-        hook = video.hookType ?? ""
-        cta = video.ctaText ?? ""
+        brand = CreativeDeconstruction.nonblank(video.brand) ?? ""
+        format = CreativeDeconstruction.nonblank(video.marketingFormat) ?? ""
+        hook = CreativeDeconstruction.nonblank(video.hookType) ?? ""
+        cta = CreativeDeconstruction.nonblank(video.ctaText) ?? ""
     }
 
-    func changes(from saved: Self) -> (brand: String?, format: String?, hook: String?, cta: String?) {
-        return (brand == saved.brand ? nil : brand, format == saved.format ? nil : format,
-                hook == saved.hook ? nil : hook, cta == saved.cta ? nil : cta)
+    static func choices(_ suggestions: [String], saved: String?, current: String) -> [String] {
+        (suggestions + [saved, current].compactMap(CreativeDeconstruction.nonblank)).uniqued()
     }
 
     typealias Field = WritableKeyPath<AdTagDraft, String>
@@ -773,9 +772,11 @@ struct AdTagDraft: Equatable {
     }
 
     func pendingFields(from original: Self) -> [Field: String] {
+        guard post == original.post else { return [:] }
+        let draft = trimmed
         var pending: [Field: String] = [:]
-        for field in Self.fields where self[keyPath: field] != original[keyPath: field] {
-            pending[field] = self[keyPath: field]
+        for field in Self.fields where draft[keyPath: field] != original[keyPath: field] {
+            pending[field] = draft[keyPath: field]
         }
         return pending
     }
@@ -783,13 +784,15 @@ struct AdTagDraft: Equatable {
     func rebased(from original: Self, onto saved: Self, pending: inout [Field: String]) -> Self {
         guard post == original.post, post == saved.post else { pending.removeAll(); return saved }
         var result = saved
+        let normalized = trimmed
         for field in Self.fields {
             let edit = self[keyPath: field]
+            let value = normalized[keyPath: field]
             if let submitted = pending[field] {
                 let acknowledged = saved[keyPath: field] == submitted
                 if acknowledged { pending[field] = nil }
-                if !acknowledged || edit != submitted { result[keyPath: field] = edit }
-            } else if edit != original[keyPath: field] {
+                if !acknowledged || value != submitted { result[keyPath: field] = edit }
+            } else if value != original[keyPath: field] {
                 result[keyPath: field] = edit
             }
         }
@@ -932,12 +935,12 @@ private struct AdInspector: View {
                         .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
                     Picker("Format", selection: $formatDraft) {
                         Text("Unspecified").tag("")
-                        ForEach(CreativeDeconstructor.creativeFormats, id: \.self) { Text($0).tag($0) }
+                        ForEach(AdTagDraft.choices(CreativeDeconstructor.creativeFormats, saved: baseline?.format, current: formatDraft), id: \.self) { Text($0).tag($0) }
                     }
                     .controlSize(.small)
                     Picker("Hook type", selection: $hookDraft) {
                         Text("Unspecified").tag("")
-                        ForEach(CreativeDeconstructor.hookTypes, id: \.self) { Text($0).tag($0) }
+                        ForEach(AdTagDraft.choices(CreativeDeconstructor.hookTypes, saved: baseline?.hook, current: hookDraft), id: \.self) { Text($0).tag($0) }
                     }
                     .controlSize(.small)
                     TextField("CTA text", text: $ctaDraft)
@@ -950,7 +953,7 @@ private struct AdInspector: View {
                     HStack(spacing: 8) {
                         Button("Save Tags") { saveTags() }
                             .buttonStyle(SwissPrimaryButtonStyle(compact: true))
-                            .disabled(localBusy || busy)
+                            .disabled(localBusy || busy || tagChanges.isEmpty)
                         Button("Deconstruct AI") { runDeconstruction() }
                             .buttonStyle(SwissOutlineButtonStyle(compact: true))
                             .disabled(localBusy || busy || !video.downloaded)
@@ -1136,19 +1139,22 @@ private struct AdInspector: View {
         ctaDraft = draft.cta
     }
 
+    private var tagChanges: [AdTagDraft.Field: String] {
+        baseline.map { editedTags.pendingFields(from: $0) } ?? [:]
+    }
+
     private func saveTags() {
-        guard let baseline else { return }
-        let submitted = editedTags.trimmed
-        display(submitted)
-        let changes = submitted.changes(from: baseline)
-        pendingTags = submitted.pendingFields(from: baseline)
+        let changes = tagChanges
+        guard !changes.isEmpty else { return }
+        display(editedTags.trimmed)
+        pendingTags = changes
         localBusy = true
         inspectorMessage = nil
         inspectorError = nil
         Task {
             defer { localBusy = false }
             do {
-                try await onTagVideo(video, changes.brand, changes.format, changes.hook, changes.cta, nil)
+                try await onTagVideo(video, changes[\.brand], changes[\.format], changes[\.hook], changes[\.cta], nil)
                 inspectorMessage = "Saved tags."
             } catch {
                 pendingTags.removeAll()
@@ -1162,7 +1168,7 @@ private struct AdInspector: View {
         inspectorMessage = nil
         inspectorError = nil
         let input = editedTags
-        let brand = baseline.flatMap { input.changes(from: $0).brand }
+        let brand = tagChanges[\.brand]
         Task {
             defer { localBusy = false }
             do {

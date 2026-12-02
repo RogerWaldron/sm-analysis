@@ -201,7 +201,7 @@ final class CatalogStore {
     @discardableResult
     func deleteTopic(_ term: String, onReloaded: @escaping @MainActor () -> Void = {}) -> Task<Void, Never>? {
         enqueueTopicWrite(term) { store, key in
-            let data = try await store.cliRunner(["delete-topic", key])
+            let data = try await store.cliRunner(["delete-topic", "--", key])
             let warning: String?
             do {
                 warning = try CatalogClient.publicationWarning(data)
@@ -262,7 +262,7 @@ final class CatalogStore {
             guard !Task.isCancelled else { return }
             let data: Data
             do {
-                data = try await self.cliRunner(["import-playlist", link, "--report"])
+                data = try await self.cliRunner(["import-playlist", "--report", "--", link])
             } catch is CancellationError where Task.isCancelled {
                 // The child process may have committed before its caller observed cancellation.
                 do { try await Task { try await self.reload() }.value }
@@ -676,7 +676,7 @@ final class CatalogStore {
                 break
             }
             do {
-                let data = try await cliRunner(["resolve-youtube-owner", id, handle.rawValue])
+                let data = try await cliRunner(["resolve-youtube-owner", "--", id, handle.rawValue])
                 saved += 1
                 if let warning = try CatalogClient.publicationWarning(data) { errors.append(warning) }
             } catch { errors.append(error.localizedDescription) }
