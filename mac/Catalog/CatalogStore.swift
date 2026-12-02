@@ -286,19 +286,37 @@ final class CatalogStore {
                 self.activeTask = nil
                 self.loadState = .ready
             }
-            var errors = [String]()
-            for (i, video) in posts.enumerated() {
+            var issues = [String]()
+            var attempted = 0
+            var saved = 0
+            for video in posts {
                 if Task.isCancelled { break }
-                self.loadState = .busy("Downloading \(i + 1) of \(posts.count) · \(video.name)")
+                attempted += 1
+                self.loadState = .busy("Downloading \(attempted) of \(posts.count) · \(video.name)")
                 do {
-                    _ = try await self.cliRunner(["download", playlistID, video.postId])
+                    let data = try await self.cliRunner(["download", playlistID, video.postId, "--report"])
+                    saved += 1
                     onVideoDownloaded(video.postKey)
+                    do {
+                        if let warning = try CatalogClient.publicationWarning(data) {
+                            issues.append("\(video.name): \(warning)")
+                        }
+                    } catch {
+                        issues.append("\(video.name): Could not read the offline index report. \(error.localizedDescription)")
+                    }
+                } catch is CancellationError where Task.isCancelled {
+                    break
                 } catch {
-                    errors.append("\(video.name): \(error.localizedDescription)")
+                    issues.append("\(video.name): \(error.localizedDescription)")
                 }
             }
-            do { try await self.reload() } catch { errors.append(error.localizedDescription) }
-            if !errors.isEmpty { self.error = errors.joined(separator: "\n") }
+            guard attempted > 0 else { return }
+            // A cancelled command can still have committed. Finish reading the catalog independently.
+            do { try await Task { try await self.reload() }.value }
+            catch { issues.append("Could not reload the catalog. " + error.localizedDescription) }
+            if !issues.isEmpty {
+                self.error = (["Confirmed downloads: \(saved) of \(posts.count)."] + issues).joined(separator: "\n")
+            }
         }
         activeTask = task
         return task

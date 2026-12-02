@@ -5172,14 +5172,17 @@ extension CatalogTests {
         let first = try metricVideo("first", [:]), second = try metricVideo("second", [:])
         let chosen = Set([first.id, second.id])
         let visible = [second, first]
-        let initial = PlaylistDownloadChoices(playlist: playlist(true), visible: visible)
+        let initial = PlaylistDownloadChoices(playlist: playlist(true), rows: visible, visible: visible)
         try expectEqual(initial.selectedPosts(from: visible, chosen: chosen).map(\.id), [second.id, first.id])
         let saved = try metricVideo("first", ["downloaded": true, "moviePath": "/tmp/catalog/first.mp4"])
         let refreshed = [second, saved]
-        let changed = PlaylistDownloadChoices(playlist: playlist(false), visible: refreshed)
+        let changed = PlaylistDownloadChoices(playlist: playlist(false), rows: refreshed, visible: refreshed)
+        try expectEqual(changed.availableCount, 0)
         try expect(changed.eligible.isEmpty, "Downloaded and unavailable rows cannot be checked")
         try expect(changed.selectedPosts(from: refreshed, chosen: chosen).isEmpty, "Stale checks cannot be submitted")
-        let filtered = PlaylistDownloadChoices(playlist: playlist(true), visible: [second])
+        let filtered = PlaylistDownloadChoices(playlist: playlist(true), rows: visible, visible: [second])
+        try expectEqual(filtered.availableCount, 2)
+        try expectEqual(filtered.eligible, [second.id])
         try expectEqual(filtered.selectedPosts(from: [second], chosen: chosen).map(\.id), [second.id])
     }
 
@@ -5210,5 +5213,67 @@ extension CatalogTests {
         filter.outliersOnly = true
         try expectEqual(filter.apply(to: rows, outliers: outliers()).map(\.postId), ["b", "c"])
         try expectEqual(reads, 1)
+    }
+}
+
+extension CatalogTests {
+    @MainActor static func testPlaylistBatchOutcomes() async throws {
+        let posts = try ["1", "2", "3"].map { try metricVideo($0, ["title": "Clip " + $0]) }
+        let calls = RecordingBox<[String]>()
+        let suite = UUID().uuidString
+        let defaults = try require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = CatalogStore(cliRunner: { args in
+            await calls.append(args)
+            switch args {
+            case ["download", "123", "1", "--report"]:
+                return Data(#"{"publicationError":"Offline index unavailable."}"#.utf8)
+            case ["download", "123", "2", "--report"]:
+                throw CocoaError(.fileWriteNoPermission)
+            case ["download", "123", "3", "--report"]:
+                return Data(#"{"publicationError":null}"#.utf8)
+            default:
+                throw CocoaError(.fileReadCorruptFile)
+            }
+        }, defaults: defaults)
+        var saved = [PostKey]()
+        await store.downloadSelection(playlistID: "123", posts: posts) { saved.append($0) }?.value
+        try expectEqual(saved, [posts[0].id, posts[2].id])
+        try expectEqual(await calls.snapshot(), posts.map { ["download", "123", $0.postId, "--report"] } + [["library"]])
+        try expectEqual(store.error, [
+            "Confirmed downloads: 2 of 3.", "Clip 1: Offline index unavailable.",
+            "Clip 2: " + CocoaError(.fileWriteNoPermission).localizedDescription,
+            "Could not reload the catalog. " + CocoaError(.fileReadCorruptFile).localizedDescription
+        ].joined(separator: "\n"))
+    }
+
+    @MainActor static func testPlaylistBatchCancellation() async throws {
+        let posts = try ["1", "2", "3"].map { try metricVideo($0, [:]) }
+        let gate = AsyncGate()
+        let calls = RecordingBox<[String]>()
+        let suite = UUID().uuidString
+        let defaults = try require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = CatalogStore(cliRunner: { args in
+            await calls.append(args)
+            if args == ["download", "123", "2", "--report"] { try await gate.signalStartedAndWait() }
+            try Task.checkCancellation()
+            return Data("{}".utf8)
+        }, defaults: defaults)
+        var saved = [PostKey]()
+        let beforeStarting = try require(store.downloadSelection(playlistID: "123", posts: posts))
+        beforeStarting.cancel()
+        await beforeStarting.value
+        try expectEqual(await calls.snapshot(), [])
+        let batch = try require(store.downloadSelection(playlistID: "123", posts: posts) { saved.append($0) })
+        await gate.waitUntilStarted()
+        try expect(store.downloadSelection(playlistID: "123", posts: posts) == nil, "Reject a second foreground batch")
+        batch.cancel()
+        await batch.value
+        try expectEqual(saved, [posts[0].id])
+        try expectEqual(await calls.snapshot(), [["download", "123", "1", "--report"],
+                                                 ["download", "123", "2", "--report"], ["library"]])
+        try expectEqual(store.error, nil)
+        try expectEqual(store.loadState, .ready)
     }
 }

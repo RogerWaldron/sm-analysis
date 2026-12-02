@@ -622,7 +622,7 @@ struct CatalogView: View {
         var resolved = filter
         resolved.reconcile(choices)
         let visible = resolved.apply(to: rows, outliers: library.outliers)
-        let downloads = PlaylistDownloadChoices(playlist: playlist, visible: visible)
+        let downloads = PlaylistDownloadChoices(playlist: playlist, rows: rows, visible: visible)
         let selectedPosts = downloads.selectedPosts(from: visible, chosen: chosen)
         return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 14) {
@@ -710,9 +710,8 @@ struct CatalogView: View {
                 }
 
                 if let playlist {
-                    let available = playlist.entries.filter(\.saveAvailable).count
                     HStack {
-                        Text("\(playlist.entries.count) videos · \(available) available to download")
+                        Text("\(playlist.entries.count) videos · \(downloads.availableCount) available to download")
                             .font(SwissFont.microTabular)
                             .foregroundStyle(SwissColor.inkSecondary)
                         Spacer()

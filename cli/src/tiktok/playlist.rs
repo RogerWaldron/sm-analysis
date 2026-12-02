@@ -141,7 +141,7 @@ fn write_json(path: &Path, value: &Value) -> Result<()> {
     Ok(())
 }
 
-fn index(db: &mut Connection, database: &Path, id: &str) -> Result<()> {
+pub(super) fn index(db: &mut Connection, database: &Path, id: &str) -> Result<()> {
     // All index writers read the latest committed membership under the same lock.
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     write_index(&tx, database, id)?;
@@ -156,10 +156,15 @@ pub(super) fn write_index(db: &Connection, database: &Path, id: &str) -> Result<
         [id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    let entries = members(db,id)?.into_iter().map(|m| {
-        let saved = dir.join(&m.post_id).join("source.mp4").is_file();
-        json!({"postId":m.post_id,"path":m.post_id,"outcome":if saved {"downloaded"} else if m.save_available {"available"} else {"saveUnavailable"}})
-    }).collect::<Vec<_>>();
+    let mut entries = Vec::new();
+    for member in members(db, id)? {
+        let lesson = dir.join(&member.post_id);
+        let movie = lesson.join("source.mp4");
+        let saved = movie.is_file() && !lesson.is_symlink() && !movie.is_symlink()
+            && super::media::playable_movie(db, &("tiktok".to_owned(), member.post_id.clone()), &movie)?;
+        let outcome = if saved { "downloaded" } else if member.save_available { "available" } else { "saveUnavailable" };
+        entries.push(json!({"postId":member.post_id,"path":member.post_id,"outcome":outcome}));
+    }
     fs::create_dir_all(&dir)?;
     let index_file = dir.join("index.json");
     if index_file.exists() {
@@ -315,7 +320,6 @@ pub(super) fn download(db: &mut Connection, database: &Path, id: &str, post: &st
     let identity = publish_download(&tx, "tiktok", post, &lesson, pending)?;
     super::media::attach_with_identity(&tx, "tiktok", post, &movie, Some(&identity))?;
     tx.commit()?;
-    index(db, database, id).context("movie saved; updating its offline index")?;
     Ok(())
 }
 

@@ -332,6 +332,22 @@ esac
     let replacement = run(&["download", "123", "81"]);
     assert!(String::from_utf8_lossy(&replacement.stderr).contains("could not be verified"));
     fs::rename(&staged, &movie).unwrap();
+    // The failed attachment is still absent when the offline index becomes unwritable.
+    let attached = || conn.query_row(
+        "SELECT attached_movie FROM video WHERE platform='tiktok' AND post='81'",
+        [], |row| row.get::<_, Option<String>>(0),
+    ).unwrap();
+    assert_eq!(attached(), None);
+    let index_path = root.join("index.json");
+    let original_index = fs::read(&index_path).unwrap();
+    fs::write(&index_path, r#"{"playlistId":"another"}"#).unwrap();
+    let report: Value = serde_json::from_slice(&ok(&["download", "123", "81", "--report"])).unwrap();
+    assert!(report["publicationError"].as_str().unwrap().contains("existing index belongs to another playlist"));
+    assert_eq!(attached().as_deref(), movie.canonicalize().unwrap().to_str());
+    let legacy = run(&["download", "123", "81"]);
+    assert!(!legacy.status.success());
+    assert!(String::from_utf8_lossy(&legacy.stderr).contains("movie saved"));
+    fs::write(&index_path, original_index).unwrap();
     ok(&["download", "123", "81"]);
     assert_eq!(conn.query_row("SELECT count(*) FROM pending_movie_publication", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     serving.join().unwrap();
@@ -360,11 +376,19 @@ esac
         serde_json::from_slice::<Value>(&ok(&["library"])).unwrap()["playlists"][0]["entries"],
         refreshed["playlists"][0]["entries"]
     );
+    fs::rename(&movie, &staged).unwrap();
+    fs::write(&movie, b"replacement").unwrap();
     let revoked = run(&["download", "123", "83"]);
     assert!(!revoked.status.success());
     assert!(String::from_utf8_lossy(&revoked.stderr).contains("does not offer Save video"));
     let index: Value = serde_json::from_slice(&fs::read(root.join("index.json")).unwrap()).unwrap();
     assert_eq!(index["entries"][2]["outcome"], "saveUnavailable");
+    assert_eq!(index["entries"][0]["outcome"], "available");
+    fs::rename(&staged, &movie).unwrap();
+    let report: Value = serde_json::from_slice(&ok(&["download", "123", "81", "--report"])).unwrap();
+    assert_eq!(report, json!({"publicationError":null}));
+    let restored: Value = serde_json::from_slice(&fs::read(&index_path).unwrap()).unwrap();
+    assert_eq!(restored["entries"][0]["outcome"], "downloaded");
     assert!(!root.join("83").exists());
 }
 

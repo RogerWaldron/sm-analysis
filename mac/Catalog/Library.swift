@@ -915,14 +915,17 @@ extension Collection where Element == Video {
 struct PlaylistDownloadChoices {
     let availability: [String: Bool]
     let eligible: Set<PostKey>
+    let availableCount: Int
 
-    init(playlist: CatalogPlaylist?, visible: [Video]) {
+    init(playlist: CatalogPlaylist?, rows: [Video], visible: [Video]) {
         let entries = playlist?.entries ?? []
         let availability = Dictionary(entries.map { ($0.postId, $0.saveAvailable) }, uniquingKeysWith: { _, latest in latest })
         self.availability = availability
-        eligible = availability.isEmpty ? [] : Set(visible.lazy.filter {
+        let available = availability.isEmpty ? Set<PostKey>() : Set(rows.lazy.filter {
             $0.platform == .tiktok && !$0.downloaded && availability[$0.postId] == true
         }.map(\.id))
+        availableCount = available.count
+        eligible = available.isEmpty ? [] : available.intersection(visible.lazy.map(\.id))
     }
 
     func selectedPosts(from visible: [Video], chosen: Set<PostKey>) -> [Video] {

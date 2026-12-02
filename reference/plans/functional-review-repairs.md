@@ -719,3 +719,12 @@ FP-547 extends the plan after inspection of the shared navigation function used 
 | FP-549 | Share playlist eligibility between checkbox, selection pruning, button count and batch input. Test the same post IDs across changes to downloaded status, permission and visibility. |
 | FP-550 | Search the handle and hashtag with their display prefixes and all topic memberships. Check prefixed input, ordinary partials, a membership-only topic and an unrelated post. |
 | FP-551 | Bind a single scoped and filtered gallery result to gallery consumers. Defer outlier index construction until filtering needs it. Verify outlier demand and result order, run the Swift suite and build the app. |
+
+## Playlist download outcomes at 2e45604
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-552 | Add a structured report option to the playlist download CLI. Return a committed outcome with an offline index warning on that path, retain the existing default exit behavior and report a successful save to the gallery even when publication has a warning. Test both modes with a failing index. |
+| FP-553 | Track acknowledged downloads and attach the phase to failures. Test an ordinary item failure between successful rows, reload failure, cancellation before or during a command, and competing foreground admission while the batch is suspended. |
+| FP-554 | Reuse the catalog playback decision in the offline index. Regenerate the index with different bytes at a recorded movie path, restore the original and regenerate again. |
+| FP-555 | Derive the playlist's available count with the checkbox eligibility rule, using all playlist members for the header and visible members for selection. Test both counts before and after filtering. |

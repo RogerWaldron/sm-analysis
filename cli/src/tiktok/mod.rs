@@ -234,6 +234,9 @@ enum CatalogCommand {
     Download {
         playlist_id: String,
         post_id: String,
+        /// Report a saved movie and any offline index warning as JSON.
+        #[arg(long)]
+        report: bool,
     },
     /// Download a TikTok or YouTube video directly from its post URL.
     DownloadUrl {
@@ -2822,8 +2825,17 @@ pub fn run(args: CatalogArgs) -> Result<()> {
         CatalogCommand::Download {
             playlist_id,
             post_id,
+            report,
         } => {
             playlist::download(&mut db, &path, &playlist_id, &post_id)?;
+            let publication = playlist::index(&mut db, &path, &playlist_id)
+                .context("movie saved; updating its offline index");
+            if report {
+                let warning = publication.err().map(|error| format!("{error:#}"));
+                println!("{}", serde_json::json!({"publicationError":warning}));
+            } else {
+                publication?;
+            }
         }
         CatalogCommand::DownloadUrl {
             url,

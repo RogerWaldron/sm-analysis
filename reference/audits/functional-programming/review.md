@@ -2190,3 +2190,28 @@ The first verification run passed the topic and hashtag regression. The download
 | FP-551 | The ordinary filter read outlier evidence zero times. Enabling the filter read it once and returned the matching posts in gallery order. The gallery view binds its count, cards, selection and inspector to the same filtered array. [Gallery](../../../mac/Catalog/CatalogApp.swift#L619) · [Demand regression](../../../tests/CatalogMutationTests.swift#L5198) |
 
 FP-548 through FP-551 are verified. All 290 Swift catalog tests passed and the macOS app built and passed strict signature verification. Native control wiring was inspected and compiled. The regression suite exercised selection and filtering below the native control layer.
+
+## Playlist download outcomes at 2e45604
+
+Trace the selected playlist batch from the gallery button through the CLI, per-post completion, final catalog reload and error message. Starting point was clean local main.
+
+**FP-552 · Open.** playlist::download commits the verified movie attachment before writing the offline index. An index failure then exits the CLI with an error. CatalogStore.downloadSelection treats the item as a failed download, skips its completion callback, and can leave a committed movie selected when the final reload also fails. Expose the post-commit warning separately to the store while preserving the ordinary CLI command contract. Verify an actual index write failure and a mixed store batch.
+
+**FP-553 · Open.** CatalogStore appends a final library-read error to the same list as item failures, with no indication of how many downloads succeeded or which phase failed. A loader that throws CancellationError for a cancelled item also produces a download failure alert. Keep acknowledged saves, row failures and reload failures distinct. Stop admitting rows when cancelled, retain any acknowledged save and reconcile any attempted commands against the catalog. Verify ordered partial success, cancellation while waiting and a failing final read.
+
+**FP-554 · Open.** write_index labels a playlist member downloaded solely because source.mp4 is a file. Replacing a previously verified movie therefore still yields downloaded in a newly published index even though the library's recorded identity rejects that footage. Apply the library playback check when publishing an existing movie, retaining the availability outcome for a missing or mismatched file. Verify index regeneration after a replacement and after the original returns.
+
+**FP-555 · Open.** The gallery playlist header counts every entry offering Save as available to download, including already downloaded posts that have no checkbox. A playlist with one saved and one unsaved eligible movie reports two available downloads. Count eligible downloads across the whole playlist, while retaining filtered row eligibility for the button. Check saved, unavailable and filtered-out rows.
+
+Review complete. The store owns the task and completion callbacks. It admits one foreground batch, runs posts in order and prevents another foreground batch during its reload. The CLI owns the movie transaction and writes the offline index afterward. Playback uses the recorded file identity and the file currently on disk. No elapsed-time or numeric decision governs admission in this path. FP-552 through FP-555 concern composition of the command, reload and presentation stages.
+
+| Finding | Verified behavior |
+| --- | --- |
+| FP-552 | With no attachment recorded and an index owned by a different playlist, the CLI committed the attachment, returned its index warning in report mode and preserved ordinary command failure in default mode. The store acknowledged the saved row and retained its warning. [Command](../../../cli/src/tiktok/mod.rs#L2831) · [SQLite and filesystem regression](../../../cli/tests/tiktok.rs#L334) |
+| FP-553 | The mixed batch acknowledged the first and third posts, identified the second post's rejection, and reported the final read failure separately. Cancellation before starting issued no commands. Cancellation during the second post retained the first save and issued one uncancelled catalog read. A competing foreground batch was refused while the first was suspended. [Store](../../../mac/Catalog/CatalogStore.swift#L276) · [Mixed outcomes](../../../tests/CatalogMutationTests.swift#L5220) · [Cancellation](../../../tests/CatalogMutationTests.swift#L5250) |
+| FP-554 | Regenerating the index after replacement of a verified movie reported it as available. Restoring the original file and regenerating the index returned it to downloaded. [Index writer](../../../cli/src/tiktok/playlist.rs#L152) · [Playlist regression](../../../cli/tests/tiktok.rs#L171) |
+| FP-555 | A saved row and a row without download permission yielded zero available downloads. Hiding one of two eligible rows left two available in the playlist and one selectable in the gallery. [Header](../../../mac/Catalog/CatalogApp.swift#L714) · [Eligibility regression](../../../tests/CatalogMutationTests.swift#L5167) |
+
+The Rust attachment assertion initially compared two spellings of the same temporary path on macOS. It now compares the committed path with the canonical movie path. The final run passed all seven Rust unit tests, 124 CLI integration tests and 292 Swift catalog tests.
+
+The macOS app built and passed strict signature verification. Download tests used a local server and temporary media. Native button interaction and live TikTok downloads were outside this verification.

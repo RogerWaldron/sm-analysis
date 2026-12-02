@@ -407,6 +407,8 @@ struct CatalogTests {
             ("CatalogStore load state, legacy migration & background refresh", testCatalogStore),
             ("AdExplorerCoordinator status transitions & cancellation", testAdExplorerCoordinator),
             ("Gallery topic and hashtag changes", testGalleryPickerChanges),
+            ("Playlist batch distinguishes saves, index warnings and reload failures", testPlaylistBatchOutcomes),
+            ("Cancelled playlist batches reconcile attempted downloads", testPlaylistBatchCancellation),
             ("Gallery download eligibility after reload", testGalleryDownloadEligibility),
             ("Gallery prefixed and membership search", testGallerySearchEvidence),
             ("Gallery outlier demand and ordering", testGalleryOutlierDemand),
