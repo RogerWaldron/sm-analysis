@@ -1,4 +1,5 @@
 import Foundation
+import JavaScriptCore
 import UniformTypeIdentifiers
 
 private func withDirectory(_ body: (URL) throws -> Void) throws {
@@ -3934,6 +3935,105 @@ extension CatalogTests {
             let parsed = HyperframesPromptParser.parse(prompt)
             try expectEqual(parsed.targetDurationSeconds, seconds, prompt)
             try expectEqual(parsed.isOpener, opening, prompt)
+        }
+    }
+}
+
+extension CatalogTests {
+    static func testRecordedWordTimeline() throws {
+        let legacy = #"[{"id":"cross","word":"start","start":-1,"duration":2},{"id":"before","word":"before","start":-4,"duration":1}]"#
+        let decoded = try JSONDecoder().decode([TimedWord].self, from: Data(legacy.utf8))
+        let words = [
+            TimedWord(id: "tail", word: "tail", start: 5.75, duration: 1),
+            TimedWord(id: "tie1", word: "first", start: 2, duration: 0.1),
+            TimedWord(id: "tie2", word: "second", start: 2, duration: 0.2),
+            TimedWord(word: "empty", start: 2, duration: 0),
+            TimedWord(word: " ", start: 4, duration: 1),
+            TimedWord(word: "outside", start: .greatestFiniteMagnitude, duration: 2),
+            TimedWord(word: "invalid", start: .infinity, duration: 2)
+        ] + decoded
+        let board = HyperframesStoryboardGenerator.deterministicStoryboard(script: "Ready?", prompt: "6s", transcribedWords: words)
+        try expectEqual(board.timedWords.map(\.id), ["cross", "tie1", "tie2", "tail"])
+        try expectEqual(board.timedWords.map(\.duration), [1, 0.1, 0.2, 0.25])
+        try expectEqual(board.timedWords.first?.start, 0)
+        try expectEqual(TimedWord(word: "word", start: 1.25, duration: 1).id, "1250-word")
+        let silent = HyperframesStoryboardGenerator.deterministicStoryboard(script: "Ready?", prompt: "6s", transcribedWords: [decoded[1]])
+        try expect(silent.timedWords.isEmpty, "A transcript ending before the clip must leave the clip silent")
+    }
+
+    static func testSpokenKeywordAnchors() throws {
+        var board = HyperframesStoryboardGenerator.deterministicStoryboard(script: "Ready?\nArt", prompt: "30s captions", id: "anchor")
+        board.timedWords = []
+        let baseline = HyperframesStoryboardGenerator.replacingSource(in: board, with: "clip").beats[1].start
+        for (keyword, spoken, matches) in [
+            ("art", ["carton"], false), ("art", ["ART!"], true), ("AI", ["AI"], true),
+            ("green tea", ["Green", "tea."], true), ("green tea", ["green tea"], true),
+            ("green tea", ["green", "team"], false), ("green tea", ["green", "hot", "tea"], false)
+        ] {
+            board.beats[1].keyword = keyword
+            board.timedWords = spoken.enumerated().map { offset, word in
+                TimedWord(word: word, start: baseline + 1 + Double(offset) / 4, duration: 0.25)
+            }
+            let aligned = HyperframesStoryboardGenerator.replacingSource(in: board, with: "clip")
+            try expect(abs(aligned.beats[1].start - baseline - (matches ? 0.9 : 0)) < 0.001, "Incorrect anchor for \(keyword) in \(spoken)")
+        }
+    }
+
+    static func testAnchoredBeatPartition() throws {
+        func generate(_ word: String, at time: Double) -> HyperframesStoryboard {
+            HyperframesStoryboardGenerator.deterministicStoryboard(
+                script: "Opening line\nCoffee beans\nPour slowly", prompt: "30s keyword titles",
+                transcribedWords: [TimedWord(word: word, start: time, duration: 0.25)], id: "partition"
+            )
+        }
+        let baseline = generate("unrelated", at: 0)
+        let board = generate(baseline.beats[1].keyword, at: baseline.beats[1].start + 1)
+        try expect(board.beats[1].start > baseline.beats[1].start + 0.8, "Speech must actually delay the transition")
+        for (previous, next) in zip(board.beats, board.beats.dropFirst()) {
+            try expect(abs(previous.end - next.start) < 0.001, "A beat must cover the time up to its successor")
+        }
+        try expect(abs(board.beats.map(\.duration).reduce(0, +) - board.durationSeconds) < 0.001, "The beats must cover the composition")
+    }
+
+    static func testCaptionPlaybackTiming() throws {
+        var board = HyperframesStoryboardGenerator.deterministicStoryboard(script: "Caption test", prompt: "6s captions")
+        // A saved storyboard can reach the HTML compiler without passing through generation again.
+        board.timedWords = [
+            TimedWord(word: "second", start: 1.5, duration: 0.25),
+            TimedWord(word: "first", start: 1, duration: 0.5),
+            TimedWord(word: "last", start: 5.5, duration: 2),
+            TimedWord(word: "empty", start: 1.6, duration: 0)
+        ]
+        let bundle = HyperframesHTMLCompiler.compile(board)
+        board.timedWords = []
+        let silent = HyperframesHTMLCompiler.compile(board)
+        for (html, isSilent) in [(bundle.previewHTML, false), (bundle.exportHTML, false),
+                                 (silent.previewHTML, true), (silent.exportHTML, true)] {
+            let start = try require(html.range(of: "<script>")).upperBound
+            let end = try require(html.range(of: "</script>", range: start..<html.endIndex)).lowerBound
+            let js = try require(JSContext())
+            js.evaluateScript("""
+                const window = {addEventListener() {}};
+                const rail = {style: {}, innerHTML: ''};
+                const document = {
+                    querySelectorAll() { return []; },
+                    getElementById(id) { return id === 'stage' ? {style:{}} : id === 'hf-caption-rail' ? rail : null; }
+                };
+                """)
+            js.evaluateScript(String(html[start..<end]))
+            for (time, active) in [(0.5, ""), (1, "first"), (1.5, "second"), (1.6, "second"), (1.8, "second"),
+                                   (2.5, ""), (5.9, "last"), (6, ""), (1.4, "first")] {
+                js.evaluateScript("window.hfPlayer.seek(\(time))")
+                try expect(js.exception == nil, js.exception?.toString() ?? "Player failed")
+                let contents = try require(js.evaluateScript("rail.innerHTML")?.toString())
+                if isSilent || active.isEmpty {
+                    try expectEqual(js.evaluateScript("rail.style.opacity")?.toString(), "0")
+                    try expectEqual(contents, "")
+                } else {
+                    try expectEqual(js.evaluateScript("rail.style.opacity")?.toString(), "1")
+                    try expect(contents.contains("class=\"hf-word active\">\(active)</span>"), "Incorrect caption at \(time): \(contents)")
+                }
+            }
         }
     }
 }

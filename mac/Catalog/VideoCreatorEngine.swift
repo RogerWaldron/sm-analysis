@@ -58,10 +58,24 @@ struct TimedWord: Identifiable, Codable, Equatable, Sendable {
     var end: Double { start + duration }
 
     init(id: String? = nil, word: String, start: Double, duration: Double) {
-        self.id = id ?? "\(Int((start * 1000).rounded()))-\(word)"
+        self.id = id ?? "\(Int(exactly: (start * 1000).rounded()).map(String.init) ?? String(start))-\(word)"
         self.word = word
-        self.start = max(0, start)
-        self.duration = max(0, duration)
+        self.start = start.isFinite ? max(0, start) : 0
+        self.duration = start.isFinite && duration.isFinite ? max(0, duration + min(0, start)) : 0
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(id: fields.decode(String.self, forKey: .id), word: fields.decode(String.self, forKey: .word),
+                      start: fields.decode(Double.self, forKey: .start), duration: fields.decode(Double.self, forKey: .duration))
+    }
+
+    static func timeline(_ words: [TimedWord], within limit: Double) -> [TimedWord] {
+        words.compactMap { entry -> TimedWord? in
+            let duration = min(entry.duration, limit - entry.start)
+            guard duration > 0, !entry.word.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return TimedWord(id: entry.id, word: entry.word, start: entry.start, duration: duration)
+        }.sorted { $0.start < $1.start }
     }
 }
 
@@ -611,7 +625,8 @@ enum HyperframesStoryboardGenerator {
     static func replacingSource(in original: HyperframesStoryboard, with path: String?) -> HyperframesStoryboard {
         var board = original
         board.sourceVideoPath = path
-        if original.sourceVideoPath != nil { board.timedWords = [] }
+        board.timedWords = original.sourceVideoPath == nil
+            ? TimedWord.timeline(original.timedWords, within: original.durationSeconds) : []
         let segments = board.beats.map { beat in
             ScriptSegment(kind: beat.kind, rawText: beat.headline + " " + beat.subtitle, headline: beat.headline,
                           keyword: beat.keyword, subtitle: beat.subtitle, pointNumber: beat.pointNumber)
@@ -643,22 +658,11 @@ enum HyperframesStoryboardGenerator {
             ? "Stop losing viewers in the first three seconds.\n1. Open with the exact frustration your audience already feels.\n2. Pair every numbered takeaway with a bold visual graphic.\n3. Use subtle punch-ins on key words to lock attention.\nTest this opener structure on your next video."
             : trimmedScript
 
-        let clippedTranscribed = transcribedWords
-            .filter { $0.start < directives.targetDurationSeconds }
-            .map { w in
-                TimedWord(
-                    id: w.id,
-                    word: w.word,
-                    start: w.start,
-                    duration: min(w.duration, directives.targetDurationSeconds - w.start)
-                )
-            }
-
-        let timedWords: [TimedWord] = transcribedWords.isEmpty
-            ? synthesizeWordTimings(script: effectiveScript, targetDuration: directives.targetDurationSeconds)
-            : clippedTranscribed
-
         let duration = directives.targetDurationSeconds
+        let timedWords = transcribedWords.isEmpty
+            ? synthesizeWordTimings(script: effectiveScript, targetDuration: duration)
+            : TimedWord.timeline(transcribedWords, within: duration)
+
         let rawSegments = parseScriptSegments(effectiveScript, numberedGraphics: directives.numberedPointGraphics)
         let beats = alignSegmentsToTimeline(
             segments: rawSegments,
@@ -960,8 +964,12 @@ enum HyperframesStoryboardGenerator {
         return (head, sub)
     }
 
+    private static func keywordTokens(in text: String) -> [String] {
+        text.matches(of: /[\p{L}\p{N}][\p{L}\p{M}\p{N}]*(?:['’-][\p{L}\p{N}][\p{L}\p{M}\p{N}]*)*/).map { String($0.output) }
+    }
+
     static func strongestKeyword(in text: String) -> String {
-        let cleaned = text.matches(of: /[\p{L}\p{N}][\p{L}\p{M}\p{N}]*(?:['’-][\p{L}\p{N}][\p{L}\p{M}\p{N}]*)*/).map { String($0.output) }
+        let cleaned = keywordTokens(in: text)
         let candidates = cleaned.filter { word in
             let lower = word.lowercased()
             return word.count >= 3 && !keywordStopWords.contains(lower)
@@ -1001,6 +1009,8 @@ enum HyperframesStoryboardGenerator {
             minSlot + slack * (w / totalWeight)
         }
 
+        let anchors: [(token: String, start: Double)] = directives.keywordTitlesTimedToWords
+            ? timedWords.flatMap { word in keywordTokens(in: word.word.lowercased()).map { ($0, word.start) } } : []
         var cursor = 0.0
         var beats: [TeaserBeat] = []
         var symbolIdx = 0
@@ -1018,9 +1028,9 @@ enum HyperframesStoryboardGenerator {
                           for: seg.keyword,
                           after: cursor - 0.4,
                           before: min(maxAllowedEnd - minSlot, cursor + plannedDur * 0.3),
-                          in: timedWords
+                          in: anchors
                       ) {
-                let anchored = max(cursor, min(maxAllowedEnd - minSlot, matchedWord.start - 0.10))
+                let anchored = max(cursor, min(maxAllowedEnd - minSlot, matchedWord - 0.10))
                 start = anchored
             } else {
                 start = cursor
@@ -1035,6 +1045,9 @@ enum HyperframesStoryboardGenerator {
             if seg.kind == .numberedPoint { symbolIdx += 1 }
 
             let roundedStart = (start * 100).rounded() / 100
+            if idx > 0, roundedStart > cursor {
+                beats[idx - 1].duration = ((roundedStart - beats[idx - 1].start) * 100).rounded() / 100
+            }
             let roundedDur = isLast
                 ? max(0.25, ((safeDuration - roundedStart) * 100).rounded() / 100)
                 : max(0.25, (dur * 100).rounded() / 100)
@@ -1062,16 +1075,17 @@ enum HyperframesStoryboardGenerator {
         for keyword: String,
         after minTime: Double,
         before maxTime: Double,
-        in words: [TimedWord]
-    ) -> TimedWord? {
-        guard maxTime >= minTime else { return nil }
-        let needle = keyword.lowercased().trimmingCharacters(in: .punctuationCharacters)
-        guard needle.count >= 3 else { return nil }
-        return words.first { word in
-            word.start >= max(0, minTime)
-                && word.start <= maxTime
-                && word.word.lowercased().trimmingCharacters(in: .punctuationCharacters).contains(needle)
+        in words: [(token: String, start: Double)]
+    ) -> Double? {
+        let phrase = keywordTokens(in: keyword.lowercased())
+        guard maxTime >= minTime, !phrase.isEmpty else { return nil }
+        for index in words.indices where words[index].start >= minTime {
+            guard words[index].start <= maxTime else { break }
+            if words[index...].starts(with: phrase, by: { $0.token == $1 }) {
+                return words[index].start
+            }
         }
+        return nil
     }
 
     private static func buildPunchInCues(for beats: [TeaserBeat], totalDuration: Double) -> [PunchInCue] {
@@ -1147,8 +1161,9 @@ enum HyperframesHTMLCompiler {
         exportVideoRelativeSrc: String? = nil
     ) -> HyperframesBundle {
         let slug = slugify(storyboard.title)
-        let previewHTML = renderHTML(storyboard: storyboard, videoSrc: previewVideoSrc, includeInteractiveBridge: true)
-        let exportHTML = renderHTML(storyboard: storyboard, videoSrc: exportVideoRelativeSrc, includeInteractiveBridge: true)
+        let wordsJSON = encodeJSON(TimedWord.timeline(storyboard.timedWords, within: storyboard.durationSeconds))
+        let previewHTML = renderHTML(storyboard: storyboard, wordsJSON: wordsJSON, videoSrc: previewVideoSrc, includeInteractiveBridge: true)
+        let exportHTML = renderHTML(storyboard: storyboard, wordsJSON: wordsJSON, videoSrc: exportVideoRelativeSrc, includeInteractiveBridge: true)
 
         let configObject: [String: Any] = [
             "compositionId": slug,
@@ -1201,6 +1216,7 @@ enum HyperframesHTMLCompiler {
 
     private static func renderHTML(
         storyboard: HyperframesStoryboard,
+        wordsJSON: String,
         videoSrc: String?,
         includeInteractiveBridge: Bool
     ) -> String {
@@ -1274,7 +1290,6 @@ enum HyperframesHTMLCompiler {
         }
 
         let punchInsJSON = encodeJSON(storyboard.punchIns)
-        let wordsJSON = encodeJSON(storyboard.timedWords)
         let isVertical = storyboard.aspect == .vertical9x16
         let headlineSize = isVertical ? 82 : 72
         let pointTitleSize = isVertical ? 64 : 56
@@ -1365,20 +1380,16 @@ enum HyperframesHTMLCompiler {
             }
 
             // Timed word-by-word caption rail
-            if (captionRail && WORDS.length > 0) {
-              let activeIdx = -1;
-              for (let i = 0; i < WORDS.length; i++) {
-                if (currentTime >= WORDS[i].start && currentTime <= WORDS[i].start + WORDS[i].duration + 0.18) {
-                  activeIdx = i;
-                  break;
-                }
+            if (captionRail) {
+              let lo = 0, hi = WORDS.length;
+              while (lo < hi) {
+                const mid = Math.floor((lo + hi) / 2);
+                if (WORDS[mid].start <= currentTime) lo = mid + 1;
+                else hi = mid;
               }
-              if (activeIdx === -1) {
-                for (let i = WORDS.length - 1; i >= 0; i--) {
-                  if (WORDS[i].start <= currentTime) { activeIdx = i; break; }
-                }
-              }
-              if (activeIdx >= 0) {
+              const activeIdx = lo - 1;
+              const word = WORDS[activeIdx];
+              if (word && currentTime < DURATION && currentTime < word.start + word.duration + 0.18) {
                 const chunkStart = Math.floor(activeIdx / 6) * 6;
                 const slice = WORDS.slice(chunkStart, chunkStart + 6);
                 captionRail.innerHTML = slice.map((w, idx) => {
@@ -1388,6 +1399,7 @@ enum HyperframesHTMLCompiler {
                 }).join(' ');
                 captionRail.style.opacity = '1';
               } else {
+                captionRail.innerHTML = '';
                 captionRail.style.opacity = '0';
               }
             }

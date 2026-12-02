@@ -590,3 +590,16 @@ Run the Swift catalog suite, build the app and verify its code signature.
 Run the Swift catalog tests, build the macOS app and verify its signature.
 
 For FP-499, round once to the timeline's hundredth-of-a-second precision and display significant fractional digits in the badge. Verify that an integer keeps its existing label and that the inspector, board and export agree for a fractional request.
+
+## Video Creator transcript timing at 6956a06
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-501 | Share word interval clipping and stable ordering between generation and compilation. Preserve source IDs and the distinction between absent speech evidence and an empty intersection. Exercise decoded intervals, default IDs, tied starts and source order. |
+| FP-502 | Compare complete case-normalized keyword tokens with consecutive transcript tokens. Verify real beat timing for partial and exact matches, short keywords and two-word phrases. |
+| FP-503 | Extend the preceding beat to the delayed, rounded start of its successor. Test the transition and the sum of the beat durations. |
+| FP-504 | Select the latest onset at each seek and enforce the existing grace period and composition endpoint. Run the emitted player script against a caption rail in both HTML variants. |
+
+Run the Swift catalog suite, build the macOS app and verify its signature.
+
+For FP-504, run the caption visibility decision when the transcript has zero playable intervals and check that the rail is hidden on seek.

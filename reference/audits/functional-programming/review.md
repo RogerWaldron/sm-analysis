@@ -1904,3 +1904,29 @@ Follow-up for FP-499. With decimal parsing in place, the existing inspector badg
 All 242 Swift catalog tests passed. A separate parser check passed 722 combinations spanning numeric and written durations from 0 through 240 seconds, coordinated exclusions and independently requested effects.
 
 The macOS app built and passed strict code-signature verification. FP-497 through FP-500 are closed in the working tree. Verification covered the deterministic generation path and compiled artifacts. Live model refinement and video playback were outside this pass.
+
+## Video Creator transcript timing at 6956a06
+
+Trace recorded word intervals through storyboard generation, beat alignment and caption playback.
+
+Recognition supplies timed words to the generator. Draft restoration can also send a stored storyboard straight to the HTML compiler. The deterministic and model-assisted paths share beat alignment. Preview and export each embed the same JavaScript player. The review followed these data transformations through frame selection. Authorization, file I/O and speech recognition are owned by the surrounding application.
+
+| ID | Evidence at the reviewed revision | Repair and distinguishing check |
+| --- | --- | --- |
+| FP-501 | The generator checks only the upper bound on a word’s start. Empty intervals and reversed input order reach the caption rail. A decoded interval from −1 to 1 becomes a two-second caption from zero. Direct construction can also trap while deriving an ID from a very large timestamp. Stored boards bypass the generator on export. | Intersect finite, nonempty words with the composition, retain chronological order and make ID construction total. Compare fresh and decoded inputs, a shuffled transcript, a silent clip and direct compilation of a stored board. Use rw-total-functions for interval admission. |
+| FP-502 | Beat alignment accepts a substring match, so “carton” can anchor “art”. It rejects “AI” and cannot match a two-word keyword across successive speech segments. | Match complete normalized words at the start of the requested phrase. Compare beat starts for incidental, exact, short and multiword cues. |
+| FP-503 | When a matching word delays the start of a beat, the preceding beat retains its earlier end. No clip covers the intervening time, although the allocator promises a partition of the composition. | Use the rounded transition time as the shared boundary. Check adjacent beats and total duration after a real word shifts the transition. |
+| FP-504 | The player checks the earliest matching word first and adds 180 milliseconds to its duration. An adjacent word therefore stays inactive at its onset. When no interval matches, a fallback highlights the last preceding word indefinitely. | Prefer the most recently started word, bound the existing grace period and clear the rail at the composition end. Execute the generated preview and export players at boundaries, in silence and after backward seeks. |
+
+FP-502 through FP-504 use the function-composition review to compare the producer’s boundaries with the consumer’s decisions. The examples follow directly from the existing predicates. Scoped inspection is complete.
+
+FP-504 also covers a completely silent clip. The player skips its visibility update when the word array is empty, leaving the padded caption background visible. Exercise the empty array through the same player entry point.
+
+| ID | Verified outcome |
+| --- | --- |
+| FP-501 | The generator clipped the decoded interval from −1 to 1 to its first playable second, removed blank and empty intervals, and kept tied starts in source order. Very large and nonfinite timestamps with default IDs completed safely. An entirely out-of-range transcript produced no synthetic words. [Regression](../../../tests/CatalogMutationTests.swift#L3943) |
+| FP-502 | “ART!” and “AI” moved the intended beat. “Carton” left the “art” beat at its unanchored time. “Green tea” matched both a single segment and two consecutive words, while “green team” and “green hot tea” retained the original timing. [Regression](../../../tests/CatalogMutationTests.swift#L3964) |
+| FP-503 | A spoken keyword delayed a transition by 0.9 seconds. The previous beat extended to the new start, every adjacent pair met and the sum of beat durations equaled the composition length. [Regression](../../../tests/CatalogMutationTests.swift#L3982) |
+| FP-504 | Replaying the original player selected the first word at the second word’s onset and still displayed the second word at the composition endpoint. The revised player switches at onset, retains the existing 180 ms grace period during short pauses, and hides the rail through longer silence and at the end. A separate comparison passed 601 backward seeks across tied starts, overlapping words and silence. [Playback regression](../../../tests/CatalogMutationTests.swift#L3998) |
+
+All 246 Swift catalog tests passed, including the four regressions above. Both compiled HTML players hid the empty rail on a silent storyboard. The macOS app built and passed strict code-signature verification. FP-501 through FP-504 are closed in the working tree. Playback verification exercised the generated JavaScript with a test caption rail. Live microphone recognition, model generation and visual playback in WebKit were outside this pass.
