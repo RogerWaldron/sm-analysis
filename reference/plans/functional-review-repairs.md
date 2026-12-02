@@ -859,3 +859,11 @@ Verify the repaired paths with local provider fixtures, temporary SQLite catalog
 | FP-603 | Read the complete public autocomplete response from raw JSON, rendered preformatted JSON or Markdown. Check its echoed query and agreement across available JSON representations. Test valid lists, explicit empty, conflicting responses and embedded examples through the scraper. |
 | FP-604 | Propagate task and URL cancellation. Count public and fallback requests for cancellation, recoverable failure and a valid public response. |
 | FP-605 | Follow primary search containers in display order and extract each refinement’s own text. Preserve saved suggestions on incomplete or unrelated results. Exercise adjacent renderers, escaped text, sidebar content and scoped empty evidence using a temporary SQLite catalog. |
+
+## YouTube creator replacement at 9bf0586
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-606 | Reuse the primary search traversal for channel and refinement renderers. Compare the ordered projections from active search assignments. Verify retained, replaced and cleared rows by refreshing a seeded SQLite catalog with sidebar content, malformed or null data, conflicting assignments and explicit empty primary results. |
+| FP-607 | Validate complete YouTube profile URLs on the rendered fallback. Check foreign, nested and truncated paths, relative and mobile links, duplicates, order and the ten-creator limit. Check that page-wide links cannot augment structured results or override explicit desktop and mobile channel cards. Cover incomplete and conflicting rendered cards. |
+| FP-608 | Resolve identity from the channel’s own endpoints and explicit handle labels. Require agreement, preserve complete title and description text and use the existing subscriber count rules. Exercise missing and conflicting identity and persist a valid card with split text and a measured zero. |

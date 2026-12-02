@@ -964,7 +964,7 @@ extension Library {
     }
 }
 
-struct ScrapedNicheUser: Identifiable, Sendable {
+struct ScrapedNicheUser: Equatable, Identifiable, Sendable {
     let handle: String
     let displayName: String?
     let followers: String?
@@ -2846,15 +2846,21 @@ enum FirecrawlLocalScraper {
         let html: String
         let links: [String]
 
-        enum ResultKind: String { case videos, users, suggestions }
+        enum ResultKind: String {
+            case videos, users, suggestions, channels
+
+            func matchesEmptyLabel(_ text: String) -> Bool {
+                text == "no results" || text == "no results found" || text == "no \(rawValue) found"
+                    || (self == .channels && text == "no users found")
+            }
+        }
         var showsNoResults: Bool { showsNoResults(for: .videos) }
 
         func showsNoResults(for kind: ResultKind) -> Bool {
-            let labels = ["no results", "no results found", "no \(kind.rawValue) found"]
             func matches(_ text: Substring) -> Bool {
                 let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
                     .trimmingCharacters(in: CharacterSet(charactersIn: ".!")).lowercased()
-                return labels.contains(clean)
+                return kind.matchesEmptyLabel(clean)
             }
             var found = false
             CatalogHTML.visitPageElements(in: html) { element in
@@ -2895,7 +2901,7 @@ enum FirecrawlLocalScraper {
                 $0.split(whereSeparator: \.isWhitespace).joined(separator: " ")
                     .trimmingCharacters(in: CharacterSet(charactersIn: ".!")).lowercased()
             }.filter { !$0.isEmpty }
-            return !texts.isEmpty && texts.allSatisfy { ["no results", "no results found", "no \(kind.rawValue) found"].contains($0) }
+            return !texts.isEmpty && texts.allSatisfy(kind.matchesEmptyLabel)
         }
 
         func verified<T>(_ results: [T], kind: ResultKind = .videos) throws -> [T] {

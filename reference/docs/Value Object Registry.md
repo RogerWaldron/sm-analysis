@@ -1,10 +1,11 @@
 # Value object registry
 
-This registry records validated values examined in the functional programming audit. The current scope is the TikTok playlist helper. A covered entry has passing construction and reconstruction checks through its consumer. The listing response and the database playlist row carry fields derived from the link.
+This registry records validated values examined in the functional programming audit. The entries cover the TikTok playlist helper and YouTube creator search. A covered entry has passing construction and reconstruction checks through its consumer. The TikTok listing response and database playlist row carry fields derived from the playlist link.
 
 | ID | Value | Status |
 | --- | --- | --- |
 | VO-PLAYLIST-001 | [PlaylistLink](../../mac/Playlist/TikTokPlaylist.swift#L14) | Covered |
+| VO-YT-001 | [ChannelDestination](../../mac/Catalog/YouTubeScraper.swift#L884) | Covered |
 
 ## VO-PLAYLIST-001 · PlaylistLink
 
@@ -13,3 +14,11 @@ The helper constructs a link from pasted text for listing and from the stored UR
 Equivalent links produce the same canonical URL and decoded fields. The helper drops surrounding whitespace, sharing parameters, fragments and a trailing slash, and emits the www host. Escaped delimiters inside the display name remain data. For example, A%2FB and A%252FB represent different names. Encoded separators between route components, numeric port overrides, credentials and non-ASCII handle letters fail validation. No consumer hashes or orders link values.
 
 The regression probe covers normalization, malformed input, URL reconstruction, the Referer and the serialized listing. Database coverage includes owner continuity when the listing is empty. On first import the pasted link supplies the only owner information for an empty playlist. [Probe](../../tests/PlaylistProbe.swift#L126) · [Catalog test](../../cli/src/tiktok/playlist.rs#L1762) · [Audit findings](../audits/functional-programming/review.md#playlist-link-identity-at-2d3cbdd)
+
+## VO-YT-001 · ChannelDestination
+
+YouTube creator search reads a profile handle or an opaque channel ID from a complete channel URL. A root-relative route and its bare, www or mobile YouTube HTTP(S) URL yield the same destination. An optional trailing slash, query or fragment does not change its identity. Explicit ports must match the scheme default. Profile handles follow the catalog’s ASCII alphabet and compare in lowercase. Channel IDs retain their case and never supply a handle by themselves.
+
+The scraper constructs this value from the channel card’s navigation fields and rendered profile links. It passes only an agreed handle to the catalog writer. Credentials, foreign hosts, channel tabs and encoded path separators yield no destination. The type is private to the scraper and has no serialized or stored representation. [Creator audit](../audits/functional-programming/review.md#youtube-creator-replacement-at-9bf0586)
+
+The rendered-link regression checks equivalent profile forms, invalid routes, deduplication and order. The catalog regression checks that opaque IDs agree within the same card and the decoded handle survives the SQLite write. [Destination regression](../../tests/CatalogObservationTests.swift#L1523) · [Catalog regression](../../tests/CatalogObservationTests.swift#L1548)

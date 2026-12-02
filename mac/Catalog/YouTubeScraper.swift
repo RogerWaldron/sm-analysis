@@ -125,25 +125,45 @@ enum YouTubeLocalScraper {
 
     private static func refinementTerms(from page: FirecrawlLocalScraper.PageResult) throws -> [String] {
         let invalid = FirecrawlError.invalidResponse("Could not verify YouTube search refinements.")
-        let roots = scriptObjects(from: page.html, assignment: "ytInitialData", includeMalformed: true)
-        if roots.isEmpty {
-            guard page.hasStandaloneNotice(for: .suggestions, rejecting: { link in
-                guard let url = URLComponents(string: link) else { return false }
-                return url.path == "/results" || videoDestination(link) != nil
-            }) else { throw invalid }
-            return []
-        }
+        if let terms = try primarySearchMetadata(from: page, renderer: "refinementCardRenderer", kind: .suggestions, project: { cards in
+            try cards.map { card in
+                guard let fields = card as? [String: Any],
+                      let term = rendererText(fields["query"]), !term.isEmpty else { throw invalid }
+                return term
+            }
+        }) { return terms }
+        guard page.hasStandaloneNotice(for: .suggestions, rejecting: { link in
+            guard let url = URLComponents(string: link) else { return false }
+            return url.path == "/results" || videoDestination(link) != nil
+        }) else { throw invalid }
+        return []
+    }
 
-        func rendererText(_ value: Any?) -> String? {
-            guard let fields = value as? [String: Any] else { return nil }
-            if let text = fields["simpleText"] as? String { return text }
+    private static func rendererText(_ value: Any?) -> String? {
+        guard let fields = value as? [String: Any] else { return nil }
+        let text: String
+        if let simple = fields["simpleText"] as? String {
+            text = simple
+        } else {
             guard let runs = fields["runs"] as? [[String: Any]] else { return nil }
             let parts = runs.compactMap { $0["text"] as? String }
-            return parts.count == runs.count ? parts.joined() : nil
+            guard parts.count == runs.count else { return nil }
+            text = parts.joined()
         }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
 
-        func terms(in contents: Any) throws -> [String] {
-            var terms: [String] = []
+    /// An absent assignment permits a rendered fallback. An unusable assignment cannot authorize a replacement.
+    private static func primarySearchMetadata<Row: Equatable>(
+        from page: FirecrawlLocalScraper.PageResult, renderer: String, kind: FirecrawlLocalScraper.PageResult.ResultKind,
+        project: ([Any]) throws -> [Row]
+    ) throws -> [Row]? {
+        let invalid = FirecrawlError.invalidResponse("Could not verify YouTube search " + kind.rawValue + ".")
+        let roots = scriptObjects(from: page.html, assignment: "ytInitialData", includeMalformed: true)
+        guard !roots.isEmpty else { return nil }
+        func rows(in contents: Any) throws -> [Row] {
+            var cards: [Any] = []
             var emptyNotice = false
             var otherRow = false
             func visit(_ value: Any) throws {
@@ -152,15 +172,12 @@ enum YouTubeLocalScraper {
                     return
                 }
                 guard let object = value as? [String: Any] else { throw invalid }
-                if let card = object["refinementCardRenderer"] {
-                    guard let fields = card as? [String: Any],
-                          let text = rendererText(fields["query"])?.trimmingCharacters(in: .whitespacesAndNewlines),
-                          !text.isEmpty else { throw invalid }
-                    terms.append(text)
+                if let card = object[renderer] {
+                    cards.append(card)
                     return
                 }
                 if let message = object["messageRenderer"] as? [String: Any], let text = rendererText(message["text"]),
-                   ["no results", "no results found", "no suggestions found"].contains(text.lowercased()) {
+                   kind.matchesEmptyLabel(text.lowercased()) {
                     emptyNotice = true
                     return
                 }
@@ -177,17 +194,17 @@ enum YouTubeLocalScraper {
                 otherRow = true
             }
             try visit(contents)
-            if emptyNotice && !otherRow && terms.isEmpty { return [] }
-            guard !emptyNotice, !terms.isEmpty else { throw invalid }
-            return terms
+            if emptyNotice && !otherRow && cards.isEmpty { return [] }
+            guard !emptyNotice, !cards.isEmpty else { throw invalid }
+            return try project(cards)
         }
-        var selected: [String]?
+        var selected: [Row]?
         for value in roots {
             guard let root = value as? [String: Any], root["error"] == nil else { throw invalid }
             guard let contents = root["contents"] else { continue }
-            let rows = try terms(in: contents)
-            guard selected == nil || selected == rows else { throw invalid }
-            selected = rows
+            let result = try rows(in: contents)
+            guard selected == nil || selected == result else { throw invalid }
+            selected = result
         }
         guard let selected else { throw invalid }
         return selected
@@ -212,9 +229,9 @@ enum YouTubeLocalScraper {
             URLQueryItem(name: "search_query", value: trimmed),
             URLQueryItem(name: "sp", value: "EgIQAg=="),
         ]
-        guard let url = components.url?.absoluteString else { return [] }
+        guard let url = components.url?.absoluteString else { throw FirecrawlError.invalidResponse("Invalid channel search URL.") }
         let page = try await FirecrawlLocalScraper.scrapePage(url: url, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
-        return try page.verified(parseChannels(from: page, limit: 10), kind: .users)
+        return try parseChannels(from: page, limit: 10)
     }
 
     static func scrapeTopicVideos(
@@ -864,52 +881,125 @@ enum YouTubeLocalScraper {
         return nil
     }
 
-    private static func parseChannels(from page: FirecrawlLocalScraper.PageResult, limit: Int) -> [ScrapedNicheUser] {
-        var users: [ScrapedNicheUser] = []
-        var seen = Set<String>()
+    private enum ChannelDestination: Equatable {
+        case profile(String)
+        case channelID(String)
 
-        func add(handle raw: String, displayName: String? = nil, subscribers: String? = nil, bio: String? = nil) {
-            guard users.count < limit else { return }
-            let clean = raw
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .trimmingCharacters(in: CharacterSet(charactersIn: "@/"))
-                .lowercased()
-            guard !clean.isEmpty,
-                  clean.utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || [45, 46, 95].contains($0) }),
-                  seen.insert(clean).inserted else { return }
-            users.append(ScrapedNicheUser(
-                handle: clean,
-                displayName: displayName?.trimmingCharacters(in: .whitespacesAndNewlines),
-                followers: subscribers?.trimmingCharacters(in: .whitespacesAndNewlines),
-                bio: bio?.trimmingCharacters(in: .whitespacesAndNewlines)
-            ))
+        init?(_ raw: String) {
+            guard let url = URLComponents(string: raw), url.user == nil, url.password == nil else { return nil }
+            if raw.hasPrefix("/"), !raw.hasPrefix("//") {
+                guard url.scheme == nil, url.host == nil else { return nil }
+            } else {
+                guard let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+                      let host = url.host?.lowercased(), ["youtube.com", "www.youtube.com", "m.youtube.com"].contains(host),
+                      url.port == nil || url.port == (scheme == "https" ? 443 : 80) else { return nil }
+            }
+            let path = url.percentEncodedPath
+            if let match = path.wholeMatch(of: /\/@([^\/]+)\/?/),
+               let name = String(match.1).removingPercentEncoding, name.wholeMatch(of: /[A-Za-z0-9._-]+/) != nil {
+                self = .profile(name.lowercased())
+            } else if let match = path.wholeMatch(of: /\/channel\/([A-Za-z0-9_-]+)\/?/) {
+                self = .channelID(String(match.1))
+            } else { return nil }
         }
 
-        if let initial = extractYTInitialData(from: page.html) {
-            var renderers: [[String: Any]] = []
-            collectDictionaries(named: "channelRenderer", in: initial, into: &renderers)
-            for r in renderers {
-                let title = ((r["title"] as? [String: Any])?["simpleText"] as? String)
-                func label(_ key: String) -> String? {
-                    (r[key] as? [String: Any])?["simpleText"] as? String ?? runsText(r[key])
-                }
-                let sub = label("subscriberCountText").flatMap { Library.parseCompactFollowerCount($0) == nil ? nil : $0 }
-                    ?? label("videoCountText").flatMap { text in
-                        text.lowercased().contains("subscriber") && Library.parseCompactFollowerCount(text) != nil ? text : nil
-                    }
-                let canonical = (((r["navigationEndpoint"] as? [String: Any])?["browseEndpoint"] as? [String: Any])?["canonicalBaseUrl"] as? String) ?? ""
-                guard canonical.hasPrefix("/@") else { continue }
-                let handle = String(canonical.dropFirst(2))
-                let bio = runsText(r["descriptionSnippet"])
-                add(handle: handle, displayName: title, subscribers: sub, bio: bio)
+        var handle: String? {
+            if case let .profile(name) = self { return name }
+            return nil
+        }
+    }
+
+    private static func channelUser(_ card: Any) throws -> ScrapedNicheUser {
+        let invalid = FirecrawlError.invalidResponse("Could not identify a YouTube channel result.")
+        guard let fields = card as? [String: Any] else { throw invalid }
+        let navigation = fields["navigationEndpoint"] as? [String: Any]
+        let browse = navigation?["browseEndpoint"] as? [String: Any]
+        let metadata = navigation?["commandMetadata"] as? [String: Any]
+        let web = metadata?["webCommandMetadata"] as? [String: Any]
+        var handles = Set<String>()
+        var ids = Set([fields["channelId"] as? String, browse?["browseId"] as? String].compactMap { $0 })
+        for case let raw? in [browse?["canonicalBaseUrl"], web?["url"]] {
+            guard let link = raw as? String, let destination = ChannelDestination(link) else { throw invalid }
+            switch destination {
+            case .profile(let handle): handles.insert(handle)
+            case .channelID(let id): ids.insert(id)
             }
         }
-
-        for link in page.links where users.count < limit {
-            guard let match = link.firstMatch(of: /https?:\/\/(?:www\.)?youtube\.com\/@([A-Za-z0-9._-]{2,50})/) else { continue }
-            add(handle: String(match.1))
+        let subscriberLabel = rendererText(fields["subscriberCountText"])
+        for case let label? in [rendererText(fields["handleText"]), subscriberLabel] where label.hasPrefix("@") {
+            guard let handle = validatedHandle(label) else { throw invalid }
+            handles.insert(handle)
         }
-        return users
+        guard ids.count <= 1, let handle = handles.agreedValue else { throw invalid }
+        let subscribers = subscriberLabel.flatMap { Library.parseCompactFollowerCount($0) == nil ? nil : $0 }
+            ?? rendererText(fields["videoCountText"]).flatMap { label in
+                label.lowercased().contains("subscriber") && Library.parseCompactFollowerCount(label) != nil ? label : nil
+            }
+        return ScrapedNicheUser(handle: handle, displayName: rendererText(fields["title"]),
+                                followers: subscribers, bio: rendererText(fields["descriptionSnippet"]))
+    }
+
+    private static func renderedChannelHandles(in html: String, limit: Int) throws -> [String]? {
+        var handles: [String] = []
+        var cardTag: String?
+        var cardHandles = Set<String>()
+        var channelIDs = Set<String>()
+        var invalid = false
+        CatalogHTML.visitPageElements(in: html) { element in
+            guard case let .tag(name, attributes, _) = element else { return false }
+            if name == "ytd-channel-renderer" || name == "ytm-channel-renderer" {
+                guard cardTag == nil else { invalid = true; return true }
+                cardTag = name
+                cardHandles.removeAll()
+                channelIDs.removeAll()
+            } else if let tag = cardTag {
+                if name == "/" + tag {
+                    guard let handle = cardHandles.agreedValue, channelIDs.count <= 1 else { invalid = true; return true }
+                    if !handles.contains(handle) { handles.append(handle) }
+                    cardTag = nil
+                } else if name == "a", let link = CatalogHTML.attributes(in: attributes)["href"],
+                          let destination = ChannelDestination(CatalogHTML.decodeHTMLEntities(link)) {
+                    switch destination {
+                    case .profile(let handle): cardHandles.insert(handle)
+                    case .channelID(let id): channelIDs.insert(id)
+                    }
+                }
+            }
+            return handles.count == limit
+        }
+        guard !invalid, cardTag == nil else { throw FirecrawlError.invalidResponse("Incomplete rendered YouTube channel card.") }
+        return handles.isEmpty ? nil : handles
+    }
+
+    private static func parseChannels(from page: FirecrawlLocalScraper.PageResult, limit: Int) throws -> [ScrapedNicheUser] {
+        if let rows = try primarySearchMetadata(from: page, renderer: "channelRenderer", kind: .channels, project: { cards in
+            var users: [ScrapedNicheUser] = []
+            var seen = Set<String>()
+            for card in cards {
+                let user = try channelUser(card)
+                if seen.insert(user.handle).inserted { users.append(user) }
+                if users.count == limit { break }
+            }
+            return users
+        }) { return rows }
+
+        let handles: [String]
+        if let cards = try renderedChannelHandles(in: page.html, limit: limit) {
+            handles = cards
+        } else {
+            let markdownLinks = page.markdown.components(separatedBy: .newlines).flatMap { markdownDestinations($0).map(\.url) }
+            handles = (markdownLinks + page.links).compactMap { ChannelDestination($0)?.handle }.uniqued { $0 }
+        }
+        if handles.isEmpty {
+            guard page.hasStandaloneNotice(for: .channels, rejecting: { ChannelDestination($0) != nil }) else {
+                throw FirecrawlError.invalidResponse("Could not verify YouTube search channels.")
+            }
+            return []
+        }
+        guard !page.hasStandaloneNotice(for: .channels, rejecting: { _ in false }) else {
+            throw FirecrawlError.invalidResponse("The empty channel result conflicts with a profile link.")
+        }
+        return handles.prefix(limit).map { ScrapedNicheUser(handle: $0, displayName: nil, followers: nil, bio: nil) }
     }
 
     private struct RenderedVideoLink {
@@ -1452,7 +1542,7 @@ enum YouTubeLocalScraper {
     static func scriptObjects(from html: String, assignment name: String, firstOnly: Bool = false, includeMalformed: Bool = false) -> [Any] {
         // Tokenize only inline JavaScript. The first alternative consumes strings and comments
         // so assignment-like examples inside them never enter the JSON decoder.
-        let assignment = #"(?<![\w.$])(?:(?:window\s*\.\s*)?\#(name)|window\s*\[\s*["']\#(name)["']\s*\])\s*=\s*(?=[{\[])"#
+        let assignment = #"(?<![\w.$])(?:(?:window\s*\.\s*)?\#(name)|window\s*\[\s*["']\#(name)["']\s*\])\s*=(?!=|>)\s*"# + (includeMalformed ? "" : #"(?=[{\[])"#)
         let skipped = #"//[^\r\n]*|/\*[\s\S]*?(?:\*/|$)|"(?:\\[\s\S]|[^"\\])*"|\x27(?:\\[\s\S]|[^\x27\\])*\x27|`(?:\\[\s\S]|[^`\\])*`"#
         guard let tokens = try? NSRegularExpression(pattern: skipped + "|(" + assignment + ")") else { return [] }
         var objects: [Any] = []
@@ -1465,7 +1555,8 @@ enum YouTubeLocalScraper {
             let source = String(script)
             tokens.enumerateMatches(in: source, range: NSRange(source.startIndex..., in: source)) { match, _, stop in
                 guard let match, let range = Range(match.range(at: 1), in: source) else { return }
-                if let object = jsonObject(at: range.upperBound, in: source) {
+                if let first = source[range.upperBound...].first, first == "{" || first == "[",
+                   let object = jsonObject(at: range.upperBound, in: source) {
                     objects.append(object)
                 } else if includeMalformed {
                     objects.append(NSNull())
@@ -1537,21 +1628,6 @@ enum YouTubeLocalScraper {
             return nil
         }
         return now.addingTimeInterval(-Double(count) * secondsPerUnit)
-    }
-
-    private static func collectDictionaries(named key: String, in value: Any, into results: inout [[String: Any]]) {
-        if let dict = value as? [String: Any] {
-            if let target = dict[key] as? [String: Any] {
-                results.append(target)
-            }
-            for child in dict.values {
-                collectDictionaries(named: key, in: child, into: &results)
-            }
-        } else if let array = value as? [Any] {
-            for item in array {
-                collectDictionaries(named: key, in: item, into: &results)
-            }
-        }
     }
 
     private static func runsText(_ value: Any?) -> String? {

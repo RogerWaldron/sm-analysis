@@ -1470,3 +1470,113 @@ extension CatalogTests {
         }
     }
 }
+
+private func channelDocument(_ primary: [[String: Any]], sidebar: [[String: Any]] = []) throws -> String {
+    let columns: [String: Any] = ["primaryContents": ["sectionListRenderer": ["contents": [["itemSectionRenderer": ["contents": primary]]]]],
+                                  "secondaryContents": ["contents": sidebar]]
+    let bytes = try JSONSerialization.data(withJSONObject: ["contents": ["twoColumnSearchResultsRenderer": columns]])
+    return "<script>var ytInitialData=" + String(decoding: bytes, as: UTF8.self) + ";</script>"
+}
+
+private func channelCard(_ handle: String) -> [String: Any] {
+    ["channelRenderer": ["navigationEndpoint": ["browseEndpoint": ["canonicalBaseUrl": "/@" + handle]]]]
+}
+
+private func youtubeCreators(_ loader: @escaping HTTPDataLoader) async throws -> [ScrapedNicheUser] {
+    try await YouTubeLocalScraper.scrapeTopCreators(topic: searchTopic, localBaseURL: "http://fixture.invalid", httpLoader: loader)
+}
+
+extension CatalogTests {
+    @MainActor static func testYouTubePrimaryCreatorReplacement() async throws {
+        let alice = channelCard("alice"), bob = channelCard("bob")
+        let empty = ["messageRenderer": ["text": ["runs": [["text": "No results found"]]]]]
+        let valid = try channelDocument([bob, alice, bob], sidebar: [channelCard("secondary")])
+        try await withCatalog { _, runner in
+            func save(_ users: [ScrapedNicheUser]?) async throws {
+                try await CatalogClient.saveNicheMetadata(query: searchTopic, platform: .youtube, session: .anonymous,
+                                                         suggestions: nil, users: users, runner: runner)
+            }
+            try await save([ScrapedNicheUser(handle: "seed", displayName: nil, followers: nil, bio: nil)])
+            let cases: [(String, [String]?, [String])] = [
+                (try channelDocument([], sidebar: [alice]), nil, []),
+                (try channelDocument([["videoRenderer": [:]]], sidebar: [empty]), nil, []),
+                (try channelDocument([alice, ["channelRenderer": [:]]]), nil, []),
+                (try channelDocument([empty, alice]), nil, []),
+                (valid + (try channelDocument([alice])), nil, []),
+                ("<script>var ytInitialData=null</script><p>No results found</p>", nil, []),
+                ("<script>var ytInitialData={</script><p>No results found</p>", nil, []),
+                ("<script>var ytInitialData={\"error\":{},\"contents\":[]}</script>", nil, ["/@linked"]),
+                (valid + valid, ["bob", "alice"], ["https://www.youtube.com/@linked"]),
+                (try channelDocument([empty], sidebar: [bob]), [], [])
+            ]
+            for (html, expected, links) in cases {
+                let loader = try metadataLoader(html: html, links: links)
+                let result = await NicheExplorerView.refreshMetadata(platform: .youtube, suggestions: { [] },
+                    creators: { try await youtubeCreators(loader) }, save: { _, users in try await save(users) })
+                try expectEqual(result.failures.count, expected == nil ? 1 : 0)
+                let saved = try await CatalogClient.fetchLibrary(runner: runner).nicheCreators
+                try expectEqual(saved.sorted { $0.position < $1.position }.map(\.handle.rawValue), expected ?? ["seed"])
+            }
+        }
+    }
+
+    static func testYouTubeRenderedCreatorDestinations() async throws {
+        let noise = ["https://example.org/?u=https://youtube.com/@nested", "https://youtube.com/@tab/videos",
+                     "https://youtube.com/@cut%2Fnext", "https://other@youtube.com/@credentials",
+                     "https://youtube.com:8080/@wrongport", "https://youtube.com.example.org/@foreign"]
+        let valid = (0..<12).map { "/@creator\($0)" }
+        let loader = try metadataLoader(markdown: "[First](/@FIRST/)", links: noise + [
+            "https://www.youtube.com:443/@%46irst?view=1", "https://m.youtube.com/@Second#about"
+        ] + valid)
+        let users = try await youtubeCreators(loader)
+        try expectEqual(users.map(\.handle), ["first", "second"] + (0..<8).map { "creator\($0)" })
+        let cards = "<ytd-channel-renderer><a href='/@One'>One</a></ytd-channel-renderer>"
+            + "<ytm-channel-renderer><a href='/@Two'>Two</a></ytm-channel-renderer>"
+        let cardUsers = try await youtubeCreators(metadataLoader(html: cards, links: ["https://www.youtube.com/@nav"]))
+        try expectEqual(cardUsers.map(\.handle), ["one", "two"])
+        for page in [try metadataLoader(links: noise), try metadataLoader(markdown: "No channels found", links: ["/@alice"]),
+                     try metadataLoader(html: "<ytd-channel-renderer></ytd-channel-renderer>", links: ["/@nav"]),
+                     try metadataLoader(html: "<ytm-channel-renderer><a href='/@one'></a><a href='/@two'></a></ytm-channel-renderer>")] {
+            do {
+                _ = try await youtubeCreators(page)
+                throw TestFailure(description: "Unverified rendered page replaced creators")
+            } catch is FirecrawlError { }
+        }
+        try expectEqual(try await youtubeCreators(metadataLoader(markdown: "No channels found")).count, 0)
+    }
+
+    @MainActor static func testYouTubeCreatorCardFields() async throws {
+        func result(canonical: String?, web: String, label: String, id: String = "UCalice") -> [String: Any] {
+            var browse = ["browseId": id]
+            browse["canonicalBaseUrl"] = canonical
+            let navigation: [String: Any] = ["browseEndpoint": browse, "commandMetadata": ["webCommandMetadata": ["url": web]]]
+            return ["channelRenderer": ["channelId": "UCalice", "navigationEndpoint": navigation,
+                                        "title": ["runs": [["text": "Alice "], ["text": "& Co"]]],
+                                        "descriptionSnippet": ["simpleText": "Daily coffee"],
+                                        "subscriberCountText": ["simpleText": label],
+                                        "videoCountText": ["simpleText": "0 subscribers"]]]
+        }
+        let page = try channelDocument([result(canonical: "/@ALICE", web: "/channel/UCalice", label: "@alice")])
+        let users = try await youtubeCreators(metadataLoader(html: page))
+        try await withCatalog { _, runner in
+            try await CatalogClient.saveNicheMetadata(query: searchTopic, platform: .youtube, session: .anonymous,
+                                                     suggestions: nil, users: users, runner: runner)
+            let saved = try require(try await CatalogClient.fetchLibrary(runner: runner).nicheCreators.first)
+            try expectEqual([saved.handle.rawValue, saved.displayName, saved.bio, saved.followers], ["alice", "Alice & Co", "Daily coffee", "0 subscribers"])
+        }
+        for card in [result(canonical: nil, web: "/@Alice", label: "0 subscribers"),
+                     result(canonical: nil, web: "https://www.youtube.com/channel/UCalice", label: "@Alice")] {
+            let users = try await youtubeCreators(metadataLoader(html: channelDocument([card])))
+            try expectEqual(users.map(\.handle), ["alice"])
+        }
+        for card in [result(canonical: "/@alice", web: "/@bob", label: "@alice"),
+                     result(canonical: "/@alice", web: "/channel/UCalice", label: "@bob"),
+                     result(canonical: "/@alice", web: "/channel/UCbob", label: "@alice"),
+                     result(canonical: "/@alice", web: "/@alice", label: "@alice", id: "UCbob")] {
+            do {
+                _ = try await youtubeCreators(metadataLoader(html: channelDocument([card])))
+                throw TestFailure(description: "Conflicting channel identity accepted")
+            } catch is FirecrawlError { }
+        }
+    }
+}
