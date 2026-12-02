@@ -457,8 +457,15 @@ final class CatalogStore {
         }
     }
 
-    func downloadAd(url: String, topic: String?, cookieFile: String?, handle: CreatorHandle? = nil) async throws -> String {
-        try await downloadVideo(url: url, topic: topic, handle: handle, cookieFile: cookieFile, bucket: .ad)
+    func downloadAd(_ command: AdDownloadCommand) async throws -> AdDownloadReceipt {
+        var receipt = try await CatalogClient.downloadAd(command, runner: cliRunner)
+        do {
+            // The CLI has committed. Reconcile the catalog even if the originating view has gone away.
+            try await Task { try await reload() }.value
+        } catch {
+            receipt.reloadError = error.localizedDescription
+        }
+        return receipt
     }
 
     func importNichePosts(_ posts: [NichePost], topic: String, source: String, session: SessionContext, skipDroppedFavorites: Bool = false, savedTopicRevision: String? = nil) async throws -> Int {

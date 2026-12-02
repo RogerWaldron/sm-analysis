@@ -527,6 +527,13 @@ enum CatalogClient {
         bucket: MediaDownloadBucket = .auto,
         runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
     ) async throws -> String {
+        let args = downloadArguments(topic: topic, handle: handle, cookieFile: cookieFile, bucket: bucket)
+        let data = try await runner(args + ["--", url])
+        return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func downloadArguments(topic: String?, handle: CreatorHandle?, cookieFile: String?,
+                                          bucket: MediaDownloadBucket) -> [String] {
         var args = ["download-url"]
         if let cookieFile = cookieFile?.trimmingCharacters(in: .whitespacesAndNewlines), !cookieFile.isEmpty {
             args.append("--cookie-file=" + cookieFile)
@@ -542,25 +549,15 @@ enum CatalogClient {
         case .ad: args.append("--ad")
         case .content: args.append("--content")
         }
-        let data = try await runner(args + ["--", url])
-        return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return args
     }
 
-    static func downloadAd(
-        url: String,
-        topic: String?,
-        cookieFile: String?,
-        handle: CreatorHandle? = nil,
-        runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
-    ) async throws -> String {
-        try await downloadVideo(
-            url: url,
-            topic: topic,
-            handle: handle,
-            cookieFile: cookieFile,
-            bucket: .ad,
-            runner: runner
-        )
+    static func downloadAd(_ command: AdDownloadCommand, runner: CLICommandRunner) async throws -> AdDownloadReceipt {
+        var args = downloadArguments(topic: command.topic, handle: command.handle,
+                                     cookieFile: command.credential?.path, bucket: .ad)
+        if let label = command.credential?.label { args.append("--session-label=" + label) }
+        let data = try await runner(args + ["--report", "--", command.url])
+        return try JSONDecoder().decode(AdDownloadReceipt.self, from: data)
     }
 
     static func recordRawCheck(

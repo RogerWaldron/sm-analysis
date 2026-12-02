@@ -6073,7 +6073,8 @@ extension CatalogTests {
             let topic = "-sale", id = "first000001", handle = CreatorHandle("-maker")
             let url = "https://www.youtube.com/shorts/" + id
             do {
-                _ = try await store.downloadAd(url: url, topic: topic, cookieFile: "-missing-" + UUID().uuidString, handle: handle)
+                _ = try await store.downloadAd(AdDownloadCommand(url: url, topic: topic, handle: handle,
+                    credential: AdDownloadCredential(path: "-missing-" + UUID().uuidString, label: nil)))
                 throw TestFailure(description: "Accepted a missing cookie file")
             } catch {
                 try expect(error.localizedDescription.contains("opening cookie file"), error.localizedDescription)
@@ -6090,8 +6091,8 @@ extension CatalogTests {
                 "checkedAt": 1000, "status": "complete", "singlePost": true,
                 "videos": [["postId": id, "topic": "coffee", "moviePath": movie.path]]]
             try await store.recordRawCheck(JSONSerialization.data(withJSONObject: check))
-            let saved = try await store.downloadAd(url: url, topic: topic, cookieFile: nil, handle: handle)
-            try expectEqual(URL(fileURLWithPath: saved).resolvingSymlinksInPath().path, movie.resolvingSymlinksInPath().path)
+            let saved = try await store.downloadAd(AdDownloadCommand(url: url, topic: topic, handle: handle, credential: nil))
+            try expectEqual(URL(fileURLWithPath: saved.savedPath).resolvingSymlinksInPath().path, movie.resolvingSymlinksInPath().path)
             try expectEqual(store.library.videos.first?.creativeFormat, "YouTube Short")
             try expectEqual(try Data(contentsOf: movie), Data([1, 2, 3]))
         }
@@ -6287,5 +6288,220 @@ extension CatalogTests {
         try expectEqual(label(.tiktok, "/missing"), "Cookie File")
         try expectEqual(label(.tiktok, "/test/tiktok.txt"), "tiktok.txt")
         try expectEqual(checked, ["/missing", "/test/tiktok.txt"])
+    }
+}
+
+extension CatalogTests {
+    @MainActor static func testSubmittedAdBatch() async throws {
+        let coordinator = AdExplorerCoordinator(), gate = AsyncGate()
+        let first = try metricVideo("101", ["topic": "tea"])
+        let second = try metricVideo("102", [:])
+        var account = "Work"
+        var routedTopics: [String?] = [], sent: [AdDownloadCommand] = [], saved: [PostKey] = []
+        let task = try require(coordinator.download([first, second], selectedTopic: "coffee", resolve: { _, topic, _ in
+            routedTopics.append(topic)
+            return AdDownloadCredential(path: "/" + account, label: account)
+        }, save: { command in
+            sent.append(command)
+            if sent.count == 1 { try await gate.signalStartedAndWait() }
+            return AdDownloadReceipt(savedPath: "/movie")
+        }, didSave: { saved.append($0) }))
+        await gate.waitUntilStarted()
+        account = "Personal"
+        await gate.releaseAll()
+        await task.value
+        try expectEqual(routedTopics, ["tea", "coffee"])
+        try expectEqual(sent.map(\.topic), ["tea", "coffee"])
+        try expectEqual(sent.map { $0.credential?.label }, ["Work", "Work"])
+        try expectEqual(sent.map { $0.credential?.path }, ["/Work", "/Work"])
+        try expectEqual(saved, [first.id, second.id])
+        try expectEqual(coordinator.status, .succeeded("Downloaded 2 of 2 ads."))
+    }
+
+    @MainActor static func testAdURLAdmissionAndRouting() async throws {
+        let coordinator = AdExplorerCoordinator(), gate = AsyncGate()
+        let url = "  https://youtu.be/abc12345  "
+        let first = try require(coordinator.runOperation(activity: "Busy") {
+            try? await gate.signalStartedAndWait()
+            return .succeeded("Done")
+        })
+        await gate.waitUntilStarted()
+        var topics: [String?] = [], platforms: [Platform] = [], sent: [AdDownloadCommand] = []
+        func submit(_ topic: String) throws -> Task<Void, Never>? {
+            try coordinator.download(url: url, topic: topic, resolve: { platform, requested, _ in
+                topics.append(requested)
+                platforms.append(platform)
+                return requested.map { AdDownloadCredential(path: "/" + $0, label: $0) }
+            }, save: { command in
+                sent.append(command)
+                return AdDownloadReceipt(savedPath: "/movie")
+            })
+        }
+        try expect(try submit(" coffee ") == nil, "A busy submission must keep the form open")
+        try expectEqual(topics.count, 0)
+        await gate.releaseAll()
+        await first.value
+        for topic in [" coffee ", "   "] {
+            let admitted = try require(submit(topic))
+            await admitted.value
+        }
+        try expectEqual(topics, ["coffee", nil])
+        try expectEqual(platforms, [.youtube, .youtube])
+        try expectEqual(sent.map(\.topic), topics)
+        try expectEqual(sent.map { $0.credential?.path }, ["/coffee", nil])
+        try expectEqual(sent.map(\.url), Array(repeating: "https://youtu.be/abc12345", count: 2))
+    }
+
+    @MainActor static func testAdURLRecoveryAndCredentials() async throws {
+        let suite = UUID().uuidString, defaults = try require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        func profile(_ id: String, _ platform: Platform) throws -> ResearchSessionProfile {
+            let file = root.appending(path: id + ".txt")
+            try Data((platform == .youtube ? "SID=fixture" : "sessionid=fixture").utf8).write(to: file)
+            return ResearchSessionProfile(id: id, name: id, platform: platform, authFilePath: file.path)
+        }
+        let yt = try profile("Studio", .youtube), tt = try profile("Work", .tiktok)
+        ResearchSessionStore.saveProfiles([yt, tt.withExpired(true)], defaults: defaults)
+        ResearchSessionStore.setActiveProfileID(yt.id, for: .youtube, defaults: defaults)
+        ResearchSessionStore.setActiveProfileID(tt.id, for: .tiktok, defaults: defaults)
+        let coordinator = AdExplorerCoordinator()
+        let draftURL = "https://www.tiktok.com/@author/video/123", draftTopic = "coffee"
+        var sent: [AdDownloadCommand] = []
+        func submit() throws -> Task<Void, Never>? {
+            try coordinator.download(url: draftURL, topic: draftTopic, resolve: { platform, topic, creator in
+                try AdDownloadCredential.resolve(platform: platform, topic: topic, creatorID: creator,
+                                                 fallback: yt.authFilePath, defaults: defaults)
+            }, save: { command in
+                sent.append(command)
+                return AdDownloadReceipt(savedPath: "/movie")
+            })
+        }
+        do {
+            _ = try submit()
+            throw TestFailure(description: "An expired selected account must request sign-in")
+        } catch let recovery as AdDownloadSignIn {
+            try expectEqual(recovery.platform, .tiktok)
+        }
+        try expectEqual(sent.count, 0)
+        try expectEqual(coordinator.status, .idle)
+        ResearchSessionStore.saveProfiles([yt, tt], defaults: defaults)
+        await (try require(submit())).value
+        try expectEqual(sent, [AdDownloadCommand(url: draftURL, topic: draftTopic, handle: nil,
+                                                  credential: AdDownloadCredential(path: tt.authFilePath, label: "Work"))])
+        ResearchSessionStore.setActiveProfileID(nil, for: .youtube, defaults: defaults)
+        ResearchSessionStore.setAssignedProfileID(yt.id, forTopic: "coffee", platform: .youtube, defaults: defaults)
+        func resolve(_ platform: Platform, _ topic: String?) throws -> AdDownloadCredential? {
+            try AdDownloadCredential.resolve(platform: platform, topic: topic, creatorID: nil,
+                                             fallback: tt.authFilePath, defaults: defaults)
+        }
+        try expectEqual(try resolve(.youtube, "coffee")?.label, "Studio")
+        try expectEqual(try resolve(.youtube, nil), nil)
+        ResearchSessionStore.setActiveProfileID(nil, for: .tiktok, defaults: defaults)
+        try expectEqual(try resolve(.tiktok, nil), AdDownloadCredential(path: tt.authFilePath, label: nil))
+    }
+
+    @MainActor static func testAdPostAdmission() async throws {
+        let coordinator = AdExplorerCoordinator()
+        var resolutions = 0, sends = 0
+        let valid = ["https://m.youtube.com/watch?v=abc123&t=40", "https://youtu.be/abc123",
+                     "https://www.youtube.com/shorts/abc123", "https://www.youtube.com/embed/abc123",
+                     "https://www.youtube-nocookie.com/embed/abc123"]
+        for url in valid { try expectEqual(AdDownloadCommand.post(in: url), PostKey(platform: .youtube, postId: "abc123")) }
+        try expectEqual(AdDownloadCommand.post(in: "https://www.tiktok.com/@a.b/video/123?lang=en"),
+                        PostKey(platform: .tiktok, postId: "123"))
+        for url in ["hello", "https://example.org", "https://youtube.com/@channel", "https://www.tiktok.com/",
+                    "https://youtube.com/watch?v=a", "https://youtube.com/watch?v=abc123&v=xyz789",
+                    "https://www.tiktok.com/@author/video/title"] {
+            let task = try coordinator.download(url: url, topic: "", resolve: { _, _, _ in resolutions += 1; return nil },
+                                                save: { _ in sends += 1; return AdDownloadReceipt(savedPath: "/movie") })
+            try expect(task == nil, "Expected local validation for " + url)
+        }
+        try expectEqual(resolutions, 0)
+        try expectEqual(sends, 0)
+        try await withCatalog { store, _ in
+            let check: [String: Any] = ["platform": "youtube", "creator": "author", "source": "fixture",
+                "status": "complete", "checkedAt": 1000,
+                "videos": [["postId": "clip", "title": "#ad"], ["postId": "abc123", "title": "#ad"]]]
+            try await store.recordRawCheck(JSONSerialization.data(withJSONObject: check))
+            let rows = AdExplorerRows(videos: store.library.videos, platform: .youtube, scope: .anonymous,
+                                      topic: nil, now: Date(timeIntervalSince1970: 1000))
+            let chosen = rows.selectedDownloads(Set(store.library.videos.map(\.id)))
+            try expectEqual(Set(chosen.map(\.postId)), ["clip", "abc123"])
+            let bad = try metricVideo("abc123&other=value", ["platform": "youtube"])
+            var saved: [PostKey] = []
+            await (try require(coordinator.download(chosen + [bad], selectedTopic: nil,
+                resolve: { _, _, _ in resolutions += 1; return nil },
+                save: { command in
+                    sends += 1
+                    try expectEqual(command.url, "https://www.youtube.com/watch?v=abc123")
+                    return AdDownloadReceipt(savedPath: "/movie")
+                }, didSave: { saved.append($0) }))).value
+            try expectEqual(resolutions, 1)
+            try expectEqual(sends, 1)
+            try expectEqual(saved, [PostKey(platform: .youtube, postId: "abc123")])
+            try expectEqual(coordinator.status, .partial(message: "Downloaded 1 of 3 ads.",
+                warning: "Cannot construct a download URL for clip.\nCannot construct a download URL for abc123&other=value."))
+        }
+    }
+
+    @MainActor static func testCancelledAdDownloadEffects() async throws {
+        let coordinator = AdExplorerCoordinator(), gate = AsyncGate()
+        var sends = 0, saved: [PostKey] = []
+        let post = try metricVideo("123", [:])
+        func start() throws -> Task<Void, Never> {
+            try require(coordinator.download([post], selectedTopic: nil, resolve: { _, _, _ in nil }, save: { _ in
+                sends += 1
+                // The external command can still acknowledge a save after the waiter was cancelled.
+                try? await gate.signalStartedAndWait()
+                return AdDownloadReceipt(savedPath: "/old")
+            }, didSave: { saved.append($0) }))
+        }
+        let queued = try start()
+        coordinator.cancel()
+        await queued.value
+        try expectEqual(sends, 0)
+        let running = try start()
+        await gate.waitUntilStarted()
+        coordinator.cancel()
+        let next = try require(coordinator.runOperation(activity: "New") { .succeeded("Replacement") })
+        await running.value
+        await next.value
+        try expectEqual(sends, 1)
+        try expectEqual(saved, [])
+        try expectEqual(coordinator.status, .succeeded("Replacement"))
+    }
+
+    @MainActor static func testAdDownloadReceipts() async throws {
+        let log = RecordingBox<[String]>()
+        let suite = UUID().uuidString, defaults = try require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = CatalogStore(cliRunner: { args in
+            await log.append(args)
+            if args.first == "library" { throw NSError(domain: "fixture", code: 1, userInfo: [NSLocalizedDescriptionKey: "offline"]) }
+            if args.last?.contains("/202") == true {
+                throw NSError(domain: "fixture", code: 2, userInfo: [NSLocalizedDescriptionKey: "transfer rejected"])
+            }
+            return Data(#"{"savedPath":"/media/source.mp4","publicationError":"export blocked"}"#.utf8)
+        }, defaults: defaults)
+        let coordinator = AdExplorerCoordinator(), a = try metricVideo("101", [:]), b = try metricVideo("202", [:])
+        let credential = AdDownloadCredential(path: "/fixture", label: "Work")
+        let resolve: AdExplorerCoordinator.Resolve = { _, _, _ in credential }
+        await (try require(coordinator.download(url: "https://www.tiktok.com/@101/video/101", topic: "coffee",
+                                                resolve: resolve, save: store.downloadAd))).value
+        let issues = ["Could not publish topic exports. export blocked", "Could not refresh the catalog. offline"]
+        try expectEqual(coordinator.status, .partial(message: "Saved to /media/source.mp4", warning: issues.joined(separator: "\n")))
+        var saved: [PostKey] = []
+        await (try require(coordinator.download([a, b], selectedTopic: nil, resolve: resolve, save: store.downloadAd,
+                                                didSave: { saved.append($0) }))).value
+        let details = issues.map { "@101 (101): " + $0 } + ["@202 (202): transfer rejected"]
+        try expectEqual(coordinator.status, .partial(message: "Downloaded 1 of 2 ads.", warning: details.joined(separator: "\n")))
+        try expectEqual(saved, [a.id])
+        let calls = await log.snapshot()
+        try expectEqual(calls.compactMap(\.first), ["download-url", "library", "download-url", "library", "download-url"])
+        try expect(calls[0].contains("--session-label=Work") && calls[0].contains("--cookie-file=/fixture")
+                   && calls[0].contains("--report"), "Expected a named download receipt request")
     }
 }

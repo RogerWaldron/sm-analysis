@@ -5048,3 +5048,70 @@ fn anonymous_comment_replays_preserve_colons_and_legacy_ids() {
         }
     }
 }
+
+#[test]
+fn direct_download_receipt_preserves_commits_and_the_acquisition_session() {
+    use std::os::unix::fs::MetadataExt;
+    for (platform, url, post, cookie, label) in [
+        ("tiktok", "https://www.tiktok.com/@author/video/123", "123", Some("sessionid=fixture"), Some("Work")),
+        ("youtube", "https://www.youtube-nocookie.com/embed/first000001", "first000001", Some("SID=fixture"), Some("Work")),
+        ("tiktok", "https://www.tiktok.com/@author/video/456", "456", Some("sessionid=fixture"), None),
+        ("youtube", "https://youtu.be/other000002", "other000002", None, None),
+    ] {
+        let db = Catalog::new();
+        let root = db.0.path().join("media");
+        let lesson = root.join("tea/author").join(platform).join("Ads").join(post);
+        fs::create_dir_all(&lesson).unwrap();
+        db.ok(&["media-folder", root.to_str().unwrap()]);
+        let movie = lesson.join("source.mp4");
+        fs::write(&movie, b"acquired movie").unwrap();
+
+        // Resume immediately after the download has published its reserved file, before
+        // the first observation. This exercises the real attachment transaction offline.
+        let movie = movie.canonicalize().unwrap();
+        let m = fs::metadata(&movie).unwrap();
+        let identity = format!("{}:{}:{}:{}:{}", m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+        let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+        conn.execute("INSERT INTO pending_movie_publication(platform,post,path,identity) VALUES (?,?,?,?)",
+            rusqlite::params![platform, post, movie.to_str(), identity]).unwrap();
+        let export = root.join("tea").join(platform).join("hashtags.json");
+        fs::create_dir_all(&export).unwrap();
+        let file = db.0.path().join("fixture.txt");
+        let mut args = vec!["download-url", url, "--handle", "author", "--ad", "--topic", "tea"];
+        if let Some(cookie) = cookie {
+            fs::write(&file, cookie).unwrap();
+            args.extend(["--cookie-file", file.to_str().unwrap()]);
+        }
+        if let Some(label) = label { args.extend(["--session-label", label]); }
+        args.push("--report");
+        let receipt = db.json(&args);
+        assert_eq!(fs::canonicalize(receipt["savedPath"].as_str().unwrap()).unwrap(), movie);
+        assert!(receipt["publicationError"].as_str().unwrap().contains("tea"));
+        let video = &db.json(&["library"])["videos"][0];
+        let expected_mode = if cookie.is_some() { "authenticated" } else { "anonymous" };
+        assert_eq!(video["downloaded"], true);
+        assert_eq!(video["observedSessions"], json!([{"sessionMode":expected_mode,"sessionLabel":label}]));
+        let pending = || conn.prepare("SELECT 1 FROM pending_hashtag_export WHERE term='tea' AND platform=?")
+            .unwrap().exists([platform]).unwrap();
+        assert!(pending());
+
+        // A retry from another named account must not relabel the original observation.
+        if label.is_some() {
+            let position = args.iter().position(|arg| *arg == "--session-label").unwrap();
+            args[position + 1] = "Another account";
+        }
+        args.pop();
+        assert!(!db.cmd(&args).status.success(), "legacy mode must surface publication failure");
+        fs::remove_dir(&export).unwrap();
+        let path = String::from_utf8(db.ok(&args)).unwrap();
+        assert_eq!(fs::canonicalize(path.trim()).unwrap(), movie);
+        assert!(!pending());
+        assert_eq!(fs::read(&movie).unwrap(), b"acquired movie");
+        let (count, mode, account): (i64, String, Option<String>) = conn.query_row(
+            "SELECT COUNT(*),c.session_mode,c.session_label FROM observation o JOIN account_check c ON c.id=o.check_id WHERE o.platform=? AND o.post=?",
+            [platform, post], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(mode, expected_mode);
+        assert_eq!(account.as_deref(), label);
+    }
+}

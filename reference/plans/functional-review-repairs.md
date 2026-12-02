@@ -987,3 +987,24 @@ Run the complete Swift catalog tests and compile and verify the signed macOS app
 | FP-668 | Display the editable TikTok fallback file independently of profile resolution and omit the control on YouTube. Verify empty/missing/readable files and the platform boundary. |
 
 Run the Swift catalog suite, compile the macOS app and verify its signature. Check native control wiring in source and distinguish it from automated interaction.
+
+## Ad Explorer download commands at 6861dc3
+
+| Finding | Repair | Verification |
+| --- | --- | --- |
+| FP-669 | Prepare ordered row commands and their effective topics and credentials synchronously. Execute the captured values. | Change the supplied settings between the first and second transfer and compare both submissions and the number of credential resolutions. |
+| FP-670 | Resolve a pasted URL using its submitted topic and destination platform. | Check edited and cleared topics at the credential and command boundaries. |
+| FP-671 | Close the pasted-URL form only on coordinator admission. | Hold a pending download, attempt a second submission, then retry after completion and count effects. |
+| FP-672 | Carry the requested platform into sign-in recovery. Keep the pasted draft during account management. | Submit TikTok from YouTube and retry using the retained input. Inspect the manager's platform and binding. |
+| FP-673 | Guard execution and presentation callbacks against task cancellation. | Cancel before the task starts and during a suspended transfer. Start a replacement and check callbacks and status. |
+| FP-674 | Return a saved-path receipt with separately identified refresh warnings. | Use a runner that saves then fails on reload, and a runner that fails on transfer. Check single and mixed batch outcomes. |
+| FP-675 | Validate supported post routes before looking up a profile. | Check supported and rejected URLs, including ordinary non-post pages, and count credential lookups and transfers. |
+| FP-676 | Reuse validated session resolution for explicit profiles on the requested platform. | Exercise an expired readable profile, a valid named selection and no profile, with synthetic files and isolated preferences. |
+| FP-677 | Add an opt-in JSON download receipt and perform export publication after the attachment acknowledgement boundary. | Force export failure after registering an existing local movie and check the receipt, reloaded attachment and pending export. Keep the legacy CLI path output and error behavior. |
+| FP-678 | Pass a named download credential's label to the initial observation on both platforms. | Read back a first download for each platform and verify named projection, anonymous and unlabeled controls, and a repeated download. |
+
+| Additional finding | Repair | Verification |
+| --- | --- | --- |
+| FP-679 | Compare the post identity in the constructed download URL with the selected row's key. | Mix a legitimate post and a catalog ID with a query delimiter. Check exactly which command, credential resolution and selection callback run. |
+
+FP-679 verification refinement: seed the shorter YouTube ID “clip” using the real CLI and use the reloaded Video in the mixed batch. Retain the query-delimiter case as a decoder-level check. The command remains gated on the parsed key matching the selected key.

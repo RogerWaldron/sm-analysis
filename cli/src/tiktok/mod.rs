@@ -253,6 +253,12 @@ enum CatalogCommand {
         /// Path to a file containing a session cookie string / cookies.txt.
         #[arg(long, conflicts_with = "cookie")]
         cookie_file: Option<PathBuf>,
+        /// Name of the authenticated research profile used for a first observation.
+        #[arg(long)]
+        session_label: Option<String>,
+        /// Return the saved path and any export warning as JSON.
+        #[arg(long)]
+        report: bool,
         /// Optional creator handle override (used for YouTube URLs that omit the handle).
         #[arg(long)]
         handle: Option<String>,
@@ -2868,24 +2874,32 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             url,
             cookie,
             cookie_file,
+            session_label,
+            report,
             handle,
             topic,
             ad,
             content,
         } => {
+            ensure!(session_label.is_none() || cookie_file.is_some() || cookie.is_some(),
+                "a session label requires download credentials");
             let bucket = MediaBucket::from_flags(ad, content);
             let ad_override = bucket.as_ad_override();
-            let saved = if playlist::is_youtube_url(&url) {
+            let saved = if let Some(link) = playlist::parse_youtube_url(&url) {
+                ensure!(session_label.is_none() || cookie_file.is_some(),
+                    "a named YouTube download requires --cookie-file");
                 playlist::download_youtube_url(
                     &mut db,
                     &path,
-                    &url,
+                    link,
                     cookie_file.as_deref(),
                     topic.as_deref(),
                     handle.as_deref(),
                     ad_override,
+                    session_label.as_deref(),
                 )?
             } else {
+                let link = playlist::parse_post_url(&url).context("expected a TikTok or YouTube post URL")?;
                 let cookie = match (cookie, cookie_file) {
                     (Some(value), None) => value,
                     (None, Some(file)) => cookies::read(&file)?,
@@ -2895,13 +2909,21 @@ pub fn run(args: CatalogArgs) -> Result<()> {
                 playlist::download_url(
                     &mut db,
                     &path,
-                    &url,
+                    link,
                     &cookie,
                     topic.as_deref(),
                     ad_override,
+                    session_label.as_deref(),
                 )?
             };
-            println!("{}", saved.display());
+            let publication = publish_pending_exports(&mut db);
+            if report {
+                let warning = publication.err().map(|error| format!("{error:#}"));
+                println!("{}", serde_json::json!({"savedPath": saved, "publicationError": warning}));
+            } else {
+                publication?;
+                println!("{}", saved.display());
+            }
         }
         CatalogCommand::ExportHashtags { term, platform } => {
             let root = playlist::export_root(&db)?.context("no media folder available")?;

@@ -345,13 +345,13 @@ pub(super) fn download(db: &mut Connection, database: &Path, id: &str, post: &st
     Ok(())
 }
 
-struct PostLink {
+pub(super) struct PostLink {
     url: String,
     channel: String,
     post_id: String,
 }
 
-fn parse_post_url(raw: &str) -> Result<PostLink> {
+pub(super) fn parse_post_url(raw: &str) -> Result<PostLink> {
     let parsed = Url::parse(raw.trim()).context("invalid TikTok post URL")?;
     ensure!(
         parsed.scheme() == "https"
@@ -628,12 +628,12 @@ pub(super) fn discloses_ad(title: Option<&str>, tags: &[String]) -> bool {
 pub(super) fn download_url(
     db: &mut Connection,
     database: &Path,
-    raw_url: &str,
+    link: PostLink,
     cookie: &str,
     topic: Option<&str>,
     ad_override: Option<bool>,
+    session_label: Option<&str>,
 ) -> Result<PathBuf> {
-    let link = parse_post_url(raw_url)?;
     ensure!(!cookie.trim().is_empty(), "TikTok cookie cannot be empty");
     let root = direct_root(db, database)?;
     let resolved_topic = topic
@@ -734,7 +734,7 @@ pub(super) fn download_url(
                 reason: None,
                 source: "TikTok direct download".into(),
                 session_mode: SessionMode::Authenticated,
-                session_label: None,
+                session_label: session_label.map(str::to_owned),
                 videos: vec![Observation {
                     format_confirmed: false,
                     post_id: link.post_id.clone(),
@@ -762,7 +762,6 @@ pub(super) fn download_url(
     super::queue_post_exports(&tx, "tiktok", std::slice::from_ref(&link.post_id))?;
     tx.execute("INSERT OR IGNORE INTO pending_hashtag_export VALUES (catalog_term(?1),'tiktok')", [resolved_topic])?;
     tx.commit()?;
-    super::publish_pending_exports(db)?;
     Ok(movie)
 }
 
@@ -784,7 +783,9 @@ pub(super) fn parse_youtube_url(raw: &str) -> Option<YouTubeLink> {
     let host = parsed.host_str()?.to_ascii_lowercase();
     let is_yt = host == "youtu.be"
         || host == "youtube.com"
-        || host.ends_with(".youtube.com");
+        || host.ends_with(".youtube.com")
+        || ((host == "youtube-nocookie.com" || host.ends_with(".youtube-nocookie.com"))
+            && parsed.path().starts_with("/embed/"));
     if !is_yt {
         return None;
     }
@@ -822,10 +823,6 @@ pub(super) fn parse_youtube_url(raw: &str) -> Option<YouTubeLink> {
         is_short,
         url: canonical_url,
     })
-}
-
-pub(super) fn is_youtube_url(raw: &str) -> bool {
-    parse_youtube_url(raw).is_some()
 }
 
 // Commit the staged identity before any rename. A competing download can replace the
@@ -907,14 +904,13 @@ fn sanitize_youtube_handle(raw: &str) -> Option<String> {
 pub(super) fn download_youtube_url(
     db: &mut Connection,
     database: &Path,
-    raw_url: &str,
+    link: YouTubeLink,
     cookie_file: Option<&Path>,
     topic: Option<&str>,
     handle_override: Option<&str>,
     ad_override: Option<bool>,
+    session_label: Option<&str>,
 ) -> Result<PathBuf> {
-    let link = parse_youtube_url(raw_url)
-        .context("invalid YouTube URL (expected youtube.com/watch?v=..., youtube.com/shorts/..., or youtu.be/...)")?;
     let root = direct_root(db, database)?;
     let resolved_topic = topic
         .map(str::trim)
@@ -1055,7 +1051,7 @@ pub(super) fn download_youtube_url(
                 } else {
                     SessionMode::Anonymous
                 },
-                session_label: None,
+                session_label: session_label.map(str::to_owned),
                 videos: vec![Observation {
                     format_confirmed: link.is_short,
                     post_id: link.post_id.clone(),
@@ -1090,7 +1086,6 @@ pub(super) fn download_youtube_url(
     super::queue_post_exports(&tx, "youtube", std::slice::from_ref(&link.post_id))?;
     tx.execute("INSERT OR IGNORE INTO pending_hashtag_export VALUES (catalog_term(?1),'youtube')", [resolved_topic])?;
     tx.commit()?;
-    super::publish_pending_exports(db)?;
     Ok(movie)
 }
 
@@ -1840,8 +1835,7 @@ mod tests {
         assert_eq!(youtu_be.post_id, "9bZkp7q19f0");
         assert!(!youtu_be.is_short);
 
-        assert!(is_youtube_url("https://m.youtube.com/watch?v=dQw4w9WgXcQ"));
-        assert!(!is_youtube_url("https://www.tiktok.com/@creator/video/123456"));
+        assert!(parse_youtube_url("https://m.youtube.com/watch?v=dQw4w9WgXcQ").is_some());
         assert!(parse_youtube_url("https://www.tiktok.com/@creator/video/123456").is_none());
     }
 

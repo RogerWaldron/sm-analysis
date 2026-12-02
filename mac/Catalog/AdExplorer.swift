@@ -20,63 +20,12 @@ extension Video {
     }
 }
 
-enum AdExplorerStatus: Equatable, Sendable {
-    case idle
-    case busy(String)
-    case succeeded(String)
-    case partial(message: String, warning: String)
-    case failed(String)
-
-    var isBusy: Bool {
-        if case .busy = self { true } else { false }
-    }
-}
-
-/// Testable `@MainActor` coordinator for `AdExplorerView` downloads and status transitions.
-@MainActor
-@Observable
-final class AdExplorerCoordinator {
-    var status: AdExplorerStatus = .idle
-    @ObservationIgnored private var activeTask: Task<Void, Never>?
-
-    @discardableResult
-    func runOperation(
-        activity: String,
-        work: @escaping @MainActor () async -> AdExplorerStatus
-    ) -> Task<Void, Never>? {
-        guard !status.isBusy else { return nil }
-        status = .busy(activity)
-        let task = Task { [weak self] in
-            let finalStatus = await work()
-            guard !Task.isCancelled, let self else { return }
-            self.activeTask = nil
-            self.status = finalStatus
-        }
-        activeTask = task
-        return task
-    }
-
-    func updateActivity(_ label: String) {
-        if status.isBusy {
-            status = .busy(label)
-        }
-    }
-
-    func cancel() {
-        activeTask?.cancel()
-        activeTask = nil
-        if status.isBusy {
-            status = .idle
-        }
-    }
-}
-
 struct AdExplorerView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let library: Library
     @Binding var platformFilter: Platform
     @Binding var selectedTopic: String?
-    let onDownloadAd: (String, String?, String?, CreatorHandle?) async throws -> String
+    let onDownloadAd: AdExplorerCoordinator.Download
     let onAttachMovie: (PostKey, URL) -> Void
     let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> Void
     let onReconcileLesson: @MainActor (PostKey) async throws -> Void
@@ -87,7 +36,8 @@ struct AdExplorerView: View {
     @State private var sessionProfiles: [ResearchSessionProfile] = ResearchSessionStore.loadProfiles()
     @State private var activeSessionIDs = ResearchSessionStore.activeProfileIDs()
     @State private var dataScope: SessionDataScope = .anonymous
-    @State private var showSessionSheet = false
+    @State private var managedPlatform: Platform?
+    @State private var directSignInPlatform: Platform?
     @State private var selectedBrand: String?
     @State private var selectedFormat: String?
     @State private var generatedBrief: CreativeBrief?
@@ -113,37 +63,13 @@ struct AdExplorerView: View {
         return platformProfiles.first { $0.id == id }
     }
 
-    private func resolvedDownloadAuthPath(for ad: Video) -> String? {
-        if ad.platform == platformFilter,
-           let profile = activeSessionProfile,
-           profile.isFileReadable() {
-            return profile.authFilePath
-        }
-        let resolved = ResearchSessionStore.resolveSession(
-            forPlatform: ad.platform,
-            term: ad.topic ?? selectedTopic,
-            creatorID: ad.creatorId
-        )
-        if let path = resolved.readableCookieFilePath {
-            return path
-        }
-        if ad.platform == .tiktok, !cookieFilePath.isEmpty, FileManager.default.isReadableFile(atPath: cookieFilePath) {
-            return cookieFilePath
-        }
-        return nil
+    private func downloadCredentials(_ platform: Platform, _ topic: String?, _ creatorID: String?) throws -> AdDownloadCredential? {
+        try AdDownloadCredential.resolve(platform: platform, topic: topic, creatorID: creatorID, fallback: cookieFilePath)
     }
 
-    private func downloadAuthPath(for platform: Platform) -> String? {
-        if let profile = activeSessionProfile, profile.platform == platform, profile.isFileReadable() {
-            return profile.authFilePath
-        }
-        if let path = ResearchSessionStore.resolveSession(forPlatform: platform, term: selectedTopic).readableCookieFilePath {
-            return path
-        }
-        if platform == .tiktok && !cookieFilePath.isEmpty && FileManager.default.isReadableFile(atPath: cookieFilePath) {
-            return cookieFilePath
-        }
-        return nil
+    private func sessionManager(for platform: Platform, topic: String?) -> some View {
+        ResearchSessionManagerSheet(platform: platform, profiles: $sessionProfiles,
+                                    activeProfileID: $activeSessionIDs[platform], suggestedKeyword: topic ?? "")
     }
 
     var body: some View {
@@ -181,7 +107,7 @@ struct AdExplorerView: View {
                     tracksAds: tracking.ads,
                     busy: busy,
                     authHeader: activeSessionProfile?.loadHeaderValue(),
-                    download: { downloadSingle(ad) },
+                    download: { downloadSelection([ad]) },
                     attach: { chooseMovie(for: ad) },
                     onTagVideo: onTagVideo,
                     onReconcileLesson: onReconcileLesson,
@@ -214,14 +140,7 @@ struct AdExplorerView: View {
             if id == nil { selectedID = nil }
         }
         .sheet(isPresented: $showDirectURLSheet) { directURLSheet }
-        .sheet(isPresented: $showSessionSheet) {
-            ResearchSessionManagerSheet(
-                platform: platformFilter,
-                profiles: $sessionProfiles,
-                activeProfileID: $activeSessionIDs[platformFilter],
-                suggestedKeyword: selectedTopic ?? ""
-            )
-        }
+        .sheet(item: $managedPlatform) { platform in sessionManager(for: platform, topic: selectedTopic) }
         .onReceive(NotificationCenter.default.publisher(for: ResearchSessionStore.didChangeNotification)) { _ in
             sessionProfiles = ResearchSessionStore.loadProfiles()
             activeSessionIDs = ResearchSessionStore.activeProfileIDs()
@@ -294,7 +213,7 @@ struct AdExplorerView: View {
                         platform: platformFilter,
                         profiles: sessionProfiles,
                         activeProfileID: $activeSessionIDs[platformFilter],
-                        onManage: { showSessionSheet = true }
+                        onManage: { managedPlatform = platformFilter }
                     )
                 }
                 .padding(.bottom, 4)
@@ -484,7 +403,8 @@ struct AdExplorerView: View {
     }
 
     private var directURLSheet: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let validPost = AdDownloadCommand.post(in: directURL) != nil
+        return VStack(alignment: .leading, spacing: 14) {
             Text("Download Video / Ad (TikTok or YouTube)").font(.title2.bold())
             Text("Downloads TikTok or YouTube (Shorts & Long-Form) into <media-folder>/<search_term>/<creator>/<platform>/Ads/<post_id>/source.mp4 and registers it in your catalog.")
                 .font(.callout)
@@ -493,26 +413,21 @@ struct AdExplorerView: View {
                 .textFieldStyle(.roundedBorder)
             TextField("Search term / topic folder", text: $directTopic, prompt: Text("e.g. asl alphabet"))
                 .textFieldStyle(.roundedBorder)
+            if !directURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               !validPost {
+                Text("Enter a TikTok video or YouTube video link.").font(.callout)
+            }
             HStack {
                 Spacer()
                 Button("Cancel", role: .cancel) { showDirectURLSheet = false }
-                Button("Download to Ads") {
-                    showDirectURLSheet = false
-                    downloadDirectURL()
-                }
-                .keyboardShortcut(.defaultAction)
-                .disabled(directURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Button("Download to Ads", action: downloadDirectURL)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(busy || !validPost)
             }
         }
         .padding(22)
         .frame(width: 470)
-    }
-
-    private func requireTikTokAuthOrPromptSignIn() -> String? {
-        if let path = downloadAuthPath(for: .tiktok) { return path }
-        coordinator.status = .failed("TikTok downloads require a signed-in TikTok account (ads save automatically into your media folder's Ads subfolder). Sign in to TikTok or choose a Cookie File.")
-        showSessionSheet = true
-        return nil
+        .sheet(item: $directSignInPlatform) { platform in sessionManager(for: platform, topic: directTopic) }
     }
 
     private func pickCookieFile() {
@@ -548,92 +463,28 @@ struct AdExplorerView: View {
         }
     }
 
-    private func downloadSingle(_ ad: Video) {
-        guard !busy else { return }
-        guard let url = ad.downloadURL?.absoluteString else {
-            coordinator.status = .failed("Cannot construct a download URL for \(ad.postId).")
-            return
-        }
-        let cookiePath: String?
-        if ad.platform == .youtube {
-            cookiePath = resolvedDownloadAuthPath(for: ad)
-        } else {
-            if let resolved = resolvedDownloadAuthPath(for: ad) {
-                cookiePath = resolved
-            } else {
-                guard let ensured = requireTikTokAuthOrPromptSignIn() else { return }
-                cookiePath = ensured
-            }
-        }
-        let topic = ad.topic ?? selectedTopic
-        coordinator.runOperation(activity: "Downloading @\(ad.handle)…") {
-            do {
-                let savedPath = try await onDownloadAd(url, topic, cookiePath, ad.handle)
-                chosen.remove(ad.id)
-                return .succeeded("Saved to \(savedPath)")
-            } catch {
-                return .failed(error.localizedDescription)
-            }
-        }
-    }
-
     private func downloadSelection(_ posts: [Video]) {
-        guard !posts.isEmpty, !busy else { return }
-        let needsFallbackTikTokCookie = posts.contains { $0.platform == .tiktok && resolvedDownloadAuthPath(for: $0) == nil }
-        var fallbackTikTokCookiePath: String?
-        if needsFallbackTikTokCookie {
-            guard let ensured = requireTikTokAuthOrPromptSignIn() else { return }
-            fallbackTikTokCookiePath = ensured
-        }
-        coordinator.runOperation(activity: "Starting ad downloads…") {
-            var errors: [String] = []
-            var savedCount = 0
-            for (idx, ad) in posts.enumerated() {
-                if Task.isCancelled { break }
-                coordinator.updateActivity("Downloading ad \(idx + 1) of \(posts.count) · @\(ad.handle)")
-                guard let url = ad.downloadURL?.absoluteString else {
-                    errors.append("Cannot construct a download URL for \(ad.postId).")
-                    continue
-                }
-                let topic = ad.topic ?? selectedTopic
-                let cookiePath = resolvedDownloadAuthPath(for: ad) ?? (ad.platform == .tiktok ? fallbackTikTokCookiePath : nil)
-                do {
-                    _ = try await onDownloadAd(url, topic, cookiePath, ad.handle)
-                    chosen.remove(ad.id)
-                    savedCount += 1
-                } catch {
-                    errors.append("@\(ad.handle) (\(ad.postId)): \(error.localizedDescription)")
-                }
-            }
-            let summary = "Downloaded \(savedCount) ad(s) into <search_term>/Ads."
-            let errText = errors.joined(separator: "\n")
-            switch (savedCount > 0, !errors.isEmpty) {
-            case (true, false): return .succeeded(summary)
-            case (true, true): return .partial(message: summary, warning: errText)
-            case (false, true): return .failed(errText)
-            case (false, false): return .idle
-            }
+        do {
+            try coordinator.download(posts, selectedTopic: selectedTopic, resolve: downloadCredentials,
+                                     save: onDownloadAd, didSave: { chosen.remove($0) })
+        } catch let issue as AdDownloadSignIn {
+            coordinator.status = .failed(issue.localizedDescription)
+            managedPlatform = issue.platform
+        } catch {
+            coordinator.status = .failed(error.localizedDescription)
         }
     }
 
     private func downloadDirectURL() {
-        let url = directURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !url.isEmpty, !busy else { return }
-        let cookiePath: String?
-        if MediaDownloadAuthHelper.isYouTubeURL(url) {
-            cookiePath = downloadAuthPath(for: .youtube)
-        } else {
-            guard let ensured = requireTikTokAuthOrPromptSignIn() else { return }
-            cookiePath = ensured
-        }
-        let topic = directTopic.trimmingCharacters(in: .whitespacesAndNewlines)
-        coordinator.runOperation(activity: "Downloading ad…") {
-            do {
-                let savedPath = try await onDownloadAd(url, topic.isEmpty ? nil : topic, cookiePath, nil)
-                return .succeeded("Saved ad to \(savedPath)")
-            } catch {
-                return .failed(error.localizedDescription)
+        do {
+            if try coordinator.download(url: directURL, topic: directTopic,
+                                        resolve: downloadCredentials, save: onDownloadAd) != nil {
+                showDirectURLSheet = false
             }
+        } catch let issue as AdDownloadSignIn {
+            directSignInPlatform = issue.platform
+        } catch {
+            coordinator.status = .failed(error.localizedDescription)
         }
     }
 

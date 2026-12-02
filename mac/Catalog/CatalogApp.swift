@@ -591,9 +591,7 @@ struct CatalogView: View {
                 library: library,
                 platformFilter: $adPlatform,
                 selectedTopic: $navigation.adTopic,
-                onDownloadAd: { url, topic, cookiePath, handle in
-                    try await downloadAd(url: url, topic: topic, cookieFile: cookiePath, handle: handle)
-                },
+                onDownloadAd: store.downloadAd,
                 onAttachMovie: { key, movieURL in
                     run(CatalogClient.attachMovieArguments(to: key, file: movieURL))
                 },
@@ -868,10 +866,6 @@ struct CatalogView: View {
             finishTopicAction(request)
             pruneStaleFilters()
         }
-    }
-
-    private func downloadAd(url: String, topic: String?, cookieFile: String?, handle: CreatorHandle? = nil) async throws -> String {
-        try await store.downloadAd(url: url, topic: topic, cookieFile: cookieFile, handle: handle)
     }
 
     private func downloadCatalogVideo(_ video: Video) async throws -> String {
