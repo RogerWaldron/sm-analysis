@@ -82,6 +82,7 @@ extension CatalogTests {
         let suite = UUID().uuidString
         let defaults = try require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
+        try ResearchSessionStore.addProfile(ResearchSessionProfile(id: "work", name: "Work", platform: .tiktok, authFilePath: ""), defaults: defaults)
         let setters: [(String, (String?) throws -> Void)] = [
             ("SMAnalysis.topicSessionAssignments", { try ResearchSessionStore.setAssignedProfileID($0, forTopic: "tea", platform: .tiktok, defaults: defaults) }),
             ("SMAnalysis.creatorSessionAssignments", { try ResearchSessionStore.setAssignedProfileID($0, forCreatorID: "tea", platform: .tiktok, defaults: defaults) })

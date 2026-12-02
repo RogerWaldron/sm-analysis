@@ -138,6 +138,17 @@ actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Unreadable profiles retain the account draft", testUnreadableProfileListRetainsDraft),
+            ("Profile commands preserve intervening changes", testProfileCommandsUseCurrentRecord),
+            ("Profile deletion prepares assignments and default", testProfileDeletionPreparesAllChanges),
+            ("Account menus reject removed and wrong-platform profiles", testMenuRejectsUnavailableProfile),
+            ("New account names preserve observation identity", testProfileNamesRespectCatalogScope),
+            ("Cookie import keeps the selected path", testProfileImportPreservesExactPath),
+            ("Sign-in and import require a usable search login", testCaptureAndImportRequireSearchLogin),
+            ("WebKit capture admits one live read", testLoginReadLifetime),
+            ("WebKit hands a validated login to the current profile", testWebKitCookieCaptureHandoff),
+            ("Cookie publication preserves private mode and failures", testPrivateCookiePublication),
+            ("Legacy profile IDs have distinct cookie files", testLegacyProfileCookieFileIdentity),
             ("Assignment display and execution share a profile choice", testAssignmentPresentationAndCredentialDemand),
             ("Assignment keys retain leading combining marks", testAssignmentKeyRoundTrips),
             ("Confirmed deletion keeps the presented topic", testCapturedTopicDeletion),
@@ -1787,7 +1798,7 @@ struct CatalogTests {
         try expectEqual(scraped[2].text, "Love the finger spelling drills!")
     }
 
-    private static func testPersistenceStores() async throws {
+    @MainActor private static func testPersistenceStores() async throws {
         let suiteName = "SMAnalysis.CatalogTests.\(UUID().uuidString)"
         guard let defaults = UserDefaults(suiteName: suiteName) else {
             throw TestFailure(description: "Failed to create isolated UserDefaults suite")
@@ -1806,7 +1817,7 @@ struct CatalogTests {
         // ResearchSessionStore isolation
         let profile = ResearchSessionProfile(id: "p1", name: "ASL Persona", platform: .tiktok, authFilePath: "/tmp/cookie.txt", notes: "test")
         ResearchSessionStore.saveProfiles([profile], defaults: defaults)
-        ResearchSessionStore.setActiveProfileID("p1", for: .tiktok, defaults: defaults)
+        try ResearchSessionStore.setActiveProfileID("p1", for: .tiktok, defaults: defaults)
         try expectEqual(ResearchSessionStore.loadProfiles(defaults: defaults), [profile])
         try expectEqual(ResearchSessionStore.activeProfileID(for: .tiktok, defaults: defaults), "p1")
         try expectEqual(ResearchSessionStore.activeProfileID(for: .youtube, defaults: defaults), nil)

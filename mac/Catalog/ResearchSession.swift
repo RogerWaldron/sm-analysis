@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 import SwiftUI
 import WebKit
@@ -247,6 +248,7 @@ struct ResearchSessionProfile: Codable, Identifiable, Hashable, Sendable {
     var authFilePath: String
     var notes: String
     var assignedKeywords: [String]
+    var signInRevision: UUID?
     var lastSignedInAt: Double?
     var sessionExpired: Bool
 
@@ -272,7 +274,7 @@ struct ResearchSessionProfile: Codable, Identifiable, Hashable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case id, name, platform, authFilePath, notes
-        case assignedKeywords, lastSignedInAt, sessionExpired
+        case assignedKeywords, signInRevision, lastSignedInAt, sessionExpired
     }
 
     init(from decoder: Decoder) throws {
@@ -283,6 +285,7 @@ struct ResearchSessionProfile: Codable, Identifiable, Hashable, Sendable {
         authFilePath = try c.decodeIfPresent(String.self, forKey: .authFilePath) ?? ""
         notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
         assignedKeywords = Self.cleanKeywords(try c.decodeIfPresent([String].self, forKey: .assignedKeywords) ?? [])
+        signInRevision = try c.decodeIfPresent(UUID.self, forKey: .signInRevision)
         lastSignedInAt = try c.decodeIfPresent(Double.self, forKey: .lastSignedInAt)
         sessionExpired = try c.decodeIfPresent(Bool.self, forKey: .sessionExpired) ?? false
     }
@@ -304,74 +307,39 @@ struct ResearchSessionProfile: Codable, Identifiable, Hashable, Sendable {
         cleanKeywords(csv.split(whereSeparator: { $0 == "," || $0 == ";" || $0 == "\n" }).map(String.init))
     }
 
-    func credentials(fileManager: FileManager = .default) -> AccountCredentials {
-        guard isFileReadable(fileManager: fileManager) else { return .unsigned }
-        let signedDate = lastSignedInAt.map { Date(timeIntervalSince1970: $0) }
-        return sessionExpired
-            ? .expired(cookieFilePath: authFilePath, signedInAt: signedDate)
-            : .active(cookieFilePath: authFilePath, signedInAt: signedDate)
+    func hasUsableCredentials(at now: Date) -> Bool {
+        !sessionExpired && ResearchCookies.usableForResearch(loadHeaderValue(), platform: platform, at: now)
     }
 
-    func withSignedIn(cookieFilePath: String, at date: Date) -> ResearchSessionProfile {
-        ResearchSessionProfile(
-            id: id,
-            name: name,
-            platform: platform,
-            authFilePath: cookieFilePath,
-            notes: notes,
-            assignedKeywords: assignedKeywords,
-            lastSignedInAt: date.timeIntervalSince1970,
-            sessionExpired: false
-        )
+    func matchesSignIn(_ other: Self) -> Bool {
+        platform == other.platform && id == other.id && signInRevision == other.signInRevision &&
+            lastSignedInAt == other.lastSignedInAt && authFilePath.utf8.elementsEqual(other.authFilePath.utf8)
     }
 
-    func withExpired(_ expired: Bool) -> ResearchSessionProfile {
-        ResearchSessionProfile(
-            id: id,
-            name: name,
-            platform: platform,
-            authFilePath: authFilePath,
-            notes: notes,
-            assignedKeywords: assignedKeywords,
-            lastSignedInAt: lastSignedInAt,
-            sessionExpired: authFilePath.isEmpty ? false : expired
-        )
+    func withSignedIn(cookieFilePath: String, at date: Date, revision: UUID) -> Self {
+        var next = self
+        next.signInRevision = revision
+        next.authFilePath = cookieFilePath
+        next.lastSignedInAt = date.timeIntervalSince1970
+        next.sessionExpired = false
+        return next
     }
 
-    func isFileReadable(fileManager: FileManager = .default) -> Bool {
-        guard !authFilePath.isEmpty, fileManager.isReadableFile(atPath: authFilePath) else { return false }
-        let url = URL(fileURLWithPath: authFilePath)
-        if url.deletingLastPathComponent().standardizedFileURL.path == ResearchSessionStore.sessionsDirectoryURL(fileManager: fileManager).standardizedFileURL.path {
-            // Older built-in captures discarded domain and path information. Recapture them at sign-in.
-            return (try? String(contentsOf: url, encoding: .utf8).hasPrefix("# Netscape HTTP Cookie File")) == true
-        }
-        return true
+    func withExpired(_ expired: Bool) -> Self {
+        var next = self
+        next.sessionExpired = !authFilePath.isEmpty && expired
+        return next
     }
 
     func loadHeaderValue(fileManager: FileManager = .default) -> String? {
-        guard isFileReadable(fileManager: fileManager),
-              let raw = try? String(contentsOfFile: authFilePath, encoding: .utf8) else {
-            return nil
-        }
+        guard !authFilePath.isEmpty, !authFilePath.utf8.contains(0) else { return nil }
+        let url = URL(fileURLWithPath: authFilePath)
+        guard let raw = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        // Older built-in captures discarded domain and path information. Recapture them at sign-in.
+        let managedDirectory = ResearchSessionStore.sessionsDirectoryURL(fileManager: fileManager)
+        if url.deletingLastPathComponent().standardizedFileURL.path == managedDirectory.standardizedFileURL.path,
+           !raw.hasPrefix("# Netscape HTTP Cookie File") { return nil }
         return ResearchCookies.credentials(from: raw, platform: platform)
-    }
-}
-
-/// Explicit sum type representing a profile's authentication credential state.
-enum AccountCredentials: Equatable, Hashable, Sendable {
-    case unsigned
-    case active(cookieFilePath: String, signedInAt: Date?)
-    case expired(cookieFilePath: String, signedInAt: Date?)
-
-    var cookieFilePath: String? {
-        switch self {
-        case .unsigned: nil
-        case .active(let path, _), .expired(let path, _): path
-        }
-    }
-
-    var isExpired: Bool {
-        if case .expired = self { true } else { false }
     }
 }
 
@@ -412,9 +380,8 @@ enum ResolvedResearchSession: Equatable, Sendable {
 
     static func resolve(_ profile: ResearchSessionProfile, credentials: String?, source: SessionResolutionSource,
                         now: Date) -> Self {
-        let search = profile.platform == .youtube ? "https://www.youtube.com/results" : "https://www.tiktok.com/search/video"
-        guard !profile.sessionExpired, let credentials, !credentials.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              ResearchCookies.authenticatedHeader(credentials, for: URL(string: search), now: now) != nil else {
+        guard !profile.sessionExpired, let credentials,
+              ResearchCookies.usableForResearch(credentials, platform: profile.platform, at: now) else {
             return .needsSignIn(profile: profile, source: source)
         }
         return .authenticated(profile: profile, cookieHeader: credentials, source: source)
@@ -488,10 +455,13 @@ enum ResearchSessionStore {
     }
 
     static func sessionFileURL(forProfileID profileID: String, directory: URL? = nil, fileManager: FileManager = .default) -> URL {
-        let safeID = profileID
-            .components(separatedBy: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_")).inverted)
-            .joined()
-        let fileName = (safeID.isEmpty ? UUID().uuidString : safeID) + ".cookie"
+        let fileName: String
+        if UUID(uuidString: profileID)?.uuidString == profileID {
+            fileName = profileID + ".cookie"
+        } else {
+            let digest = SHA256.hash(data: Data(profileID.utf8)).map { String(format: "%02x", $0) }.joined()
+            fileName = "profile-" + digest + ".cookie"
+        }
         let dir = directory ?? sessionsDirectoryURL(fileManager: fileManager)
         return dir.appending(path: fileName)
     }
@@ -505,19 +475,15 @@ enum ResearchSessionStore {
     ) throws -> String {
         let trimmed = cookieHeader.hasPrefix("#") ? cookieHeader : cookieHeader.trimmingCharacters(in: .whitespacesAndNewlines)
         let fileURL = sessionFileURL(forProfileID: profileID, directory: directory, fileManager: fileManager)
-        let dir = fileURL.deletingLastPathComponent()
-        try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
-        try Data(trimmed.utf8).write(to: fileURL, options: .atomic)
-        try? fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        try PrivateFile.write(Data(trimmed.utf8), to: fileURL, fileManager: fileManager)
         return fileURL.path
     }
 
     // MARK: - Profiles
 
     static func loadProfilesResult(defaults: UserDefaults = .standard) -> Result<[ResearchSessionProfile], Error> {
-        guard let data = defaults.data(forKey: profilesKey) else {
-            return .success([])
-        }
+        guard let stored = defaults.object(forKey: profilesKey) else { return .success([]) }
+        guard let data = stored as? Data else { return .failure(CocoaError(.coderReadCorrupt)) }
         return Result { try JSONDecoder().decode([ResearchSessionProfile].self, from: data) }
     }
 
@@ -539,12 +505,12 @@ enum ResearchSessionStore {
         _ = saveProfilesResult(profiles, defaults: defaults)
     }
 
-    static func markSessionExpired(profileID: String, matching revision: ResearchSessionProfile? = nil, expired: Bool, defaults: UserDefaults = .standard) {
-        var profiles = loadProfiles(defaults: defaults)
+    @MainActor static func markSessionExpired(profileID: String, matching revision: ResearchSessionProfile? = nil, expired: Bool, defaults: UserDefaults = .standard) {
+        guard var profiles = try? editableProfiles(defaults) else { return }
         guard let idx = profiles.firstIndex(where: { $0.id == profileID }) else { return }
         if let revision {
             let current = profiles[idx]
-            guard current.lastSignedInAt == revision.lastSignedInAt, current.authFilePath == revision.authFilePath else { return }
+            guard current.matchesSignIn(revision) else { return }
         }
         let updated = profiles[idx].withExpired(expired)
         guard updated != profiles[idx] else { return }
@@ -564,8 +530,15 @@ enum ResearchSessionStore {
         }
     }
 
-    static func setActiveProfileID(_ id: String?, for platform: Platform, defaults: UserDefaults = .standard) {
+    @MainActor private static func validateSelection(_ id: String, for platform: Platform, defaults: UserDefaults) throws {
+        guard try editableProfiles(defaults).contains(where: { $0.id == id && $0.platform == platform }) else {
+            throw ResearchProfileError.unavailableSelection
+        }
+    }
+
+    @MainActor static func setActiveProfileID(_ id: String?, for platform: Platform, defaults: UserDefaults = .standard) throws {
         if let id, !id.isEmpty {
+            try validateSelection(id, for: platform, defaults: defaults)
             defaults.set(id, forKey: activePrefix + platform.rawValue)
         } else {
             defaults.removeObject(forKey: activePrefix + platform.rawValue)
@@ -595,8 +568,9 @@ enum ResearchSessionStore {
         notifyChangedIfStandard(defaults)
     }
 
-    private static func setAssignment(_ profileID: String?, key: String, in mapName: String, defaults: UserDefaults) throws {
+    @MainActor private static func setAssignment(_ profileID: String?, platform: Platform, key: String, in mapName: String, defaults: UserDefaults) throws {
         var map = try readMap(forKey: mapName, defaults: defaults)
+        if let profileID, !profileID.isEmpty { try validateSelection(profileID, for: platform, defaults: defaults) }
         map[key] = profileID.flatMap { $0.isEmpty ? nil : $0 }
         try saveMap(map, forKey: mapName, defaults: defaults)
     }
@@ -618,10 +592,10 @@ enum ResearchSessionStore {
         return map[assignmentKey(platform: platform, rawKey: normalized)]
     }
 
-    static func setAssignedProfileID(_ profileID: String?, forTopic term: String, platform: Platform, defaults: UserDefaults = .standard) throws {
+    @MainActor static func setAssignedProfileID(_ profileID: String?, forTopic term: String, platform: Platform, defaults: UserDefaults = .standard) throws {
         let normalized = AnalyticsCore.normalizedTerm(term)
         guard !normalized.isEmpty else { return }
-        try setAssignment(profileID, key: assignmentKey(platform: platform, rawKey: normalized), in: topicAssignmentsKey, defaults: defaults)
+        try setAssignment(profileID, platform: platform, key: assignmentKey(platform: platform, rawKey: normalized), in: topicAssignmentsKey, defaults: defaults)
     }
 
     static func allTopicAssignments(for platform: Platform, defaults: UserDefaults = .standard) -> [String: String] {
@@ -635,25 +609,78 @@ enum ResearchSessionStore {
         return map[assignmentKey(platform: platform, rawKey: clean)]
     }
 
-    static func setAssignedProfileID(_ profileID: String?, forCreatorID creatorID: String, platform: Platform, defaults: UserDefaults = .standard) throws {
+    @MainActor static func setAssignedProfileID(_ profileID: String?, forCreatorID creatorID: String, platform: Platform, defaults: UserDefaults = .standard) throws {
         let clean = creatorID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !clean.isEmpty else { return }
-        try setAssignment(profileID, key: assignmentKey(platform: platform, rawKey: clean), in: creatorAssignmentsKey, defaults: defaults)
+        try setAssignment(profileID, platform: platform, key: assignmentKey(platform: platform, rawKey: clean), in: creatorAssignmentsKey, defaults: defaults)
     }
 
-    static func removeAssignments(forProfileID profileID: String, defaults: UserDefaults = .standard) {
-        var topicMap = loadMap(forKey: topicAssignmentsKey, defaults: defaults)
-        let oldTopicCount = topicMap.count
-        topicMap = topicMap.filter { $0.value != profileID }
-        if topicMap.count != oldTopicCount {
-            try? saveMap(topicMap, forKey: topicAssignmentsKey, defaults: defaults)
+    // Each manager action reads its target at submission. Main-actor writers run through
+    // publication without suspending, including health updates from completed scrapes.
+    @MainActor private static func editableProfiles(_ defaults: UserDefaults) throws -> [ResearchSessionProfile] {
+        let profiles = try loadProfilesResult(defaults: defaults).get()
+        guard Set(profiles.map(\.id)).count == profiles.count, !profiles.contains(where: { $0.id.isEmpty }) else {
+            throw CocoaError(.coderReadCorrupt)
         }
-        var creatorMap = loadMap(forKey: creatorAssignmentsKey, defaults: defaults)
-        let oldCreatorCount = creatorMap.count
-        creatorMap = creatorMap.filter { $0.value != profileID }
-        if creatorMap.count != oldCreatorCount {
-            try? saveMap(creatorMap, forKey: creatorAssignmentsKey, defaults: defaults)
+        return profiles
+    }
+
+    @MainActor static func addProfile(_ profile: ResearchSessionProfile, now: Date = Date(),
+                                      defaults: UserDefaults = .standard) throws {
+        var profiles = try editableProfiles(defaults)
+        guard !profile.name.trimmingUnicodeWhitespace.isEmpty else { throw ResearchProfileError.emptyName }
+        guard !profile.id.isEmpty, !profiles.contains(where: { $0.id == profile.id }) else { throw ResearchProfileError.duplicateID }
+        guard !profiles.contains(where: { $0.platform == profile.platform &&
+            SessionDataScope.accountKey($0.name) == SessionDataScope.accountKey(profile.name)
+        }) else { throw ResearchProfileError.duplicateName }
+        if !profile.authFilePath.isEmpty && !profile.hasUsableCredentials(at: now) { throw ResearchProfileError.noLogin }
+        profiles.append(profile)
+        try saveProfilesResult(profiles, defaults: defaults).get()
+    }
+
+    @MainActor static func changeKeywords(_ csv: String, for id: String, originally: [String], defaults: UserDefaults = .standard) throws {
+        var profiles = try editableProfiles(defaults)
+        guard let index = profiles.firstIndex(where: { $0.id == id }) else { throw ResearchProfileError.removed }
+        let keywords = ResearchSessionProfile.parseKeywordsCSV(csv)
+        guard keywords != originally, keywords != profiles[index].assignedKeywords else { return }
+        guard profiles[index].assignedKeywords == originally else { throw ResearchProfileError.keywordsChanged }
+        profiles[index].assignedKeywords = keywords
+        try saveProfilesResult(profiles, defaults: defaults).get()
+    }
+
+    @MainActor static func completeSignIn(_ jar: String, for original: ResearchSessionProfile, at now: Date,
+                                          defaults: UserDefaults = .standard, directory: URL? = nil) throws {
+        var profiles = try editableProfiles(defaults)
+        guard let index = profiles.firstIndex(where: { $0.id == original.id }) else { throw ResearchProfileError.removed }
+        let current = profiles[index]
+        guard current.matchesSignIn(original) else { throw ResearchProfileError.changed }
+        guard jar.hasPrefix("# Netscape HTTP Cookie File\n"),
+              ResearchCookies.usableForResearch(jar, platform: current.platform, at: now) else { throw ResearchProfileError.noLogin }
+        let file = sessionFileURL(forProfileID: current.id, directory: directory)
+        profiles[index] = current.withSignedIn(cookieFilePath: file.path, at: now, revision: UUID())
+        let data = try JSONEncoder().encode(profiles)
+        try saveCookieHeader(jar, forProfileID: current.id, directory: directory)
+        defaults.set(data, forKey: profilesKey)
+        notifyChangedIfStandard(defaults)
+    }
+
+    @MainActor static func deleteProfile(_ id: String, defaults: UserDefaults = .standard) throws {
+        var profiles = try editableProfiles(defaults)
+        guard let index = profiles.firstIndex(where: { $0.id == id }) else { throw ResearchProfileError.removed }
+        let profile = profiles.remove(at: index)
+        let data = try JSONEncoder().encode(profiles)
+        var maps: [String: Data] = [:]
+        for key in [topicAssignmentsKey, creatorAssignmentsKey] {
+            let current = try readMap(forKey: key, defaults: defaults)
+            let kept = current.filter { $0.value != id }
+            if kept.count != current.count { maps[key] = try JSONEncoder().encode(kept) }
         }
+        for (key, value) in maps { defaults.set(value, forKey: key) }
+        if activeProfileID(for: profile.platform, defaults: defaults) == id {
+            defaults.removeObject(forKey: activePrefix + profile.platform.rawValue)
+        }
+        defaults.set(data, forKey: profilesKey)
+        notifyChangedIfStandard(defaults)
     }
 
     // MARK: - Whole-Word Keyword & Context Session Routing
@@ -836,15 +863,17 @@ enum ResearchSessionStore {
 
 // MARK: - In-App WKWebView Sign-In Sheet
 
-private struct PlatformLoginWebView: NSViewRepresentable {
+struct PlatformLoginWebView: NSViewRepresentable {
     let platform: Platform
     let profileID: String
     let reloadToken: Int
-    let onCookiesCaptured: @MainActor (String) -> Void
+    let capture: LoginCookieCapture
+    let onError: @MainActor (Error) -> Void
+    let onCookiesCaptured: @MainActor (String) throws -> Void
     let onPageLoaded: @MainActor (String) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(platform: platform, onCookiesCaptured: onCookiesCaptured, onPageLoaded: onPageLoaded)
+        Coordinator(platform: platform, capture: capture, onError: onError, onCookiesCaptured: onCookiesCaptured, onPageLoaded: onPageLoaded)
     }
 
     func makeNSView(context: Context) -> WKWebView {
@@ -871,7 +900,8 @@ private struct PlatformLoginWebView: NSViewRepresentable {
         }
     }
 
-    static func dismantledNSView(_ nsView: WKWebView, coordinator: Coordinator) {
+    static func dismantleNSView(_ nsView: WKWebView, coordinator: Coordinator) {
+        coordinator.capture.close()
         coordinator.stopPolling()
     }
 
@@ -887,19 +917,24 @@ private struct PlatformLoginWebView: NSViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate {
         let platform: Platform
-        let onCookiesCaptured: @MainActor (String) -> Void
+        let capture: LoginCookieCapture
+        let onError: @MainActor (Error) -> Void
+        let onCookiesCaptured: @MainActor (String) throws -> Void
         let onPageLoaded: @MainActor (String) -> Void
         var lastReloadToken = 0
         private weak var webView: WKWebView?
         private var pollTimer: Timer?
-        private var didCapture = false
 
         init(
             platform: Platform,
-            onCookiesCaptured: @escaping @MainActor (String) -> Void,
+            capture: LoginCookieCapture,
+            onError: @escaping @MainActor (Error) -> Void,
+            onCookiesCaptured: @escaping @MainActor (String) throws -> Void,
             onPageLoaded: @escaping @MainActor (String) -> Void
         ) {
             self.platform = platform
+            self.capture = capture
+            self.onError = onError
             self.onCookiesCaptured = onCookiesCaptured
             self.onPageLoaded = onPageLoaded
         }
@@ -927,34 +962,26 @@ private struct PlatformLoginWebView: NSViewRepresentable {
         }
 
         func inspectCookies(forceCapture: Bool) {
-            guard let webView else { return }
-            if didCapture && !forceCapture { return }
+            guard let webView, let read = capture.begin(manual: forceCapture) else { return }
             webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
                 Task { @MainActor in
                     guard let self else { return }
-                    let matching = cookies.filter { ResearchCookies.belongs($0.domain, to: self.platform) }
-                    guard !matching.isEmpty else { return }
-
-                    let hasAuthCookie = matching.contains { !$0.value.isEmpty && ResearchCookies.isLoginCookie($0.name, for: self.platform) }
-                    guard hasAuthCookie || forceCapture else { return }
-
-                    guard let header = ResearchCookies.jar(matching, platform: self.platform) else { return }
-                    if hasAuthCookie {
-                        self.didCapture = true
-                        self.stopPolling()
-                    }
-                    self.onCookiesCaptured(header)
+                    let saved = self.capture.finish(read) {
+                        guard let jar = ResearchCookies.jar(cookies, platform: self.platform) else { throw ResearchProfileError.noLogin }
+                        try self.onCookiesCaptured(jar)
+                    } onError: { self.onError($0) }
+                    if saved { self.stopPolling() }
                 }
             }
         }
-
 
     }
 }
 
 struct InAppPlatformLoginSheet: View {
     let profile: ResearchSessionProfile
-    let onSaved: (String, Date) -> Void
+    let save: (String, Date) throws -> Void
+    @State private var capture = LoginCookieCapture()
 
     @Environment(\.dismiss) private var dismiss
     @State private var currentURL = ""
@@ -981,12 +1008,13 @@ struct InAppPlatformLoginSheet: View {
                     captureTrigger += 1
                 }
                 .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                .disabled(captured)
                 .help("Manually read cookies from this browser session now")
                 if captured {
-                    Button("Done") { dismiss() }
+                    Button("Done") { capture.close(); dismiss() }
                         .buttonStyle(SwissPrimaryButtonStyle(compact: true))
                 } else {
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel") { capture.close(); dismiss() }
                         .buttonStyle(SwissOutlineButtonStyle(compact: true))
                 }
             }
@@ -1008,17 +1036,13 @@ struct InAppPlatformLoginSheet: View {
                 platform: profile.platform,
                 profileID: profile.id,
                 reloadToken: captureTrigger,
-                onCookiesCaptured: { cookieHeader in
-                    do {
-                        let path = try ResearchSessionStore.saveCookieHeader(cookieHeader, forProfileID: profile.id)
-                        let now = Date()
-                        captured = true
-                        errorMessage = nil
-                        statusMessage = "Signed in & session saved securely (\(cookieHeader.split(separator: "\n").count - 1) cookies). Click Done to close."
-                        onSaved(path, now)
-                    } catch {
-                        errorMessage = "Could not save session cookies: \(error.localizedDescription)"
-                    }
+                capture: capture,
+                onError: { errorMessage = $0.localizedDescription },
+                onCookiesCaptured: { jar in
+                    try save(jar, Date())
+                    captured = true
+                    errorMessage = nil
+                    statusMessage = "Signed in and saved. Click Done to close."
                 },
                 onPageLoaded: { urlStr in
                     currentURL = urlStr
@@ -1037,6 +1061,7 @@ struct InAppPlatformLoginSheet: View {
                     .background(SwissColor.surface)
             }
         }
+        .onDisappear { capture.close() }
         .frame(width: 780, height: 660)
         .background(SwissColor.surface)
     }
@@ -1046,10 +1071,12 @@ struct InAppPlatformLoginSheet: View {
 
 struct ResearchSessionMenu: View {
     @State private var isHovered = false
+    @State private var selectionError: String?
     let platform: Platform
     let profiles: [ResearchSessionProfile]
     @Binding var activeProfileID: String?
-    var autoResolved: ResolvedResearchSession? = nil
+    var autoProfile: ResearchSessionProfile? = nil
+    @State private var usableProfileIDs: Set<String> = []
     let onManage: () -> Void
 
     private var platformProfiles: [ResearchSessionProfile] {
@@ -1063,24 +1090,30 @@ struct ResearchSessionMenu: View {
 
     private var effectiveProfile: ResearchSessionProfile? {
         if let manualProfile { return manualProfile }
-        if let autoResolved, autoResolved.isAssignedMatch { return autoResolved.profile }
-        return nil
+        return autoProfile
     }
 
     private var labelText: String {
         if let manualProfile {
             return "Session: \(manualProfile.name)"
         }
-        if let autoResolved, autoResolved.isAssignedMatch, let profile = autoResolved.profile {
+        if let profile = autoProfile {
             return "Auto: \(profile.name)"
         }
         return "Anonymous"
     }
 
+    private func select(_ id: String?) {
+        do {
+            try ResearchSessionStore.setActiveProfileID(id, for: platform)
+            activeProfileID = id
+        } catch { selectionError = error.localizedDescription }
+    }
+
     var body: some View {
         let isAnon = effectiveProfile == nil
         let isExpired = effectiveProfile?.sessionExpired == true
-        let needsSignIn = (effectiveProfile != nil) && (effectiveProfile?.isFileReadable() == false)
+        let needsSignIn = effectiveProfile.map { !usableProfileIDs.contains($0.id) } ?? false
         let warnState = isExpired || needsSignIn
         let displayText: String = {
             if isExpired { return "\(labelText) · Expired" }
@@ -1089,12 +1122,9 @@ struct ResearchSessionMenu: View {
         }()
         Menu {
             Button {
-                activeProfileID = nil
-                ResearchSessionStore.setActiveProfileID(nil, for: platform)
+                select(nil)
             } label: {
-                let autoLabel = (autoResolved?.isAssignedMatch == true)
-                    ? "Auto (\(autoResolved?.profile?.name ?? "by keyword"))"
-                    : "Anonymous (logged-out)"
+                let autoLabel = autoProfile.map { "Auto (\($0.name))" } ?? "Anonymous (logged-out)"
                 if activeProfileID == nil {
                     Label(autoLabel, systemImage: "checkmark")
                 } else {
@@ -1105,10 +1135,9 @@ struct ResearchSessionMenu: View {
                 Divider()
                 ForEach(platformProfiles) { profile in
                     Button {
-                        activeProfileID = profile.id
-                        ResearchSessionStore.setActiveProfileID(profile.id, for: platform)
+                        select(profile.id)
                     } label: {
-                        let suffix = profile.sessionExpired ? " (Expired)" : (profile.isFileReadable() ? "" : " (Not signed in)")
+                        let suffix = profile.sessionExpired ? " (Expired)" : (usableProfileIDs.contains(profile.id) ? "" : " (Not signed in)")
                         if activeProfileID == profile.id {
                             Label("Logged in: \(profile.name)\(suffix)", systemImage: "checkmark")
                         } else {
@@ -1144,8 +1173,15 @@ struct ResearchSessionMenu: View {
             .animation(SwissMotion.hover, value: isHovered)
             .onHover { isHovered = $0 }
         }
+        .alert("Couldn’t change the default account", isPresented: Binding(
+            get: { selectionError != nil }, set: { if !$0 { selectionError = nil } }
+        )) { Button("OK", role: .cancel) {} } message: { Text(selectionError ?? "") }
         .menuStyle(.borderlessButton)
         .fixedSize()
+        .onChange(of: platformProfiles, initial: true) { _, current in
+            let now = Date()
+            usableProfileIDs = Set(current.filter { $0.hasUsableCredentials(at: now) }.map(\.id))
+        }
     }
 }
 
@@ -1316,13 +1352,13 @@ struct ResearchSessionManagerSheet: View {
     var suggestedKeyword: String = ""
     @Environment(\.dismiss) private var dismiss
 
-    @State private var name = ""
-    @State private var keywordsCSV = ""
-    @State private var authFilePath = ""
-    @State private var notes = ""
+    @State private var draft = ResearchProfileDraft()
+    @State private var errorMessage: String?
+    @State private var usableProfileIDs: Set<String> = []
     @State private var signingInProfile: ResearchSessionProfile?
     @State private var editingKeywordsForID: String?
     @State private var editingKeywordsDraft = ""
+    @State private var originalKeywords: [String] = []
 
     private var platformProfiles: [ResearchSessionProfile] {
         profiles.filter { $0.platform == platform }
@@ -1368,20 +1404,20 @@ struct ResearchSessionManagerSheet: View {
                         SwissKicker("Add \(platform.displayName) Account")
                         SwissTextField(
                             placeholder: "Account name (e.g. ASL TikTok, ADHD TikTok)",
-                            text: $name
+                            text: $draft.name
                         )
                         SwissTextField(
                             placeholder: "Main keywords, comma-separated (e.g. asl, sign language)",
-                            text: $keywordsCSV
+                            text: $draft.keywordsCSV
                         )
                         SwissTextField(
                             placeholder: "Optional notes (e.g. Warmed on ASL learning videos)",
-                            text: $notes
+                            text: $draft.notes
                         )
 
                         DisclosureGroup("Advanced: Import existing cookie file instead") {
                             HStack(spacing: 8) {
-                                SwissTextField(placeholder: "Cookie file path (optional)", text: $authFilePath)
+                                SwissTextField(placeholder: "Cookie file path (optional)", text: $draft.authFilePath)
                                 Button("Choose file…") { pickFile() }
                                     .buttonStyle(SwissOutlineButtonStyle(compact: true))
                             }
@@ -1392,17 +1428,17 @@ struct ResearchSessionManagerSheet: View {
 
                         HStack(spacing: 8) {
                             Button("Add & Sign In to \(platform.displayName)…") {
-                                addAndSignIn()
+                                add(importingFile: false)
                             }
                             .buttonStyle(SwissPrimaryButtonStyle())
-                            .disabled(name.trimmingUnicodeWhitespace.isEmpty)
+                            .disabled(draft.name.trimmingUnicodeWhitespace.isEmpty)
 
-                            if !authFilePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            if !draft.authFilePath.isEmpty {
                                 Button("Add with File") {
-                                    addWithExistingFile()
+                                    add(importingFile: true)
                                 }
                                 .buttonStyle(SwissOutlineButtonStyle())
-                                .disabled(name.trimmingUnicodeWhitespace.isEmpty)
+                                .disabled(draft.name.trimmingUnicodeWhitespace.isEmpty)
                             }
                         }
                         .padding(.top, 2)
@@ -1418,8 +1454,7 @@ struct ResearchSessionManagerSheet: View {
 
             HStack {
                 Button("Default to Anonymous") {
-                    activeProfileID = nil
-                    ResearchSessionStore.setActiveProfileID(nil, for: platform)
+                    selectDefault(nil)
                 }
                 .buttonStyle(SwissOutlineButtonStyle(compact: true))
                 .disabled(activeProfileID == nil)
@@ -1434,23 +1469,31 @@ struct ResearchSessionManagerSheet: View {
         .frame(width: 600, height: 560)
         .background(SwissColor.surface)
         .onAppear {
-            if keywordsCSV.isEmpty && !suggestedKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                keywordsCSV = suggestedKeyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if draft.keywordsCSV.isEmpty {
+                draft.keywordsCSV = suggestedKeyword.trimmingUnicodeWhitespace.lowercased()
+            }
+            if case .failure(let error) = ResearchSessionStore.loadProfilesResult() {
+                errorMessage = error.localizedDescription
             }
         }
+        .onChange(of: platformProfiles, initial: true) { _, current in
+            let now = Date()
+            usableProfileIDs = Set(current.filter { $0.hasUsableCredentials(at: now) }.map(\.id))
+        }
+        .alert("Couldn’t update the research account", isPresented: Binding(
+            get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } }
+        )) { Button("OK", role: .cancel) {} } message: { Text(errorMessage ?? "") }
         .sheet(item: $signingInProfile) { profile in
-            InAppPlatformLoginSheet(profile: profile) { savedPath, signedInDate in
-                if let idx = profiles.firstIndex(where: { $0.id == profile.id }) {
-                    profiles[idx] = profiles[idx].withSignedIn(cookieFilePath: savedPath, at: signedInDate)
-                    ResearchSessionStore.saveProfiles(profiles)
-                }
+            InAppPlatformLoginSheet(profile: profile) { jar, now in
+                try ResearchSessionStore.completeSignIn(jar, for: profile, at: now)
+                reloadProfiles()
             }
         }
     }
 
     @ViewBuilder
     private func profileRow(_ profile: ResearchSessionProfile) -> some View {
-        let hasCookie = profile.isFileReadable()
+        let hasCookie = usableProfileIDs.contains(profile.id)
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 3) {
@@ -1511,6 +1554,7 @@ struct ResearchSessionManagerSheet: View {
                         editingKeywordsForID = nil
                     } else {
                         editingKeywordsForID = profile.id
+                        originalKeywords = profile.assignedKeywords
                         editingKeywordsDraft = profile.assignedKeywords.joined(separator: ", ")
                     }
                 }
@@ -1518,20 +1562,16 @@ struct ResearchSessionManagerSheet: View {
 
                 if activeProfileID != profile.id {
                     Button("Set Default") {
-                        activeProfileID = profile.id
-                        ResearchSessionStore.setActiveProfileID(profile.id, for: platform)
+                        selectDefault(profile.id)
                     }
                     .buttonStyle(SwissOutlineButtonStyle(compact: true))
                 }
 
                 Button(role: .destructive) {
-                    profiles.removeAll { $0.id == profile.id }
-                    ResearchSessionStore.saveProfiles(profiles)
-                    ResearchSessionStore.removeAssignments(forProfileID: profile.id)
-                    if activeProfileID == profile.id {
-                        activeProfileID = nil
-                        ResearchSessionStore.setActiveProfileID(nil, for: platform)
-                    }
+                    do {
+                        try ResearchSessionStore.deleteProfile(profile.id)
+                        reloadProfiles()
+                    } catch { errorMessage = error.localizedDescription }
                 } label: {
                     Image(systemName: "trash")
                 }
@@ -1557,54 +1597,32 @@ struct ResearchSessionManagerSheet: View {
         .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
     }
 
+    private func selectDefault(_ id: String?) {
+        do {
+            try ResearchSessionStore.setActiveProfileID(id, for: platform)
+            activeProfileID = id
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    private func reloadProfiles() {
+        profiles = ResearchSessionStore.loadProfiles()
+        activeProfileID = ResearchSessionStore.activeProfileID(for: platform)
+    }
+
     private func saveKeywords(for profileID: String) {
-        guard let idx = profiles.firstIndex(where: { $0.id == profileID }) else { return }
-        let parsed = ResearchSessionProfile.parseKeywordsCSV(editingKeywordsDraft)
-        profiles[idx].assignedKeywords = parsed
-        ResearchSessionStore.saveProfiles(profiles)
-        editingKeywordsForID = nil
+        do {
+            try ResearchSessionStore.changeKeywords(editingKeywordsDraft, for: profileID, originally: originalKeywords)
+            reloadProfiles()
+            editingKeywordsForID = nil
+        } catch { errorMessage = error.localizedDescription }
     }
 
-    private func addAndSignIn() {
-        let trimmedName = name.trimmingUnicodeWhitespace
-        guard !trimmedName.isEmpty else { return }
-        let keywords = ResearchSessionProfile.parseKeywordsCSV(keywordsCSV)
-        let profile = ResearchSessionProfile(
-            id: UUID().uuidString,
-            name: trimmedName,
-            platform: platform,
-            authFilePath: "",
-            notes: notes.trimmingCharacters(in: .whitespacesAndNewlines),
-            assignedKeywords: keywords
-        )
-        profiles.append(profile)
-        ResearchSessionStore.saveProfiles(profiles)
-        name = ""
-        keywordsCSV = ""
-        authFilePath = ""
-        notes = ""
-        signingInProfile = profile
-    }
-
-    private func addWithExistingFile() {
-        let trimmedName = name.trimmingUnicodeWhitespace
-        let trimmedPath = authFilePath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedName.isEmpty, !trimmedPath.isEmpty else { return }
-        let keywords = ResearchSessionProfile.parseKeywordsCSV(keywordsCSV)
-        let profile = ResearchSessionProfile(
-            id: UUID().uuidString,
-            name: trimmedName,
-            platform: platform,
-            authFilePath: trimmedPath,
-            notes: notes.trimmingCharacters(in: .whitespacesAndNewlines),
-            assignedKeywords: keywords
-        )
-        profiles.append(profile)
-        ResearchSessionStore.saveProfiles(profiles)
-        name = ""
-        keywordsCSV = ""
-        authFilePath = ""
-        notes = ""
+    private func add(importingFile: Bool) {
+        do {
+            let added = try draft.add(for: platform, importingFile: importingFile)
+            reloadProfiles()
+            if !importingFile { signingInProfile = added }
+        } catch { errorMessage = error.localizedDescription }
     }
 
     private func pickFile() {
@@ -1613,7 +1631,7 @@ struct ResearchSessionManagerSheet: View {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let url = panel.url {
-            authFilePath = url.path
+            draft.authFilePath = url.path
         }
     }
 }

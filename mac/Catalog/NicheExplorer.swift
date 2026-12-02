@@ -1262,7 +1262,7 @@ struct NicheExplorerView: View {
            let id = activeSessionID,
            let manual = sessionProfiles.first(where: { $0.id == id && $0.platform == platform }) {
             let source: SessionResolutionSource = .manualOverride(manual.name)
-            return .resolve(manual, credentials: manual.loadHeaderValue(), source: source, now: Date())
+            return .resolve(manual, credentials: manual.sessionExpired ? nil : manual.loadHeaderValue(), source: source, now: Date())
         }
         return ResearchSessionStore.resolveSession(
             forPlatform: platform,
@@ -1662,7 +1662,7 @@ struct NicheExplorerView: View {
                             platform: platformFilter,
                             profiles: sessionProfiles,
                             activeProfileID: $activeSessionID,
-                            autoResolved: resolvedSession(for: platformFilter),
+                            autoProfile: ResearchSessionStore.resolveProfile(forPlatform: platformFilter, term: query, fallbackToActive: false).profile,
                             onManage: { showSessionSheet = true }
                         )
                     }
@@ -3375,7 +3375,7 @@ enum FirecrawlLocalScraper {
         case valid
         case expired
 
-        func apply(to profile: ResearchSessionProfile, defaults: UserDefaults = .standard) {
+        @MainActor func apply(to profile: ResearchSessionProfile, defaults: UserDefaults = .standard) {
             switch self {
             case .notApplicable: break
             case .valid: ResearchSessionStore.markSessionExpired(profileID: profile.id, matching: profile, expired: false, defaults: defaults)

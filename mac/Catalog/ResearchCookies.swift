@@ -25,15 +25,28 @@ enum ResearchCookies {
         return hasLogin ? header : nil
     }
 
+    static func usableForResearch(_ credentials: String?, platform: Platform, at now: Date) -> Bool {
+        let search = platform == .youtube ? "https://www.youtube.com/results" : "https://www.tiktok.com/search/video"
+        return authenticatedHeader(credentials, for: URL(string: search), now: now) != nil
+    }
+
     /// Netscape format retains host-only and path rules and is also understood by yt-dlp.
     static func jar(_ cookies: [HTTPCookie], platform: Platform) -> String? {
         let rows = cookies.compactMap { cookie -> String? in
             guard belongs(cookie.domain, to: platform) else { return nil }
             let domain = cookie.domain.lowercased()
+            let expiry: Int64
+            if let date = cookie.expiresDate {
+                // Netscape reserves zero for a cookie without an expiry.
+                guard let seconds = Int64(exactly: date.timeIntervalSince1970.rounded(.down)), seconds != 0 else { return nil }
+                expiry = seconds
+            } else {
+                expiry = 0
+            }
             let fields = [(cookie.isHTTPOnly ? "#HttpOnly_" : "") + domain,
                           domain.hasPrefix(".") ? "TRUE" : "FALSE", cookie.path,
                           cookie.isSecure ? "TRUE" : "FALSE",
-                          String(cookie.expiresDate.map { Int64($0.timeIntervalSince1970) } ?? 0),
+                          String(expiry),
                           cookie.name, cookie.value]
             guard fields.allSatisfy({ $0.rangeOfCharacter(from: .controlCharacters) == nil }) else { return nil }
             return fields.joined(separator: "\t")

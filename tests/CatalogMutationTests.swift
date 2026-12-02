@@ -86,7 +86,7 @@ extension CatalogTests {
         let prefs = UserDefaults(suiteName: suite)!
         defer { prefs.removePersistentDomain(forName: suite) }
         let old = ResearchSessionProfile(id: "research", name: "Research", platform: .tiktok, authFilePath: "old", lastSignedInAt: 100)
-        let new = old.withSignedIn(cookieFilePath: "new", at: Date(timeIntervalSince1970: 200))
+        let new = old.withSignedIn(cookieFilePath: "new", at: Date(timeIntervalSince1970: 200), revision: UUID())
         ResearchSessionStore.saveProfiles([new], defaults: prefs)
         FirecrawlLocalScraper.TikTokSessionHealth.expired.apply(to: old, defaults: prefs)
         try expectEqual(ResearchSessionStore.loadProfiles(defaults: prefs), [new])
@@ -6260,16 +6260,20 @@ extension CatalogTests {
         try expectEqual(AdTopics.retainedTopic("coffee", on: .tiktok, in: [tea, organic]), nil)
     }
 
-    static func testAdBrowseActiveSessions() throws {
+    @MainActor static func testAdBrowseActiveSessions() throws {
         let suite = UUID().uuidString
         let defaults = try require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        ResearchSessionStore.setActiveProfileID("yt", for: .youtube, defaults: defaults)
-        ResearchSessionStore.setActiveProfileID("tt", for: .tiktok, defaults: defaults)
+        ResearchSessionStore.saveProfiles([
+            ResearchSessionProfile(id: "yt", name: "YT", platform: .youtube, authFilePath: ""),
+            ResearchSessionProfile(id: "tt", name: "TT", platform: .tiktok, authFilePath: "")
+        ], defaults: defaults)
+        try ResearchSessionStore.setActiveProfileID("yt", for: .youtube, defaults: defaults)
+        try ResearchSessionStore.setActiveProfileID("tt", for: .tiktok, defaults: defaults)
         let selections = ResearchSessionStore.activeProfileIDs(defaults: defaults)
         try expectEqual(selections[.youtube], "yt")
         try expectEqual(selections[.tiktok], "tt")
-        ResearchSessionStore.setActiveProfileID(nil, for: .youtube, defaults: defaults)
+        try ResearchSessionStore.setActiveProfileID(nil, for: .youtube, defaults: defaults)
         try expectEqual(ResearchSessionStore.activeProfileIDs(defaults: defaults), [.tiktok: "tt"])
     }
 
@@ -6363,8 +6367,8 @@ extension CatalogTests {
         }
         let yt = try profile("Studio", .youtube), tt = try profile("Work", .tiktok)
         ResearchSessionStore.saveProfiles([yt, tt.withExpired(true)], defaults: defaults)
-        ResearchSessionStore.setActiveProfileID(yt.id, for: .youtube, defaults: defaults)
-        ResearchSessionStore.setActiveProfileID(tt.id, for: .tiktok, defaults: defaults)
+        try ResearchSessionStore.setActiveProfileID(yt.id, for: .youtube, defaults: defaults)
+        try ResearchSessionStore.setActiveProfileID(tt.id, for: .tiktok, defaults: defaults)
         let coordinator = AdExplorerCoordinator()
         let draftURL = "https://www.tiktok.com/@author/video/123", draftTopic = "coffee"
         var sent: [MediaDownloadCommand] = []
@@ -6389,7 +6393,7 @@ extension CatalogTests {
         await (try require(submit())).value
         try expectEqual(sent, [MediaDownloadCommand(bucket: .ad, url: draftURL, topic: draftTopic, handle: nil,
                                                   credential: MediaDownloadCredential(path: tt.authFilePath, label: "Work"))])
-        ResearchSessionStore.setActiveProfileID(nil, for: .youtube, defaults: defaults)
+        try ResearchSessionStore.setActiveProfileID(nil, for: .youtube, defaults: defaults)
         try ResearchSessionStore.setAssignedProfileID(yt.id, forTopic: "coffee", platform: .youtube, defaults: defaults)
         func resolve(_ platform: Platform, _ topic: String?) throws -> MediaDownloadCredential? {
             try MediaDownloadCredential.resolve(platform: platform, topic: topic, creatorID: nil,
@@ -6397,7 +6401,7 @@ extension CatalogTests {
         }
         try expectEqual(try resolve(.youtube, "coffee")?.label, "Studio")
         try expectEqual(try resolve(.youtube, nil), nil)
-        ResearchSessionStore.setActiveProfileID(nil, for: .tiktok, defaults: defaults)
+        try ResearchSessionStore.setActiveProfileID(nil, for: .tiktok, defaults: defaults)
         try expectEqual(try resolve(.tiktok, nil), MediaDownloadCredential(path: tt.authFilePath, label: nil))
     }
 
@@ -6542,7 +6546,7 @@ extension CatalogTests {
             }
             let owner = profile("Owner"), topic = profile("Topic"), active = profile("Active")
             ResearchSessionStore.saveProfiles([owner, topic, active], defaults: defaults)
-            ResearchSessionStore.setActiveProfileID(active.id, for: post.platform, defaults: defaults)
+            try ResearchSessionStore.setActiveProfileID(active.id, for: post.platform, defaults: defaults)
             try expectEqual(try command(post).credential?.label, active.name)
             try ResearchSessionStore.setAssignedProfileID(topic.id, forTopic: "tea", platform: post.platform, defaults: defaults)
             try expectEqual(try command(post).credential?.label, topic.name)

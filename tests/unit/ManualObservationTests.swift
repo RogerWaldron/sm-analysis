@@ -271,6 +271,7 @@ extension CatalogTests {
             let defaults = try require(UserDefaults(suiteName: suite))
             defer { defaults.removePersistentDomain(forName: suite) }
             for (key, profile) in [("tea", "A"), (marked, "B")] {
+                try ResearchSessionStore.addProfile(ResearchSessionProfile(id: profile, name: profile, platform: .tiktok, authFilePath: ""), defaults: defaults)
                 try ResearchSessionStore.setAssignedProfileID(profile, forTopic: key, platform: .tiktok, defaults: defaults)
             }
             try expectEqual(ResearchSessionStore.allTopicAssignments(for: .tiktok, defaults: defaults), ["tea": "A", marked: "B"])

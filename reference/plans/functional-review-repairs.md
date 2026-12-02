@@ -1122,3 +1122,19 @@ FP-720 verification amendment. Foundation Process normalizes argument strings on
 | FP-739 | Distinguish a missing assignment map from an invalid one at the mutation boundary. Present the failure and preserve original bytes. | Attempt set and clear on malformed data and wrong-type preferences for both maps. Recover and edit a valid map while preserving neighboring entries. |
 | FP-740 | Use one scope-aware query for saved suggestions and resolve the opening platform from evidence in that scope. | Store separate topics that Foundation folds together. Test both platforms, session isolation, a reversed topic and a tie that retains the user's selection. |
 | FP-741 | Use profile metadata to choose historical catalog scopes, leaving current sign-in checks at execution. | Remove a synthetic credential file, reopen the assigned topic scope, check its historical data and the separate sign-in outcome. |
+
+## Research profile management at 0dd60d2
+
+| Finding | Repair | Verification |
+| --- | --- | --- |
+| FP-742 | Decode existing profile preferences strictly before mutations. Surface errors and reset the form only after a committed add. | Attempt creation with malformed JSON and a wrong-type value, then retry against a valid list. |
+| FP-743 | Read current profiles for each command. Address keyword edits, sign-in and deletion by identity. Compare the captured credential revision before publishing a replacement. | Interleave changes from two manager snapshots and a health update. Check the persisted list and old credential after rejected sign-in. |
+| FP-744 | Prepare both assignment maps, current default decision and profile data before applying deletion. Publish once and return committed manager state. | Reject malformed maps without side effects, then delete with matching and nonmatching defaults and inspect all preference keys. |
+| FP-745 | Apply the existing SessionDataScope account key when admitting same-platform profile names. | Try case, whitespace and accent equivalents, a distinct name and the same name on a different platform. |
+| FP-746 | Validate imported credentials against the exact selected path and reuse it for execution. | Choose between adjacent file names differing by a trailing space, then resolve and inspect which fixture is used. |
+| FP-747 | Share search eligibility between import, captured jars, manager and execution. Encode only representable cookie expirations, keeping epoch zero distinct from an undated cookie. | Test manual and automatic eligibility, missing, expired, boundary, unrelated and valid cookies, and retention of the working profile after failure. |
+| FP-748 | Serialize WebKit reads per sheet, close capture at commit or dismissal, and preserve manual retry after rejection. Wire actual representable teardown. | Deliver overlapping triggers, failures, retries, duplicate replies and a delayed reply after close through the production capture handler. |
+| FP-749 | Share private atomic file publication with the existing key writer. Only acknowledge after publication succeeds. | Inspect final mode and replacement bytes, induce publication failure and check cleanup. |
+| FP-750 | Preserve UUID destinations and use a stable digest namespace for legacy IDs. Keep existing stored paths readable. | Write distinct legacy IDs including unsafe separators and punctuation-only IDs. Check paths, round trips and original UUID compatibility. |
+
+Follow-up found during verification. For FP-751, check platform and profile identity at the three preference writers. Test stale and wrong-platform selections, the current default and both assignments, and clearing. For FP-743, persist an optional sign-in revision for fresh captures, retain compatibility with existing profiles, and deliver stale health and sign-in callbacks after two same-time captures. For FP-749, establish the private file mode on the open descriptor before writing any bytes.
