@@ -2349,3 +2349,27 @@ FP-577 through FP-579 used `rw-function-composition` to trace prerequisites and 
 A separate end-to-end check connected the production Swift listing code to the CLI with a local transport and a seeded SQLite catalog. Each of six rejected imports preserved the original member, stored check time, observation history and byte-for-byte offline index. The cases covered a failed continuation, HTTP 206 and 202, underflowed status and continuation fields, and a rounded cursor.
 
 The production playlist helper built. The final repository check passed the playlist probe, 125 Rust integration tests and 294 Swift catalog tests. All nine Rust unit tests passed separately.
+
+## Playlist item numbers at 8b5b2d4
+
+Trace the item identity, Save decision and catalog observation from local provider bytes through list and prepare. Check whether the helper can use evidence that lost precision during decoding.
+
+| Finding | Evidence at 8b5b2d4 and proposed repair |
+| --- | --- |
+| FP-581 | List and prepare compare the post and playlist IDs after converting an NSNumber to text. Foundation turns the JSON post ID `9007199254740993.0` into "9007199254740992" and the playlist ID `151.00000000000001` into "151". That can merge two posts, select the wrong offer or accept an entry for an unconfirmed playlist. Apply the existing discrete-number rule before converting either identity, including the preliminary lookup in prepare. [Identity validation](../../../mac/Playlist/TikTokPlaylist.swift#L273) |
+| FP-582 | For `1e-400`, Foundation reports both equality with zero and a string value of "0". The restriction check and the creator download setting each take that as permission to Save. Reject floating-point evidence at both checks. Keep absence, Boolean false and the accepted integer and text spellings distinct according to each field's existing contract. [Save decision](../../../mac/Playlist/TikTokPlaylist.swift#L263) |
+| FP-583 | The count and publication-time reader uses Int64(exactly:) after Foundation has converted the input. On the host it returned 9007199254740992 for `9007199254740993.0` and 1 for `1.00000000000000001`. An invented count can displace an exact legacy statistic. A rounded timestamp can reach the observation record. Admit discrete integers and integer text, then retain the current field-specific range checks and fallback. [Observation projection](../../../mac/Playlist/TikTokPlaylist.swift#L284) |
+
+The primary specialist for these findings is `rw-total-functions`. A full list needs every identity before the CLI may replace membership. Prepare needs only its selected identity and Save evidence. Unknown measurements are optional in the helper's JSON output and in Rust's observation model. Neither timestamp validity relative to the check time nor catalog transaction ownership needs to move into the helper. The Foundation conversions above used literal JSON bytes on the host. Public-entry verification follows the repair plan.
+
+| Finding | Verified behavior after repair |
+| --- | --- |
+| FP-581 · Closed | On 8b5b2d4 the rounded post ID displaced the genuine row and prepare returned its wrong media URL. With the shared number check, list rejects that response and prepare selects the genuine row's URL. Both operations reject the rounded playlist ID. The unsigned 64-bit maximum and a larger ID supplied as a digit string retain their exact spelling. |
+| FP-582 · Closed | The original helper offered Save on all five fixture posts. List and prepare now agree that only the explicit control row is eligible. Each of the three restriction fields and the creator setting was exercised independently. |
+| FP-583 · Closed | The original fixture produced 9007199254740992 likes, zero comments and a publication time of one. The helper now uses the fallback of 17 likes and leaves the comments and time unknown. Exact zero shares, the signed 64-bit maximum for views and a genuine publication time survive. |
+
+The change extends the existing page policy to individual items. Integer JSON numbers, digit-string IDs and accepted text spellings retain their field-specific meanings. Numeric fields represented as floating point by Foundation, including integral-looking decimals, cannot establish integer evidence. [Number validation](../../../mac/Playlist/TikTokPlaylist.swift#L104) · [Public-entry regressions](../../../tests/PlaylistProbe.swift#L355)
+
+A separate local transport drove the production helper code and CLI importer against a temporary SQLite catalog. Two rejected refreshes retained their previous member. Fresh imports stored the five expected Save flags and the exact, fallback and absent metrics checked above. The provider fixtures were synthetic. The production helper built and the playlist probe passed.
+
+The full repository check also passed all 125 Rust integration tests and all 294 Swift catalog tests.

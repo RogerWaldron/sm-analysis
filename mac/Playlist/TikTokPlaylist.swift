@@ -100,33 +100,34 @@ private struct PlaylistPage {
   }
 }
 
+// JSONSerialization may already have rounded a floating-point token to an integer.
+private func discreteNumber(_ value: Any?) -> NSNumber? {
+  guard let number = value as? NSNumber,
+    CFGetTypeID(number) == CFBooleanGetTypeID() || !CFNumberIsFloatType(number)
+  else { return nil }
+  return number
+}
+
 private func restrictionIsClear(_ value: Any?) -> Bool {
   guard let value else { return true }
-  if let number = value as? NSNumber { return number == 0 }
+  if let number = discreteNumber(value) { return number == 0 }
   if let text = value as? String { return text == "0" || text.lowercased() == "false" }
   return false
 }
 
 private func stringValue(_ value: Any?) -> String? {
   if let text = value as? String { return text }
-  guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+  guard let number = discreteNumber(value), CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
   return number.stringValue
-}
-
-// JSONSerialization can round a floating-point token before it reaches the page controls.
-private func discretePageControl(_ value: Any?) -> Any? {
-  if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
-    CFNumberIsFloatType(number) { return nil }
-  return value
 }
 
 private func hasSuccessfulListingStatus(_ object: Fields) -> Bool {
   let statuses = ["statusCode", "status_code"].compactMap { object[$0] }
-  return !statuses.isEmpty && statuses.allSatisfy { stringValue(discretePageControl($0)) == "0" }
+  return !statuses.isEmpty && statuses.allSatisfy { stringValue($0) == "0" }
 }
 
 private func nonnegativeInteger(_ raw: Any?) -> Int64? {
-  if let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+  if let number = discreteNumber(raw), CFGetTypeID(number) != CFBooleanGetTypeID(),
     let value = Int64(exactly: number), value >= 0 { return value }
   guard let text = raw as? String,
     let value = Int64(text.trimmingCharacters(in: .whitespacesAndNewlines)), value >= 0
@@ -256,8 +257,8 @@ struct TikTokPlaylist {
     else {
       throw PlaylistError("TikTok did not return a public playlist listing for @\(link.channel).")
     }
-    return PlaylistPage(items: items, hasMore: discretePageControl(object["hasMore"]) as? Bool,
-                        cursor: stringValue(discretePageControl(object["cursor"])))
+    return PlaylistPage(items: items, hasMore: discreteNumber(object["hasMore"]) as? Bool,
+                        cursor: stringValue(object["cursor"]))
   }
 
   private func downloadURL(_ item: Fields) -> URL? {

@@ -76,6 +76,40 @@ private enum PageScenario: String {
   }
 }
 
+// Keep numeric tokens in their wire spelling until the production JSON decoder sees them.
+private func itemNumberPage(_ mix: String) -> Data? {
+  let rows: [String]
+  switch mix {
+  case "150":
+    rows = [
+      #"{"id":9007199254740993.0,"author":{"uniqueId":"example","downloadSetting":0},"video":{"downloadAddr":"https://media.tiktok.com/wrong"}}"#,
+      #"{"id":9007199254740992,"author":{"uniqueId":"example","downloadSetting":0},"video":{"downloadAddr":"https://media.tiktok.com/right"}}"#,
+    ]
+  case "151":
+    rows = [#"{"id":"1","playlistId":151.00000000000001,"author":{"uniqueId":"example"}}"#]
+  case "152":
+    let restrictions = ["privateItem", "isProhibited", "secret"].enumerated().map { index, key in
+      #"{"id":"\#(index + 1)","\#(key)":1e-400,"author":{"uniqueId":"example","downloadSetting":0},"video":{"downloadAddr":"https://media.tiktok.com/movie"}}"#
+    }
+    rows = restrictions + [
+      #"{"id":"4","author":{"uniqueId":"example","downloadSetting":1e-400},"video":{"downloadAddr":"https://media.tiktok.com/movie"}}"#,
+      #"{"id":"5","privateItem":false,"author":{"uniqueId":"example","downloadSetting":0},"video":{"downloadAddr":"https://media.tiktok.com/movie"}}"#,
+    ]
+  case "153":
+    rows = [
+      #"""
+      {"id":18446744073709551615,"playlistId":153,"author":{"uniqueId":"example"},
+       "createTime":1.00000000000000001,
+       "statsV2":{"diggCount":9007199254740993.0,"commentCount":1e-400,"shareCount":0,"playCount":9223372036854775807},
+       "stats":{"diggCount":"17"}}
+      """#,
+      #"{"id":"00018446744073709551616","author":{"uniqueId":"example"},"createTime":100}"#,
+    ]
+  default: return nil
+  }
+  return Data(#"{"statusCode":0,"hasMore":false,"itemList":[\#(rows.joined(separator: ","))]}"#.utf8)
+}
+
 private let timedVTT = Data("""
   \u{FEFF}WEBVTT\tEnglish
 
@@ -144,6 +178,10 @@ private final class Transport: URLProtocol, @unchecked Sendable {
       case "/api/mix/item_list", "/api/mix/item_list/":
         let query = URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!
         let mix = query.first { $0.name == "mixId" }!.value!
+        if let page = itemNumberPage(mix) {
+          data = page
+          break
+        }
         if let scenario = PageScenario(rawValue: mix) {
           let cursor = query.first { $0.name == "cursor" }!.value!
           let (code, body) = try scenario.response(cursor: cursor)
@@ -314,6 +352,38 @@ private func checkSaveAvailability(configuration: URLSessionConfiguration, direc
   }
 }
 
+private func checkItemNumbers(configuration: URLSessionConfiguration, directory: URL) async throws {
+  func client(_ mix: String) throws -> TikTokPlaylist {
+    try TikTokPlaylist("https://www.tiktok.com/@example/playlist/Example-" + mix, configuration: configuration)
+  }
+  for mix in ["150", "151"] {
+    do {
+      _ = try await client(mix).list()
+      preconditionFailure("Listing accepted a rounded identity")
+    } catch let error as PlaylistError { precondition(error.message.contains("unexpected post ID")) }
+  }
+  let selected = try await client("150").prepare(post: "9007199254740992", cursor: "0", directory: directory)
+  precondition(selected.downloadURL?.absoluteString == "https://media.tiktok.com/right")
+  do {
+    _ = try await client("151").prepare(post: "1", cursor: "0", directory: directory)
+    preconditionFailure("Selection accepted a rounded playlist ID")
+  } catch let error as PlaylistError { precondition(error.message.contains("unexpected post ID")) }
+
+  let offers = try client("152")
+  let listing = try await offers.list()
+  precondition(listing.entries.map(\.saveAvailable) == [false, false, false, false, true])
+  for entry in listing.entries {
+    let prepared = try await offers.prepare(post: entry.post.postId, cursor: entry.cursor, directory: directory)
+    precondition((prepared.downloadURL != nil) == entry.saveAvailable)
+  }
+
+  let metrics = try await client("153").list()
+  precondition(metrics.entries.map(\.post.postId) == ["18446744073709551615", "00018446744073709551616"])
+  let first = metrics.entries[0].post
+  precondition(first.likes == 17 && first.comments == nil && first.shares == 0 && first.views == Int64.max)
+  precondition(first.publishedAt == nil && metrics.entries[1].post.publishedAt == 100)
+}
+
 private func checkPageResponses(configuration: URLSessionConfiguration, directory: URL) async throws {
   func client(_ scenario: PageScenario) throws -> TikTokPlaylist {
     try TikTokPlaylist("https://www.tiktok.com/@example/playlist/Example-" + scenario.rawValue, configuration: configuration)
@@ -464,6 +534,7 @@ private func checkCaptionPreparation(configuration: URLSessionConfiguration, roo
     defer { try? FileManager.default.removeItem(at: dir) }
     try await checkSaveAvailability(configuration: cfg, directory: dir)
     try await checkPageResponses(configuration: cfg, directory: dir)
+    try await checkItemNumbers(configuration: cfg, directory: dir)
     try checkCueParsing()
     try await checkCaptionPreparation(configuration: cfg, root: dir)
     let blocked = try await client.prepare(post: "30", cursor: "0", directory: dir)

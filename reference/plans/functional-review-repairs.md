@@ -792,3 +792,13 @@ Run the playlist probe, the CLI tests and the production helper build.
 Run the playlist probe and Rust regression against the original behavior, then verify the production helper and repository checks after repair.
 
 FP-580 extends the page-boundary checks. Preserve discrete Boolean, integer and string encodings according to each field's contract. Reject floating-point controls that Foundation may already have rounded. Exercise underflow in status and continuation, a rounded page cursor, and successful integer and textual continuations. Keep the selected-post operation independent of unused continuation evidence.
+
+## Playlist item numbers at 8b5b2d4
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-581 | Share discrete ID conversion between list and prepare. Put a rounded ID before a genuine post with the same apparent ID and different media. Check list rejection, selection of the genuine post, rejection of a rounded playlist ID and preservation of large exact IDs. |
+| FP-582 | Require trustworthy zero evidence in the creator setting and each supplied restriction. Test each independently with underflowed JSON and compare list availability with the URL returned by prepare. |
+| FP-583 | Filter floating-point measurements before Int64 conversion. Test preferred and fallback counts, an absent fallback, an invalid publication time, and exact signed-integer boundaries. |
+
+Use literal JSON responses with the production helper and local URL transport. Compare the fixtures with the baseline, then build the helper and run the playlist regression suite.
