@@ -867,3 +867,13 @@ Verify the repaired paths with local provider fixtures, temporary SQLite catalog
 | FP-606 | Reuse the primary search traversal for channel and refinement renderers. Compare the ordered projections from active search assignments. Verify retained, replaced and cleared rows by refreshing a seeded SQLite catalog with sidebar content, malformed or null data, conflicting assignments and explicit empty primary results. |
 | FP-607 | Validate complete YouTube profile URLs on the rendered fallback. Check foreign, nested and truncated paths, relative and mobile links, duplicates, order and the ten-creator limit. Check that page-wide links cannot augment structured results or override explicit desktop and mobile channel cards. Cover incomplete and conflicting rendered cards. |
 | FP-608 | Resolve identity from the channel’s own endpoints and explicit handle labels. Require agreement, preserve complete title and description text and use the existing subscriber count rules. Exercise missing and conflicting identity and persist a valid card with split text and a measured zero. |
+
+## Creator follower refresh at 7999795
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-609 | Validate handles before either request, require a complete direct profile response and check supplied final profile URLs including the Firecrawl target metadata. Test wrong-account redirects, valid host aliases, unsupported routes, partial status and Content-Range. |
+| FP-610 | Decode YouTube subscriber counts from the requested channel header or a complete standalone measurement. Check explicit owner information and agreement across sources. Verify retention and replacement against a seeded catalog. |
+| FP-611 | Decode active TikTok profile payloads by user and exact numeric type. Use only profile-owned or standalone fallback counts. Test recommendations, wrong users, failed responses, malformed numbers, zero and string counts through both transports. |
+| FP-612 | Separate cancellation from recoverable TikTok failure. Check request count and whether the prior measurement changes for Swift cancellation, URL cancellation and timeout. |
+| FP-613 | Parse the decimal digits and unit scale without rounding. Exercise fractional people, exact compact values, overflow and the 64-bit boundary through the profile refresh. |

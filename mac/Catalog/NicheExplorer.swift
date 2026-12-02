@@ -2845,6 +2845,15 @@ enum FirecrawlLocalScraper {
         let markdown: String
         let html: String
         let links: [String]
+        // Each supplied location is retained, including a malformed one that cannot confirm identity.
+        let reportedURLs: [URL?]
+
+        init(markdown: String, html: String, links: [String], reportedURLs: [URL?] = []) {
+            self.markdown = markdown
+            self.html = html
+            self.links = links
+            self.reportedURLs = reportedURLs
+        }
 
         enum ResultKind: String {
             case videos, users, suggestions, channels
@@ -2994,7 +3003,8 @@ enum FirecrawlLocalScraper {
             }
         }
         let body = root["data"] as? [String: Any] ?? root
-        if let raw = (body["metadata"] as? [String: Any])?["statusCode"] {
+        let metadata = body["metadata"] as? [String: Any]
+        if let raw = metadata?["statusCode"] {
             guard let status = exactCount(raw) else { throw FirecrawlError.invalidResponse("Invalid scraped page status.") }
             guard status == 200 || status == 203 else { throw FirecrawlError.apiError("Scraped page returned HTTP \(status).") }
         }
@@ -3006,7 +3016,10 @@ enum FirecrawlLocalScraper {
         guard !markdown.isEmpty || !html.isEmpty || !links.isEmpty else {
             throw FirecrawlError.invalidResponse("Firecrawl returned a page without content.")
         }
-        return PageResult(markdown: markdown, html: html, links: links)
+        let reportedURLs = ["url", "sourceURL"].compactMap { metadata?[$0] }.map { raw in
+            (raw as? String).flatMap(URL.init(string:))
+        }
+        return PageResult(markdown: markdown, html: html, links: links, reportedURLs: reportedURLs)
     }
 
     private static func rejectedScrapeActions(status: Int, data: Data) -> Bool {
@@ -3779,6 +3792,99 @@ enum FirecrawlLocalScraper {
                let count = AnalyticsCore.videoViewCount(in: String(token.1), acceptsBareCount: true) { return count }
         }
         return nil
+    }
+
+    static func profileFollowerCount(html: String, markdown: String, handle: CreatorHandle) -> Int? {
+        typealias Object = [String: Any]
+        let document = html.trimmingCharacters(in: .whitespacesAndNewlines)
+        let standalone = document.isEmpty ? markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+            : (document.hasPrefix("{") ? document : CatalogHTML.preformattedDocument(in: html))
+        let blobs: [String]
+        if let standalone, standalone.hasPrefix("{") { blobs = [standalone] }
+        else { blobs = extractEmbeddedJSONBlobs(from: html) }
+        var counts = Set<Int>()
+        func collect(_ record: Object) -> Bool {
+            guard successfulEnvelope(record), let user = record["user"] as? Object,
+                  (user["uniqueId"] as? String)?.lowercased() == handle.canonical else { return false }
+            var found = false
+            for case let raw? in [record["stats"], record["statsV2"]] {
+                guard let stats = raw as? Object else { return false }
+                if let field = stats["followerCount"] {
+                    guard let count = exactCount(field) else { return false }
+                    counts.insert(count)
+                    found = true
+                }
+            }
+            return found
+        }
+        for blob in blobs {
+            guard let value = try? JSONSerialization.jsonObject(with: Data(blob.utf8)) else { return nil }
+            guard let root = value as? Object else { continue }
+            guard successfulEnvelope(root) else { return nil }
+            if standalone?.hasPrefix("{") == true, root.count == 1, let field = root["followerCount"] { return exactCount(field) }
+            if let scope = root["__DEFAULT_SCOPE__"] as? Object, let detail = scope["webapp.user-detail"] {
+                guard successfulEnvelope(scope), let detail = detail as? Object, successfulEnvelope(detail),
+                      let record = detail["userInfo"] as? Object, collect(record) else { return nil }
+            }
+            if let raw = root["userInfo"] {
+                guard let record = raw as? Object, collect(record) else { return nil }
+            }
+            if let raw = root["UserModule"] {
+                guard let module = raw as? Object, successfulEnvelope(module),
+                      let users = module["users"] as? Object, let stats = module["stats"] as? Object else { return nil }
+                var found = false
+                for (key, rawUser) in users {
+                    guard let user = rawUser as? Object, let name = user["uniqueId"] as? String,
+                          name.lowercased() == handle.canonical else { continue }
+                    guard let rawStats = stats[key], collect(["user": user, "stats": rawStats]) else { return nil }
+                    found = true
+                }
+                guard found else { return nil }
+            }
+        }
+        if standalone?.hasPrefix("{") == true { return counts.count == 1 ? counts.first : nil }
+
+        var ownerLabels: [String] = [], countLabels: [String] = []
+        var field: (tag: String, depth: Int, isOwner: Bool, text: String)?
+        var overlappingFields = false
+        CatalogHTML.visitPageElements(in: html) { element in
+            switch element {
+            case let .tag(name, attributes, _):
+                if let current = field, name == "/" + current.tag {
+                    if current.depth == 1 {
+                        let label = current.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if current.isOwner { ownerLabels.append(label) } else { countLabels.append(label) }
+                        field = nil
+                    } else { field?.depth -= 1 }
+                } else if let role = CatalogHTML.attributes(in: attributes)["data-e2e"], ["user-title", "followers-count"].contains(role) {
+                    if field != nil { overlappingFields = true; return true }
+                    field = (name, 1, role == "user-title", "")
+                } else if name == field?.tag { field?.depth += 1 }
+            case let .text(text):
+                field?.text += text
+            default: break
+            }
+            return false
+        }
+        if overlappingFields || field != nil { return nil }
+        if !ownerLabels.isEmpty || !countLabels.isEmpty {
+            guard (!ownerLabels.isEmpty || !counts.isEmpty),
+                  ownerLabels.allSatisfy({ $0.trimmingPrefix("@").lowercased() == handle.canonical }) else { return nil }
+            for label in countLabels {
+                guard let count = Library.parseCompactFollowerCount(label, for: .tiktok) else { return nil }
+                counts.insert(count)
+            }
+        } else if counts.isEmpty {
+            guard blobs.isEmpty else { return nil }
+            for raw in [markdown, standalone ?? document] {
+                let label = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if label.isEmpty { continue }
+                guard label.hasSuffix(" followers") || label.hasSuffix(" follower"),
+                      let count = Library.parseCompactFollowerCount(label) else { return nil }
+                counts.insert(count)
+            }
+        }
+        return counts.count == 1 ? counts.first : nil
     }
 
     private static func extractEmbeddedJSONBlobs(from html: String) -> [String] {

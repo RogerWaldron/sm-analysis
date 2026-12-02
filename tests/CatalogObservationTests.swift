@@ -1580,3 +1580,136 @@ extension CatalogTests {
         }
     }
 }
+
+private let followerAccount = CreatorHandle("alice")
+
+private func followerLoader(_ body: String, status: Int = 200, finalURL: URL? = nil,
+                            headers: [String: String] = [:], fallback: HTTPDataLoader? = nil) -> HTTPDataLoader {
+    { request in
+        let url = try require(request.url)
+        if request.httpMethod == "POST" {
+            guard let fallback else { throw URLError(.resourceUnavailable) }
+            return try await fallback(request)
+        }
+        let response = HTTPURLResponse(url: finalURL ?? url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
+        return (Data(body.utf8), response)
+    }
+}
+
+private func followerMeasurement(_ platform: Platform, _ loader: @escaping HTTPDataLoader) async -> Int? {
+    await YouTubeLocalScraper.fetchCreatorFollowers(platform: platform, handles: [followerAccount],
+        localBaseURL: "http://fixture.invalid", httpLoader: loader)[followerAccount]
+}
+
+@MainActor private func checkFollowerWrites(_ platform: Platform, cases: [(HTTPDataLoader, Int?)]) async throws {
+    try await withCatalog { _, runner in
+        let suite = UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var previous = 91
+        _ = try await CatalogClient.setFollowersBatch(platform: platform, counts: [followerAccount: previous], runner: runner)
+        for (loader, expected) in cases {
+            let store = CatalogStore(cliRunner: runner, httpLoader: loader, defaults: defaults)
+            let written = try await store.fetchAndSaveFollowers(platform: platform, handles: [followerAccount])
+            try expectEqual(written, expected == nil ? 0 : 1)
+            previous = expected ?? previous
+            let library = try await CatalogClient.fetchLibrary(runner: runner)
+            try expectEqual(library.followerCount(platform: platform, handle: followerAccount), previous)
+        }
+    }
+}
+
+extension CatalogTests {
+    static func testFollowerResponseIdentity() async throws {
+        for platform in Platform.allCases {
+            let host = platform == .youtube ? "youtube.com" : "tiktok.com"
+            let body = platform == .youtube ? #"{"subscriberCountText":{"simpleText":"13 subscribers"}}"# : #"{"followerCount":13}"#
+            for invalid in [followerLoader(body, finalURL: URL(string: "https://www.\(host)/@bob")),
+                            followerLoader(body, status: 206), followerLoader(body, headers: ["Content-Range": "bytes 0-12/18"]),
+                            followerLoader(body, finalURL: URL(string: "https://www.\(host)/@alice/videos"))] {
+                try expectEqual(await followerMeasurement(platform, invalid), nil)
+            }
+            try expectEqual(await followerMeasurement(platform, followerLoader(body, finalURL: URL(string: "https://m.\(host)/@ALICE/"))), 13)
+            let unicode = CreatorHandle("Café")
+            let measurements = await YouTubeLocalScraper.fetchCreatorFollowers(platform: platform, handles: [unicode],
+                localBaseURL: "http://fixture.invalid", httpLoader: followerLoader(body, finalURL: URL(string: "https://m.\(host)/@caf%C3%A9")))
+            try expectEqual(measurements[unicode], 13)
+            let requests = RecordingBox<String>()
+            _ = await YouTubeLocalScraper.fetchCreatorFollowers(platform: platform, handles: [CreatorHandle("alice/video"), CreatorHandle("bob?x=1")],
+                localBaseURL: "http://fixture.invalid", httpLoader: { req in
+                    await requests.append(req.url!.path)
+                    return try await followerLoader(body)(req)
+                })
+            try expectEqual(await requests.snapshot(), [])
+        }
+        let wrongPage: HTTPDataLoader = { req in
+            (Data(#"{"data":{"markdown":"13 followers","metadata":{"url":"https://www.tiktok.com/@bob"}}}"#.utf8), makeHTTPResponse(url: req.url!))
+        }
+        try expectEqual(await followerMeasurement(.tiktok, followerLoader("", status: 503, fallback: wrongPage)), nil)
+    }
+
+    @MainActor static func testYouTubeProfileFollowerWrites() async throws {
+        func header(_ handle: String, _ label: String) -> String {
+            #"<script>var ytInitialData={"header":{"c4TabbedHeaderRenderer":{"channelHandleText":{"simpleText":"@\#(handle)"},"subscriberCountText":{"runs":[{"text":"\#(label)"}]}}}};</script>"#
+        }
+        let modern = #"<script>var ytInitialData={"header":{"pageHeaderRenderer":{"content":{"pageHeaderViewModel":{"metadata":{"contentMetadataViewModel":{"metadataRows":[{"metadataParts":[{"text":{"content":"@alice"}},{"text":{"content":"1.2K subscribers"}}]}]}}}}}}};</script>"#
+        let other = #"<script>var ytInitialData={"contents":[{"channelRenderer":{"subscriberCountText":{"simpleText":"777 subscribers"}}}]};</script>"#
+        try await checkFollowerWrites(.youtube, cases: [
+            (followerLoader(other), nil), (followerLoader(header("bob", "99 subscribers")), nil),
+            (followerLoader("<template>\(header("alice", "800 subscribers"))</template>"), nil),
+            (followerLoader("<p>Help us reach 80 subscribers</p>"), nil),
+            (followerLoader("<a href='/@bob'>80 subscribers</a>"), nil),
+            (followerLoader(header("alice", "80 followers")), nil),
+            (followerLoader("<script>var ytInitialData={oops};</script>" + header("alice", "5 subscribers")), nil),
+            (followerLoader(#"<script>var ytInitialData={"metadata":{"channelMetadataRenderer":{"vanityChannelUrl":"/@bob"}}};</script>"# + header("alice", "5 subscribers")), nil),
+            (followerLoader(header("alice", "5 subscribers") + header("alice", "6 subscribers")), nil),
+            (followerLoader(other + header("ALICE", "0 subscribers")), 0),
+            (followerLoader(modern), 1200)
+        ])
+    }
+
+    @MainActor static func testTikTokProfileFollowerWrites() async throws {
+        func profile(_ name: String, _ count: String) -> String {
+            #"<script type="application/json">{"__DEFAULT_SCOPE__":{"webapp.user-detail":{"statusCode":0,"userInfo":{"user":{"uniqueId":"\#(name)"},"stats":{"followerCount":\#(count)}}}}}</script>"#
+        }
+        let unrelated = #"<script type="application/json">{"recommendation":{"followerCount":777}}</script>"#
+        let legacy = #"{"UserModule":{"users":{"a":{"uniqueId":"alice"},"b":{"uniqueId":"bob"}},"stats":{"b":{"followerCount":999},"a":{"followerCount":"19"}}}}"#
+        let fallback = try metadataLoader(html: profile("alice", "0"))
+        try await checkFollowerWrites(.tiktok, cases: [
+            (followerLoader(profile("alice", "1.5")), nil), (followerLoader(profile("bob", "55")), nil),
+            (followerLoader(profile("alice", "false")), nil), (followerLoader(profile("alice", "5") + profile("alice", "6")), nil),
+            (followerLoader(#"{"statusCode":1,"userInfo":{"user":{"uniqueId":"alice"},"stats":{"followerCount":123}}}"#), nil),
+            (followerLoader("", status: 404, fallback: try metadataLoader(markdown: "My goal is 900 followers")), nil),
+            (followerLoader("<a href='/@bob'>90 followers</a>"), nil),
+            (followerLoader(profile("alice", "5") + "<h2 data-e2e='user-title'>bob</h2>"), nil),
+            (followerLoader("<h2 data-e2e='user-title'>alice</h2><b data-e2e='followers-count'>5 subscribers</b>"), nil),
+            (followerLoader(unrelated + profile("alice", "17")), 17), (followerLoader(legacy), 19),
+            (followerLoader("", status: 503, fallback: fallback), 0),
+            (followerLoader("<h2 data-e2e='user-title'>alice</h2><strong data-e2e='followers-count'><strong>4.2</strong>K</strong>"), 4200)
+        ])
+    }
+
+    @MainActor static func testFollowerFallbackCancellation() async throws {
+        let page = try metadataLoader(markdown: "42 followers")
+        for error in [CancellationError() as any Error, URLError(.cancelled), URLError(.timedOut)] {
+            let calls = RecordingBox<String>()
+            let loader: HTTPDataLoader = { req in
+                await calls.append(req.httpMethod ?? "")
+                if req.httpMethod == "POST" { return try await page(req) }
+                throw error
+            }
+            let retry = (error as? URLError)?.code == .timedOut
+            try await checkFollowerWrites(.tiktok, cases: [(loader, retry ? 42 : nil)])
+            try expectEqual(await calls.snapshot(), retry ? ["GET", "POST"] : ["GET"])
+        }
+    }
+
+    static func testExactFollowerLabels() async throws {
+        for (text, count): (String, Int?) in [("1.5", nil), ("1.0001K", nil), ("1.0000K", 1000), ("42.5K", 42500),
+            ("9007199254740.993K", 9007199254740993), ("9223372036.854775807B", Int.max),
+            ("9223372036.854775808B", nil), ("0", 0)] {
+            let raw = #"{"subscriberCountText":{"simpleText":"\#(text) subscribers"}}"#
+            try expectEqual(await followerMeasurement(.youtube, followerLoader(raw)), count, text)
+        }
+    }
+}

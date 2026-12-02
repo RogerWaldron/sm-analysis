@@ -165,10 +165,20 @@ struct Library: Decodable, Sendable {
         return (Double(views) / Double(followers), followers)
     }
 
-    static func parseCompactFollowerCount(_ raw: String) -> Int? {
+    static func parseCompactFollowerCount(_ raw: String, for platform: Platform? = nil) -> Int? {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard let match = text.wholeMatch(of: /((?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?\s*[kmb]?)(?:\s+(?:followers?|subscribers?))?/) else { return nil }
-        return AnalyticsCore.parseCompactCount(String(match.1), includingZero: true)
+        guard let match = text.wholeMatch(of: /([0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.([0-9]+))?\s*([kmb])?(?:\s+(followers?|subscribers?))?/) else { return nil }
+        if let platform, let unit = match.4, unit.hasPrefix("follower") != (platform == .tiktok) { return nil }
+        let scale = switch match.3 {
+        case "k": 3
+        case "m": 6
+        case "b": 9
+        default: 0
+        }
+        let fraction = match.2 ?? ""
+        guard fraction.dropFirst(scale).allSatisfy({ $0 == "0" }) else { return nil }
+        let whole = match.1.replacingOccurrences(of: ",", with: "")
+        return Int(whole + fraction.prefix(scale) + String(repeating: "0", count: max(0, scale - fraction.count)))
     }
 
     func video(_ key: PostKey, in scope: SessionDataScope) -> Video? {

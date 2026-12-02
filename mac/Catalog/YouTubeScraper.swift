@@ -809,76 +809,101 @@ enum YouTubeLocalScraper {
         authHeader: String? = nil,
         httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async -> [CreatorHandle: Int] {
-        let cleaned = handles.filter { !$0.isPlaceholder }
-        return await concurrentCompactMapValues(cleaned, maxConcurrency: 6) { handle in
-            let count: Int? = switch platform {
-            case .youtube:
-                await fetchYouTubeSubscriberCount(handle: handle, httpLoader: httpLoader)
-            case .tiktok:
-                await fetchTikTokFollowerCount(handle: handle, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
-            }
-            return count
-        }
-    }
-
-    private static func fetchYouTubeSubscriberCount(
-        handle: CreatorHandle,
-        httpLoader: HTTPDataLoader
-    ) async -> Int? {
-        guard let url = Platform.youtube.profileURL(handle: handle) else { return nil }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 7
-        request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
-        request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
-        guard let (data, response) = try? await httpLoader(request),
-              let http = response as? HTTPURLResponse,
-              (200...299).contains(http.statusCode) else { return nil }
-        let html = String(decoding: data, as: UTF8.self)
-        if let m = html.firstMatch(of: /"subscriberCountText"\s*:\s*\{[^}]*"simpleText"\s*:\s*"([^"]+)"/) {
-            if let n = Library.parseCompactFollowerCount(String(m.1)) { return n }
-        }
-        if let m = html.lowercased().firstMatch(of: /"([0-9][0-9.,]*\s*[kmb]?)\s+subscribers"/) {
-            if let n = Library.parseCompactFollowerCount(String(m.1)) { return n }
-        }
-        if let m = html.lowercased().firstMatch(of: /([0-9][0-9.,]*\s*[kmb]?)\s+subscribers/) {
-            if let n = Library.parseCompactFollowerCount(String(m.1)) { return n }
-        }
-        return nil
-    }
-
-    private static func fetchTikTokFollowerCount(
-        handle: CreatorHandle,
-        localBaseURL: String,
-        authHeader: String? = nil,
-        httpLoader: HTTPDataLoader
-    ) async -> Int? {
-        let profileURL = "\(Platform.tiktok.profileBaseURL)\(handle.rawValue)"
-        if let url = URL(string: profileURL) {
-            var request = URLRequest(url: url)
+        return await concurrentCompactMapValues(handles, maxConcurrency: 6) { handle in
+            guard !handle.isPlaceholder, handle.rawValue.wholeMatch(of: /[\p{L}\p{M}\p{N}._·-]+/) != nil,
+                  let profile = platform.profileURL(handle: handle) else { return nil }
+            var request = URLRequest(url: profile)
             request.timeoutInterval = 7
             request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
-            if let authHeader = ResearchCookies.header(authHeader, for: url) {
-                request.setValue(authHeader, forHTTPHeaderField: "Cookie")
+            if platform == .youtube {
+                request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+            } else if let cookie = ResearchCookies.header(authHeader, for: profile) {
+                request.setValue(cookie, forHTTPHeaderField: "Cookie")
             }
-            if let (data, response) = try? await httpLoader(request),
-               let http = response as? HTTPURLResponse,
-               (200...299).contains(http.statusCode) {
-                let html = String(decoding: data, as: UTF8.self)
-                if let m = html.firstMatch(of: /"followerCount"\s*:\s*(\d+)/), let n = Int(m.1) {
-                    return n
+            do {
+                let (data, response) = try await httpLoader(request)
+                if let http = response as? HTTPURLResponse, [200, 203].contains(http.statusCode),
+                   http.value(forHTTPHeaderField: "Content-Range") == nil, let final = http.url,
+                   matchesProfile(final, platform: platform, handle: handle) {
+                    let html = String(decoding: data, as: UTF8.self)
+                    if platform == .youtube { return subscriberCount(in: html, handle: handle) }
+                    if let count = FirecrawlLocalScraper.profileFollowerCount(html: html, markdown: "", handle: handle) { return count }
+                }
+            } catch is CancellationError { return nil }
+            catch let error as URLError where error.code == .cancelled { return nil }
+            catch { /* Recover a TikTok profile through the configured scraper. */ }
+            guard platform == .tiktok, !Task.isCancelled,
+                  let page = try? await FirecrawlLocalScraper.scrapePage(url: profile.absoluteString, localBaseURL: localBaseURL,
+                      authHeader: authHeader, httpLoader: httpLoader),
+                  page.reportedURLs.allSatisfy({ matchesProfile($0, platform: platform, handle: handle) }) else { return nil }
+            return FirecrawlLocalScraper.profileFollowerCount(html: page.html, markdown: page.markdown, handle: handle)
+        }
+    }
+
+    private static func matchesProfile(_ url: URL?, platform: Platform, handle: CreatorHandle) -> Bool {
+        guard let url, let parts = URLComponents(url: url, resolvingAgainstBaseURL: true),
+              parts.scheme?.lowercased() == "https", parts.user == nil, parts.password == nil,
+              parts.port == nil || parts.port == 443, let host = parts.host?.lowercased() else { return false }
+        let domain = platform == .tiktok ? "tiktok.com" : "youtube.com"
+        guard [domain, "www." + domain, "m." + domain].contains(host),
+              let path = parts.percentEncodedPath.removingPercentEncoding?.lowercased() else { return false }
+        let expected = "/@" + handle.canonical
+        return path == expected || path == expected + "/"
+    }
+
+    private static func subscriberCount(in html: String, handle: CreatorHandle) -> Int? {
+        typealias Object = [String: Any]
+        let document = html.trimmingCharacters(in: .whitespacesAndNewlines)
+        let roots: [Any]
+        if document.hasPrefix("{") {
+            guard let root = (try? JSONSerialization.jsonObject(with: Data(document.utf8))) as? Object else { return nil }
+            if root.keys.count == 1, let label = rendererText(root["subscriberCountText"]) {
+                return Library.parseCompactFollowerCount(label, for: .youtube)
+            }
+            roots = [root]
+        } else {
+            roots = scriptObjects(from: document, assignment: "ytInitialData", includeMalformed: true)
+        }
+        if roots.isEmpty {
+            let label = (CatalogHTML.preformattedDocument(in: document) ?? document).lowercased()
+            guard label.hasSuffix(" subscribers") || label.hasSuffix(" subscriber") else { return nil }
+            return Library.parseCompactFollowerCount(label)
+        }
+        var counts = Set<Int>()
+        for value in roots {
+            guard let root = value as? Object, root["error"] == nil else { return nil }
+            let metadata = (root["metadata"] as? Object)?["channelMetadataRenderer"] as? Object
+            if let raw = metadata?["vanityChannelUrl"] {
+                guard let link = raw as? String else { return nil }
+                let base = link.hasPrefix("/@") ? Platform.youtube.profileURL(handle: handle) : nil
+                guard matchesProfile(URL(string: link, relativeTo: base), platform: .youtube, handle: handle) else { return nil }
+            }
+            guard let header = root["header"] as? Object else { continue }
+            if let classic = header["c4TabbedHeaderRenderer"] as? Object {
+                if let raw = classic["channelHandleText"] {
+                    guard let label = rendererText(raw), label.trimmingPrefix("@").lowercased() == handle.canonical else { return nil }
+                }
+                if let raw = classic["subscriberCountText"] {
+                    guard let label = rendererText(raw), let count = Library.parseCompactFollowerCount(label, for: .youtube) else { return nil }
+                    counts.insert(count)
+                }
+            }
+            let content = (header["pageHeaderRenderer"] as? Object)?["content"] as? Object
+            let model = content?["pageHeaderViewModel"] as? Object
+            let metadataView = (model?["metadata"] as? Object)?["contentMetadataViewModel"] as? Object
+            for row in metadataView?["metadataRows"] as? [Object] ?? [] {
+                for part in row["metadataParts"] as? [Object] ?? [] {
+                    guard let text = (part["text"] as? Object)?["content"] as? String else { continue }
+                    let label = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if label.hasPrefix("@"), label.dropFirst() != handle.canonical { return nil }
+                    if label.hasSuffix(" subscribers") || label.hasSuffix(" subscriber") {
+                        guard let count = Library.parseCompactFollowerCount(label) else { return nil }
+                        counts.insert(count)
+                    }
                 }
             }
         }
-        if let page = try? await FirecrawlLocalScraper.scrapePage(url: profileURL, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader) {
-            if let m = page.html.firstMatch(of: /"followerCount"\s*:\s*(\d+)/), let n = Int(m.1) {
-                return n
-            }
-            let combined = page.markdown.lowercased()
-            if let m = combined.firstMatch(of: /([0-9][0-9.,]*\s*[kmb]?)\s+followers/) {
-                if let n = Library.parseCompactFollowerCount(String(m.1)) { return n }
-            }
-        }
-        return nil
+        return counts.agreedValue
     }
 
     private enum ChannelDestination: Equatable {
