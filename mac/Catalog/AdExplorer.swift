@@ -731,6 +731,9 @@ private struct AdInspector: View {
                     VStack(alignment: .leading, spacing: 6) {
                         SwissKicker(decon.generatedByModel ? "Deconstruction (AI)" : "Deconstruction")
                         Text(decon.hookSummary).font(SwissFont.micro).foregroundStyle(SwissColor.ink)
+                        adRow("Hook", decon.hookType)
+                        adRow("Format", decon.creativeFormat)
+                        adRow("CTA", decon.cta)
                         adRow("Angle", decon.marketingAngle)
                         adRow("App reveal", decon.appRevealTiming)
                         if !decon.onScreenHookText.isEmpty {
@@ -949,9 +952,7 @@ private struct AdInspector: View {
                 let receipt = try await onTagVideo(
                     video,
                     brand,
-                    decon.creativeFormat,
-                    decon.hookType,
-                    decon.cta,
+                    nil, nil, nil,
                     decon
                 )
                 inspectorMessage = decon.generatedByModel ? "Deconstructed with Apple Intelligence." : "Deconstructed locally."

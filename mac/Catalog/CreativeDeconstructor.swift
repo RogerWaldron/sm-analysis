@@ -33,6 +33,10 @@ struct CreativeDeconstruction: Codable, Equatable, Sendable {
 }
 
 extension Video {
+    var resolvedMarketingFormat: String? {
+        CreativeDeconstruction.nonblank(marketingFormat) ?? CreativeDeconstruction.nonblank(parsedDeconstruction?.creativeFormat)
+    }
+
     var resolvedHookType: String? {
         CreativeDeconstruction.nonblank(hookType) ?? CreativeDeconstruction.nonblank(parsedDeconstruction?.hookType)
     }

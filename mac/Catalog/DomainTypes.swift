@@ -207,6 +207,12 @@ struct PostKey: Hashable, Sendable, CustomStringConvertible {
     let postId: String
 
     var description: String { "\(platform.rawValue):\(postId)" }
+
+    func observedCaption(_ raw: String?) -> String? {
+        guard let text = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty, text != "Post \(postId)" else { return nil }
+        return text
+    }
 }
 
 /// Composite identity for a creator account on a specific platform (case-insensitive on handle).

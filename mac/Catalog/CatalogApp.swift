@@ -1006,8 +1006,8 @@ private struct Inspector: View {
                 VStack(alignment: .leading, spacing: 7) {
                     if let topic = video.topic { row("Topic", topic) }
                     if let brand = video.brand { row("Brand", brand) }
-                    if let format = video.creativeFormat { row("Format", format) }
-                    if let hook = video.hookType { row("Hook", hook) }
+                    if let format = video.platform == .youtube ? video.creativeFormat : video.resolvedMarketingFormat { row("Format", format) }
+                    if let hook = video.resolvedHookType { row("Hook", hook) }
                     if let velocity = AnalyticsCore.effectiveViewsPerDay(for: video, now: Date()) { row("Velocity", "\(SwissNumber.compact(velocity))/day") }
                     if let days = video.daysActive, days > 0 { row("Tracked", "\(days)d") }
                     row("Session", video.sessionBadgeLabel)

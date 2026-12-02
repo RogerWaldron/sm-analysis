@@ -525,7 +525,7 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
             (SELECT views FROM observed_video WHERE platform=v.platform AND post=v.post AND views IS NOT NULL ORDER BY checked DESC, check_id DESC LIMIT 1 OFFSET 1),
             (SELECT checked FROM observed_video WHERE platform=v.platform AND post=v.post AND views IS NOT NULL ORDER BY checked DESC, check_id DESC LIMIT 1 OFFSET 1),
             v.ad_override,
-            v.favorite,v.creative_style
+            v.favorite,v.creative_style,v.format_observed_at
          FROM video v
          JOIN creator_account a ON a.platform=v.platform AND a.handle=v.handle
          JOIN observed_video o ON o.platform=v.platform AND o.post=v.post
@@ -582,9 +582,17 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
                     Box::new(e),
                 )
             })?;
+            let platform = parse_platform_col(r, 0)?;
+            let deconstruction_json: Option<String> = r.get(22)?;
+            let copies = deconstruction_json.as_deref().and_then(|raw| serde_json::from_str(raw).ok())
+                .as_ref().map(super::legacy_tag_copies).unwrap_or_default();
+            let annotation = |column, key: &str| -> rusqlite::Result<Option<String>> {
+                let value: Option<String> = r.get(column)?;
+                Ok(value.filter(|text| copies.get(key).and_then(|v| v.as_str()) != Some(text.as_str())))
+            };
             Ok(Video {
                 latest_totals: LatestTotals::default(),
-                platform: parse_platform_col(r, 0)?,
+                platform,
                 post_id: r.get(1)?,
                 creator_id: r.get(2)?,
                 handle: r.get(3)?,
@@ -607,11 +615,13 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
                 title: r.get(6)?,
                 topic: r.get(7)?,
                 brand: r.get(18)?,
-                creative_format: r.get(19)?,
-                creative_style: r.get(31)?,
-                hook_type: r.get(20)?,
-                cta_text: r.get(21)?,
-                deconstruction_json: r.get(22)?,
+                creative_format: if platform == Platform::Tiktok && r.get::<_, Option<i64>>(32)?.is_none() {
+                    annotation(19, "creativeFormat")?
+                } else { r.get(19)? },
+                creative_style: annotation(31, "creativeFormat")?,
+                hook_type: annotation(20, "hookType")?,
+                cta_text: annotation(21, "cta")?,
+                deconstruction_json,
                 thumbnail_path: r.get(8)?,
                 thumbnail_url: r.get(15)?,
                 movie_identity: None,

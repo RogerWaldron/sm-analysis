@@ -733,6 +733,40 @@ fn read_deconstruction(path: &Path) -> Result<serde_json::Value> {
     Ok(value)
 }
 
+// Earlier app versions also wrote the movie's three labels into the post columns.
+// Keep those columns intact, but only an explicit tag edit can confirm an identical
+// historical label independently of its movie. New analyses always carry the map.
+fn legacy_tag_copies(analysis: &serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+    if let Some(copies) = analysis["legacyTagCopies"].as_object() {
+        return copies.clone();
+    }
+    let mut copies = serde_json::Map::new();
+    let legacy_app_payload = analysis["generatedByModel"].is_boolean() && analysis["onScreenHookText"].is_array();
+    if analysis["sourceMoviePath"].is_string() || legacy_app_payload {
+        for key in ["hookType", "creativeFormat", "cta"] {
+            if let Some(text) = analysis[key].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                copies.insert(key.to_owned(), text.into());
+            }
+        }
+    }
+    copies
+}
+
+fn analysis_for_tag_update(
+    previous: Option<String>, submitted: Option<&serde_json::Value>, edits: &[(&str, bool)],
+) -> Option<String> {
+    let prior = previous.as_deref().and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+    let mut copies = prior.as_ref().map(legacy_tag_copies).unwrap_or_default();
+    let mut confirmed = false;
+    for &(key, edited) in edits {
+        if edited && copies.remove(key).is_some() { confirmed = true; }
+    }
+    if submitted.is_none() && !confirmed { return None; }
+    let mut analysis = submitted.cloned().or(prior)?;
+    analysis["legacyTagCopies"] = serde_json::Value::Object(copies);
+    Some(analysis.to_string())
+}
+
 fn anonymous_comment_id(db: &Connection, platform: &str, post: &str, author: Option<&str>, text: &str) -> Result<String> {
     let author = author.unwrap_or("");
     let old_hash = Sha256::digest(format!("{author}:{text}"));
@@ -3247,7 +3281,16 @@ pub fn run(args: CatalogArgs) -> Result<()> {
                 }
                 value["sourceMoviePath"] = expected.to_str().context("movie path must be valid UTF-8")?.into();
             }
-            let analysis = deconstruction.map(|analysis| analysis.to_string());
+            let edits = [("hookType", hook.is_some()), ("cta", cta.is_some()),
+                ("creativeFormat", if platform == Platform::Youtube { style.is_some() } else { format.is_some() })];
+            let update_analysis = |query: &str, key: &[&dyn rusqlite::ToSql]| -> Result<Option<String>> {
+                if deconstruction.is_none() && !edits.iter().any(|(_, edited)| *edited) { return Ok(None); }
+                let previous = tx.query_row(query, key,
+                    |r| r.get::<_, Option<String>>(0)).optional()?.flatten();
+                Ok(analysis_for_tag_update(previous, deconstruction.as_ref(), &edits))
+            };
+            let analysis = update_analysis("SELECT deconstruction_json FROM video WHERE platform=?1 AND post=?2",
+                &[&platform.as_str(), &post_id])?;
             let updated = tx.execute(
                 "UPDATE video
                  SET brand = NULLIF(COALESCE(?1, brand), ''),
@@ -3263,11 +3306,12 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             ensure!(updated == 1, "unknown post ID {post_id} on {}", platform.as_str());
             if platform == Platform::Youtube {
                 // Explicit edits also supersede the copy retained for historical recovery.
+                let archived_analysis = update_analysis("SELECT deconstruction_json FROM pruned_video WHERE post=?1", &[&post_id])?;
                 tx.execute("UPDATE pruned_video SET brand=NULLIF(COALESCE(?1,brand),''),
                     manual_format=NULLIF(COALESCE(?2,manual_format),''),hook_type=NULLIF(COALESCE(?3,hook_type),''),
                     cta_text=NULLIF(COALESCE(?4,cta_text),''),deconstruction_json=COALESCE(?5,deconstruction_json),
                     creative_style=NULLIF(COALESCE(?6,creative_style),'') WHERE post=?7",
-                    params![brand, format, hook, cta, analysis, style, post_id])?;
+                    params![brand, format, hook, cta, archived_analysis, style, post_id])?;
                 if format.as_deref() == Some("") {
                     tx.execute("UPDATE video SET creative_format=f.format, format_observed_at=f.checked, format_confirmed=f.confirmed
                         FROM (SELECT format, checked, confirmed FROM format_observation WHERE platform='youtube' AND post=?1

@@ -7164,3 +7164,141 @@ extension CatalogTests {
         }
     }
 }
+
+extension CatalogTests {
+    @MainActor static func testContactCommitAfterCopy() async throws {
+        try await withCatalog { store, runner in
+            _ = try await runner(["track", "alice"])
+            let calls = RecordingBox<String>()
+            let suite = UUID().uuidString, defaults = try require(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let failing = CatalogStore(cliRunner: { args in
+                await calls.append(args[0])
+                if args.first == "library" { throw CocoaError(.fileReadCorruptFile) }
+                return try await runner(args)
+            }, defaults: defaults)
+            var copies: [String] = []
+            try await OutreachClipboard.copy("My message", write: { copies.append($0); return true }) {
+                try await failing.markCreatorContacted("alice", subject: "Summer")
+            }
+            try expectEqual(copies, ["My message"])
+            try expect(failing.error?.contains("marked as contacted") == true, "Committed contact lost its refresh warning")
+            try await store.reload()
+            let creator = try require(store.library.creators.first)
+            try expectEqual(creator.effectiveOutreach, .contacted)
+            try expectEqual(creator.outreachNotes, "DM drafted: Summer")
+            failing.error = nil
+            do {
+                try await failing.markCreatorContacted("missing", subject: "Rejected")
+                throw TestFailure(description: "Rejected contact was reported as committed")
+            } catch let failure as TestFailure { throw failure }
+            catch { try expect(error.localizedDescription.contains("unknown creator"), error.localizedDescription) }
+            try expectEqual(failing.error, nil)
+            let commands = await calls.snapshot()
+            try expectEqual(commands, ["set-outreach", "library", "set-outreach"])
+        }
+    }
+
+    @MainActor static func testBatchAnalysisAnnotations() async throws {
+        try await withCatalog { store, runner in
+            let movie = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString + ".mp4")
+            defer { try? FileManager.default.removeItem(at: movie) }
+            try Data([1]).write(to: movie)
+            let check: [String: Any] = ["platform": "youtube", "creator": "alice", "source": "fixture", "checkedAt": 100,
+                "status": "complete", "videos": [["postId": "clip", "moviePath": movie.path, "title": "A demo #ad", "views": 10,
+                                                  "creativeFormat": "YouTube Short", "formatConfirmed": true]]]
+            try await store.recordRawCheck(JSONSerialization.data(withJSONObject: check))
+            let selected = try require(store.library.videos.first)
+            _ = try await runner(["tag-video", "clip", "--platform", "youtube", "--cta=Ask Alice"])
+            let analysis = CreativeDeconstructor.deterministicFallback(video: selected, ocrLines: ["How to use our app demo. Download now."],
+                                                                      speech: CreativeSpeech())
+            let batch = store.batchDeconstruction(in: .anonymous, download: { _ in throw TestFailure(description: "Unexpected download") })
+            let receipt = try await batch.tagVideo(selected, analysis)
+            try expectEqual(receipt.warning, nil)
+            let current = try require(store.library.videos.first)
+            try expectEqual(current.hookType, nil)
+            try expectEqual(current.creativeFormat, "YouTube Short")
+            try expectEqual(current.creativeStyle, nil)
+            try expectEqual(current.resolvedCTA, "Ask Alice")
+            let creator = try require(store.library.creators.first)
+            try expectEqual(OutreachEvidence(creator: creator, library: store.library).post?.hook, "Tutorial")
+            @MainActor func rows() -> AdExplorerRows {
+                AdExplorerRows(videos: store.library.videos, platform: .youtube, scope: .anonymous, topic: nil, now: Date(timeIntervalSince1970: 200))
+            }
+            try expect(rows().formats.choices.contains("App screen demo"), "Missing current inferred format")
+            try Data([2]).write(to: movie, options: .atomic)
+            _ = try await runner(["attach-movie", "--platform", "youtube", "clip", movie.path])
+            try await store.reload()
+            let replacement = try require(store.library.videos.first)
+            try expectEqual(replacement.analysisForCurrentMovie, nil)
+            try expectEqual(OutreachEvidence(creator: creator, library: store.library).post?.hook, nil)
+            try expectEqual(replacement.resolvedCTA, "Ask Alice")
+            try expectEqual(replacement.creativeFormat, "YouTube Short")
+            try expect(!rows().formats.choices.contains("App screen demo"), "Replacement kept the old format filter")
+        }
+    }
+
+    static func testOutreachObservedTitles() throws {
+        let creator = try decodeCreator(id: "alice", displayName: "Alice", accounts: [])
+        for (raw, title): (String, String?) in [("  ", nil), (" Post 42\n", nil), ("Post 42 in review", "Post 42 in review")] {
+            let post = try metricVideo("42", ["creatorId": "alice", "title": raw, "views": 7])
+            let evidence = OutreachEvidence(creator: creator, library: Library(creators: [creator], videos: [post]))
+            let draft = CreatorOutreachDrafter.instantDraft(evidence: evidence)
+            let prompt = try CreatorOutreachDrafter.RefinementInput(id: UUID(), draft: draft, message: draft.message).prompt()
+            let fields = try require(JSONSerialization.jsonObject(with: Data(prompt.utf8)) as? [String: Any])
+            try expectEqual(fields["bestVideoTitle"] as? String, title)
+            try expectEqual(fields["bestViews"] as? Int, 7)
+            try expect(draft.message.contains(title ?? "your video"), "Pitch lost the video reference")
+            try expectEqual(draft.message.contains("Post 42"), title != nil)
+        }
+    }
+
+    static func testOutreachSpecificHooks() throws {
+        let creator = try decodeCreator(id: "alice", displayName: "Alice", accounts: [])
+        let source = try metricVideo("42", ["creatorId": "alice", "views": 3])
+        let fallback = CreativeDeconstructor.deterministicFallback(video: source, ocrLines: [], speech: CreativeSpeech())
+        let json = String(decoding: try JSONEncoder().encode(fallback), as: UTF8.self)
+        for (label, expected): (String, String?) in [("", nil), (" OTHER ", nil), ("Cold open", "Cold open")] {
+            let post = try metricVideo("42", ["creatorId": "alice", "views": 3, "hookType": label, "deconstructionJson": json])
+            let evidence = OutreachEvidence(creator: creator, library: Library(creators: [creator], videos: [post]))
+            for tone in OutreachPitchTone.allCases {
+                let draft = CreatorOutreachDrafter.instantDraft(evidence: evidence, settings: OutreachSettings(tone: tone))
+                let prompt = try CreatorOutreachDrafter.RefinementInput(id: UUID(), draft: draft, message: draft.message).prompt()
+                let fields = try require(JSONSerialization.jsonObject(with: Data(prompt.utf8)) as? [String: Any])
+                try expectEqual(fields["topHookStyle"] as? String, expected)
+                try expectEqual(draft.message.contains("opening hook stood out"), expected != nil)
+                if let expected { try expect(draft.message.contains(expected.lowercased()), "Specific hook missing") }
+            }
+        }
+    }
+
+    @MainActor static func testOutreachDeadline() async throws {
+        let creator = try decodeCreator(id: "alice", displayName: "Alice", accounts: [])
+        var editor = OutreachEditor(evidence: OutreachEvidence(creator: creator, library: Library(creators: [creator], videos: [])))
+        editor.editMessage("Keep this pitch")
+        editor.startRefinement()
+        let first = try require(editor.refinement)
+        let gate = AsyncGate()
+        var publications = 0
+        let model = Task {
+            await CreatorOutreachDrafter.refine(first, current: { editor.refinement }, enhance: { request in
+                try? await gate.signalStartedAndWait()
+                return (request.draft, nil)
+            }, publish: { result, _ in publications += 1; editor.finishRefinement(result) })
+        }
+        await gate.waitUntilStarted()
+        try expect(editor.expireRefinement(first.id), "Current deadline did not settle")
+        try expectEqual(editor.editableMessage, "Keep this pitch")
+        editor.startRefinement()
+        let second = try require(editor.refinement)
+        try expect(!editor.expireRefinement(first.id), "Old deadline retired the retry")
+        await gate.releaseAll()
+        await model.value
+        try expectEqual(publications, 0)
+        try expectEqual(editor.refinement, second)
+        await CreatorOutreachDrafter.refine(second, current: { editor.refinement }, enhance: { _ in (second.draft, nil) },
+                                            publish: { result, _ in publications += 1; editor.finishRefinement(result) })
+        try expectEqual(publications, 1)
+        try expect(!editor.expireRefinement(second.id), "Completed request timed out")
+    }
+}

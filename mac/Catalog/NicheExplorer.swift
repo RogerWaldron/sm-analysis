@@ -117,8 +117,7 @@ struct NichePost: Identifiable, Equatable, Sendable {
     }
 
     var hasObservedCaption: Bool {
-        let text = caption.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !text.isEmpty && text != "Post \(postId)"
+        postKey.observedCaption(caption) != nil
     }
 
     var observedHashtags: [String]? {

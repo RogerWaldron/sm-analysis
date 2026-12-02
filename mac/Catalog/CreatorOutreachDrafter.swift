@@ -44,9 +44,10 @@ struct OutreachEvidence: Equatable, Sendable {
         if let (video, views) = best {
             handle = video.handle.isPlaceholder ? nil : video.handle
             platform = video.platform
-            post = FeaturedPost(title: outreachText(video.title), views: views,
+            let hook = video.resolvedHookType
+            post = FeaturedPost(title: video.postKey.observedCaption(video.title), views: views,
                                 ratio: library.punchAboveWeight(views: views, platform: video.platform, handle: video.handle)?.ratio,
-                                hook: video.resolvedHookType)
+                                hook: hook?.lowercased() == "other" ? nil : hook)
         } else {
             let account = creator.accounts.first { !$0.handle.isPlaceholder } ?? creator.primaryAccount
             handle = account.flatMap { $0.handle.isPlaceholder ? nil : $0.handle }
@@ -184,26 +185,15 @@ enum CreatorOutreachDrafter {
             """
         do {
             let prompt = try input.prompt()
-            let result: CreatorOutreachDraft? = try await withThrowingTaskGroup(of: CreatorOutreachDraft?.self) { group in
-                group.addTask {
-                    let session = LanguageModelSession(model: model, instructions: instructions)
-                    #if compiler(>=6.4)
-                    let options = GenerationOptions(samplingMode: .greedy)
-                    #else
-                    let options = GenerationOptions(sampling: .greedy)
-                    #endif
-                    let res = try await session.respond(to: prompt, generating: GeneratedOutreachDraft.self, options: options)
-                    return try input.draft.refined(subject: res.content.subject, message: res.content.message)
-                }
-                group.addTask {
-                    try await Task.sleep(for: .seconds(10))
-                    return nil
-                }
-                let first = try await group.next() ?? nil
-                group.cancelAll()
-                return first
-            }
-            return (result, result == nil ? "Apple Intelligence timed out. Your draft was kept." : nil)
+            try Task.checkCancellation()
+            let session = LanguageModelSession(model: model, instructions: instructions)
+            #if compiler(>=6.4)
+            let options = GenerationOptions(samplingMode: .greedy)
+            #else
+            let options = GenerationOptions(sampling: .greedy)
+            #endif
+            let response = try await session.respond(to: prompt, generating: GeneratedOutreachDraft.self, options: options)
+            return (try input.draft.refined(subject: response.content.subject, message: response.content.message), nil)
         } catch CreatorOutreachDraft.RefinementError.emptyResponse {
             return (nil, "Apple Intelligence returned an incomplete pitch. Your draft was kept.")
         } catch {

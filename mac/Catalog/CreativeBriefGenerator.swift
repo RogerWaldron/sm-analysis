@@ -45,7 +45,7 @@ extension BriefReferenceItem {
         self.init(id: key.description, platformLabel: key.platform.displayName, handle: handle.rawValue,
                   title: title, url: url, views: views, likes: likes,
                   hookType: catalog?.resolvedHookType, rankingWindow: window,
-                  creativeFormat: CreativeDeconstruction.nonblank(catalog?.marketingFormat) ?? CreativeDeconstruction.nonblank(catalog?.parsedDeconstruction?.creativeFormat),
+                  creativeFormat: catalog?.resolvedMarketingFormat,
                   cta: catalog?.resolvedCTA,
                   outlierNote: outlierNote, sampleComments: catalog?.usableComments.map(\.text) ?? [])
     }

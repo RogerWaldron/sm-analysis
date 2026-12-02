@@ -138,6 +138,11 @@ actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Contact commit survives failed refresh", testContactCommitAfterCopy),
+            ("Generated movie labels and independent post annotations", testBatchAnalysisAnnotations),
+            ("Outreach uses observed titles", testOutreachObservedTitles),
+            ("Outreach uses specific hook evidence", testOutreachSpecificHooks),
+            ("Refinement expires before a late model reply", testOutreachDeadline),
             ("Movie revisions guard inference and tag writes", testCreativeMovieRevisionGuards),
             ("Same-path replacement and lesson recovery", testCreativeMovieRevisionPublication),
             ("Linked movie revisions and legacy saved analysis", testCreativeMovieRevisionCompatibility),

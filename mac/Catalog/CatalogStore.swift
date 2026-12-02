@@ -750,8 +750,11 @@ final class CatalogStore {
     }
 
     func markCreatorContacted(_ id: String, subject: String) async throws {
-        try await mutateAndReload {
-            _ = try await cliRunner(CreatorOutreachEdit.contacted(subject: subject).arguments(for: id))
+        _ = try await cliRunner(CreatorOutreachEdit.contacted(subject: subject).arguments(for: id))
+        do {
+            try await Task { try await reload() }.value
+        } catch {
+            self.error = "Creator marked as contacted. Reload the library to see the update. " + error.localizedDescription
         }
     }
 
@@ -769,8 +772,8 @@ final class CatalogStore {
             deconstruct: { try await CreativeDeconstructor.deconstruct(video: $0) },
             reconcileLesson: { try await self.reconcileLesson(for: $0) },
             tagVideo: { video, analysis in
-                try await self.tagVideo(video, brand: nil, format: analysis.creativeFormat, hook: analysis.hookType,
-                                        cta: analysis.cta, deconstruction: analysis)
+                try await self.tagVideo(video, brand: nil, format: nil, hook: nil, cta: nil,
+                                        deconstruction: analysis)
             }
         )
     }

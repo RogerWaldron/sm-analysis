@@ -53,6 +53,12 @@ struct OutreachEditor {
 
     mutating func cancelRefinement() { refinement = nil }
 
+    mutating func expireRefinement(_ id: UUID) -> Bool {
+        guard refinement?.id == id else { return false }
+        cancelRefinement()
+        return true
+    }
+
     mutating func finishRefinement(_ result: CreatorOutreachDraft?) {
         if let result {
             draft = result
@@ -227,6 +233,13 @@ struct CreatorOutreachSheet: View {
                                                 enhance: CreatorOutreachDrafter.enhanceWithAI) { result, note in
                 editor.finishRefinement(result)
                 statusNote = note
+            }
+        }
+        .task(id: refinement?.id) {
+            guard let refinement else { return }
+            do { try await Task.sleep(for: .seconds(10)) } catch { return }
+            if editor.expireRefinement(refinement.id) {
+                statusNote = "Apple Intelligence timed out. Your draft was kept."
             }
         }
         .task(id: copyConfirmation) {

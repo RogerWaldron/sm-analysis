@@ -526,9 +526,7 @@ struct VideoCreativeToolsSection: View {
             let receipt = try await onTagVideo(
                 video,
                 nil,
-                decon.creativeFormat,
-                decon.hookType,
-                decon.cta,
+                nil, nil, nil,
                 decon
             )
             return .init(status: receipt.analysisStatus(generatedByModel: decon.generatedByModel))

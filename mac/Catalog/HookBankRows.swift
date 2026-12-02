@@ -13,8 +13,7 @@ struct HookBankHook: Identifiable {
         type = video.resolvedHookType
         cta = video.resolvedCTA
         brand = CreativeDeconstruction.nonblank(video.brand)
-        format = CreativeDeconstruction.nonblank(video.marketingFormat)
-            ?? CreativeDeconstruction.nonblank(video.parsedDeconstruction?.creativeFormat)
+        format = video.resolvedMarketingFormat
         guard video.parsedDeconstruction != nil || type != nil || cta != nil || brand != nil || format != nil else { return nil }
         self.video = video
         self.topic = topic ?? video.topic

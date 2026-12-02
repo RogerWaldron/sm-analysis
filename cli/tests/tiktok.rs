@@ -5115,3 +5115,50 @@ fn direct_download_receipt_preserves_commits_and_the_acquisition_session() {
         assert_eq!(account.as_deref(), label);
     }
 }
+
+#[test]
+fn historical_movie_tag_copies_follow_analysis_until_independently_confirmed() {
+    let db = Catalog::new();
+    let old_movie = db.0.path().join("old.mp4");
+    let new_movie = db.0.path().join("new.mp4");
+    fs::write(&old_movie, b"first").unwrap();
+    fs::write(&new_movie, b"second").unwrap();
+    db.save(&check(100, json!([{"postId":"42","moviePath":old_movie,"views":5},
+                               {"postId":"43","views":4}])));
+    // Recreate the row written by the old application, including a subsequent manual CTA.
+    let sql = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+    let old = json!({"sourceMoviePath":old_movie, "hookType":"Tutorial","creativeFormat":"App demo","cta":"Try it"});
+    sql.execute("UPDATE video SET deconstruction_json=?1, hook_type='Tutorial', creative_format='App demo',
+        format_observed_at=NULL, cta_text='Ask me' WHERE post='42'", [old.to_string()]).unwrap();
+    // Pre-revision app records have the complete analysis but no source path.
+    let early = json!({"generatedByModel":false, "onScreenHookText":[], "hookType":"Early hook"});
+    sql.execute("UPDATE video SET deconstruction_json=?1, hook_type='Early hook' WHERE post='43'",
+        [early.to_string()]).unwrap();
+    db.ok(&["attach-movie", "42", new_movie.to_str().unwrap()]);
+    let card = |id: &str| db.json(&["library"])["videos"].as_array().unwrap().iter()
+        .find(|video| video["postId"] == id).unwrap().clone();
+    let replaced = card("42");
+    assert!(replaced["hookType"].is_null() && replaced["creativeFormat"].is_null());
+    assert_eq!(replaced["ctaText"], "Ask me");
+
+    let file = db.0.path().join("analysis.json");
+    fs::write(&file, r#"{"hookType":"POV","creativeFormat":"Walkthrough","cta":"Download"}"#).unwrap();
+    db.ok(&["tag-video", "42", "--expected-movie", replaced["moviePath"].as_str().unwrap(),
+            "--deconstruction-file", file.to_str().unwrap()]);
+    db.ok(&["tag-video","43","--deconstruction-file",file.to_str().unwrap()]);
+    assert!(card("43")["hookType"].is_null());
+    let updated = card("42");
+    assert!(updated["hookType"].is_null() && updated["creativeFormat"].is_null());
+    let saved: Value = serde_json::from_str(updated["deconstructionJson"].as_str().unwrap()).unwrap();
+    assert_eq!(saved["hookType"], "POV");
+    assert_eq!(updated["ctaText"], "Ask me");
+    let raw: (String,String) = sql.query_row("SELECT hook_type,creative_format FROM video WHERE post='42'", [],
+        |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(raw, ("Tutorial".to_owned(), "App demo".to_owned()));
+    db.ok(&["tag-video","42","--hook=Tutorial"]);
+    db.ok(&["attach-movie", "42", old_movie.to_str().unwrap()]);
+    let confirmed = card("42");
+    assert_eq!(confirmed["hookType"], "Tutorial");
+    assert!(confirmed["creativeFormat"].is_null());
+    assert_eq!(confirmed["ctaText"], "Ask me");
+}

@@ -177,8 +177,7 @@ struct Library: Decodable, Sendable {
     }
 
     func needsStats(_ video: Video, in scope: SessionDataScope? = nil) -> Bool {
-        let title = video.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if video.views == nil || video.likes == nil || video.publishedAt == nil || title.isEmpty || title == "Post \(video.postId)" {
+        if video.views == nil || video.likes == nil || video.publishedAt == nil || video.postKey.observedCaption(video.title) == nil {
             return true
         }
         if video.handle.isPlaceholder { return video.platform == .youtube }
@@ -1096,7 +1095,7 @@ struct GalleryFilter {
                 let inTopic = video.searchTerms.contains { $0.lowercased().contains(query) }
                 let inHandle = !video.handle.isEmpty && video.handle.display.lowercased().contains(query)
                 let inBrand = video.brand?.lowercased().contains(query) == true
-                let inHook = video.hookType?.lowercased().contains(query) == true
+                let inHook = video.resolvedHookType?.lowercased().contains(query) == true
                 let inTags = video.hashtags.contains { ("#" + $0.lowercased()).contains(query) }
                 queryMatches = inName || inTopic || inHandle || inBrand || inHook || inTags
             }

@@ -1399,9 +1399,9 @@ struct SearchTermDashboardView: View {
 
                         HStack(spacing: 5) {
                             if let brand = ad.brand { SwissTag(brand, tone: .ink) }
-                            if let format = ad.marketingFormat { SwissTag(format) }
-                            if let hook = ad.hookType { SwissTag(hook, tone: .accent) }
-                            if ad.brand == nil && ad.marketingFormat == nil && ad.hookType == nil {
+                            if let format = ad.resolvedMarketingFormat { SwissTag(format) }
+                            if let hook = ad.resolvedHookType { SwissTag(hook, tone: .accent) }
+                            if ad.brand == nil && ad.resolvedMarketingFormat == nil && ad.resolvedHookType == nil {
                                 Text("Untagged").font(SwissFont.micro).foregroundStyle(SwissColor.inkTertiary)
                             }
                         }

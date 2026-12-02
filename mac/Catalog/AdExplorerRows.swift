@@ -117,7 +117,7 @@ struct AdExplorerRows {
         let ads = candidates.compactMap { $0.projected(in: scope) }.filter(\.isLikelyAd)
         topics = AdTopics.choices(in: ads, including: topic)
         let brands = AdTagFilter(ads.map(\.brand), selected: brand)
-        let formats = AdTagFilter(ads.map(\.marketingFormat), selected: format)
+        let formats = AdTagFilter(ads.map(\.resolvedMarketingFormat), selected: format)
         self.brands = brands
         self.formats = formats
         savedCount = ads.count(where: \.downloaded)
@@ -127,7 +127,7 @@ struct AdExplorerRows {
         let filtered = cohort.filter { video in
             (download == .all || video.downloaded == (download == .saved)) &&
                 (!outliersOnly || outliers[video.id] != nil) &&
-                brands.matches(video.brand) && formats.matches(video.marketingFormat)
+                brands.matches(video.brand) && formats.matches(video.resolvedMarketingFormat)
         }
         visible = sort.ranked(filtered, outliers: outliers, now: now)
         eligibleDownloads = Set(visible.lazy.filter { !$0.downloaded }.map(\.id))
