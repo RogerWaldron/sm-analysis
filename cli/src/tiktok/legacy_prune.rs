@@ -61,7 +61,7 @@ pub(super) fn seed_archived_owner(db: &Connection, post: &str) -> Result<()> {
         )
         .optional()?;
     if let Some(owner) = owner {
-        ensure_creator_account(db, Platform::Youtube, &owner, None, None, false)?;
+        ensure_creator_account(db, Platform::Youtube, &owner, None, None, super::TrackingOnEnsure::Preserve)?;
         super::register_video_owner(db, "youtube", post, &owner)?;
     }
     Ok(())
@@ -172,7 +172,7 @@ pub(super) fn restore_reclassified_samples(db: &Connection, check_id: i64) -> Re
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for (sample, owner) in rows {
-            ensure_creator_account(db, Platform::Youtube, &owner, None, None, false)?;
+            ensure_creator_account(db, Platform::Youtube, &owner, None, None, super::TrackingOnEnsure::Preserve)?;
             db.execute("INSERT OR IGNORE INTO account_check(platform,handle,checked,scope,session_mode,session_label,session_key,digest,status,reason,source)
             SELECT 'youtube',handle,checked,scope,mode,label,session_key,digest,status,reason,source
             FROM pruned_legacy_sample WHERE rowid=?1", [sample])?;

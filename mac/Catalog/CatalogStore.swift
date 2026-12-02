@@ -167,26 +167,32 @@ final class CatalogStore {
                     break
                 }
             }
-            var warning: String?
             do {
-                if let name = command.first {
-                    let data = try await self.cliRunner(command)
-                    if ["delete-topic", "link-account", "media-folder"].contains(name) {
-                        warning = try CatalogClient.publicationWarning(data)
-                    }
+                if command.isEmpty {
+                    try await self.reload()
+                    onReloaded?()
+                } else {
+                    try await self.performCatalogChange(command) { onReloaded?() }
                 }
-                try await self.reload()
-                onReloaded?()
-                if let warning { self.error = "Catalog change saved. " + warning }
             } catch {
-                if !(error is CancellationError) {
-                    self.error = [warning.map { "Catalog change saved. " + $0 }, error.localizedDescription]
-                        .compactMap { $0 }.joined(separator: "\n")
-                }
+                if !(error is CancellationError) { self.error = error.localizedDescription }
             }
         }
         activeTask = task
         return task
+    }
+
+    private func performCatalogChange(_ command: [String], onReloaded: @MainActor () -> Void = {}) async throws {
+        let data = try await cliRunner(command)
+        var warning: String?
+        if let name = command.first, ["delete-topic", "link-account", "media-folder"].contains(name) {
+            do {
+                warning = try CatalogClient.publicationWarning(data)
+            } catch {
+                warning = "Could not read the publication result. " + error.localizedDescription
+            }
+        }
+        await reloadAfterCatalogWrite(warning: warning, onReloaded: onReloaded)
     }
 
     @discardableResult
@@ -194,7 +200,7 @@ final class CatalogStore {
                           onReloaded: @escaping @MainActor () -> Void = {}) -> Task<Void, Never>? {
         enqueueTopicWrite(term) { store, key in
             try await CatalogClient.setTopicState(term: key, state: state, runner: store.cliRunner)
-            await store.reloadAfterTopicWrite(onReloaded: onReloaded)
+            await store.reloadAfterCatalogWrite(onReloaded: onReloaded)
         }
     }
 
@@ -208,14 +214,14 @@ final class CatalogStore {
             } catch {
                 warning = "Could not read the media cleanup result. " + error.localizedDescription
             }
-            await store.reloadAfterTopicWrite(warning: warning, onReloaded: onReloaded)
+            await store.reloadAfterCatalogWrite(warning: warning, onReloaded: onReloaded)
         }
     }
 
-    private func reloadAfterTopicWrite(warning: String? = nil, onReloaded: @MainActor () -> Void) async {
+    private func reloadAfterCatalogWrite(warning: String? = nil, onReloaded: @MainActor () -> Void) async {
         var issues = [warning].compactMap { $0 }
         do {
-            try await reload()
+            try await Task { try await reload() }.value
             onReloaded()
         } catch {
             issues.append("Could not reload the catalog. " + error.localizedDescription)
@@ -758,10 +764,11 @@ final class CatalogStore {
         }
     }
 
-    func setTracking(handle: CreatorHandle, platform: Platform, content: Bool, ads: Bool) async throws {
-        try await mutateAndReload {
-            try await CatalogClient.setTracking(handle: handle, platform: platform, content: content, ads: ads, runner: cliRunner)
+    func saveCreatorAccount(_ command: CreatorAccountCommand, onReloaded: @MainActor () -> Void = {}) async throws {
+        if case .setTracking(let handle, _, _) = command, handle.isPlaceholder {
+            throw CreatorTrackingEdit.UnresolvedHandle()
         }
+        try await performCatalogChange(command.arguments, onReloaded: onReloaded)
     }
 
     func batchDeconstruction(in scope: SessionDataScope,

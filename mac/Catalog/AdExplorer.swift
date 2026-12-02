@@ -30,7 +30,7 @@ struct AdExplorerView: View {
     let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> CreativeTagReceipt
     let onReconcileLesson: @MainActor (PostKey) async throws -> Void
     let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
-    let onSetTracking: (CreatorHandle, Platform, Bool, Bool) async throws -> Void
+    let onSetTracking: (CreatorHandle, Platform, CreatorTrackingEdit) async throws -> Void
     let onSetAdOverride: (Video, AdOverrideState) async throws -> Void
 
     @State private var sessionProfiles: [ResearchSessionProfile] = ResearchSessionStore.loadProfiles()
@@ -112,8 +112,8 @@ struct AdExplorerView: View {
                     onTagVideo: onTagVideo,
                     onReconcileLesson: onReconcileLesson,
                     onSaveComments: onSaveComments,
-                    onSetTracking: { content, ads in
-                        try await onSetTracking(ad.handle, ad.platform, content, ads)
+                    onSetTracking: { edit in
+                        try await onSetTracking(ad.handle, ad.platform, edit)
                     },
                     onSetAdOverride: { state in
                         try await onSetAdOverride(ad, state)
@@ -580,7 +580,7 @@ private struct AdInspector: View {
     let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> CreativeTagReceipt
     let onReconcileLesson: @MainActor (PostKey) async throws -> Void
     let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
-    let onSetTracking: (Bool, Bool) async throws -> Void
+    let onSetTracking: (CreatorTrackingEdit) async throws -> Void
     let onSetAdOverride: (AdOverrideState) async throws -> Void
 
     @State private var baseline: AdTagDraft?
@@ -609,18 +609,16 @@ private struct AdInspector: View {
                         Spacer()
                         CreatorTrackingMenu(
                             tracksContent: tracksContent,
-                            tracksAds: tracksAds
-                        ) { content, ads in
+                            tracksAds: tracksAds, observedHandle: video.handle
+                        ) { edit in
                             localBusy = true
                             inspectorMessage = nil
                             inspectorError = nil
                             Task {
                                 defer { localBusy = false }
                                 do {
-                                    try await onSetTracking(content, ads)
-                                    inspectorMessage = (content || ads)
-                                        ? "Updated tracking for @\(video.handle)."
-                                        : "Stopped tracking @\(video.handle)."
+                                    try await onSetTracking(edit)
+                                    inspectorMessage = edit.confirmation(for: video.handle)
                                 } catch {
                                     inspectorError = error.localizedDescription
                                 }

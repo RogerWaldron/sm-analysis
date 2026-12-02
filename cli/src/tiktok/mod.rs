@@ -292,13 +292,16 @@ enum CatalogCommand {
     },
     /// Start, update, or stop tracking a creator for organic content and/or ads.
     SetTracking {
-        handle: String,
+        /// Account to look up, or supply --creator-id for an existing profile.
+        handle: Option<String>,
+        #[arg(long, conflicts_with = "handle", required_unless_present = "handle")]
+        creator_id: Option<String>,
         #[arg(long, value_enum, default_value_t = Platform::Tiktok)]
         platform: Platform,
+        #[arg(long, action = clap::ArgAction::Set, required_unless_present = "ads")]
+        content: Option<bool>,
         #[arg(long, action = clap::ArgAction::Set)]
-        content: bool,
-        #[arg(long, action = clap::ArgAction::Set)]
-        ads: bool,
+        ads: Option<bool>,
     },
     /// Record a creator's follower/subscriber count for Views-to-Followers breakout scoring.
     SetFollowers {
@@ -527,13 +530,20 @@ fn available_creator_id(db: &Connection, handle: &str) -> Result<String> {
     Ok(candidate)
 }
 
+#[derive(Clone, Copy)]
+enum TrackingOnEnsure {
+    Preserve,
+    Track,
+    TrackNew,
+}
+
 fn ensure_creator_account(
     tx: &Connection,
     platform: Platform,
     raw_handle: &str,
     creator_id: Option<&str>,
     display_name: Option<&str>,
-    mark_tracked: bool,
+    tracking: TrackingOnEnsure,
 ) -> Result<(String, String)> {
     let h = handle(raw_handle)?;
     let existing: Option<String> = tx
@@ -544,7 +554,7 @@ fn ensure_creator_account(
         )
         .optional()?;
     if let Some(cid) = existing {
-        if mark_tracked {
+        if matches!(tracking, TrackingOnEnsure::Track) {
             tx.execute(
                 "UPDATE creator SET tracked = 1, track_content = CASE WHEN tracked = 0 THEN 1 ELSE track_content END, track_ads = CASE WHEN tracked = 0 THEN 1 ELSE track_ads END WHERE id = ?1",
                 [&cid],
@@ -561,12 +571,12 @@ fn ensure_creator_account(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| format!("@{h}"));
-    let flag = if mark_tracked { 1 } else { 0 };
+    let flag = !matches!(tracking, TrackingOnEnsure::Preserve);
     tx.execute(
         "INSERT OR IGNORE INTO creator(id, display_name, tracked, track_content, track_ads) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![&cid, &label, flag, flag, flag],
     )?;
-    if mark_tracked {
+    if matches!(tracking, TrackingOnEnsure::Track) {
         tx.execute(
             "UPDATE creator SET tracked = 1, track_content = CASE WHEN tracked = 0 THEN 1 ELSE track_content END, track_ads = CASE WHEN tracked = 0 THEN 1 ELSE track_ads END WHERE id = ?1",
             [&cid],
@@ -1670,7 +1680,7 @@ fn set_followers_batch(db: &mut Connection, file: &Path) -> Result<usize> {
         if entry.followers < 0 {
             continue;
         }
-        let Ok((_, h)) = ensure_creator_account(&tx, input.platform, &entry.handle, None, None, false) else {
+        let Ok((_, h)) = ensure_creator_account(&tx, input.platform, &entry.handle, None, None, TrackingOnEnsure::Preserve) else {
             continue;
         };
         tx.execute(
@@ -2278,7 +2288,8 @@ fn store_normalized_check(tx: &Connection, normalized: NormalizedCheck, window: 
             params![platform_str,post], |r| r.get::<_,String>(0)).optional()?;
         if let Some(known) = known && !placeholder_owner(&known) { owner = known; }
     }
-    ensure_creator_account(tx, platform, &owner, None, None, !check.single_post)?;
+    ensure_creator_account(tx, platform, &owner, None, None,
+        if check.single_post { TrackingOnEnsure::Preserve } else { TrackingOnEnsure::Track })?;
     let session_label = check
         .session_label
         .as_deref()
@@ -2984,27 +2995,22 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             name,
         } => {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            ensure_creator_account(&tx, platform, &raw, creator.as_deref(), name.as_deref(), true)?;
+            ensure_creator_account(&tx, platform, &raw, creator.as_deref(), name.as_deref(), TrackingOnEnsure::Track)?;
             tx.commit()?;
         }
-        CatalogCommand::SetTracking {
-            handle: raw,
-            platform,
-            content,
-            ads,
-        } => {
+        CatalogCommand::SetTracking { handle: raw, creator_id, content, ads, platform } => {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let tracked = content || ads;
-            let (cid, _) = ensure_creator_account(&tx, platform, &raw, None, None, tracked)?;
-            tx.execute(
-                "UPDATE creator SET tracked = ?1, track_content = ?2, track_ads = ?3 WHERE id = ?4",
-                params![
-                    if tracked { 1 } else { 0 },
-                    if content { 1 } else { 0 },
-                    if ads { 1 } else { 0 },
-                    &cid
-                ],
+            let cid = match (creator_id, raw) {
+                (Some(id), None) => id,
+                (None, Some(raw)) => ensure_creator_account(&tx, platform, &raw, None, None, TrackingOnEnsure::Preserve)?.0,
+                _ => bail!("select one creator ID or account handle"),
+            };
+            let updated = tx.execute(
+                "UPDATE creator SET track_content=COALESCE(?1,track_content), track_ads=COALESCE(?2,track_ads),
+                    tracked=(COALESCE(?1,track_content) OR COALESCE(?2,track_ads)) WHERE id=?3",
+                params![content, ads, cid],
             )?;
+            ensure!(updated == 1, "unknown creator ID: {cid}");
             tx.commit()?;
         }
         CatalogCommand::SetFollowers {
@@ -3014,7 +3020,7 @@ pub fn run(args: CatalogArgs) -> Result<()> {
         } => {
             ensure!(followers >= 0, "followers must be nonnegative");
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let (_, h) = ensure_creator_account(&tx, platform, &raw, None, None, false)?;
+            let (_, h) = ensure_creator_account(&tx, platform, &raw, None, None, TrackingOnEnsure::Preserve)?;
             tx.execute(
                 "UPDATE creator_account SET follower_count = ?1 WHERE platform = ?2 AND handle = ?3",
                 params![followers, platform.as_str(), &h],
@@ -3026,7 +3032,7 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             platform,
         } => {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let (_, h) = ensure_creator_account(&tx, platform, &raw, None, None, true)?;
+            let (_, h) = ensure_creator_account(&tx, platform, &raw, None, None, TrackingOnEnsure::TrackNew)?;
             tx.execute(
                 "INSERT INTO account_check(platform,handle,checked,scope,status,source,digest)
                  VALUES (?1,?2,unixepoch(),'','complete','manual','manual')",
@@ -3132,7 +3138,7 @@ pub fn run(args: CatalogArgs) -> Result<()> {
         CatalogCommand::NicheSave { file } => save_niche(&mut db, &file)?,
         CatalogCommand::ResolveYoutubeOwner { post_id, handle: raw } => {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let (_, owner) = ensure_creator_account(&tx, Platform::Youtube, &raw, None, None, false)?;
+            let (_, owner) = ensure_creator_account(&tx, Platform::Youtube, &raw, None, None, TrackingOnEnsure::Preserve)?;
             ensure!(!matches!(owner.as_str(), "youtube_creator" | "youtube_shorts" | "unknown"), "expected a confirmed YouTube handle");
             ensure!(tx.execute("UPDATE video SET handle=?1 WHERE platform='youtube' AND post=?2
                        AND (handle=?1 OR handle IN ('youtube_creator','youtube_shorts','unknown'))",

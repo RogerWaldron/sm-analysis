@@ -6101,7 +6101,7 @@ extension CatalogTests {
             await store.run(CreatorAccountCommand.track("-maker").arguments)?.value
             let creator = try require(store.library.creators.first)
             try expectEqual(creator.primaryAccount?.handle, CreatorHandle("-maker"))
-            try await store.setTracking(handle: CreatorHandle("-maker"), platform: .tiktok, content: false, ads: true)
+            try await store.saveCreatorAccount(.setTracking(CreatorHandle("-maker"), .tiktok, .set(content: false, ads: true)))
             let tracked = try require(store.library.creators.first)
             try expectEqual(tracked.tracksContent, false)
             try expectEqual(tracked.tracksAds, true)
@@ -7300,5 +7300,176 @@ extension CatalogTests {
                                             publish: { result, _ in publications += 1; editor.finishRefinement(result) })
         try expectEqual(publications, 1)
         try expect(!editor.expireRefinement(second.id), "Completed request timed out")
+    }
+}
+
+extension CatalogTests {
+    @MainActor static func testCreatorTrackingAfterAccountRelink() async throws {
+        try await withCatalog { store, runner in
+            try await store.saveCreatorAccount(.track("first"))
+            let selected = try require(store.library.creators.first)
+            try await store.saveCreatorAccount(.track("second"))
+            _ = try await runner(CreatorAccountCommand.link(creatorID: "second", handle: "first", platform: .tiktok).arguments)
+            // The header still displays the snapshot from before the relink.
+            await store.run(CreatorAccountCommand.setCreatorTracking(id: selected.id, edit: .set(content: false, ads: false)).arguments)?.value
+            try expectEqual(store.error, nil)
+            let former = try require(store.library.creators.first { $0.id == selected.id })
+            try expect(former.accounts.isEmpty && !former.isTracked, "Stop must apply to the selected, now accountless profile")
+            let current = try require(store.library.creators.first { $0.id == "second" })
+            try expectEqual(current.accounts.count, 2)
+            try expectEqual(current.trackingSummary, "Content + Ads")
+            try expectEqual(CreatorPipelineSnapshot(library: store.library, search: "", stage: nil).rows.map(\.id), ["second"])
+            try await store.saveCreatorAccount(.setCreatorTracking(id: selected.id, edit: .ads(true)))
+            try expectEqual(store.library.creators.first { $0.id == selected.id }?.trackingSummary, "Ads")
+            do {
+                try await store.saveCreatorAccount(.setCreatorTracking(id: "missing", edit: .content(true)))
+                throw TestFailure(description: "Unknown creator was accepted")
+            } catch let failure as TestFailure { throw failure }
+            catch { try expect(error.localizedDescription.contains("unknown creator ID"), error.localizedDescription) }
+            try await store.reload()
+            try expectEqual(store.library.creators.count, 2)
+        }
+    }
+
+    @MainActor static func testManualCheckPreservesTracking() async throws {
+        try await withCatalog { store, _ in
+            try await store.saveCreatorAccount(.setTracking(CreatorHandle("stopped"), .tiktok, .set(content: false, ads: false)))
+            try await store.saveCreatorAccount(.setTracking(CreatorHandle("ads"), .tiktok, .ads(true)))
+            for (id, content, ads) in [("stopped", false, false), ("ads", false, true), ("new", true, true)] {
+                try await store.saveCreatorAccount(.markChecked(CreatorHandle(id), .tiktok))
+                let creator = try require(store.library.creators.first { $0.id == id })
+                try expect(creator.primaryAccount?.lastAccountCheck != nil, "The requested account needs its check")
+                try expectEqual(creator.tracksContent, content)
+                try expectEqual(creator.tracksAds, ads)
+            }
+        }
+    }
+
+    @MainActor static func testIndependentCreatorTrackingChoices() async throws {
+        try await withCatalog { store, runner in
+            let owner = CreatorHandle("one")
+            func flags() async throws -> [Bool] {
+                let raw = try JSONSerialization.jsonObject(with: try await runner(["library"])) as? [String: Any]
+                let row = try require((raw?["creators"] as? [[String: Any]])?.first)
+                return try ["trackContent", "trackAds", "tracked"].map { try require(row[$0] as? Bool) }
+            }
+            let content = CreatorAccountCommand.setTracking(owner, .youtube, .content(true))
+            let ads = CreatorAccountCommand.setCreatorTracking(id: "one", edit: .ads(true))
+            for commands in [[content, ads], [ads, content]] {
+                try await store.saveCreatorAccount(.setTracking(owner, .youtube, .set(content: false, ads: false)))
+                try expectEqual(try await flags(), [false, false, false])
+                for command in commands { try await store.saveCreatorAccount(command) }
+                try await store.saveCreatorAccount(commands[0])
+                try expectEqual(try await flags(), [true, true, true])
+                try await store.saveCreatorAccount(.setCreatorTracking(id: "one", edit: .content(false)))
+                try expectEqual(try await flags(), [false, true, true])
+                try await store.saveCreatorAccount(.setTracking(owner, .youtube, .ads(false)))
+                try expectEqual(try await flags(), [false, false, false])
+                try await store.saveCreatorAccount(.setCreatorTracking(id: "one", edit: .set(content: true, ads: true)))
+                try expectEqual(try await flags(), [true, true, true])
+            }
+        }
+    }
+
+    @MainActor static func testCRMPostCommitWarnings() async throws {
+        try await withCatalog { reader, runner in
+            let suite = UUID().uuidString, defaults = try require(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let calls = RecordingBox<String>()
+            let unavailable = CatalogStore(cliRunner: { args in
+                await calls.append(args[0])
+                if args == ["library"] { throw URLError(.cannotDecodeContentData) }
+                return try await runner(args)
+            }, defaults: defaults)
+            try await unavailable.saveCreatorAccount(.setTracking(CreatorHandle("maker"), .tiktok, .content(true)))
+            try expect(unavailable.error?.contains("Catalog change saved") == true, "Missing tracking acknowledgement")
+            unavailable.error = nil
+            var refreshed = false
+            await unavailable.run(CreatorOutreachEdit.stage(.negotiating).arguments(for: "maker")) { refreshed = true }?.value
+            try expectEqual(refreshed, false)
+            try expect(unavailable.error?.contains("Catalog change saved") == true, "Missing stage acknowledgement")
+            await unavailable.run(CreatorOutreachEdit.notes("rate").arguments(for: "missing"))?.value
+            try expect(unavailable.error?.contains("unknown creator") == true, "Expected a write rejection")
+            try expectEqual(await calls.snapshot(), ["set-tracking", "library", "set-outreach", "library", "set-outreach"])
+            try await reader.reload()
+            let creator = try require(reader.library.creators.first)
+            try expectEqual(creator.trackingSummary, "Content")
+            try expectEqual(creator.effectiveOutreach, .negotiating)
+
+            let malformed = CatalogStore(cliRunner: { args in
+                let receipt = try await runner(args)
+                return args.first == "link-account" ? Data("unreadable".utf8) : receipt
+            }, defaults: defaults)
+            try await malformed.saveCreatorAccount(.link(creatorID: creator.id, handle: "channel", platform: .youtube)) { refreshed = true }
+            try expectEqual(refreshed, true)
+            try expectEqual(malformed.library.creators.first?.accounts.count, 2)
+            try expect(malformed.error?.contains("publication result") == true, "A committed link lost its receipt warning")
+        }
+    }
+
+    @MainActor static func testUnresolvedTrackingAdmission() async throws {
+        try await withCatalog { _, runner in
+            let calls = RecordingBox<String>()
+            let suite = UUID().uuidString, defaults = try require(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let store = CatalogStore(cliRunner: { args in
+                await calls.append(args[0])
+                return try await runner(args)
+            }, defaults: defaults)
+            for raw in ["", " @Unknown ", "youtube_creator", "YOUTUBE_SHORTS"] {
+                do {
+                    try await store.saveCreatorAccount(.setTracking(CreatorHandle(raw), .youtube, .ads(true)))
+                    throw TestFailure(description: "Unresolved owner admitted")
+                } catch is CreatorTrackingEdit.UnresolvedHandle {}
+            }
+            try expectEqual(await calls.snapshot(), [])
+            for raw in ["known", "youtube_creator_reviews"] {
+                try await store.saveCreatorAccount(.setTracking(CreatorHandle(raw), .youtube, .ads(true)))
+            }
+            try expectEqual(store.library.creators.filter(\.isTracked).count, 2)
+            try expectEqual(await calls.snapshot(), ["set-tracking", "library", "set-tracking", "library"])
+        }
+    }
+
+    @MainActor static func testCreatorAccountFormRecovery() async throws {
+        try await withCatalog { store, _ in
+            let track = CreatorAccountDraft()
+            var dismissals = 0
+            func submit(_ draft: CreatorAccountDraft) async {
+                await draft.submit(save: { try await store.saveCreatorAccount($0) }) { dismissals += 1 }
+            }
+            track.handle = "two words"
+            await submit(track)
+            try expectEqual(dismissals, 0)
+            try expectEqual(track.handle, "two words")
+            try expect(track.canSubmit && track.error?.contains("expected a creator handle") == true, "Track must permit correction")
+            track.handle = "maker"
+            await submit(track)
+            let owner = try require(store.library.creators.first)
+            try expectEqual(dismissals, 1)
+            let link = CreatorAccountDraft(creator: owner)
+            try expectEqual(link.platform, .youtube)
+            link.handle = "@"
+            await submit(link)
+            try expectEqual(dismissals, 1)
+            try expectEqual(link.handle, "@")
+            try expect(link.canSubmit && link.error != nil, "Link must retain its rejected draft")
+            link.handle = "-channel"
+            let gate = AsyncGate()
+            let saving = Task {
+                await link.submit(save: { command in
+                    try await gate.signalStartedAndWait()
+                    try await store.saveCreatorAccount(command)
+                }) { dismissals += 1 }
+            }
+            await gate.waitUntilStarted()
+            try expectEqual(link.canSubmit, false)
+            await submit(link)
+            await gate.releaseAll()
+            await saving.value
+            try expectEqual(link.error, nil)
+            try expectEqual(dismissals, 2)
+            try expectEqual(store.library.creators.first?.accounts.map(\.handle), [CreatorHandle("maker"), CreatorHandle("-channel")])
+        }
     }
 }

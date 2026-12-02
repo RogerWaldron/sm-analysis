@@ -35,7 +35,7 @@ struct CreatorCRMHeader: View {
     let videos: [Video]
     let onUpdateOutreach: (CreatorOutreachEdit) -> Void
     let onLinkPlatform: () -> Void
-    let onSetTracking: (Bool, Bool) -> Void
+    let onSetTracking: (CreatorTrackingEdit) -> Void
     var onDraftDM: (() -> Void)? = nil
 
     @State private var notes = CreatorNotesDraft()
@@ -135,7 +135,8 @@ struct CreatorTrackingMenu: View {
     @State private var isHovered = false
     let tracksContent: Bool
     let tracksAds: Bool
-    let onChange: (Bool, Bool) -> Void
+    var observedHandle: CreatorHandle? = nil
+    let onChange: (CreatorTrackingEdit) -> Void
 
     private var isTracked: Bool { tracksContent || tracksAds }
 
@@ -151,20 +152,20 @@ struct CreatorTrackingMenu: View {
     var body: some View {
         Menu {
             Button {
-                onChange(!tracksContent, tracksAds)
+                onChange(.content(!tracksContent))
             } label: {
                 Label("Track Content", systemImage: tracksContent ? "checkmark.circle.fill" : "circle")
             }
 
             Button {
-                onChange(tracksContent, !tracksAds)
+                onChange(.ads(!tracksAds))
             } label: {
                 Label("Track Ads", systemImage: tracksAds ? "checkmark.circle.fill" : "circle")
             }
 
             if !(tracksContent && tracksAds) {
                 Button {
-                    onChange(true, true)
+                    onChange(.set(content: true, ads: true))
                 } label: {
                     Label("Track Content + Ads", systemImage: "checkmark.circle.fill")
                 }
@@ -173,7 +174,7 @@ struct CreatorTrackingMenu: View {
             if isTracked {
                 Divider()
                 Button(role: .destructive) {
-                    onChange(false, false)
+                    onChange(.set(content: false, ads: false))
                 } label: {
                     Label("Stop tracking", systemImage: "xmark.circle")
                 }
@@ -204,6 +205,7 @@ struct CreatorTrackingMenu: View {
             .animation(SwissMotion.hover, value: isHovered)
             .onHover { isHovered = $0 }
         }
+        .disabled(observedHandle?.isPlaceholder == true)
         .menuStyle(.borderlessButton)
         .fixedSize()
     }

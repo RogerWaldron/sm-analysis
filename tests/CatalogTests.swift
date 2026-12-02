@@ -138,6 +138,12 @@ actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Creator tracking survives account reassignment", testCreatorTrackingAfterAccountRelink),
+            ("Manual account checks preserve tracking", testManualCheckPreservesTracking),
+            ("Independent tracking choices compose", testIndependentCreatorTrackingChoices),
+            ("CRM writes distinguish refresh and publication warnings", testCRMPostCommitWarnings),
+            ("Unresolved owners cannot start tracking", testUnresolvedTrackingAdmission),
+            ("Account forms retain rejected submissions", testCreatorAccountFormRecovery),
             ("Contact commit survives failed refresh", testContactCommitAfterCopy),
             ("Generated movie labels and independent post annotations", testBatchAnalysisAnnotations),
             ("Outreach uses observed titles", testOutreachObservedTitles),
@@ -1418,7 +1424,6 @@ struct CatalogTests {
     }
 
     private static func testCatalogClient() async throws {
-        let recordedCommands = RecordingBox<[String]>()
         let recordedJSON = RecordingBox<Data>()
 
         let ytShort = NichePost(
@@ -1446,7 +1451,6 @@ struct CatalogTests {
             session: .authenticated(label: "Persona A"),
             now: Date(timeIntervalSince1970: 1_700_100_000),
             runner: { args in
-                await recordedCommands.append(args)
                 if args.count == 2 && args[0] == "record-checks" {
                     let payload = try Data(contentsOf: URL(fileURLWithPath: args[1]))
                     await recordedJSON.append(payload)
@@ -1466,19 +1470,8 @@ struct CatalogTests {
         try expectEqual(videos?.first?["creativeFormat"] as? String, "YouTube Short")
         try expectEqual(videos?.first?["formatConfirmed"] as? Bool, true)
 
-        // setTracking CLI args
-        try await CatalogClient.setTracking(
-            handle: CreatorHandle("@Alice"),
-            platform: .tiktok,
-            content: true,
-            ads: false,
-            runner: { args in
-                await recordedCommands.append(args)
-                return Data()
-            }
-        )
-        let allArgs = await recordedCommands.snapshot()
-        try expectEqual(allArgs.last, ["set-tracking", "--platform", "tiktok", "--content", "true", "--ads", "false", "--", "Alice"])
+        let command = CreatorAccountCommand.setTracking(CreatorHandle("@Alice"), .tiktok, .set(content: true, ads: false))
+        try expectEqual(command.arguments, ["set-tracking", "--platform", "tiktok", "--content", "true", "--ads", "false", "--", "Alice"])
     }
 
     @MainActor

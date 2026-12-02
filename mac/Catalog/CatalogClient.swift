@@ -142,9 +142,37 @@ enum MediaDownloadBucket: Equatable, Sendable {
     case content
 }
 
+enum CreatorTrackingEdit: Sendable {
+    struct UnresolvedHandle: LocalizedError {
+        var errorDescription: String? { "Resolve the creator handle before changing tracking." }
+    }
+
+    case content(Bool)
+    case ads(Bool)
+    case set(content: Bool, ads: Bool)
+
+    var arguments: [String] {
+        switch self {
+        case .content(let value): ["--content", String(value)]
+        case .ads(let value): ["--ads", String(value)]
+        case .set(let content, let ads): ["--content", String(content), "--ads", String(ads)]
+        }
+    }
+
+    func confirmation(for handle: CreatorHandle) -> String {
+        switch self {
+        case .content(let enabled): "Content tracking \(enabled ? "on" : "off") for \(handle.display)."
+        case .ads(let enabled): "Ad tracking \(enabled ? "on" : "off") for \(handle.display)."
+        case .set(false, false): "Stopped tracking \(handle.display)."
+        case .set: "Updated tracking for \(handle.display)."
+        }
+    }
+}
+
 enum CreatorAccountCommand {
     case track(String)
-    case setTracking(CreatorHandle, Platform, content: Bool, ads: Bool)
+    case setTracking(CreatorHandle, Platform, CreatorTrackingEdit)
+    case setCreatorTracking(id: String, edit: CreatorTrackingEdit)
     case markChecked(CreatorHandle, Platform)
     case link(creatorID: String, handle: String, platform: Platform)
 
@@ -152,9 +180,10 @@ enum CreatorAccountCommand {
         switch self {
         case .track(let handle):
             ["track", "--", handle]
-        case let .setTracking(handle, platform, content, ads):
-            ["set-tracking", "--platform", platform.rawValue, "--content", String(content),
-             "--ads", String(ads), "--", handle.rawValue]
+        case let .setTracking(handle, platform, edit):
+            ["set-tracking", "--platform", platform.rawValue] + edit.arguments + ["--", handle.rawValue]
+        case let .setCreatorTracking(id, edit):
+            ["set-tracking", "--creator-id=" + id] + edit.arguments
         case let .markChecked(handle, platform):
             ["mark-checked", "--platform", platform.rawValue, "--", handle.rawValue]
         case let .link(creatorID, handle, platform):
@@ -375,16 +404,6 @@ enum CatalogClient {
         } else {
             _ = try await runner(args + post)
         }
-    }
-
-    static func setTracking(
-        handle: CreatorHandle,
-        platform: Platform,
-        content: Bool,
-        ads: Bool,
-        runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
-    ) async throws {
-        _ = try await runner(CreatorAccountCommand.setTracking(handle, platform, content: content, ads: ads).arguments)
     }
 
     static func attachMovieArguments(to post: PostKey, file: URL) -> [String] {

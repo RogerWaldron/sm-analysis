@@ -1222,7 +1222,7 @@ struct NicheExplorerView: View {
     var onSyncWindow: ((RankingWindowScrape, String, RankingWindow, String, SessionContext) async throws -> SyncWindowReport)? = nil
     var onToggleFavorite: ((Video, Bool) async throws -> Void)? = nil
     let onSaveNiche: (String, Platform, SessionContext, [String]?, [ScrapedNicheUser]?) async throws -> Void
-    let onSetTracking: (CreatorHandle, Platform, Bool, Bool) async throws -> Void
+    let onSetTracking: (CreatorHandle, Platform, CreatorTrackingEdit) async throws -> Void
     var onSyncStats: (([Video], String, SessionDataScope) async throws -> (videosUpdated: Int, followersUpdated: Int))? = nil
 
     @State private var selectedWindow: RankingWindow = .tiktok
@@ -1991,9 +1991,9 @@ struct NicheExplorerView: View {
 
                             CreatorTrackingMenu(
                                 tracksContent: tracking.content,
-                                tracksAds: tracking.ads
-                            ) { content, ads in
-                                updateCreatorTracking(handle: creator.handle, platform: creator.platform, content: content, ads: ads)
+                                tracksAds: tracking.ads, observedHandle: creator.handle
+                            ) { edit in
+                                updateCreatorTracking(handle: creator.handle, platform: creator.platform, edit: edit)
                             }
                             .disabled(status == .tracking)
 
@@ -2058,9 +2058,9 @@ struct NicheExplorerView: View {
 
                             CreatorTrackingMenu(
                                 tracksContent: tracking.content,
-                                tracksAds: tracking.ads
-                            ) { content, ads in
-                                updateCreatorTracking(handle: user.handle, platform: user.platform, content: content, ads: ads)
+                                tracksAds: tracking.ads, observedHandle: user.handle
+                            ) { edit in
+                                updateCreatorTracking(handle: user.handle, platform: user.platform, edit: edit)
                             }
                             .disabled(status == .tracking)
 
@@ -2394,9 +2394,9 @@ struct NicheExplorerView: View {
                         }
                         CreatorTrackingMenu(
                             tracksContent: tracking.content,
-                            tracksAds: tracking.ads
-                        ) { content, ads in
-                            updateCreatorTracking(handle: post.handle, platform: post.platform, content: content, ads: ads)
+                            tracksAds: tracking.ads, observedHandle: post.handle
+                        ) { edit in
+                            updateCreatorTracking(handle: post.handle, platform: post.platform, edit: edit)
                         }
                         .disabled(status == .tracking)
                         if let url = URL(string: post.postUrl) {
@@ -2430,21 +2430,11 @@ struct NicheExplorerView: View {
             .help("\(name): \(count.map { $0.formatted() } ?? "Unavailable")")
     }
 
-    private func updateCreatorTracking(handle: CreatorHandle, platform: Platform, content: Bool, ads: Bool) {
+    private func updateCreatorTracking(handle: CreatorHandle, platform: Platform, edit: CreatorTrackingEdit) {
         coordinator.runOperation(initialStatus: .tracking) {
             do {
-                try await onSetTracking(handle, platform, content, ads)
-                let label: String = switch (content, ads) {
-                case (true, true): "Content + Ads"
-                case (true, false): "Content"
-                case (false, true): "Ads"
-                case (false, false): ""
-                }
-                return .succeeded(
-                    label.isEmpty
-                        ? "Stopped tracking @\(handle) (\(platform.displayName))."
-                        : "Now tracking @\(handle) (\(platform.displayName)) for \(label)."
-                )
+                try await onSetTracking(handle, platform, edit)
+                return .succeeded(edit.confirmation(for: handle))
             } catch {
                 return .failed(message: error.localizedDescription)
             }

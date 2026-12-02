@@ -266,7 +266,7 @@ struct SearchTermDashboardView: View {
     let onDelete: () -> Void
     let onOpenNicheExplorer: (String, Platform) -> Void
     let onOpenAdExplorer: (String, Platform) -> Void
-    let onSetTracking: (CreatorHandle, Platform, Bool, Bool) async throws -> Void
+    let onSetTracking: (CreatorHandle, Platform, CreatorTrackingEdit) async throws -> Void
     let onResolveYouTubeCreators: ([Video], String) async throws -> Int
     let onFetchFollowers: (Platform, [CreatorHandle]) async throws -> Int
     let batchDeconstruction: @MainActor (SessionDataScope) -> BatchDeconstructionDependencies
@@ -1232,8 +1232,8 @@ struct SearchTermDashboardView: View {
                                 .buttonStyle(SwissIconButtonStyle())
                                 .help(video.favorite ? "Unfavorite video" : "Favorite to keep in DB even if dropped from Top 100")
                             }
-                            CreatorTrackingMenu(tracksContent: tracking.content, tracksAds: tracking.ads) { content, ads in
-                                updateTracking(handle: video.handle, platform: video.platform, content: content, ads: ads)
+                            CreatorTrackingMenu(tracksContent: tracking.content, tracksAds: tracking.ads, observedHandle: video.handle) { edit in
+                                updateTracking(handle: video.handle, platform: video.platform, edit: edit)
                             }
                             if let url = AnalyticsCore.postURL(for: video) {
                                 Link("↗", destination: url)
@@ -1336,8 +1336,8 @@ struct SearchTermDashboardView: View {
                         .frame(width: 110, alignment: .trailing)
 
                         HStack(spacing: 8) {
-                            CreatorTrackingMenu(tracksContent: tracking.content, tracksAds: tracking.ads) { content, ads in
-                                updateTracking(handle: creator.handle, platform: creator.platform, content: content, ads: ads)
+                            CreatorTrackingMenu(tracksContent: tracking.content, tracksAds: tracking.ads, observedHandle: creator.handle) { edit in
+                                updateTracking(handle: creator.handle, platform: creator.platform, edit: edit)
                             }
                             if let url = creator.platform.profileURL(handle: creator.handle) {
                                 Link("↗", destination: url)
@@ -1800,19 +1800,13 @@ struct SearchTermDashboardView: View {
         }
     }
 
-    private func updateTracking(handle: CreatorHandle, platform: Platform, content: Bool, ads: Bool) {
+    private func updateTracking(handle: CreatorHandle, platform: Platform, edit: CreatorTrackingEdit) {
         statusMessage = nil
         errorMessage = nil
         Task {
             do {
-                try await onSetTracking(handle, platform, content, ads)
-                let label: String = switch (content, ads) {
-                case (true, true): "Content + Ads"
-                case (true, false): "Content"
-                case (false, true): "Ads"
-                case (false, false): ""
-                }
-                statusMessage = label.isEmpty ? "Stopped tracking @\(handle)." : "Tracking @\(handle) (\(label))."
+                try await onSetTracking(handle, platform, edit)
+                statusMessage = edit.confirmation(for: handle)
             } catch {
                 errorMessage = error.localizedDescription
             }

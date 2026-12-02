@@ -41,14 +41,11 @@ struct CatalogView: View {
     @State private var selected: PostKey?
     @State private var activeSheet: ActiveSheet?
     @State private var pendingSheet: ActiveSheet?
-    @State private var handle = ""
     @State private var playlistLink = ""
     @State private var chosen = Set<PostKey>()
 
     @State private var nichePlatform: Platform = .tiktok
     @State private var adPlatform: Platform = .tiktok
-    @State private var linkHandle = ""
-    @State private var linkPlatform: Platform = .youtube
     @State private var risingReads = RisingFeedReadState()
     @State private var risingScope: SessionDataScope?
     @State private var videoCreatorSeed: VideoCreatorSeed? = nil
@@ -180,7 +177,6 @@ struct CatalogView: View {
                     SwissHairline()
                     HStack(spacing: 8) {
                         Button {
-                            handle = ""
                             activeSheet = .trackCreator
                         } label: {
                             HStack(spacing: 6) {
@@ -315,64 +311,10 @@ struct CatalogView: View {
             .background(SwissColor.surface)
 
         case .trackCreator:
-            VStack(alignment: .leading, spacing: 14) {
-                VStack(alignment: .leading, spacing: 4) {
-                    SwissKicker("CREATOR")
-                    Text("Track creator")
-                        .font(.system(size: 18, weight: .bold))
-                        .foregroundStyle(SwissColor.ink)
-                }
-                SwissTextField(
-                    placeholder: "Creator handle (e.g. @asl_for_teens)",
-                    text: $handle,
-                    onSubmit: {
-                        if !handle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            track()
-                        }
-                    }
-                )
-                HStack {
-                    Spacer()
-                    Button("Cancel", role: .cancel) { activeSheet = nil }
-                        .buttonStyle(SwissOutlineButtonStyle())
-                    Button("Track creator") { track() }
-                        .buttonStyle(SwissPrimaryButtonStyle())
-                        .disabled(handle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        .keyboardShortcut(.defaultAction)
-                }
-            }
-            .padding(22)
-            .frame(width: 360)
-            .background(SwissColor.surface)
+            CreatorAccountForm { try await store.saveCreatorAccount($0, onReloaded: pruneStaleFilters) }
 
-        case .linkAccount(let targetCreator):
-            VStack(alignment: .leading, spacing: 14) {
-                VStack(alignment: .leading, spacing: 4) {
-                    SwissKicker("CROSS-PLATFORM")
-                    Text("Link Account to \(targetCreator.displayName)")
-                        .font(.system(size: 17, weight: .bold))
-                        .foregroundStyle(SwissColor.ink)
-                }
-                Picker("Platform", selection: $linkPlatform) {
-                    ForEach(Platform.allCases) { Text($0.displayName).tag($0) }
-                }
-                .pickerStyle(.segmented)
-                SwissTextField(placeholder: "Handle (e.g. @asl_for_teens)", text: $linkHandle)
-                HStack {
-                    Spacer()
-                    Button("Cancel", role: .cancel) { activeSheet = nil }
-                        .buttonStyle(SwissOutlineButtonStyle())
-                    Button("Link account") {
-                        activeSheet = nil
-                        run(CreatorAccountCommand.link(creatorID: targetCreator.id, handle: linkHandle, platform: linkPlatform).arguments)
-                    }
-                    .buttonStyle(SwissPrimaryButtonStyle())
-                    .disabled(linkHandle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-            }
-            .padding(22)
-            .frame(width: 400)
-            .background(SwissColor.surface)
+        case .linkAccount(let creator):
+            CreatorAccountForm(creator: creator) { try await store.saveCreatorAccount($0, onReloaded: pruneStaleFilters) }
 
         case .draftDM(let targetCreator):
             CreatorOutreachSheet(creator: targetCreator, library: library) { subject in
@@ -526,9 +468,7 @@ struct CatalogView: View {
                     adPlatform = platform
                     navigate(to: .adExplorer, explorerTopic: queryTerm)
                 },
-                onSetTracking: { handle, platform, content, ads in
-                    try await setTrackingAsync(handle: handle, platform: platform, content: content, ads: ads)
-                },
+                onSetTracking: setTracking,
                 onResolveYouTubeCreators: { videos, topic in
                     try await resolveYouTubeCreators(videos, topic: topic)
                 },
@@ -578,9 +518,7 @@ struct CatalogView: View {
                     onSaveNiche: { query, platform, session, suggestions, users in
                         try await saveNicheMetadata(query: query, platform: platform, session: session, suggestions: suggestions, users: users)
                     },
-                    onSetTracking: { handle, platform, content, ads in
-                        try await setTrackingAsync(handle: handle, platform: platform, content: content, ads: ads)
-                    },
+                    onSetTracking: setTracking,
                     onSyncStats: { videos, topic, selectedScope in
                         try await store.enrichVideoStats(videos: videos, topic: topic, scope: selectedScope)
                     }
@@ -602,9 +540,7 @@ struct CatalogView: View {
                 onSaveComments: { video, comments in
                     try await saveVideoComments(video, comments: comments)
                 },
-                onSetTracking: { handle, platform, content, ads in
-                    try await setTrackingAsync(handle: handle, platform: platform, content: content, ads: ads)
-                },
+                onSetTracking: setTracking,
                 onSetAdOverride: { video, state in
                     try await setAdOverrideAsync(video, state: state)
                 }
@@ -686,15 +622,10 @@ struct CatalogView: View {
                         videos: library.videos.filter { $0.creatorId == creator.id },
                         onUpdateOutreach: { edit in run(edit.arguments(for: creator.id)) },
                         onLinkPlatform: {
-                            linkHandle = ""
-                            linkPlatform = creator.accounts.contains { $0.platform == .tiktok } ? .youtube : .tiktok
                             activeSheet = .linkAccount(creator)
                         },
-                        onSetTracking: { content, ads in
-                            if let primary = creator.primaryAccount {
-                                run(CreatorAccountCommand.setTracking(primary.handle, primary.platform,
-                                                                      content: content, ads: ads).arguments)
-                            }
+                        onSetTracking: { edit in
+                            run(CreatorAccountCommand.setCreatorTracking(id: creator.id, edit: edit).arguments)
                         },
                         onDraftDM: {
                             activeSheet = .draftDM(creator)
@@ -893,8 +824,8 @@ struct CatalogView: View {
         try await store.saveNicheMetadata(query: query, platform: platform, session: session, suggestions: suggestions, users: users)
     }
 
-    private func setTrackingAsync(handle: CreatorHandle, platform: Platform, content: Bool, ads: Bool) async throws {
-        try await store.setTracking(handle: handle, platform: platform, content: content, ads: ads)
+    private func setTracking(handle: CreatorHandle, platform: Platform, edit: CreatorTrackingEdit) async throws {
+        try await store.saveCreatorAccount(.setTracking(handle, platform, edit))
     }
 
     private func tagVideo(
@@ -919,12 +850,6 @@ struct CatalogView: View {
             pruneStaleFilters()
             navigate(to: .playlist(id))
         }
-    }
-
-    private func track() {
-        guard !handle.isEmpty else { return }
-        activeSheet = nil
-        run(CreatorAccountCommand.track(handle).arguments)
     }
 
     private func chooseFile(types: [UTType], startingIn: String? = nil, then: (URL) -> Void) {

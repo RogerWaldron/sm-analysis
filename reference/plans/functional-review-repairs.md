@@ -1053,3 +1053,14 @@ FP-679 verification refinement: seed the shorter YouTube ID “clip” using the
 | FP-702 | Share the observed-caption predicate across the catalog and outreach. | Check the pitch and prompt with blank, exact placeholder and genuine similar titles while retaining a measured view count. |
 | FP-703 | Exclude the generic Other category from personalization at the evidence boundary. | Test all pitch tones and their model inputs with unclassified and concrete hooks. |
 | FP-704 | Let the sheet's timer retire the matching refinement while keeping late responses fenced by request identity. | Withhold completion, expire the request, start a new one and deliver the old response and timer. Check the draft, ability to retry and publication count. |
+
+## Creator follow-up and contact workflow at cf85b80
+
+| Finding | Proposed repair | Verification |
+| --- | --- | --- |
+| FP-705 | Give the existing tracking transaction a creator-ID target. Submit that ID directly from the CRM header. | Reassign the selected account, edit its former owner and check both profiles, pipeline membership and unknown-ID rejection. |
+| FP-706 | Preserve existing tracking preferences on a manual check while retaining the first-check default for a new account. | Mark stopped, ads-only and new accounts checked. Verify both flags and the completed check on each. |
+| FP-707 | Send Content or Ads independently, and send both only for the explicit combined choices. Apply supplied fields atomically and compute tracked from the resulting values. | Exercise both orders of independent edits from a stale snapshot, reapply an edit and check both/off via account and creator targets. |
+| FP-708 | Reuse a post-commit reload boundary for tracking and foreground catalog commands. Decode publication warnings independently of refresh. | Reject a write before reload, fail a real write's reload, and supply a malformed publication receipt after a real link. Check persisted state, callback and warnings. |
+| FP-709 | Disable observed-account tracking for placeholder handles at the menu and guard the same rule in the store. | Submit every placeholder, including an empty handle. Assert zero commands and check a real account and a similarly named handle. |
+| FP-710 | Keep Track and Link forms open on write rejection. On success dismiss the submitting sheet and present any post-commit issues through the catalog. | Use an invalid handle then correct it, checking submission state, retained text, dismissal count and saved account in SQLite. |
