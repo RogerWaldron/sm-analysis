@@ -63,8 +63,8 @@ struct AdExplorerView: View {
         return platformProfiles.first { $0.id == id }
     }
 
-    private func downloadCredentials(_ platform: Platform, _ topic: String?, _ creatorID: String?) throws -> AdDownloadCredential? {
-        try AdDownloadCredential.resolve(platform: platform, topic: topic, creatorID: creatorID, fallback: cookieFilePath)
+    private func downloadCredentials(_ platform: Platform, _ topic: String?, _ creatorID: String?) throws -> MediaDownloadCredential? {
+        try MediaDownloadCredential.resolve(platform: platform, topic: topic, creatorID: creatorID, fallback: cookieFilePath)
     }
 
     private func sessionManager(for platform: Platform, topic: String?) -> some View {
@@ -403,7 +403,7 @@ struct AdExplorerView: View {
     }
 
     private var directURLSheet: some View {
-        let validPost = AdDownloadCommand.post(in: directURL) != nil
+        let validPost = MediaDownloadCommand.post(in: directURL) != nil
         return VStack(alignment: .leading, spacing: 14) {
             Text("Download Video / Ad (TikTok or YouTube)").font(.title2.bold())
             Text("Downloads TikTok or YouTube (Shorts & Long-Form) into <media-folder>/<search_term>/<creator>/<platform>/Ads/<post_id>/source.mp4 and registers it in your catalog.")
@@ -467,7 +467,7 @@ struct AdExplorerView: View {
         do {
             try coordinator.download(posts, selectedTopic: selectedTopic, resolve: downloadCredentials,
                                      save: onDownloadAd, didSave: { chosen.remove($0) })
-        } catch let issue as AdDownloadSignIn {
+        } catch let issue as MediaDownloadSignIn {
             coordinator.status = .failed(issue.localizedDescription)
             managedPlatform = issue.platform
         } catch {
@@ -481,7 +481,7 @@ struct AdExplorerView: View {
                                         resolve: downloadCredentials, save: onDownloadAd) != nil {
                 showDirectURLSheet = false
             }
-        } catch let issue as AdDownloadSignIn {
+        } catch let issue as MediaDownloadSignIn {
             directSignInPlatform = issue.platform
         } catch {
             coordinator.status = .failed(error.localizedDescription)

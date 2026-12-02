@@ -137,8 +137,7 @@ struct SyncWindowReport: Decodable, Equatable, Sendable {
     }
 }
 
-enum MediaDownloadBucket: Sendable {
-    case auto
+enum MediaDownloadBucket: Equatable, Sendable {
     case ad
     case content
 }
@@ -519,45 +518,18 @@ enum CatalogClient {
         ])
     }
 
-    static func downloadVideo(
-        url: String,
-        topic: String?,
-        handle: CreatorHandle? = nil,
-        cookieFile: String? = nil,
-        bucket: MediaDownloadBucket = .auto,
-        runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
-    ) async throws -> String {
-        let args = downloadArguments(topic: topic, handle: handle, cookieFile: cookieFile, bucket: bucket)
-        let data = try await runner(args + ["--", url])
-        return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private static func downloadArguments(topic: String?, handle: CreatorHandle?, cookieFile: String?,
-                                          bucket: MediaDownloadBucket) -> [String] {
+    static func downloadVideo(_ command: MediaDownloadCommand, runner: CLICommandRunner) async throws -> MediaDownloadReceipt {
         var args = ["download-url"]
-        if let cookieFile = cookieFile?.trimmingCharacters(in: .whitespacesAndNewlines), !cookieFile.isEmpty {
-            args.append("--cookie-file=" + cookieFile)
-        }
-        if let handle, !handle.isPlaceholder {
-            args.append("--handle=" + handle.rawValue)
-        }
-        if let topic = topic?.trimmingCharacters(in: .whitespacesAndNewlines), !topic.isEmpty {
-            args.append("--topic=" + topic)
-        }
-        switch bucket {
-        case .auto: break
+        if let credential = command.credential { args.append("--cookie-file=" + credential.path) }
+        if let handle = command.handle, !handle.isPlaceholder { args.append("--handle=" + handle.rawValue) }
+        if let topic = CreativeDeconstruction.nonblank(command.topic) { args.append("--topic=" + topic) }
+        switch command.bucket {
         case .ad: args.append("--ad")
         case .content: args.append("--content")
         }
-        return args
-    }
-
-    static func downloadAd(_ command: AdDownloadCommand, runner: CLICommandRunner) async throws -> AdDownloadReceipt {
-        var args = downloadArguments(topic: command.topic, handle: command.handle,
-                                     cookieFile: command.credential?.path, bucket: .ad)
         if let label = command.credential?.label { args.append("--session-label=" + label) }
         let data = try await runner(args + ["--report", "--", command.url])
-        return try JSONDecoder().decode(AdDownloadReceipt.self, from: data)
+        return try JSONDecoder().decode(MediaDownloadReceipt.self, from: data)
     }
 
     static func recordRawCheck(

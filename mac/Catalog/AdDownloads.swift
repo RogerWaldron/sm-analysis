@@ -53,12 +53,12 @@ final class AdExplorerCoordinator {
     }
 }
 
-struct AdDownloadSignIn: LocalizedError {
+struct MediaDownloadSignIn: LocalizedError {
     let platform: Platform
-    var errorDescription: String? { "Sign in to a \(platform.displayName) account to download this ad." }
+    var errorDescription: String? { "Sign in to a \(platform.displayName) account to download this video." }
 }
 
-struct AdDownloadCredential: Equatable {
+struct MediaDownloadCredential: Equatable {
     let path: String
     let label: String?
 
@@ -76,24 +76,36 @@ struct AdDownloadCredential: Equatable {
                 creatorAssignments: ResearchSessionStore.allCreatorAssignments(for: platform, defaults: defaults),
                 now: now, loadCookie: { $0.loadHeaderValue() })
         }
+        return try credential(for: session, platform: platform) {
+            guard !fallback.isEmpty, FileManager.default.isReadableFile(atPath: fallback) else {
+                throw MediaDownloadSignIn(platform: platform)
+            }
+            return fallback
+        }
+    }
+
+    static func credential(for session: ResolvedResearchSession, platform: Platform,
+                           tikTokFallback: () throws -> String) throws -> Self? {
         switch session {
         case .authenticated(let profile, _, _): return Self(path: profile.authFilePath, label: profile.name)
-        case .needsSignIn: throw AdDownloadSignIn(platform: platform)
+        case .needsSignIn: throw MediaDownloadSignIn(platform: platform)
         case .anonymous:
-            if platform == .youtube { return nil }
-            guard !fallback.isEmpty, FileManager.default.isReadableFile(atPath: fallback) else {
-                throw AdDownloadSignIn(platform: platform)
-            }
-            return Self(path: fallback, label: nil)
+            return platform == .youtube ? nil : try Self(path: tikTokFallback(), label: nil)
         }
     }
 }
 
-struct AdDownloadCommand: Equatable {
+struct MediaDownloadCommand: Equatable {
+    let bucket: MediaDownloadBucket
     let url: String
     let topic: String?
     let handle: CreatorHandle?
-    let credential: AdDownloadCredential?
+    let credential: MediaDownloadCredential?
+
+    static func url(for video: Video) -> String? {
+        guard let url = video.downloadURL?.absoluteString, post(in: url) == video.id else { return nil }
+        return url
+    }
 
     static func post(in raw: String) -> PostKey? {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -126,7 +138,7 @@ struct AdDownloadCommand: Equatable {
     }
 }
 
-struct AdDownloadReceipt: Decodable, Equatable {
+struct MediaDownloadReceipt: Decodable, Equatable {
     let savedPath: String
     var publicationError: String?
     var reloadError: String?
@@ -144,18 +156,18 @@ struct AdDownloadReceipt: Decodable, Equatable {
 }
 
 extension AdExplorerCoordinator {
-    typealias Download = @MainActor (AdDownloadCommand) async throws -> AdDownloadReceipt
-    typealias Resolve = (Platform, String?, String?) throws -> AdDownloadCredential?
+    typealias Download = @MainActor (MediaDownloadCommand) async throws -> MediaDownloadReceipt
+    typealias Resolve = (Platform, String?, String?) throws -> MediaDownloadCredential?
 
     @discardableResult
     func download(url: String, topic: String, resolve: Resolve, save: @escaping Download) throws -> Task<Void, Never>? {
         guard !status.isBusy else { return nil }
-        guard let post = AdDownloadCommand.post(in: url) else {
+        guard let post = MediaDownloadCommand.post(in: url) else {
             status = .failed("Enter a TikTok video or YouTube video link.")
             return nil
         }
         let topic = CreativeDeconstruction.nonblank(topic)
-        let command = try AdDownloadCommand(url: url.trimmingCharacters(in: .whitespacesAndNewlines), topic: topic,
+        let command = try MediaDownloadCommand(bucket: .ad, url: url.trimmingCharacters(in: .whitespacesAndNewlines), topic: topic,
                                             handle: nil, credential: resolve(post.platform, topic, nil))
         return runOperation(activity: "Downloading ad…") {
             do { return try await save(command).status }
@@ -167,12 +179,12 @@ extension AdExplorerCoordinator {
     func download(_ posts: [Video], selectedTopic: String?, resolve: Resolve, save: @escaping Download,
                   didSave: @escaping @MainActor (PostKey) -> Void) throws -> Task<Void, Never>? {
         guard !posts.isEmpty, !status.isBusy else { return nil }
-        var rows: [(key: PostKey, handle: CreatorHandle, command: AdDownloadCommand?)] = []
+        var rows: [(key: PostKey, handle: CreatorHandle, command: MediaDownloadCommand?)] = []
         for post in posts {
             let topic = CreativeDeconstruction.nonblank(post.topic) ?? CreativeDeconstruction.nonblank(selectedTopic)
-            var command: AdDownloadCommand?
-            if let url = post.downloadURL?.absoluteString, AdDownloadCommand.post(in: url) == post.id {
-                command = try AdDownloadCommand(url: url, topic: topic, handle: post.handle,
+            var command: MediaDownloadCommand?
+            if let url = MediaDownloadCommand.url(for: post) {
+                command = try MediaDownloadCommand(bucket: .ad, url: url, topic: topic, handle: post.handle,
                                                 credential: resolve(post.platform, topic, post.creatorId))
             }
             rows.append((post.id, post.handle, command))

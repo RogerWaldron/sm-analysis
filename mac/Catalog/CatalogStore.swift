@@ -438,27 +438,8 @@ final class CatalogStore {
         return result
     }
 
-    func downloadVideo(
-        url: String,
-        topic: String?,
-        handle: CreatorHandle? = nil,
-        cookieFile: String? = nil,
-        bucket: MediaDownloadBucket = .auto
-    ) async throws -> String {
-        try await mutateAndReload {
-            try await CatalogClient.downloadVideo(
-                url: url,
-                topic: topic,
-                handle: handle,
-                cookieFile: cookieFile,
-                bucket: bucket,
-                runner: cliRunner
-            )
-        }
-    }
-
-    func downloadAd(_ command: AdDownloadCommand) async throws -> AdDownloadReceipt {
-        var receipt = try await CatalogClient.downloadAd(command, runner: cliRunner)
+    func downloadVideo(_ command: MediaDownloadCommand) async throws -> MediaDownloadReceipt {
+        var receipt = try await CatalogClient.downloadVideo(command, runner: cliRunner)
         do {
             // The CLI has committed. Reconcile the catalog even if the originating view has gone away.
             try await Task { try await reload() }.value
@@ -781,7 +762,7 @@ final class CatalogStore {
     }
 
     func batchDeconstruction(in scope: SessionDataScope,
-                             download: @escaping @MainActor (Video) async throws -> String) -> BatchDeconstructionDependencies {
+                             download: @escaping @MainActor (Video) async throws -> MediaDownloadReceipt) -> BatchDeconstructionDependencies {
         BatchDeconstructionDependencies(
             downloadVideo: download,
             latestVideo: { key in self.library.video(key, in: scope) },

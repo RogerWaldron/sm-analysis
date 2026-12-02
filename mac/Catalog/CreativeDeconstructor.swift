@@ -361,7 +361,7 @@ enum BatchDeconstructionState: Equatable, Sendable {
 }
 
 struct BatchDeconstructionDependencies {
-    var downloadVideo: @MainActor (Video) async throws -> String
+    var downloadVideo: @MainActor (Video) async throws -> MediaDownloadReceipt
     var latestVideo: @MainActor (PostKey) -> Video?
     var deconstruct: @Sendable (Video) async throws -> CreativeDeconstruction
     var reconcileLesson: @MainActor (PostKey) async throws -> Void
@@ -397,6 +397,7 @@ final class BatchDeconstructionRunner {
             var completed = 0
             var failed = 0
             var wasCancelled = false
+            var issues: [String] = []
 
             for (idx, initialVideo) in targets.enumerated() {
                 if Task.isCancelled {
@@ -420,10 +421,15 @@ final class BatchDeconstructionRunner {
                         continue
                     }
                     if !currentVideo.downloaded {
-                        _ = try await dependencies.downloadVideo(currentVideo)
+                        let receipt = try await dependencies.downloadVideo(currentVideo)
+                        if !receipt.warnings.isEmpty {
+                            issues.append("\(currentVideo.postKey) saved to \(receipt.savedPath). " + receipt.warnings.joined(separator: " "))
+                        }
                         try Task.checkCancellation()
                         guard let attached = dependencies.latestVideo(initialVideo.postKey), attached.downloaded else {
-                            throw CocoaError(.fileReadNoSuchFile)
+                            throw NSError(domain: "SMAnalysis", code: 1, userInfo: [
+                                NSLocalizedDescriptionKey: "Movie saved to \(receipt.savedPath), but no attachment is available in this catalog scope."
+                            ])
                         }
                         currentVideo = attached
                     }
@@ -431,11 +437,15 @@ final class BatchDeconstructionRunner {
                     try Task.checkCancellation()
                     try await dependencies.tagVideo(currentVideo, decon)
                     completed += 1
-                } catch is CancellationError {
+                } catch is DownloadPickerDismissed {
+                    wasCancelled = true
+                    break
+                } catch is CancellationError where Task.isCancelled {
                     wasCancelled = true
                     break
                 } catch {
                     failed += 1
+                    issues.append("\(initialVideo.postKey): \(error.localizedDescription)")
                 }
             }
 
@@ -445,7 +455,7 @@ final class BatchDeconstructionRunner {
                 completed: completed,
                 failed: failed,
                 cancelled: wasCancelled,
-                summary: "\(prefix): \(completed)/\(targets.count) video(s) deconstructed\(failNote)."
+                summary: (["\(prefix): \(completed)/\(targets.count) video(s) deconstructed\(failNote)."] + issues).joined(separator: "\n")
             )
         }
         activeTask = task

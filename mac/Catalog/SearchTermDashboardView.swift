@@ -270,7 +270,7 @@ struct SearchTermDashboardView: View {
     let onResolveYouTubeCreators: ([Video], String) async throws -> Int
     let onFetchFollowers: (Platform, [CreatorHandle]) async throws -> Int
     let batchDeconstruction: @MainActor (SessionDataScope) -> BatchDeconstructionDependencies
-    let onDownloadVideo: (Video) async throws -> String
+    let onDownloadVideo: (Video) async throws -> MediaDownloadReceipt
     let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> Void
     let onReconcileLesson: @MainActor (PostKey) async throws -> Void
     let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
@@ -1078,7 +1078,7 @@ struct SearchTermDashboardView: View {
             case .finished(_, _, _, let summary):
                 Text(summary)
                     .font(SwissFont.micro)
-                    .foregroundStyle(SwissColor.positive)
+                    .foregroundStyle(SwissColor.ink)
                     .transition(SwissMotion.transition(reduceMotion: reduceMotion))
             }
 

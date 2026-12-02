@@ -236,6 +236,10 @@ struct CatalogTests {
             ("Download options reach the cookie reader and cached movie", testLiteralCatalogDownload),
             ("Creator controls round-trip dash-prefixed handles", testLiteralCatalogAccounts),
             ("Playlist import returns the URL error for option-like input", testLiteralPlaylistInput),
+            ("Gallery movie commands preserve post and credential identity", testGalleryMovieCommand),
+            ("Gallery movie saves survive export and reload warnings", testGalleryDownloadWarnings),
+            ("Dismissing the download picker settles the inspector and stops analysis", testGalleryPickerDismissal),
+            ("Batch analysis keeps download warnings and reports skipped posts", testBatchDownloadWarnings),
             ("Ad batches freeze submitted topics and credentials", testSubmittedAdBatch),
             ("A pasted URL uses its submitted topic and waits for admission", testAdURLAdmissionAndRouting),
             ("Ad sign-in recovery follows the requested platform and profile", testAdURLRecoveryAndCredentials),
@@ -1929,28 +1933,23 @@ struct CatalogTests {
         try expectEqual(snapVideo.snapshots?.first?.views, 5_000)
         try expectEqual(snapVideo.snapshots?.last?.views, 15_000)
 
-        // MediaDownloadAuthHelper + CatalogClient.downloadVideo CLI arguments
-        try expect(MediaDownloadAuthHelper.isYouTubeURL("https://www.youtube.com/shorts/abc12345"), "Should detect YT Shorts URL")
-        try expect(MediaDownloadAuthHelper.isYouTubeURL("https://youtu.be/abc12345"), "Should detect youtu.be URL")
-        try expect(!MediaDownloadAuthHelper.isYouTubeURL("https://www.tiktok.com/@a/video/123"), "TikTok URL is not YouTube")
+        // Platform detection and the catalog download receipt contract
+        try expect(ContentClassifier.isYouTubeURL("https://www.youtube.com/shorts/abc12345"), "Should detect YT Shorts URL")
+        try expect(ContentClassifier.isYouTubeURL("https://youtu.be/abc12345"), "Should detect youtu.be URL")
+        try expect(!ContentClassifier.isYouTubeURL("https://www.tiktok.com/@a/video/123"), "TikTok URL is not YouTube")
 
         let recorded = RecordingBox<[String]>()
-        let ytOut = try await CatalogClient.downloadVideo(
-            url: "https://www.youtube.com/shorts/abc12345",
-            topic: "asl",
-            handle: CreatorHandle("DeafAcademy"),
-            cookieFile: nil,
-            bucket: .content,
-            runner: { args in
-                await recorded.append(args)
-                return Data("/tmp/source.mp4\n".utf8)
-            }
-        )
-        try expectEqual(ytOut, "/tmp/source.mp4")
+        let command = MediaDownloadCommand(bucket: .content, url: "https://www.youtube.com/shorts/abc12345",
+                                           topic: "asl", handle: CreatorHandle("DeafAcademy"), credential: nil)
+        let ytOut = try await CatalogClient.downloadVideo(command) { args in
+            await recorded.append(args)
+            return Data(#"{"savedPath":"/tmp/source.mp4"}"#.utf8)
+        }
+        try expectEqual(ytOut.savedPath, "/tmp/source.mp4")
         let allArgs = await recorded.snapshot()
         try expectEqual(
             allArgs.first,
-            ["download-url", "--handle=DeafAcademy", "--topic=asl", "--content", "--", "https://www.youtube.com/shorts/abc12345"]
+            ["download-url", "--handle=DeafAcademy", "--topic=asl", "--content", "--report", "--", "https://www.youtube.com/shorts/abc12345"]
         )
     }
 
@@ -2283,7 +2282,7 @@ struct CatalogTests {
                 downloadVideo: { video in
                     await downloadedBox.append(video.postKey)
                     current = attached
-                    return "/tmp/source.mp4"
+                    return MediaDownloadReceipt(savedPath: "/tmp/source.mp4")
                 },
                 latestVideo: { _ in current },
                 deconstruct: { video in
@@ -2913,7 +2912,7 @@ struct CatalogTests {
         try expectEqual(ttHarvested.map(\.rank), [1, 2, 3, 4], "TikTok harvester must assign sequential ranks 1...N")
     }
 
-    private static func testAccountSessionRoutingAndCookieStorage() async throws {
+    @MainActor private static func testAccountSessionRoutingAndCookieStorage() async throws {
         // 1. Backward-compatible decoding of legacy ResearchSessionProfile JSON
         let legacyJSON = #"[{"id":"p-legacy","name":"Old Account","platform":"tiktok","authFilePath":"/tmp/old.cookie","notes":"Legacy"}]"#
         let legacyDecoded = try JSONDecoder().decode([ResearchSessionProfile].self, from: Data(legacyJSON.utf8))
@@ -3041,12 +3040,12 @@ struct CatalogTests {
         let afterRemoval = ResearchSessionStore.resolveSession(forPlatform: .tiktok, term: "asl", defaults: defaults)
         try expectEqual(afterRemoval, .anonymous, "Removing 'asl' from assignedKeywords must immediately stop matching 'asl'")
 
-        // 8. MediaDownloadAuthHelper routes TikTok download cookies by topic/creator assignment
-        let downloadCookie = MediaDownloadAuthHelper.savedTikTokCookiePath(
-            term: "adhd focus",
-            defaults: defaults
-        )
-        try expectEqual(downloadCookie, adhdPath, "TikTok download helper must resolve assigned keyword account cookie")
+        // 8. Gallery downloads honor an assigned topic profile.
+        let topicData: [String: Any] = ["platform": "tiktok", "postId": "123",
+            "creatorId": "maker", "handle": "maker", "checkedAt": 1000, "topic": "adhd focus"]
+        let galleryPost = try JSONDecoder().decode(Video.self, from: JSONSerialization.data(withJSONObject: topicData))
+        let download = try CatalogMovieDownload.command(for: galleryPost, defaults: defaults, pickCookie: { nil })
+        try expectEqual(download.credential?.path, adhdPath, "TikTok download must use the assigned keyword account cookie")
 
         // 9. NichePost pure copy-update combinators preserve all fields
         let basePost = NichePost(

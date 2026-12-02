@@ -591,7 +591,7 @@ struct CatalogView: View {
                 library: library,
                 platformFilter: $adPlatform,
                 selectedTopic: $navigation.adTopic,
-                onDownloadAd: store.downloadAd,
+                onDownloadAd: store.downloadVideo,
                 onAttachMovie: { key, movieURL in
                     run(CatalogClient.attachMovieArguments(to: key, file: movieURL))
                 },
@@ -868,30 +868,9 @@ struct CatalogView: View {
         }
     }
 
-    private func downloadCatalogVideo(_ video: Video) async throws -> String {
-        guard let url = video.downloadURL?.absoluteString else {
-            throw NSError(domain: "SMAnalysis", code: 1, userInfo: [NSLocalizedDescriptionKey: "Cannot construct post URL for \(video.postId)."])
-        }
-        let cookiePath: String?
-        if video.platform == .youtube {
-            cookiePath = nil
-        } else {
-            guard let resolved = MediaDownloadAuthHelper.resolveCookiePathIfNeeded(
-                for: url,
-                term: video.topic,
-                creatorID: video.creatorId
-            ) else {
-                throw CancellationError()
-            }
-            cookiePath = resolved
-        }
-        return try await store.downloadVideo(
-            url: url,
-            topic: video.topic,
-            handle: video.handle,
-            cookieFile: cookiePath,
-            bucket: video.isLikelyAd ? .ad : .content
-        )
+    private func downloadCatalogVideo(_ video: Video) async throws -> MediaDownloadReceipt {
+        let command = try CatalogMovieDownload.command(for: video)
+        return try await store.downloadVideo(command)
     }
 
     private func importNichePosts(_ posts: [NichePost], topic: String, source: String, session: SessionContext) async throws -> Int {
@@ -984,7 +963,7 @@ private struct Inspector: View {
     let record: () -> Void
     let attach: () -> Void
     let toggleAd: (AdOverrideState) -> Void
-    let onDownloadVideo: (Video) async throws -> String
+    let onDownloadVideo: (Video) async throws -> MediaDownloadReceipt
     let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> Void
     let onReconcileLesson: @MainActor (PostKey) async throws -> Void
     let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int

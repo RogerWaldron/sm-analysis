@@ -6,6 +6,7 @@ enum CreativeToolStatus: Equatable, Sendable {
     case idle
     case busy(String)
     case succeeded(String)
+    case savedWithWarnings(String)
     case failed(String)
 
     var isBusy: Bool {
@@ -13,56 +14,34 @@ enum CreativeToolStatus: Equatable, Sendable {
     }
 }
 
-enum MediaDownloadAuthHelper {
+struct DownloadPickerDismissed: Error {}
+
+enum CatalogMovieDownload {
     private static let tiktokAuthKey = "SMAnalysis.tiktokAuthFile"
 
-    static func isYouTubeURL(_ rawURL: String) -> Bool {
-        ContentClassifier.isYouTubeURL(rawURL)
-    }
-
-    static func savedTikTokCookiePath(
-        term: String? = nil,
-        creatorID: String? = nil,
-        defaults: UserDefaults = .standard,
-        fileManager: FileManager = .default
-    ) -> String? {
-        let resolved = ResearchSessionStore.resolveSession(
-            forPlatform: .tiktok,
-            term: term,
-            creatorID: creatorID,
-            defaults: defaults,
-            fileManager: fileManager
-        )
-        if let path = resolved.readableCookieFilePath {
+    @MainActor
+    static func command(for video: Video, defaults: UserDefaults = .standard,
+                        pickCookie: @MainActor () -> String? = pickCookieFile) throws -> MediaDownloadCommand {
+        guard let url = MediaDownloadCommand.url(for: video) else {
+            throw URLError(.badURL, userInfo: [
+                NSLocalizedDescriptionKey: "Cannot construct a download URL for \(video.postKey)."
+            ])
+        }
+        let session = ResearchSessionStore.resolveSession(forPlatform: video.platform, term: video.topic,
+                                                          creatorID: video.creatorId, defaults: defaults)
+        let credential = try MediaDownloadCredential.credential(for: session, platform: video.platform) {
+            if let saved = defaults.string(forKey: tiktokAuthKey), !saved.isEmpty,
+               FileManager.default.isReadableFile(atPath: saved) { return saved }
+            guard let path = pickCookie() else { throw DownloadPickerDismissed() }
+            defaults.set(path, forKey: tiktokAuthKey)
             return path
         }
-        if let saved = defaults.string(forKey: tiktokAuthKey),
-           !saved.isEmpty,
-           fileManager.isReadableFile(atPath: saved) {
-            return saved
-        }
-        return nil
+        return MediaDownloadCommand(bucket: video.isLikelyAd ? .ad : .content, url: url, topic: video.topic,
+                                    handle: video.handle, credential: credential)
     }
 
     @MainActor
-    static func resolveCookiePathIfNeeded(
-        for url: String,
-        term: String? = nil,
-        creatorID: String? = nil,
-        defaults: UserDefaults = .standard,
-        fileManager: FileManager = .default
-    ) -> String? {
-        if isYouTubeURL(url) {
-            return nil
-        }
-        if let existing = savedTikTokCookiePath(term: term, creatorID: creatorID, defaults: defaults, fileManager: fileManager) {
-            return existing
-        }
-        return pickAndStoreCookieFile(defaults: defaults)
-    }
-
-    @MainActor
-    private static func pickAndStoreCookieFile(defaults: UserDefaults) -> String? {
+    private static func pickCookieFile() -> String? {
         let panel = NSOpenPanel()
         panel.title = "Select TikTok Cookie File"
         panel.message = "TikTok downloads require a session cookie file (.txt or .json). Videos save automatically into your configured media folder."
@@ -70,7 +49,6 @@ enum MediaDownloadAuthHelper {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let picked = panel.url {
-            defaults.set(picked.path, forKey: tiktokAuthKey)
             return picked.path
         }
         return nil
@@ -343,6 +321,19 @@ struct VideoSnapshotTimelineCard: View {
 }
 
 struct CreativeToolResult {
+    @MainActor
+    static func download(_ work: () async throws -> MediaDownloadReceipt) async throws -> Self {
+        do {
+            let receipt = try await work()
+            let saved = "Saved to " + receipt.savedPath
+            let warnings = receipt.warnings
+            return Self(status: warnings.isEmpty ? .succeeded(saved) :
+                .savedWithWarnings(([saved] + warnings).joined(separator: "\n")))
+        } catch is DownloadPickerDismissed {
+            return Self(status: .idle)
+        }
+    }
+
     let status: CreativeToolStatus
     var insights: VoCInsights? = nil
 }
@@ -372,7 +363,7 @@ struct CreativeToolActivity {
 struct VideoCreativeToolsSection: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let video: Video
-    let onDownloadVideo: (Video) async throws -> String
+    let onDownloadVideo: (Video) async throws -> MediaDownloadReceipt
     let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> Void
     let onReconcileLesson: @MainActor (PostKey) async throws -> Void
     let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
@@ -427,7 +418,7 @@ struct VideoCreativeToolsSection: View {
                         .font(SwissFont.micro)
                         .foregroundStyle(SwissColor.positive)
                         .transition(SwissMotion.transition(reduceMotion: reduceMotion))
-                case .failed(let message):
+                case .savedWithWarnings(let message), .failed(let message):
                     Text(message)
                         .font(SwissFont.micro)
                         .foregroundStyle(SwissColor.accent)
@@ -521,8 +512,7 @@ struct VideoCreativeToolsSection: View {
 
     private func runDownload() {
         runAction(activity: "Downloading \(video.platformLabel) video…") {
-            let path = try await onDownloadVideo(video)
-            return .init(status: .succeeded("Saved to \(URL(fileURLWithPath: path).lastPathComponent)."))
+            try await CreativeToolResult.download { try await onDownloadVideo(video) }
         }
     }
 

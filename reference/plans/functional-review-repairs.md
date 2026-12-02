@@ -1008,3 +1008,14 @@ Run the Swift catalog suite, compile the macOS app and verify its signature. Che
 | FP-679 | Compare the post identity in the constructed download URL with the selected row's key. | Mix a legitimate post and a catalog ID with a query delimiter. Check exactly which command, credential resolution and selection callback run. |
 
 FP-679 verification refinement: seed the shorter YouTube ID “clip” using the real CLI and use the reloaded Video in the mixed batch. Retain the query-delimiter case as a decoder-level check. The command remains gated on the parsed key matching the selected key.
+
+## Gallery movie downloads at ffed270
+
+| Finding | Repair | Verification |
+| --- | --- | --- |
+| FP-680 | Use the existing structured download receipt for gallery and dashboard. Preserve the selected content/ad bucket and report confirmed saves and later warnings to both consumers. | Exercise a successful transfer, failed export, failed catalog reload and a transfer rejection. Check the inspector message and whether the batch can safely continue. |
+| FP-681 | Check the neutral catalog URL against its post key before any credential or file picker effects. | Submit an admitted short YouTube ID, a valid inferred Short and a TikTok video through the production gallery command builder. |
+| FP-682 | Resolve the download session using the gallery’s creator/topic then active precedence. Preserve a named credential or its sign-in failure. Limit the fallback picker to anonymous TikTok. | Use isolated profiles for creator, topic and active choices on both platforms, an expired profile and anonymous YouTube. Check the actual credential and picker invocations. |
+| FP-683 | Represent picker cancellation explicitly and settle the inspector and batch accordingly. | Dismiss the picker and assert idle/stop with zero transfers. Check a rejected transfer still appears as an error. |
+| FP-684 | Include row identity, confirmed attachments and reasons in the batch outcome. Require current scoped movie evidence to begin analysis. | Inject an export warning, a missing refreshed attachment and a rejected transfer. Check effects, counts and final summary. |
+| FP-685 | Pass the credential file path unchanged. | Use files differing by a trailing space and verify the selected path is the one serialized to the CLI. |
