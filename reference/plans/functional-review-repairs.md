@@ -617,3 +617,17 @@ For FP-504, run the caption visibility decision when the transcript has zero pla
 Run the Swift catalog suite, build the app and verify its signature.
 
 For FP-507, synchronize the source to the terminal composition frame before reporting completion. For FP-508, pause the outgoing document and verify the replacement player's restored progress in WebKit.
+
+## Video Creator model refinement at b295253
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-510 | Move response application into a pure function used by generate. Enforce the documented four-to-seven range in the schema and at admission. Compare fallback identity and beat timing at the limits. |
+| FP-511 | Give the schema its four role choices. Reject invalid role and number combinations and respect the graphics flag when constructing point beats. Verify role order, point numbers and cues. |
+| FP-512 | Validate headline and subtitle before aligning any beat. Keep the base for unusable beat copy and use its title when the proposed title is empty or over its six-word limit. Verify complete rollback with an invalid final beat. |
+| FP-513 | Resolve the emphasis to a literal whole-word occurrence in the headline or derive it from that headline. Check compound words, independent occurrences, Unicode and two-word emphasis through the board and generated HTML. |
+| FP-514 | Format a positive point number without narrowing it. Compare emitted labels and punch-in reasons for small and wide integers. |
+
+Run the Swift catalog suite, build the macOS app and verify its signature.
+
+FP-511 adjustment after local inference. Ignore an unused number on a recognized non-point role. Compare the output against the same plan carrying zero there, then exercise the CTA response through live generation again.

@@ -4193,3 +4193,121 @@ extension CatalogTests {
         received = true
     }
 }
+
+extension CatalogTests {
+    private static func refinementFixture(prompt: String = "6s captions, numbered graphics and punch-ins")
+        -> (HyperframesStoryboard, GeneratedTeaserPlan) {
+        let script = "Open the carton of ART\n7. Brew green tea\nSave this recipe\nEnjoy the café"
+        let base = HyperframesStoryboardGenerator.deterministicStoryboard(
+            script: script, prompt: prompt, topic: "Tea", aspect: .square1x1, sourceVideoPath: "source.mov",
+            transcribedWords: [TimedWord(word: "ART", start: 0.25, duration: 0.5)], id: "model-plan"
+        )
+        let plan = GeneratedTeaserPlan(title: "A tea recipe", beats: [
+            GeneratedTeaserBeat(role: "hook", headline: "Open the carton of ART", keyword: "art", subtitle: "", pointNumber: 0),
+            GeneratedTeaserBeat(role: "point", headline: "Brew Green Tea", keyword: "green tea", subtitle: "", pointNumber: 7),
+            GeneratedTeaserBeat(role: "cta", headline: "Save this recipe", keyword: "save", subtitle: "", pointNumber: 0),
+            GeneratedTeaserBeat(role: "keyword", headline: "Enjoy the café", keyword: "CAFÉ", subtitle: "", pointNumber: 0)
+        ])
+        return (base, plan)
+    }
+
+    static func testRefinementBeatCounts() throws {
+        let (base, template) = refinementFixture()
+        for count in [0, 1, 3, 4, 5, 6, 7, 8, 25] {
+            var plan = template
+            plan.beats = Array(repeating: template.beats[0], count: count)
+            let board = HyperframesStoryboardGenerator.applying(plan, to: base)
+            guard (4...7).contains(count) else {
+                try expectEqual(board, base, "Rejected \(count)-beat plan")
+                continue
+            }
+            try expect(board.generatedByModel, "Valid plan must reach the storyboard")
+            try expectEqual(board.beats.count, count)
+            try expectEqual(board.id, base.id)
+            try expectEqual(board.sourceVideoPath, base.sourceVideoPath)
+            try expectEqual(board.timedWords, base.timedWords)
+            try expectEqual(board.aspect, base.aspect)
+            try expectEqual(board.beats.first?.start, 0)
+            let last = try require(board.beats.last)
+            try expect(abs(last.end - 6) < 0.001, "Model timeline must end at six seconds")
+            for (earlier, later) in zip(board.beats, board.beats.dropFirst()) {
+                try expect(earlier.duration >= 0.25 && abs(earlier.end - later.start) < 0.001, "Invalid beat boundary")
+            }
+        }
+    }
+
+    static func testRefinementRoles() throws {
+        let (base, template) = refinementFixture()
+        var plan = template
+        plan.beats[0].role = " Keyword "
+        let board = HyperframesStoryboardGenerator.applying(plan, to: base)
+        try expectEqual(board.beats.map(\.kind), [.keywordTitle, .numberedPoint, .ctaCard, .keywordTitle])
+        try expectEqual(board.beats.map(\.pointNumber), [nil, 7, nil, nil])
+        let (plain, _) = refinementFixture(prompt: "6s captions, no graphics or punch-ins")
+        let noEffects = HyperframesStoryboardGenerator.applying(plan, to: plain)
+        try expect(noEffects.generatedByModel, "Disabling graphics still permits a text refinement")
+        try expectEqual(noEffects.beats.map(\.kind), [.keywordTitle, .keywordTitle, .ctaCard, .keywordTitle])
+        try expect(noEffects.beats.compactMap(\.pointNumber).isEmpty && noEffects.punchIns.isEmpty, "Disabled effects must stay off")
+        plan.beats[0].pointNumber = -1
+        plan.beats[2].pointNumber = 4
+        try expectEqual(HyperframesStoryboardGenerator.applying(plan, to: base), board, "Ignore unused numbers on non-point roles")
+        for (role, number) in [("viewpoint", 1), ("unhook", 0), ("point", -1), ("point", 0)] {
+            plan.beats[1].role = role
+            plan.beats[1].pointNumber = number
+            try expectEqual(HyperframesStoryboardGenerator.applying(plan, to: base), base, role)
+        }
+    }
+
+    static func testRefinementCopy() throws {
+        let (base, template) = refinementFixture()
+        for (headline, subtitle) in [(" \n ", ""), ("?!", ""), ("one two three four five six seven eight nine", ""),
+                                     ("Enjoy the café", String(repeating: "tea ", count: 11))] {
+            var plan = template
+            plan.beats[3].headline = headline
+            plan.beats[3].subtitle = subtitle
+            try expectEqual(HyperframesStoryboardGenerator.applying(plan, to: base), base)
+        }
+        for title in ["   ", "a title with more than six words"] {
+            var plan = template
+            plan.title = title
+            plan.beats[1].headline = "  Brew!\n"
+            let board = HyperframesStoryboardGenerator.applying(plan, to: base)
+            try expect(board.generatedByModel, "A short usable headline should survive")
+            try expectEqual(board.title, base.title)
+            try expectEqual(board.beats[1].headline, "Brew!")
+            try expectEqual(board.beats[1].keyword, "Brew")
+        }
+    }
+
+    static func testRefinementEmphasis() throws {
+        let (base, template) = refinementFixture()
+        let board = HyperframesStoryboardGenerator.applying(template, to: base)
+        try expectEqual(board.beats.map(\.keyword), ["ART", "Green Tea", "Save", "café"])
+        let bundle = HyperframesHTMLCompiler.compile(board)
+        for html in [bundle.previewHTML, bundle.exportHTML] {
+            try expect(html.contains(#"carton of <span class="hf-kw">ART</span>"#), "Highlight the complete standalone keyword")
+            try expect(html.contains(#"Brew <span class="hf-kw">Green Tea</span>"#), "Highlight the whole phrase")
+        }
+        for keyword in ["term", "missing", "long-term value grows", ""] {
+            var plan = template
+            plan.beats[2].headline = "Long-term value grows"
+            plan.beats[2].keyword = keyword
+            try expectEqual(HyperframesStoryboardGenerator.applying(plan, to: base).beats[2].keyword, "Long-term")
+        }
+    }
+
+    static func testRefinementPointLabels() throws {
+        let (base, template) = refinementFixture()
+        for (number, label) in [(7, "07"), (4_294_967_297, "4294967297")] {
+            var plan = template
+            plan.beats[1].pointNumber = number
+            let board = HyperframesStoryboardGenerator.applying(plan, to: base)
+            try expectEqual(board.beats[1].pointNumber, number)
+            try expect(board.punchIns.contains { $0.reason == "Point \(number) reveal" }, "Cue number disagrees with board")
+            let bundle = HyperframesHTMLCompiler.compile(board)
+            for html in [bundle.previewHTML, bundle.exportHTML] {
+                try expect(html.contains("<div class=\"hf-point-num\">\(label)</div>"), "Wrong point label for \(number)")
+            }
+        }
+    }
+}

@@ -561,8 +561,8 @@ enum HyperframesPromptParser {
 // MARK: - Storyboard Synthesizer (Pure Deterministic + Optional Apple Intelligence)
 
 @Generable
-private struct GeneratedTeaserBeat {
-    @Guide(description: "Beat type: one of hook, keyword, point, or cta.")
+struct GeneratedTeaserBeat {
+    @Guide(description: "Beat type.", .anyOf(["hook", "keyword", "point", "cta"]))
     var role: String
     @Guide(description: "Short punchy on-screen headline (3 to 8 words max) strictly derived from the script.")
     var headline: String
@@ -575,11 +575,32 @@ private struct GeneratedTeaserBeat {
 }
 
 @Generable
-private struct GeneratedTeaserPlan {
+struct GeneratedTeaserPlan {
     @Guide(description: "Short title for the teaser composition (3 to 6 words).")
     var title: String
-    @Guide(description: "4 to 7 ordered beats covering the full opener script with crisp keyword titles and numbered point graphics.")
+    @Guide(description: "4 to 7 ordered beats covering the full opener script with crisp keyword titles and numbered point graphics.", .count(4...7))
     var beats: [GeneratedTeaserBeat]
+}
+
+private func storyboardWords(in text: String) -> [Substring] {
+    text.matches(of: /[\p{L}\p{N}][\p{L}\p{M}\p{N}]*(?:['’-][\p{L}\p{N}][\p{L}\p{M}\p{N}]*)*/).map(\.output)
+}
+
+private func storyboardKeywordRange(_ keyword: String, in text: String) -> Range<String.Index>? {
+    guard !keyword.isEmpty else { return nil }
+    let words = storyboardWords(in: text)
+    var start = text.startIndex
+    while start < text.endIndex,
+          let match = text.range(of: keyword, options: .caseInsensitive, range: start..<text.endIndex),
+          !match.isEmpty {
+        let splitsWord = words.contains { word in
+            (word.startIndex < match.lowerBound && match.lowerBound < word.endIndex) ||
+            (word.startIndex < match.upperBound && match.upperBound < word.endIndex)
+        }
+        if !splitsWord { return match }
+        start = text.index(after: match.lowerBound)
+    }
+    return nil
 }
 
 enum HyperframesStoryboardGenerator {
@@ -744,59 +765,55 @@ enum HyperframesStoryboardGenerator {
             let options = GenerationOptions(sampling: .greedy)
             #endif
             let response = try await session.respond(to: promptJSON, generating: GeneratedTeaserPlan.self, options: options)
-            let plan = response.content
-            guard !plan.beats.isEmpty else { return base }
-
-            let mappedSegments: [ScriptSegment] = plan.beats.enumerated().map { idx, item in
-                let roleLower = item.role.lowercased()
-                let kind: TeaserBeatKind
-                let pointNum: Int?
-                if roleLower.contains("point") || item.pointNumber > 0 {
-                    kind = base.directives.numberedPointGraphics ? .numberedPoint : .keywordTitle
-                    pointNum = item.pointNumber > 0 ? item.pointNumber : nil
-                } else if idx == 0 || roleLower.contains("hook") {
-                    kind = .hookTitle
-                    pointNum = nil
-                } else if roleLower.contains("cta") || (idx == plan.beats.count - 1 && plan.beats.count >= 4) {
-                    kind = .ctaCard
-                    pointNum = nil
-                } else {
-                    kind = .keywordTitle
-                    pointNum = nil
-                }
-                let headline = item.headline.trimmingCharacters(in: .whitespacesAndNewlines)
-                let keyword = item.keyword.trimmingCharacters(in: .whitespacesAndNewlines)
-                let subtitle = item.subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
-                return ScriptSegment(
-                    kind: kind,
-                    rawText: "\(headline) \(subtitle)",
-                    headline: headline.isEmpty ? base.title : headline,
-                    keyword: keyword.isEmpty ? strongestKeyword(in: headline) : keyword,
-                    subtitle: subtitle,
-                    pointNumber: pointNum
-                )
-            }
-
-            let alignedBeats = alignSegmentsToTimeline(
-                segments: mappedSegments,
-                timedWords: base.timedWords,
-                totalDuration: base.durationSeconds,
-                directives: base.directives
-            )
-            let punchIns = base.directives.punchInsEnabled
-                ? buildPunchInCues(for: alignedBeats, totalDuration: base.durationSeconds)
-                : []
-            let cleanTitle = plan.title.trimmingCharacters(in: .whitespacesAndNewlines)
-
-            var refined = base
-            refined.title = cleanTitle.isEmpty ? base.title : cleanTitle
-            refined.beats = alignedBeats
-            refined.punchIns = punchIns
-            refined.generatedByModel = true
-            return refined
+            return applying(response.content, to: base)
         } catch {
             return base
         }
+    }
+
+    static func applying(_ plan: GeneratedTeaserPlan, to base: HyperframesStoryboard) -> HyperframesStoryboard {
+        guard (4...7).contains(plan.beats.count) else { return base }
+
+        var segments: [ScriptSegment] = []
+        for item in plan.beats {
+            let kind: TeaserBeatKind
+            let role = item.role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            switch role {
+            case "hook": kind = .hookTitle
+            case "keyword": kind = .keywordTitle
+            case "cta": kind = .ctaCard
+            case "point" where item.pointNumber > 0: kind = base.directives.numberedPointGraphics ? .numberedPoint : .keywordTitle
+            default: return base
+            }
+
+            let headline = item.headline.trimmingCharacters(in: .whitespacesAndNewlines)
+            let subtitle = item.subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard (1...8).contains(storyboardWords(in: headline).count),
+                  storyboardWords(in: subtitle).count <= 10 else { return base }
+
+            let proposedKeyword = item.keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+            let keyword: String
+            if (1...2).contains(storyboardWords(in: proposedKeyword).count),
+               let match = storyboardKeywordRange(proposedKeyword, in: headline) {
+                keyword = String(headline[match])
+            } else {
+                keyword = strongestKeyword(in: headline)
+            }
+            segments.append(ScriptSegment(
+                kind: kind, rawText: "\(headline) \(subtitle)", headline: headline, keyword: keyword,
+                subtitle: subtitle, pointNumber: kind == .numberedPoint ? item.pointNumber : nil
+            ))
+        }
+
+        var refined = base
+        let title = plan.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if (1...6).contains(storyboardWords(in: title).count) { refined.title = title }
+        refined.beats = alignSegmentsToTimeline(segments: segments, timedWords: base.timedWords,
+                                                totalDuration: base.durationSeconds, directives: base.directives)
+        refined.punchIns = base.directives.punchInsEnabled
+            ? buildPunchInCues(for: refined.beats, totalDuration: base.durationSeconds) : []
+        refined.generatedByModel = true
+        return refined
     }
 
     // MARK: Internal Pure Helpers
@@ -964,12 +981,8 @@ enum HyperframesStoryboardGenerator {
         return (head, sub)
     }
 
-    private static func keywordTokens(in text: String) -> [String] {
-        text.matches(of: /[\p{L}\p{N}][\p{L}\p{M}\p{N}]*(?:['’-][\p{L}\p{N}][\p{L}\p{M}\p{N}]*)*/).map { String($0.output) }
-    }
-
     static func strongestKeyword(in text: String) -> String {
-        let cleaned = keywordTokens(in: text)
+        let cleaned = storyboardWords(in: text).map(String.init)
         let candidates = cleaned.filter { word in
             let lower = word.lowercased()
             return word.count >= 3 && !keywordStopWords.contains(lower)
@@ -1010,7 +1023,7 @@ enum HyperframesStoryboardGenerator {
         }
 
         let anchors: [(token: String, start: Double)] = directives.keywordTitlesTimedToWords
-            ? timedWords.flatMap { word in keywordTokens(in: word.word.lowercased()).map { ($0, word.start) } } : []
+            ? timedWords.flatMap { word in storyboardWords(in: word.word.lowercased()).map { (String($0), word.start) } } : []
         var cursor = 0.0
         var beats: [TeaserBeat] = []
         var symbolIdx = 0
@@ -1077,7 +1090,7 @@ enum HyperframesStoryboardGenerator {
         before maxTime: Double,
         in words: [(token: String, start: Double)]
     ) -> Double? {
-        let phrase = keywordTokens(in: keyword.lowercased())
+        let phrase = storyboardWords(in: keyword.lowercased())
         guard maxTime >= minTime, !phrase.isEmpty else { return nil }
         for index in words.indices where words[index].start >= minTime {
             guard words[index].start <= maxTime else { break }
@@ -1248,7 +1261,7 @@ enum HyperframesHTMLCompiler {
                 </div>
                 """
             case .numberedPoint:
-                let numStr = String(format: "%02d", beat.pointNumber ?? 1)
+                let numStr = String(format: "%02lld", Int64(beat.pointNumber ?? 1))
                 let iconSVG = svgIcon(for: beat.graphicSymbol, accent: palette.accent)
                 return """
                 <div class="hf-clip hf-point-card" data-clip-id="\(escapeAttr(beat.id))" data-start="\(start)" data-duration="\(beatDur)" data-track-index="\(track)">
@@ -1853,7 +1866,7 @@ enum HyperframesHTMLCompiler {
     private static func highlightKeyword(_ text: String, keyword: String) -> String {
         let cleanKeyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanKeyword.isEmpty,
-              let match = text.range(of: cleanKeyword, options: .caseInsensitive) else { return escapeHTML(text) }
+              let match = storyboardKeywordRange(cleanKeyword, in: text) else { return escapeHTML(text) }
         let before = escapeHTML(String(text[..<match.lowerBound]))
         let matched = escapeHTML(String(text[match]))
         let after = escapeHTML(String(text[match.upperBound...]))
