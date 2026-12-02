@@ -1012,7 +1012,7 @@ extension CatalogTests {
             }, defaults: prefs)
             for platform in [Platform.tiktok, .youtube] {
                 try await store.saveNicheMetadata(query: "coffee", platform: platform, session: .anonymous, suggestions: nil,
-                    users: [ScrapedNicheUser(handle: "alice", displayName: nil, followers: "80 followers", bio: nil)])
+                    users: [ScrapedNicheUser(handle: "alice", displayName: nil, followers: platform == .youtube ? "80 subscribers" : "80 followers", bio: nil)])
                 _ = try await CatalogClient.setFollowersBatch(platform: platform, counts: [alice: 99], runner: sqlite)
                 try await store.reload()
                 try expectEqual(store.library.followerCount(platform: platform, handle: alice), 99)
@@ -1034,12 +1034,13 @@ extension CatalogTests {
         }
         let cards = [card("mixed", videos: "12 videos", subscribers: "900 subscribers"),
                      card("videoonly", videos: "15 videos", subscribers: nil),
-                     card("legacy", videos: "2K subscribers", subscribers: nil)]
+                     card("legacy", videos: "2K subscribers", subscribers: nil),
+                     card("wrongunit", videos: "5 videos", subscribers: "2K followers")]
         let json = try JSONSerialization.data(withJSONObject: ["contents": cards])
         let html = "<script>var ytInitialData=" + String(decoding: json, as: UTF8.self) + ";</script>"
         let users = try await YouTubeLocalScraper.scrapeTopCreators(topic: "coffee", localBaseURL: "http://fixture.invalid",
                                                                     httpLoader: fixtureLoader(search: html))
-        try expectEqual(users.map(\.followers), ["900 subscribers", nil, "2K subscribers"])
+        try expectEqual(users.map(\.followers), ["900 subscribers", nil, "2K subscribers", nil])
         try await withCatalog { store, _ in
             let old = ScrapedNicheUser(handle: "old", displayName: nil, followers: "48 videos", bio: nil)
             try await store.saveNicheMetadata(query: "coffee", platform: .youtube, session: .anonymous, suggestions: nil, users: users + [old])
@@ -5345,6 +5346,55 @@ extension CatalogTests {
             try expectEqual(store.library.playlists.map(\.id), ["1"])
             try expectEqual(opened, [])
             try expectEqual(store.error, nil)
+        }
+    }
+}
+
+extension CatalogTests {
+    @MainActor static func testDashboardFollowerScope() async throws {
+        let alice = CreatorHandle("alice"), bob = CreatorHandle("bob")
+        let videos = try [metricVideo("alice", ["views": 100]), metricVideo("bob", ["views": 50])]
+        let selection = DashboardVideoSelection(term: "coffee", window: .tiktok, sort: .punchAboveWeight,
+                                               recency: .allTime, favoritesOnly: false)
+        try await withCatalog { store, runner in
+            for (session, count): (SessionContext, String) in [(.anonymous, "100"), (.authenticated(label: "Work"), "10")] {
+                try await store.saveNicheMetadata(query: "coffee", platform: .tiktok, session: session, suggestions: nil,
+                    users: [ScrapedNicheUser(handle: "alice", displayName: nil, followers: count, bio: nil)])
+            }
+            _ = try await CatalogClient.setFollowersBatch(platform: .tiktok, counts: [bob: 10], runner: runner)
+            try await store.reload()
+            for (scope, expected, first): (SessionDataScope, Int?, CreatorHandle) in [
+                (.anonymous, 100, bob), (.account("wOrK"), 10, alice), (.account("Home"), nil, bob), (.allAccounts, 10, alice)
+            ] {
+                let ranked = selection.topVideos(in: videos, outliers: [:], library: store.library, scope: scope,
+                                                 now: Date(timeIntervalSince1970: 1000))
+                try expectEqual(ranked.first?.handle, first)
+                try expectEqual(store.library.followerCount(platform: .tiktok, handle: alice, in: scope), expected)
+            }
+            let requests = RecordingBox<String>()
+            let suite = UUID().uuidString
+            let defaults = try require(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let refreshStore = CatalogStore(cliRunner: runner, httpLoader: { request in
+                let url = try require(request.url)
+                await requests.append(url.path)
+                return (Data(#"{"followerCount":12}"#.utf8), makeHTTPResponse(url: url))
+            }, defaults: defaults)
+            let post = NichePost(rank: 1, platform: .tiktok, postId: "1001234567890123456", handle: alice,
+                session: .anonymous, caption: "Coffee", postUrl: "https://www.tiktok.com/@alice/video/1001234567890123456",
+                thumbnailUrl: nil, publishedAt: nil, hashtags: [], views: 100, likes: nil, comments: nil, shares: nil)
+            for session in [SessionContext.anonymous, .authenticated(label: "Home")] {
+                _ = try await refreshStore.importNichePosts([post], topic: "coffee", source: "fixture", session: session)
+                let paths = await requests.snapshot()
+                try expectEqual(paths, session.isAuthenticated ? ["/@alice"] : [])
+            }
+            try expectEqual(refreshStore.library.followerCount(platform: .tiktok, handle: alice, in: .account("Home")), 12)
+            _ = try await CatalogClient.setFollowersBatch(platform: .tiktok, counts: [alice: 0], runner: runner)
+            try await store.reload()
+            for scope in [SessionDataScope.anonymous, .account("Home"), .allAccounts] {
+                try expectEqual(store.library.followerCount(platform: .tiktok, handle: alice, in: scope), 0)
+                try expectEqual(store.library.punchAboveWeight(views: 100, platform: .tiktok, handle: alice, in: scope)?.ratio, nil)
+            }
         }
     }
 }

@@ -1225,7 +1225,7 @@ struct NicheExplorerView: View {
     var onToggleFavorite: ((Video, Bool) async throws -> Void)? = nil
     let onSaveNiche: (String, Platform, SessionContext, [String]?, [ScrapedNicheUser]?) async throws -> Void
     let onSetTracking: (CreatorHandle, Platform, Bool, Bool) async throws -> Void
-    var onSyncStats: (([Video], String) async throws -> (videosUpdated: Int, followersUpdated: Int))? = nil
+    var onSyncStats: (([Video], String, SessionDataScope) async throws -> (videosUpdated: Int, followersUpdated: Int))? = nil
 
     @State private var selectedWindow: RankingWindow = .tiktok
     @State private var apiSort: NicheSort = .views
@@ -2039,8 +2039,8 @@ struct NicheExplorerView: View {
                                     if let name = user.displayName {
                                         Text(name).font(SwissFont.micro).foregroundStyle(SwissColor.inkSecondary).lineLimit(1)
                                     }
-                                    if let followers = user.followers {
-                                        Text(followers).font(SwissFont.microTabular).foregroundStyle(SwissColor.inkSecondary)
+                                    if let count = user.followerEstimate {
+                                        Text("\(count.formatted(.number.notation(.compactName))) \(user.platform.followerUnitShort)").font(SwissFont.microTabular).foregroundStyle(SwissColor.inkSecondary)
                                     }
                                     if let matched {
                                         SwissTag("\(matched.videoCount) IN TOP", tone: .ink)
@@ -2491,9 +2491,10 @@ struct NicheExplorerView: View {
         guard let onSyncStats, !videos.isEmpty else { return }
         let topic = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveTopic = topic.isEmpty ? (videos.first?.topic ?? "research") : topic
+        let scope = dataScope
         coordinator.runOperation(initialStatus: .scraping("Syncing creators & stats for \(videos.count) \(platformFilter.displayName) video(s)…")) {
             do {
-                let result = try await onSyncStats(videos, effectiveTopic)
+                let result = try await onSyncStats(videos, effectiveTopic, scope)
                 if result.videosUpdated > 0 || result.followersUpdated > 0 {
                     var parts: [String] = []
                     if result.videosUpdated > 0 {
@@ -3250,7 +3251,7 @@ enum FirecrawlLocalScraper {
                 let stats = entry["stats"] as? MetadataObject
                 let count = exactCount(stats?["followerCount"]) ?? exactCount(person["followerCount"]) ?? exactCount(person["follower_count"])
                 add(name, displayName: person["nickname"] as? String,
-                    followers: count.map { $0.formatted(.number.notation(.compactName)) + " followers" }, bio: person["signature"] as? String)
+                    followers: count.map { String($0) + " followers" }, bio: person["signature"] as? String)
                 if users.count == limit { break }
             }
             return users
@@ -3269,8 +3270,16 @@ enum FirecrawlLocalScraper {
                 var followers: String?
                 if links.count == 1 {
                     let next = lines.indices.dropFirst(index + 1).prefix(3).prefix { nonblank(lines[$0]) != nil && destinations[$0].isEmpty }
-                    let context = ([String(lines[index][link.end...])] + next.map { lines[$0] }).joined(separator: " ")
-                    followers = context.firstMatch(of: /(?i)(?:^|[^\w.,+\-])((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?[kmb]?\s*followers)\b/).map { String($0.1) }
+                    let linesAfterLink = [String(lines[index][link.end...])] + next.map { lines[$0] }
+                    let fields = linesAfterLink.flatMap { $0.components(separatedBy: CharacterSet(charactersIn: "·•|")) }
+                    var observed: [Int: String] = [:]
+                    for field in fields {
+                        let label = field.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard label.lowercased().hasSuffix("follower") || label.lowercased().hasSuffix("followers"),
+                              let count = Library.parseCompactFollowerCount(label, for: .tiktok) else { continue }
+                        observed[count] = label
+                    }
+                    followers = observed.count == 1 ? observed.values.first : nil
                 }
                 add(name, followers: followers)
                 if users.count == limit { return users }
@@ -3880,7 +3889,7 @@ enum FirecrawlLocalScraper {
                 let label = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 if label.isEmpty { continue }
                 guard label.hasSuffix(" followers") || label.hasSuffix(" follower"),
-                      let count = Library.parseCompactFollowerCount(label) else { return nil }
+                      let count = Library.parseCompactFollowerCount(label, for: .tiktok) else { return nil }
                 counts.insert(count)
             }
         }

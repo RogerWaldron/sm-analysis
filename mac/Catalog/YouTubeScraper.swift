@@ -867,7 +867,7 @@ enum YouTubeLocalScraper {
         if roots.isEmpty {
             let label = (CatalogHTML.preformattedDocument(in: document) ?? document).lowercased()
             guard label.hasSuffix(" subscribers") || label.hasSuffix(" subscriber") else { return nil }
-            return Library.parseCompactFollowerCount(label)
+            return Library.parseCompactFollowerCount(label, for: .youtube)
         }
         var counts = Set<Int>()
         for value in roots {
@@ -897,7 +897,7 @@ enum YouTubeLocalScraper {
                     let label = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                     if label.hasPrefix("@"), label.dropFirst() != handle.canonical { return nil }
                     if label.hasSuffix(" subscribers") || label.hasSuffix(" subscriber") {
-                        guard let count = Library.parseCompactFollowerCount(label) else { return nil }
+                        guard let count = Library.parseCompactFollowerCount(label, for: .youtube) else { return nil }
                         counts.insert(count)
                     }
                 }
@@ -956,9 +956,9 @@ enum YouTubeLocalScraper {
             handles.insert(handle)
         }
         guard ids.count <= 1, let handle = handles.agreedValue else { throw invalid }
-        let subscribers = subscriberLabel.flatMap { Library.parseCompactFollowerCount($0) == nil ? nil : $0 }
+        let subscribers = subscriberLabel.flatMap { Library.parseCompactFollowerCount($0, for: .youtube) == nil ? nil : $0 }
             ?? rendererText(fields["videoCountText"]).flatMap { label in
-                label.lowercased().contains("subscriber") && Library.parseCompactFollowerCount(label) != nil ? label : nil
+                label.lowercased().contains("subscriber") && Library.parseCompactFollowerCount(label, for: .youtube) != nil ? label : nil
             }
         return ScrapedNicheUser(handle: handle, displayName: rendererText(fields["title"]),
                                 followers: subscribers, bio: rendererText(fields["descriptionSnippet"]))

@@ -76,7 +76,7 @@ struct DashboardVideoSelection {
         }
     }
 
-    func topVideos(in videos: [Video], outliers map: [PostKey: PostOutlierSummary], library: Library, now: Date) -> [Video] {
+    func topVideos(in videos: [Video], outliers map: [PostKey: PostOutlierSummary], library: Library, scope: SessionDataScope? = nil, now: Date) -> [Video] {
         let sorted: [Video]
         switch sort {
         case .windowRank:
@@ -106,8 +106,8 @@ struct DashboardVideoSelection {
             sorted = AnalyticsCore.rankedByVelocity(videos, now: now)
         case .punchAboveWeight:
             sorted = videos.sorted { lhs, rhs in
-                let lRatio = library.punchAboveWeight(views: lhs.views, platform: lhs.platform, handle: lhs.handle)?.ratio ?? -1
-                let rRatio = library.punchAboveWeight(views: rhs.views, platform: rhs.platform, handle: rhs.handle)?.ratio ?? -1
+                let lRatio = library.punchAboveWeight(views: lhs.views, platform: lhs.platform, handle: lhs.handle, in: scope)?.ratio ?? -1
+                let rRatio = library.punchAboveWeight(views: rhs.views, platform: rhs.platform, handle: rhs.handle, in: scope)?.ratio ?? -1
                 if lRatio != rRatio { return lRatio > rRatio }
                 return Video.byViewsThenKey(lhs, rhs)
             }
@@ -135,10 +135,10 @@ struct DashboardVideoSelection {
         ContentClassifier.organicTagCounts(in: videos.lazy.filter { !$0.isLikelyAd }.map(\.hashtags), query: term)
     }
 
-    func researchReport(in split: WindowPartition, library: Library, platform: Platform, sliceLabel: String, now: Date) -> String {
+    func researchReport(in split: WindowPartition, library: Library, platform: Platform, sliceLabel: String, scope: SessionDataScope? = nil, now: Date) -> String {
         let videos = videos(in: split, now: now)
         let outliers = Self.outliers(in: videos)
-        let ranked = topVideos(in: videos, outliers: outliers, library: library, now: now)
+        let ranked = topVideos(in: videos, outliers: outliers, library: library, scope: scope, now: now)
         return ResearchExporter.nicheReportMarkdown(
             term: term, platform: platform, sliceLabel: sliceLabel, scopedVideos: videos,
             topVideos: ranked, outliers: outliers, hashtags: organicHashtags(in: videos),
@@ -151,6 +151,7 @@ struct DashboardBriefCandidates {
     private let platform: Platform
     private let selection: DashboardVideoSelection
     private let library: Library
+    private let scope: SessionDataScope
     private let now: Date
     let videos: [RankingWindow: [Video]]
 
@@ -158,6 +159,7 @@ struct DashboardBriefCandidates {
         self.platform = platform
         self.selection = selection
         self.library = library
+        self.scope = scope
         self.now = now
         var byWindow: [RankingWindow: [Video]] = [:]
         for window in RankingWindow.allCases where window.platform == platform {
@@ -181,7 +183,7 @@ struct DashboardBriefCandidates {
         let outliers = DashboardVideoSelection.outliers(in: candidates)
         let ordering = DashboardVideoSelection(term: selection.term, window: window,
             sort: platform == .youtube ? .outlier : selection.sort, recency: selection.recency, favoritesOnly: selection.favoritesOnly)
-        return ordering.topVideos(in: candidates, outliers: outliers, library: library, now: now)
+        return ordering.topVideos(in: candidates, outliers: outliers, library: library, scope: scope, now: now)
             .map { RankedPost(video: $0, outlier: outliers[$0.postKey]) }
     }
 
@@ -251,7 +253,7 @@ struct SearchTermDashboardView: View {
     let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
     var onAddOpportunityKeyword: ((String, OpportunityCategory, String) async throws -> Void)? = nil
     var onRemoveOpportunityKeyword: ((String, OpportunityCategory, String) async throws -> Void)? = nil
-    var onSyncStats: (([Video], String) async throws -> (videosUpdated: Int, followersUpdated: Int))? = nil
+    var onSyncStats: (([Video], String, SessionDataScope) async throws -> (videosUpdated: Int, followersUpdated: Int))? = nil
     var onToggleFavorite: ((Video, Bool) async throws -> Void)? = nil
 
     @State private var platformFilter: Platform = .tiktok
@@ -380,7 +382,7 @@ struct SearchTermDashboardView: View {
                 ? "0/\(scopedVideos.count) videos have a daily rate — showing Total Views."
                 : "Velocity data available for \(count)/\(scopedVideos.count) videos."
         case .punchAboveWeight:
-            let count = scopedVideos.filter { library.punchAboveWeight(views: $0.views, platform: $0.platform, handle: $0.handle) != nil }.count
+            let count = scopedVideos.filter { library.punchAboveWeight(views: $0.views, platform: $0.platform, handle: $0.handle, in: dataScope) != nil }.count
             return count == 0
                 ? "Views and a positive follower count are required for Views ÷ Followers."
                 : "Follower ratio available for \(count)/\(scopedVideos.count) videos."
@@ -396,7 +398,7 @@ struct SearchTermDashboardView: View {
         let now = Date()
         let selection = videoSelection
         let videos = selection.videos(in: windowSplit, now: now)
-        return selection.topVideos(in: videos, outliers: DashboardVideoSelection.outliers(in: videos), library: library, now: now)
+        return selection.topVideos(in: videos, outliers: DashboardVideoSelection.outliers(in: videos), library: library, scope: dataScope, now: now)
     }
 
     private var topWinningCreators: [DerivedTopicCreator] {
@@ -409,8 +411,8 @@ struct SearchTermDashboardView: View {
         let sorted: [DerivedTopicCreator] = switch videoSort {
         case .punchAboveWeight:
             derived.sorted { lhs, rhs in
-                let lRatio = library.punchAboveWeight(views: lhs.bestViews, platform: lhs.platform, handle: lhs.handle)?.ratio ?? -1
-                let rRatio = library.punchAboveWeight(views: rhs.bestViews, platform: rhs.platform, handle: rhs.handle)?.ratio ?? -1
+                let lRatio = library.punchAboveWeight(views: lhs.bestViews, platform: lhs.platform, handle: lhs.handle, in: dataScope)?.ratio ?? -1
+                let rRatio = library.punchAboveWeight(views: rhs.bestViews, platform: rhs.platform, handle: rhs.handle, in: dataScope)?.ratio ?? -1
                 if lRatio != rRatio { return lRatio > rRatio }
                 return lhs.totalViews > rhs.totalViews
             }
@@ -704,7 +706,7 @@ struct SearchTermDashboardView: View {
                             let report = { [videoSelection, platformFilter, dataScope, activeSliceLabel, now = Date()] in
                                 let split = windowSplit(for: platformFilter, window: videoSelection.window, scope: dataScope)
                                 return videoSelection.researchReport(in: split, library: library, platform: platformFilter,
-                                                                     sliceLabel: activeSliceLabel, now: now)
+                                                                     sliceLabel: activeSliceLabel, scope: dataScope, now: now)
                             }
                             let slug = term.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }.joined(separator: "-")
                             if let name = ResearchExporter.saveText(report, defaultFilename: "\(slug.isEmpty ? "niche" : slug)-report.md", fileType: .plainText) {
@@ -823,7 +825,7 @@ struct SearchTermDashboardView: View {
     private var handlesMissingFollowers: [CreatorHandle] {
         let uniqueHandles = Set(scopedVideos.map(\.handle))
         return uniqueHandles.filter {
-            !$0.isPlaceholder && library.followerCount(platform: platformFilter, handle: $0) == nil
+            !$0.isPlaceholder && library.followerCount(platform: platformFilter, handle: $0, in: dataScope) == nil
         }.sorted()
     }
 
@@ -976,7 +978,7 @@ struct SearchTermDashboardView: View {
                     if onSyncStats != nil {
                         let missingCount = topBreakoutVideos.filter {
                             $0.likes == nil || $0.publishedAt == nil || $0.views == nil
-                                || (!$0.handle.isPlaceholder && library.followerCount(platform: $0.platform, handle: $0.handle) == nil)
+                                || (!$0.handle.isPlaceholder && library.followerCount(platform: $0.platform, handle: $0.handle, in: dataScope) == nil)
                         }.count
                         Button {
                             syncBreakoutStats()
@@ -1086,7 +1088,7 @@ struct SearchTermDashboardView: View {
                 ForEach(topBreakoutVideos) { video in
                     let outlier = outliers[video.id]
                     let tracking = library.trackingState(platform: video.platform, handle: video.handle)
-                    let paw = library.punchAboveWeight(views: video.views, platform: video.platform, handle: video.handle)
+                    let paw = library.punchAboveWeight(views: video.views, platform: video.platform, handle: video.handle, in: dataScope)
                     let vpd = effectiveViewsPerDay(for: video)
                     let win = activeRankingWindow ?? video.resultWindow
                     let membership = video.membership(forTerm: term, window: win)
@@ -1264,8 +1266,8 @@ struct SearchTermDashboardView: View {
 
                 ForEach(Array(topWinningCreators.enumerated()), id: \.element.id) { idx, creator in
                     let tracking = library.trackingState(platform: creator.platform, handle: creator.handle)
-                    let followers = library.followerCount(platform: creator.platform, handle: creator.handle)
-                    let paw = library.punchAboveWeight(views: creator.bestViews, platform: creator.platform, handle: creator.handle)
+                    let followers = library.followerCount(platform: creator.platform, handle: creator.handle, in: dataScope)
+                    let paw = library.punchAboveWeight(views: creator.bestViews, platform: creator.platform, handle: creator.handle, in: dataScope)
 
                     HStack(spacing: 12) {
                         Text(String(format: "%02d", idx + 1))
@@ -1847,10 +1849,11 @@ struct SearchTermDashboardView: View {
         statusMessage = nil
         errorMessage = nil
         let currentTerm = term
+        let scope = dataScope
         Task {
             defer { syncingStats = false }
             do {
-                let result = try await onSyncStats(targets, currentTerm)
+                let result = try await onSyncStats(targets, currentTerm, scope)
                 if result.videosUpdated > 0 || result.followersUpdated > 0 {
                     var parts: [String] = []
                     if result.videosUpdated > 0 {

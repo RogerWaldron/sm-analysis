@@ -552,8 +552,8 @@ struct CatalogView: View {
                 onRemoveOpportunityKeyword: { term, category, phrase in
                     try await store.removeOpportunityKeyword(term: term, category: category, phrase: phrase)
                 },
-                onSyncStats: { videos, topic in
-                    try await store.enrichVideoStats(videos: videos, topic: topic)
+                onSyncStats: { videos, topic, scope in
+                    try await store.enrichVideoStats(videos: videos, topic: topic, scope: scope)
                 },
                 onToggleFavorite: { video, favorite in
                     try await store.setFavorite(video, favorite: favorite)
@@ -581,8 +581,8 @@ struct CatalogView: View {
                     onSetTracking: { handle, platform, content, ads in
                         try await setTrackingAsync(handle: handle, platform: platform, content: content, ads: ads)
                     },
-                    onSyncStats: { videos, topic in
-                        try await store.enrichVideoStats(videos: videos, topic: topic)
+                    onSyncStats: { videos, topic, selectedScope in
+                        try await store.enrichVideoStats(videos: videos, topic: topic, scope: selectedScope)
                     }
                 )
             }

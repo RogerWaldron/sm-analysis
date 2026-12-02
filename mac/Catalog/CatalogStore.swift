@@ -481,7 +481,7 @@ final class CatalogStore {
 
         // Automatically backfill missing follower/subscriber counts for newly scraped creators
         // so Views ÷ Followers (V÷FOL) populates immediately without requiring a separate manual click.
-        if report.saved > 0 && !Task.isCancelled { await backfillMissingFollowers(for: attributedPosts) }
+        if report.saved > 0 && !Task.isCancelled { await backfillMissingFollowers(for: attributedPosts, session: session) }
         return report.saved
     }
 
@@ -530,7 +530,7 @@ final class CatalogStore {
         }
 
         if report.saved > 0 && !Task.isCancelled {
-            await backfillMissingFollowers(for: Array(scrape.posts.prefix(RankingWindow.visibleLimit)))
+            await backfillMissingFollowers(for: Array(scrape.posts.prefix(RankingWindow.visibleLimit)), session: session)
         }
         return report
     }
@@ -541,14 +541,15 @@ final class CatalogStore {
         }
     }
 
-    private func backfillMissingFollowers(for posts: [NichePost]) async {
+    private func backfillMissingFollowers(for posts: [NichePost], session: SessionContext) async {
+        let scope = SessionDataScope(session: session)
         let platforms = Set(posts.map(\.platform))
         for platform in platforms {
             let missingHandles = posts
                 .filter { $0.platform == platform && !$0.handle.isPlaceholder }
                 .map(\.handle)
                 .uniqued()
-                .filter { library.followerCount(platform: platform, handle: $0) == nil }
+                .filter { library.followerCount(platform: platform, handle: $0, in: scope) == nil }
                 .prefix(12)
             if !missingHandles.isEmpty {
                 _ = try? await fetchAndSaveFollowers(platform: platform, handles: Array(missingHandles))
@@ -560,7 +561,8 @@ final class CatalogStore {
     /// for existing videos in a dashboard slice (respecting frozen dropped favorites).
     func enrichVideoStats(
         videos: [Video],
-        topic: String
+        topic: String,
+        scope: SessionDataScope? = nil
     ) async throws -> (videosUpdated: Int, followersUpdated: Int) {
         // Frozen rule: dropped favorite videos outside Top 50 must not have stats updated.
         let eligible = videos.filter { !$0.isDroppedFavorite() }
@@ -625,7 +627,7 @@ final class CatalogStore {
                     + (platform == .youtube ? Array(resolvedOwners.values) : []))
                     .filter { !$0.isPlaceholder }
                     .uniqued()
-                    .filter { library.followerCount(platform: platform, handle: $0) == nil }
+                    .filter { library.followerCount(platform: platform, handle: $0, in: scope) == nil }
                 if !handles.isEmpty {
                     let auth = platform == .tiktok ? ttResolved.authHeader : nil
                     let counts = await YouTubeLocalScraper.fetchCreatorFollowers(

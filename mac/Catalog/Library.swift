@@ -43,6 +43,12 @@ struct Library: Decodable, Sendable {
     let opportunityKeywords: [CustomOpportunityKeyword]
 
     private let trackingByAccount: [AccountKey: (content: Bool, ads: Bool)]
+    private struct EstimateKey: Hashable {
+        let account: AccountKey
+        let scope: SessionDataScope?
+    }
+
+    private let estimates: [EstimateKey: Int]
     private let followersByAccount: [AccountKey: Int]
 
     private enum CodingKeys: String, CodingKey {
@@ -80,6 +86,7 @@ struct Library: Decodable, Sendable {
         let indices = Self.buildIndices(creators: creators, nicheCreators: nicheCreators)
         self.trackingByAccount = indices.tracking
         self.followersByAccount = indices.followers
+        self.estimates = indices.estimates
     }
 
     init(from decoder: Decoder) throws {
@@ -115,24 +122,27 @@ struct Library: Decodable, Sendable {
     private static func buildIndices(
         creators: [Creator],
         nicheCreators: [SavedNicheCreator]
-    ) -> (tracking: [AccountKey: (content: Bool, ads: Bool)], followers: [AccountKey: Int]) {
+    ) -> (tracking: [AccountKey: (content: Bool, ads: Bool)], followers: [AccountKey: Int], estimates: [EstimateKey: Int]) {
         var tracking: [AccountKey: (content: Bool, ads: Bool)] = [:]
         var followers: [AccountKey: Int] = [:]
 
-        var estimates: [AccountKey: (time: Double, count: Int?)] = [:]
+        var estimates: [EstimateKey: (time: Double, count: Int?)] = [:]
         for niche in nicheCreators {
-            guard let raw = niche.followers, let count = Self.parseCompactFollowerCount(raw) else { continue }
-            let key = niche.accountKey
-            if let prior = estimates[key] {
-                if prior.time > niche.scrapedAt { continue }
-                if prior.time == niche.scrapedAt && prior.count != count {
-                    estimates[key] = (prior.time, nil)
-                    continue
+            guard let count = niche.followerEstimate else { continue }
+            let source = SessionDataScope(session: niche.session)
+            let scopes: [SessionDataScope?] = source.isAccount ? [nil, source, .allAccounts] : [nil, source]
+            for scope in scopes {
+                let key = EstimateKey(account: niche.accountKey, scope: scope)
+                if let prior = estimates[key] {
+                    if prior.time > niche.scrapedAt { continue }
+                    if prior.time == niche.scrapedAt && prior.count != count {
+                        estimates[key] = (prior.time, nil)
+                        continue
+                    }
                 }
+                estimates[key] = (niche.scrapedAt, count)
             }
-            estimates[key] = (niche.scrapedAt, count)
         }
-        followers = estimates.compactMapValues(\.count)
         for creator in creators {
             let state = (content: creator.tracksContent, ads: creator.tracksAds)
             for account in creator.accounts {
@@ -144,7 +154,7 @@ struct Library: Decodable, Sendable {
                 }
             }
         }
-        return (tracking, followers)
+        return (tracking, followers, estimates.compactMapValues(\.count))
     }
 
     func trackingState(platform: Platform, handle: CreatorHandle) -> (content: Bool, ads: Bool) {
@@ -153,22 +163,23 @@ struct Library: Decodable, Sendable {
 
     static let punchAboveWeightThreshold: Double = 5.0
 
-    func followerCount(platform: Platform, handle: CreatorHandle) -> Int? {
+    func followerCount(platform: Platform, handle: CreatorHandle, in scope: SessionDataScope? = nil) -> Int? {
         guard !handle.isPlaceholder else { return nil }
-        return followersByAccount[AccountKey(platform: platform, handle: handle)]
+        let account = AccountKey(platform: platform, handle: handle)
+        return followersByAccount[account] ?? estimates[EstimateKey(account: account, scope: scope)]
     }
 
-    func punchAboveWeight(views: Int?, platform: Platform, handle: CreatorHandle) -> (ratio: Double, followers: Int)? {
+    func punchAboveWeight(views: Int?, platform: Platform, handle: CreatorHandle, in scope: SessionDataScope? = nil) -> (ratio: Double, followers: Int)? {
         guard let views, views >= 0,
-              let followers = followerCount(platform: platform, handle: handle),
+              let followers = followerCount(platform: platform, handle: handle, in: scope),
               followers > 0 else { return nil }
         return (Double(views) / Double(followers), followers)
     }
 
-    static func parseCompactFollowerCount(_ raw: String, for platform: Platform? = nil) -> Int? {
+    static func parseCompactFollowerCount(_ raw: String, for platform: Platform) -> Int? {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard let match = text.wholeMatch(of: /([0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.([0-9]+))?\s*([kmb])?(?:\s+(followers?|subscribers?))?/) else { return nil }
-        if let platform, let unit = match.4, unit.hasPrefix("follower") != (platform == .tiktok) { return nil }
+        if let unit = match.4, unit.hasPrefix("follower") != (platform == .tiktok) { return nil }
         let scale = switch match.3 {
         case "k": 3
         case "m": 6
@@ -306,6 +317,7 @@ struct SavedNicheCreator: Decodable, Identifiable, Sendable {
     let position: Int
     let scrapedAt: Double
     var accountKey: AccountKey { AccountKey(platform: platform, handle: handle) }
+    var followerEstimate: Int? { followers.flatMap { Library.parseCompactFollowerCount($0, for: platform) } }
     var id: String { "\(platform.rawValue):\(query):\(session.modeKey):\(session.label ?? ""):\(handle.canonical)" }
 
     private enum CodingKeys: String, CodingKey {

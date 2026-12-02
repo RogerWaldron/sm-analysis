@@ -877,3 +877,12 @@ Verify the repaired paths with local provider fixtures, temporary SQLite catalog
 | FP-611 | Decode active TikTok profile payloads by user and exact numeric type. Use only profile-owned or standalone fallback counts. Test recommendations, wrong users, failed responses, malformed numbers, zero and string counts through both transports. |
 | FP-612 | Separate cancellation from recoverable TikTok failure. Check request count and whether the prior measurement changes for Swift cancellation, URL cancellation and timeout. |
 | FP-613 | Parse the decimal digits and unit scale without rounding. Exercise fractional people, exact compact values, overflow and the 64-bit boundary through the profile refresh. |
+
+## Catalog follower lookup at d0229b4
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-614 | Require the platform at count parsing boundaries, including YouTube channel selection and catalog indexing. Check both platforms against valid, mislabeled and bare counts, including older saved rows. |
+| FP-615 | Index the latest valid estimates by account and research scope, keeping direct measurements shared. Carry the scope through dashboard ranking, display, export, brief selection and follower backfill. Verify session-specific ordering, missing values, all authenticated accounts and authoritative zero. |
+| FP-616 | Serialize exact TikTok discovery counts as decimal digits with their unit. Scrape a large exact count and read it back from SQLite. |
+| FP-617 | Read complete follower fields from the linked profile block. Check prose, standalone counts, agreement and contradictions while preserving the creator row. |

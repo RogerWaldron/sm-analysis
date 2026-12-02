@@ -1713,3 +1713,45 @@ extension CatalogTests {
         }
     }
 }
+
+extension CatalogTests {
+    static func testDiscoveryFollowerUnits() throws {
+        for platform in Platform.allCases {
+            let unit = platform == .youtube ? "subscribers" : "followers"
+            let wrong = platform == .youtube ? "followers" : "subscribers"
+            for valid in ["20", "20 " + unit] {
+                let records: [[String: Any]] = [valid, "10 " + wrong].enumerated().map { offset, label in
+                    ["platform": platform.rawValue, "query": "query-\(offset)", "position": 1,
+                     "handle": "Alice", "scrapedAt": offset, "followers": label]
+                }
+                let library = try JSONDecoder().decode(Library.self, from: JSONSerialization.data(withJSONObject: ["nicheCreators": records]))
+                try expectEqual(library.followerCount(platform: platform, handle: followerAccount), 20)
+                try expectEqual(library.punchAboveWeight(views: 100, platform: platform, handle: followerAccount)?.ratio, 5)
+            }
+        }
+    }
+
+    @MainActor static func testDiscoveryFollowerPrecision() async throws {
+        let html = #"{"user_list":[{"uniqueId":"alice","followerCount":1234567}]}"#
+        let users = try await metadataUsers(metadataLoader(html: html))
+        try await withCatalog { _, runner in
+            try await CatalogClient.saveNicheMetadata(query: searchTopic, platform: .tiktok, session: .anonymous,
+                                                     suggestions: nil, users: users, runner: runner)
+            let library = try await CatalogClient.fetchLibrary(runner: runner)
+            try expectEqual(library.followerCount(platform: .tiktok, handle: followerAccount), 1_234_567)
+        }
+    }
+
+    static func testRenderedFollowerFields() async throws {
+        let link = "[Alice](/@alice)"
+        for (suffix, expected): (String, String?) in [
+            ("\nOur goal is 900 followers", nil), ("\n1 follower", "1 follower"),
+            (" · 20 Followers • 8 likes", "20 Followers"), ("\n1.5 followers", nil),
+            ("\n10 followers\n20 followers", nil), ("\n20 followers\n20 followers", "20 followers")
+        ] {
+            let users = try await metadataUsers(metadataLoader(markdown: link + suffix))
+            try expectEqual(users.map(\.handle), ["alice"])
+            try expectEqual(users.first?.followers, expected)
+        }
+    }
+}
