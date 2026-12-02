@@ -755,3 +755,16 @@ For FP-558, apply the same exact nonnegative integer parser to createTime and em
 Run the playlist probe, the repository checks and the bundled helper build.
 
 For FP-564, extend the existing CLI publication test to provide a prepared caption file and nonempty track and cue arrays. Read the published lesson from disk to verify the consumer preserves all three.
+
+## Playlist link identity at 2d3cbdd
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-567 | Split the encoded path into its creator, keyword and slug before decoding each field once. Permit one trailing slash. Encode the display name as a single segment. Round-trip names with escaped separators, literal percent sequences, punctuation and Unicode through the helper, including a serialized listing. Reject missing or extra literal components. |
+| FP-568 | Use a single ASCII handle check before lowercasing the link handle or comparing a returned author. Test uppercase letters, dots, underscores and the Kelvin sign at both entry points. |
+| FP-569 | Use the presence of a port in the parsed URL syntax to reject explicit port numbers, including values outside the native integer range. Exercise all three accepted host variants and both port failures. |
+| FP-570 | Load the prior handle with the check time in the existing writer transaction. Reject contradictory owner evidence on an empty refresh before storing observations or replacing membership. Exercise the real database with fixed times, same-owner and conflicting empty refreshes, and an initially empty playlist. |
+
+Run the playlist probe, Rust suites, repository Swift tests and bundled app build. Record the helper link contract in the value-object registry.
+
+FP-571 extends the round-trip cases. Split the slug at the last ASCII hyphen using Unicode scalars. Verify that a display name ending in U+0600 survives URL reconstruction and keeps its original ID.

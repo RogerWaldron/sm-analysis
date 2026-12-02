@@ -82,6 +82,12 @@ private final class Transport: URLProtocol, @unchecked Sendable {
         case "123": break
         case "124": first["id"] = true; first["playlistId"] = mix
         case "125": first["playlistId"] = ["invalid"]
+        case "130", "131":
+          first["playlistId"] = mix
+          first["author"] = ["uniqueId": mix == "130" ? "K" : "STUDY_K.2", "downloadSetting": 0] as [String: Any]
+          if mix == "131" {
+            precondition(request.value(forHTTPHeaderField: "Referer") == "https://www.tiktok.com/@study_k.2/playlist/A%2FB-131")
+          }
         default:
           guard let scenario = CaptionScenario(rawValue: mix),
             var video = first["video"] as? [String: Any] else { preconditionFailure("Unexpected playlist") }
@@ -115,6 +121,48 @@ private final class Transport: URLProtocol, @unchecked Sendable {
       client!.urlProtocolDidFinishLoading(self)
     } catch { client!.urlProtocol(self, didFailWithError: error) }
   }
+}
+
+private func checkPlaylistLinks(configuration: URLSessionConfiguration) async throws {
+  let cases = [("A%2FB", "A/B"), ("A%252FB", "A%2FB"), ("%3F%23%25", "?#%"),
+               ("Caf%C3%A9%20-%20tea", "Café - tea"), ("Tea%D8%80", "Tea\u{0600}")]
+  for host in ["tiktok.com", "m.tiktok.com", "www.tiktok.com"] {
+    for (encoded, name) in cases {
+      let link = try PlaylistLink(" https://" + host + "/%40STUDY_K.2/playlist/" + encoded + "-123/?lang=en#share ")
+      precondition(link.channel == "study_k.2" && link.id == "123" && link.name == name)
+      precondition(link.url.absoluteString == "https://www.tiktok.com/@study_k.2/playlist/" + encoded + "-123")
+      let reparsed = try PlaylistLink(link.url.absoluteString)
+      precondition(reparsed.name == name && reparsed.url == link.url)
+    }
+  }
+  for address in [
+    "tiktok.com/@a%2Fplaylist/Demo-123", "tiktok.com/@a/playlist%2FDemo-123",
+    "tiktok.com/@a//playlist/Demo-123", "tiktok.com/@a/playlist//Demo-123",
+    "tiktok.com/@a/playlist/A/B-123", "tiktok.com/@a/playlist/%FF-123",
+    "tiktok.com/@a/playlist/-123", "tiktok.com/@a/playlist/Demo-",
+    "tiktok.com/@a/playlist/Demo-١٢٣", "tiktok.com/@a/playlist/Demo-123456789012345678901",
+    "tiktok.com/@K/playlist/Demo-123", "tiktok.com:443/@a/playlist/Demo-123",
+    "tiktok.com:99999999999999999999999999/@a/playlist/Demo-123",
+  ] {
+    precondition((try? PlaylistLink("https://" + address)) == nil, address)
+  }
+  let longestID = "00000000000000000001"
+  let longest = try PlaylistLink("https://tiktok.com/@a/playlist/Demo-" + longestID)
+  precondition(longest.id == longestID)
+  let invalid = try TikTokPlaylist("https://www.tiktok.com/@k/playlist/Demo-130", configuration: configuration)
+  do {
+    _ = try await invalid.list()
+    preconditionFailure("Provider author outside the handle alphabet was accepted")
+  } catch let error as PlaylistError { precondition(error.message.contains("unexpected post ID")) }
+
+  let client = try TikTokPlaylist("https://m.tiktok.com/@STUDY_K.2/playlist/A%2fB-131?lang=en", configuration: configuration)
+  let listing = try await client.list()
+  precondition(listing.channel == "study_k.2" && listing.name == "A/B" && listing.id == "131")
+  precondition(listing.entries.map(\.post.postId) == ["88"])
+  let json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(listing)) as? [String: Any]
+  guard let url = json?["url"] as? String else { preconditionFailure("Missing listing URL") }
+  let stored = try PlaylistLink(url)
+  precondition(stored.url == client.link.url && stored.name == listing.name && stored.id == listing.id)
 }
 
 private func checkCueParsing() throws {
@@ -202,6 +250,7 @@ private func checkCaptionPreparation(configuration: URLSessionConfiguration, roo
     cfg.httpShouldSetCookies = true
     cfg.timeoutIntervalForRequest = 71
     cfg.timeoutIntervalForResource = 211
+    try await checkPlaylistLinks(configuration: cfg)
     let client = try TikTokPlaylist(
       "https://www.tiktok.com/@example/playlist/Sign%20of%20the%20Day-123?lang=en",
       configuration: cfg)

@@ -194,24 +194,27 @@ fn save_listing(
 ) -> Result<String> {
     let dir = folder(db, database, &listing.id)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let previous: Option<i64> = tx
+    let previous: Option<(i64, String)> = tx
         .query_row(
-            "SELECT checked FROM playlist WHERE platform='tiktok' AND id=?",
+            "SELECT checked,handle FROM playlist WHERE platform='tiktok' AND id=?",
             [&listing.id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    ensure!(
-        previous.is_none_or(|t| t <= checked_at),
-        "a newer playlist check already finished"
-    );
+    if let Some((time, owner)) = &previous {
+        ensure!(*time <= checked_at, "a newer playlist check already finished");
+        ensure!(
+            !listing.entries.is_empty() || owner == &listing.channel,
+            "an empty playlist listing cannot confirm a change of creator"
+        );
+    }
     let mut positions = Vec::new();
     let mut videos = Vec::new();
     for item in listing.entries {
         positions.push((item.post.post_id.clone(), item.cursor, item.save_available));
         videos.push(item.post);
     }
-    if previous == Some(checked_at) {
+    if previous.is_some_and(|(time, _)| time == checked_at) {
         let same_metadata: bool = tx.query_row(
             "SELECT handle=?2 AND name=?3 AND url=?4 FROM playlist WHERE platform='tiktok' AND id=?1",
             params![listing.id, listing.channel, listing.name, listing.url], |row| row.get(0),
@@ -1754,6 +1757,32 @@ pub(super) fn write_all_hashtag_metrics_for_topic(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_playlist_refresh_requires_the_existing_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.db");
+        let mut db = super::super::connect(&path).unwrap();
+        let save = |db: &mut Connection, at, channel: &str, entries| {
+            let listing = json!({"id":"123","channel":channel,"name":"Tea",
+                "url":format!("https://www.tiktok.com/@{channel}/playlist/Tea-123"),"entries":entries});
+            save_listing(db, &path, at, serde_json::from_value(listing).unwrap())
+        };
+        save(&mut db, 1000, "author", json!([])).unwrap();
+        save(&mut db, 1001, "author", json!([
+            {"post":{"postId":"10"},"cursor":"0","saveAvailable":true}
+        ])).unwrap();
+        let error = save(&mut db, 1003, "other", json!([])).unwrap_err();
+        assert!(error.to_string().contains("cannot confirm a change of creator"));
+        let saved = all(&db).unwrap().pop().unwrap();
+        assert_eq!(saved.channel, "author");
+        assert_eq!(saved.url, "https://www.tiktok.com/@author/playlist/Tea-123");
+        assert_eq!(saved.entries.len(), 1);
+        assert_eq!(saved.entries[0].post_id, "10");
+        // An intermediate timestamp is still fresh after the rejected update.
+        save(&mut db, 1002, "author", json!([])).unwrap();
+        assert!(members(&db, "123").unwrap().is_empty());
+    }
 
     #[test]
     fn equal_time_playlist_replays_preserve_order_and_metadata() {

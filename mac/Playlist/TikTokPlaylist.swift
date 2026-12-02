@@ -15,35 +15,49 @@ struct PlaylistLink {
   let url: URL
   let channel, id, name: String
 
+  static func normalizedChannel(_ raw: String) -> String? {
+    guard !raw.isEmpty, raw.utf8.allSatisfy({
+      (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0)
+        || $0 == 46 || $0 == 95
+    }) else { return nil }
+    return raw.lowercased()
+  }
+
   init(_ input: String) throws {
     guard let link = URLComponents(string: input.trimmingCharacters(in: .whitespacesAndNewlines)),
       link.scheme?.lowercased() == "https",
       ["www.tiktok.com", "tiktok.com", "m.tiktok.com"].contains(link.host?.lowercased()),
-      link.user == nil, link.password == nil, link.port == nil
+      link.user == nil, link.password == nil, link.rangeOfPort == nil
     else {
       throw PlaylistError("Paste a TikTok creator playlist link.")
     }
-    let parts = link.path.split(separator: "/").map(String.init)
-    guard parts.count == 3, parts[0].hasPrefix("@"), parts[1] == "playlist",
-      let dash = parts[2].lastIndex(of: "-")
+    var path = link.percentEncodedPath[...]
+    if path.last == "/" { path.removeLast() }
+    let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+    guard parts.count == 4, parts[0].isEmpty,
+      let creator = parts[1].removingPercentEncoding, creator.first == "@",
+      parts[2].removingPercentEncoding == "playlist",
+      let slug = parts[3].removingPercentEncoding?.unicodeScalars, let dash = slug.lastIndex(of: "-")
     else {
       throw PlaylistError(
         "Copy the playlist link from the creator’s playlist, including its numeric ID.")
     }
-    channel = String(parts[0].dropFirst()).lowercased()
-    name = String(parts[2][..<dash])
-    id = String(parts[2][parts[2].index(after: dash)...])
-    guard digits(id), id.count <= 20, !name.isEmpty, !channel.isEmpty,
-      channel.utf8.allSatisfy({
-        (97...122).contains($0) || (48...57).contains($0) || [46, 95].contains($0)
-      })
+    name = String(slug[..<dash])
+    id = String(slug[slug.index(after: dash)...])
+    guard digits(id), id.count <= 20, !name.isEmpty,
+      let channel = Self.normalizedChannel(String(creator.dropFirst()))
     else {
       throw PlaylistError("Invalid TikTok playlist ID or channel handle.")
     }
+    self.channel = channel
     var clean = URLComponents()
     clean.scheme = "https"
     clean.host = "www.tiktok.com"
-    clean.path = "/@\(channel)/playlist/\(name)-\(id)"
+    let segmentCharacters = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+    guard let encodedName = name.addingPercentEncoding(withAllowedCharacters: segmentCharacters) else {
+      throw PlaylistError("Invalid playlist name.")
+    }
+    clean.percentEncodedPath = "/@\(channel)/playlist/\(encodedName)-\(id)"
     guard let canonical = clean.url else { throw PlaylistError("Invalid playlist URL.") }
     url = canonical
   }
@@ -228,7 +242,8 @@ struct TikTokPlaylist {
   private func entry(_ item: Fields, cursor: String) throws -> PlaylistEntry {
     guard let id = stringValue(item["id"]), digits(id),
       item["playlistId"] == nil || stringValue(item["playlistId"]) == link.id,
-      ((item["author"] as? Fields)?["uniqueId"] as? String)?.lowercased() == link.channel
+      let author = (item["author"] as? Fields)?["uniqueId"] as? String,
+      PlaylistLink.normalizedChannel(author) == link.channel
     else {
       throw PlaylistError("A playlist entry has an unexpected post ID, creator or playlist.")
     }
