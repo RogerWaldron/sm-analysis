@@ -1075,3 +1075,16 @@ FP-679 verification refinement: seed the shorter YouTube ID “clip” using the
 | FP-714 | Add an opt-in publication receipt to record-check. Decode its warning independently of the reload and keep the legacy CLI behavior. | Block an export target with a file, save through the app store and inspect its warning and reloaded observation. Recover publication without adding an observation. Check the legacy command and a rejected input. |
 | FP-715 | Expose the observation source on the form, default to Anonymous, and encode the selected mode and optional label through SessionContext. | Record distinct counts in anonymous, named and unlabeled logged-in sessions. Verify the account projections and that a hidden label cannot leak into an anonymous check. |
 | FP-716 | Treat whitespace-only title and topic edits as absent during command construction. | Submit a blank title over an existing title, then a nonblank title. Read the library after each save. |
+
+## Custom opportunity keyword editing at b0a0855
+
+| Finding | Repair | Verification |
+| --- | --- | --- |
+| FP-717 | Snapshot the phrase and category at submit, disable competing edits while saving, and clear on success. | Reject an add, correct it, and withhold acknowledgement while a duplicate is attempted. |
+| FP-718 | Route successful add and remove through the existing post-commit refresh boundary. | Fail the reload after a real insert and delete, check committed state independently and count calls for an invalid write. |
+| FP-719 | Give the topic editor its own draft and operation feedback with SwiftUI identity keyed by topic. | Suspend an old request and complete it after starting a new topic draft. Check the write target and both drafts. |
+| FP-720 | Use a structured row ID with the stored term, category and exact phrase bytes. | Insert canonically equivalent but byte-distinct phrases, verify separate identities, then remove each independently. |
+| FP-721 | Validate the trimmed input before case conversion in Rust using extended grapheme clusters. Keep deletion permissive. | Drive a table of one- and two-character inputs through both the editor and CLI, and delete a historically accepted short rule. |
+| FP-722 | Render the topic editor independently of ranked videos and comment availability. | Manage and list rules on a real catalog with no videos. Check that the dashboard mounts the editor outside the video and comment guards. |
+
+FP-720 verification amendment. Foundation Process normalizes argument strings on macOS. Add a JSON-file edit command carrying the complete stored key and action, sharing validation and SQL with the original commands. Exercise both byte spellings through the real app runner and read back each removal. Keep the original commands available to shell callers.

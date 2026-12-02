@@ -25,7 +25,16 @@ struct CustomOpportunityKeyword: Decodable, Identifiable, Equatable, Hashable, S
     let category: OpportunityCategory
     let phrase: String
 
-    var id: String { "\(term.lowercased()):\(category.cliKey):\(phrase.lowercased())" }
+    // SQLite compares the text columns of this primary key byte for byte.
+    struct ID: Hashable, Sendable {
+        let term: Data
+        let category: OpportunityCategory
+        let phrase: Data
+    }
+
+    var id: ID { ID(term: Data(term.utf8), category: category, phrase: Data(phrase.utf8)) }
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
+    func hash(into hasher: inout Hasher) { hasher.combine(id) }
 }
 
 struct Library: Decodable, Sendable {

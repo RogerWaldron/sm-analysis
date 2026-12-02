@@ -518,16 +518,28 @@ enum CatalogClient {
         ])
     }
 
+    private enum KeywordAction: String, Encodable { case add, remove }
+
+    private static func editKeyword(_ action: KeywordAction, term: String, category: OpportunityCategory,
+                                    phrase: String, runner: CLICommandRunner) async throws {
+        struct Edit: Encodable {
+            let action: KeywordAction
+            let term, category, phrase: String
+        }
+        // Foundation Process normalizes argv on macOS. SQLite's phrase key is byte-exact.
+        let edit = Edit(action: action, term: term, category: category.cliKey, phrase: phrase)
+        try await withTempJSONFile(edit) { file in
+            _ = try await runner(["edit-opportunity-keyword", file.path])
+        }
+    }
+
     static func addOpportunityKeyword(
         term: String,
         category: OpportunityCategory,
         phrase: String,
         runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
     ) async throws {
-        _ = try await runner([
-            "add-opportunity-keyword", "--category", category.cliKey,
-            "--phrase=" + phrase, "--", term,
-        ])
+        try await editKeyword(.add, term: term, category: category, phrase: phrase, runner: runner)
     }
 
     static func removeOpportunityKeyword(
@@ -536,10 +548,7 @@ enum CatalogClient {
         phrase: String,
         runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
     ) async throws {
-        _ = try await runner([
-            "remove-opportunity-keyword", "--category", category.cliKey,
-            "--phrase=" + phrase, "--", term,
-        ])
+        try await editKeyword(.remove, term: term, category: category, phrase: phrase, runner: runner)
     }
 
     static func downloadVideo(_ command: MediaDownloadCommand, runner: CLICommandRunner) async throws -> MediaDownloadReceipt {

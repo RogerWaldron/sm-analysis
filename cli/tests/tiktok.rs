@@ -5162,3 +5162,13 @@ fn historical_movie_tag_copies_follow_analysis_until_independently_confirmed() {
     assert!(confirmed["creativeFormat"].is_null());
     assert_eq!(confirmed["ctaText"], "Ask me");
 }
+
+#[test]
+fn historical_single_character_opportunity_rules_remain_removable() {
+    let db = Catalog::new();
+    db.ok(&["library"]);
+    let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+    conn.execute("INSERT INTO opportunity_keyword VALUES ('tea','mention','猫',0)", []).unwrap();
+    db.ok(&["remove-opportunity-keyword", "tea", "--category", "mention", "--phrase", "猫"]);
+    assert_eq!(db.json(&["library"])["opportunityKeywords"], json!([]));
+}

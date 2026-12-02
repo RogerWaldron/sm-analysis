@@ -378,6 +378,8 @@ enum CatalogCommand {
         #[arg(long)]
         phrase: String,
     },
+    /// Apply a keyword edit from JSON, preserving the exact Unicode spelling.
+    EditOpportunityKeyword { file: PathBuf },
     /// Save scraped niche search suggestions and top creators into the catalog.
     NicheSave { file: PathBuf },
     /// Import saved and archived topics, preserving newer SQLite edits.
@@ -1025,6 +1027,38 @@ struct SyncWindowReport {
 
 const TOP_VISIBLE_RANK: i64 = 50;
 const TOP_TRACKED_RANK: i64 = 100;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum KeywordAction { Add, Remove }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeywordEdit {
+    action: KeywordAction,
+    term: String,
+    category: OpportunityCategoryArg,
+    phrase: String,
+}
+
+impl KeywordEdit {
+    fn apply(&self, db: &Connection) -> Result<()> {
+        use unicode_segmentation::UnicodeSegmentation;
+        let term = topic_key(&self.term);
+        ensure!(!term.is_empty(), "topic term cannot be blank");
+        let phrase = self.phrase.trim();
+        let sql = match self.action {
+            KeywordAction::Add => {
+                ensure!(phrase.graphemes(true).nth(1).is_some(), "opportunity phrase must be at least 2 characters");
+                "INSERT INTO opportunity_keyword(term, category, phrase, created_at) VALUES (?1, ?2, ?3, unixepoch())
+                 ON CONFLICT(term, category, phrase) DO UPDATE SET created_at=excluded.created_at"
+            }
+            KeywordAction::Remove => "DELETE FROM opportunity_keyword WHERE term=?1 AND category=?2 AND phrase=?3",
+        };
+        db.execute(sql, params![term, self.category.as_str(), phrase.to_lowercase()])?;
+        Ok(())
+    }
+}
 
 fn topic_key(raw: &str) -> String {
     let lower = raw.trim().to_lowercase();
@@ -3121,34 +3155,13 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             }
             tx.commit()?;
         }
-        CatalogCommand::AddOpportunityKeyword {
-            term,
-            category,
-            phrase,
-        } => {
-            let clean_term = topic_key(&term);
-            let clean_phrase = phrase.trim().to_lowercase();
-            ensure!(!clean_term.is_empty(), "topic term cannot be blank");
-            ensure!(clean_phrase.len() >= 2, "opportunity phrase must be at least 2 characters");
-            db.execute(
-                "INSERT INTO opportunity_keyword(term, category, phrase, created_at) VALUES (?1, ?2, ?3, unixepoch())
-                 ON CONFLICT(term, category, phrase) DO UPDATE SET created_at=excluded.created_at",
-                params![&clean_term, category.as_str(), &clean_phrase],
-            )?;
+        CatalogCommand::AddOpportunityKeyword { term, category, phrase } => {
+            KeywordEdit { action: KeywordAction::Add, term, category, phrase }.apply(&db)?;
         }
-        CatalogCommand::RemoveOpportunityKeyword {
-            term,
-            category,
-            phrase,
-        } => {
-            let clean_term = topic_key(&term);
-            let clean_phrase = phrase.trim().to_lowercase();
-            ensure!(!clean_term.is_empty(), "topic term cannot be blank");
-            db.execute(
-                "DELETE FROM opportunity_keyword WHERE term = ?1 AND category = ?2 AND phrase = ?3",
-                params![&clean_term, category.as_str(), &clean_phrase],
-            )?;
+        CatalogCommand::RemoveOpportunityKeyword { term, category, phrase } => {
+            KeywordEdit { action: KeywordAction::Remove, term, category, phrase }.apply(&db)?;
         }
+        CatalogCommand::EditOpportunityKeyword { file } => crate::read::<KeywordEdit>(&file)?.apply(&db)?,
         CatalogCommand::NicheSave { file } => save_niche(&mut db, &file)?,
         CatalogCommand::ResolveYoutubeOwner { post_id, handle: raw } => {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;

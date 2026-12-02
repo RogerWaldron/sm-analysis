@@ -274,8 +274,8 @@ struct SearchTermDashboardView: View {
     let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> CreativeTagReceipt
     let onReconcileLesson: @MainActor (PostKey) async throws -> Void
     let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
-    var onAddOpportunityKeyword: ((String, OpportunityCategory, String) async throws -> Void)? = nil
-    var onRemoveOpportunityKeyword: ((String, OpportunityCategory, String) async throws -> Void)? = nil
+    var onAddOpportunityKeyword: OpportunityKeywordWrite? = nil
+    var onRemoveOpportunityKeyword: OpportunityKeywordWrite? = nil
     var onSyncStats: (([Video], String, SessionDataScope) async throws -> (videosUpdated: Int, followersUpdated: Int))? = nil
     var onToggleFavorite: ((Video, Bool) async throws -> Void)? = nil
 
@@ -293,9 +293,6 @@ struct SearchTermDashboardView: View {
     @State private var deconstructionRunner = BatchDeconstructionRunner()
     @State private var selectedOpportunityTab: OpportunityCategory = .frustration
     @State private var selectedMentionEntity: String? = nil
-    @State private var showCustomTriggers = false
-    @State private var newTriggerCategory: OpportunityCategory = .frustration
-    @State private var newTriggerPhrase = ""
     @State private var copiedOpportunityID: String? = nil
     @State private var overflowHovered = false
     @State private var showDeleteConfirm = false
@@ -543,9 +540,13 @@ struct SearchTermDashboardView: View {
                         if !organicHashtags.isEmpty || !savedSuggestions.isEmpty {
                             tagsAndSuggestionsSection
                         }
-                        if !topBreakoutVideos.isEmpty {
-                            vocSection
-                        }
+                    }
+                    if let add = onAddOpportunityKeyword {
+                        OpportunityTriggerEditor(term: term, keywords: customKeywordsForTerm, add: add, remove: onRemoveOpportunityKeyword)
+                            .id(AnalyticsCore.normalizedTerm(term))
+                    }
+                    if !topBreakoutVideos.isEmpty {
+                        vocSection
                     }
                 }
                 .padding(.horizontal, 28)
@@ -1476,7 +1477,6 @@ struct SearchTermDashboardView: View {
     private var vocSection: some View {
         let ranked = topBreakoutVideos
         let report = CommentOpportunityAnalyzer.analyze(videos: ranked, customKeywords: customKeywordsForTerm, selectedTopic: term)
-        let customKWs = customKeywordsForTerm
         let tabMatches = report.matches(for: selectedOpportunityTab)
         let activeMatches: [OpportunityCommentMatch] = selectedMentionEntity.map { entityID in
             tabMatches.filter { match in
@@ -1491,15 +1491,6 @@ struct SearchTermDashboardView: View {
                 subtitle: "Breakout & Top Videos (\(report.sourceVideoCount))"
             ) {
                 HStack(spacing: 10) {
-                    if onAddOpportunityKeyword != nil {
-                        Button("Custom Triggers (\(customKWs.count))") {
-                            withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
-                                showCustomTriggers.toggle()
-                            }
-                        }
-                        .buttonStyle(SwissOutlineButtonStyle(active: showCustomTriggers, compact: true))
-                    }
-
                     Button {
                         scrapeTopBreakoutComments(DashboardCommentBatch(videos: ranked))
                     } label: {
@@ -1522,63 +1513,6 @@ struct SearchTermDashboardView: View {
                     .font(SwissFont.microStrong)
                     .foregroundStyle(SwissColor.ink)
                 }
-            }
-
-            if showCustomTriggers {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        Picker("Category", selection: $newTriggerCategory) {
-                            ForEach(OpportunityCategory.allCases) { Text($0.rawValue).tag($0) }
-                        }
-                        .labelsHidden()
-                        .controlSize(.small)
-                        .frame(width: 118)
-
-                        SwissTextField(
-                            placeholder: "Add niche trigger phrase (e.g. finger spelling, Lingvano)…",
-                            text: $newTriggerPhrase,
-                            font: SwissFont.micro,
-                            onSubmit: { addCustomTrigger() }
-                        )
-                        .frame(maxWidth: 320)
-
-                        Button("Add") { addCustomTrigger() }
-                            .buttonStyle(SwissPrimaryButtonStyle(compact: true))
-                            .disabled(newTriggerPhrase.trimmingCharacters(in: .whitespacesAndNewlines).count < 2)
-                    }
-
-                    if !customKWs.isEmpty {
-                        SwissFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-                            ForEach(customKWs) { kw in
-                                HStack(spacing: 5) {
-                                    Text("\(kw.category.rawValue): \(kw.phrase)")
-                                        .font(SwissFont.micro)
-                                        .foregroundStyle(SwissColor.ink)
-                                    Button {
-                                        removeCustomTrigger(kw)
-                                    } label: {
-                                        Image(systemName: "xmark")
-                                            .font(.system(size: 8, weight: .bold))
-                                            .foregroundStyle(SwissColor.inkSecondary)
-                                    }
-                                    .buttonStyle(SwissIconButtonStyle())
-                                    .accessibilityLabel("Remove \(kw.phrase)")
-                                    .help("Remove custom trigger")
-                                }
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3.5)
-                                .background(SwissColor.surface, in: Rectangle())
-                                .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
-                                .transition(SwissMotion.transition(reduceMotion: reduceMotion))
-                            }
-                        }
-                        .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: customKWs.map(\.id))
-                    }
-                }
-                .padding(10)
-                .background(SwissColor.surfaceMuted.opacity(0.45), in: Rectangle())
-                .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
-                .transition(SwissMotion.transition(reduceMotion: reduceMotion))
             }
 
             if report.totalRawComments == 0 {
@@ -1807,33 +1741,6 @@ struct SearchTermDashboardView: View {
             do {
                 try await onSetTracking(handle, platform, edit)
                 statusMessage = edit.confirmation(for: handle)
-            } catch {
-                errorMessage = error.localizedDescription
-            }
-        }
-    }
-
-    private func addCustomTrigger() {
-        let phrase = newTriggerPhrase.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard phrase.count >= 2, let onAddOpportunityKeyword else { return }
-        let category = newTriggerCategory
-        let currentTerm = term
-        newTriggerPhrase = ""
-        Task {
-            do {
-                try await onAddOpportunityKeyword(currentTerm, category, phrase)
-                statusMessage = "Added \(category.rawValue.lowercased()) trigger \"\(phrase)\"."
-            } catch {
-                errorMessage = error.localizedDescription
-            }
-        }
-    }
-
-    private func removeCustomTrigger(_ keyword: CustomOpportunityKeyword) {
-        guard let onRemoveOpportunityKeyword else { return }
-        Task {
-            do {
-                try await onRemoveOpportunityKeyword(keyword.term, keyword.category, keyword.phrase)
             } catch {
                 errorMessage = error.localizedDescription
             }

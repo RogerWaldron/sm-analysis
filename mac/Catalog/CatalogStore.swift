@@ -846,14 +846,12 @@ final class CatalogStore {
     }
 
     func addOpportunityKeyword(term: String, category: OpportunityCategory, phrase: String) async throws {
-        try await mutateAndReload {
-            try await CatalogClient.addOpportunityKeyword(term: term, category: category, phrase: phrase, runner: cliRunner)
-        }
+        try await CatalogClient.addOpportunityKeyword(term: term, category: category, phrase: phrase, runner: cliRunner)
+        await reloadAfterCatalogWrite(onReloaded: {})
     }
 
     func removeOpportunityKeyword(term: String, category: OpportunityCategory, phrase: String) async throws {
-        try await mutateAndReload {
-            try await CatalogClient.removeOpportunityKeyword(term: term, category: category, phrase: phrase, runner: cliRunner)
-        }
+        try await CatalogClient.removeOpportunityKeyword(term: term, category: category, phrase: phrase, runner: cliRunner)
+        await reloadAfterCatalogWrite(onReloaded: {})
     }
 }

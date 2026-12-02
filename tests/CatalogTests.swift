@@ -138,6 +138,12 @@ actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Keyword editor retains rejected drafts", testTriggerDraftRetry),
+            ("Keyword writes distinguish save from refresh", testTriggerWriteOutcomes),
+            ("Keyword feedback belongs to its topic", testTriggerTopicCompletion),
+            ("Keyword rows preserve stored identity", testTriggerRowIdentity),
+            ("Opportunity phrase length counts characters", testTriggerPhraseAdmission),
+            ("Empty dashboards expose their topic rules", testEmptyTopicTriggerEditor),
             ("Manual observation survives a failed refresh", testManualObservationRefreshFailure),
             ("Manual counts preserve intervening metadata", testManualObservationMetadataChanges),
             ("Manual hashtag edits round-trip structured names", testManualObservationHashtagRoundTrip),
@@ -2207,18 +2213,19 @@ struct CatalogTests {
         try expect(csv.contains("Lingvano"), "CSV should include extracted entity")
         try expect(md.contains("## Competitor & Product Mentions"), "Markdown should include rollup table")
 
-        let recorded = RecordingBox<[String]>()
-        try await CatalogClient.addOpportunityKeyword(term: "asl", category: .frustration, phrase: "paywall", runner: { args in
-            await recorded.append(args)
+        let recorded = RecordingBox<[String: String]>()
+        let runner: CLICommandRunner = { args in
+            try expectEqual(args.count, 2)
+            try expectEqual(args.first, "edit-opportunity-keyword")
+            let data = try Data(contentsOf: URL(fileURLWithPath: args[1]))
+            await recorded.append(try JSONDecoder().decode([String: String].self, from: data))
             return Data()
+        }
+        try await CatalogClient.addOpportunityKeyword(term: "asl", category: .frustration, phrase: "paywall", runner: runner)
+        try await CatalogClient.removeOpportunityKeyword(term: "asl", category: .frustration, phrase: "paywall", runner: runner)
+        try expectEqual(await recorded.snapshot(), ["add", "remove"].map {
+            ["action": $0, "term": "asl", "category": "frustration", "phrase": "paywall"]
         })
-        try await CatalogClient.removeOpportunityKeyword(term: "asl", category: .frustration, phrase: "paywall", runner: { args in
-            await recorded.append(args)
-            return Data()
-        })
-        let allArgs = await recorded.snapshot()
-        try expectEqual(allArgs[0], ["add-opportunity-keyword", "--category", "frustration", "--phrase=paywall", "--", "asl"])
-        try expectEqual(allArgs[1], ["remove-opportunity-keyword", "--category", "frustration", "--phrase=paywall", "--", "asl"])
     }
 
     @MainActor
