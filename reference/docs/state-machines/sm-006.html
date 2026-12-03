@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SM-006 · Manual batch refresh</title><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<h1>SM-006 · Manual batch refresh</h1>
+<nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a></nav>
+<section id="sm-006">
+<h2>SM-006 · Manual batch refresh</h2>
+<p><strong>No defect established on traced paths</strong> · Source trace at aa1ab04</p>
+<p>A sheet owns BatchRefreshRunner. Running holds totals, step, label, cancellation request and log. Finished retains logs, deltas and summary. Writes belong to the catalog even when the sheet leaves.</p>
+<figure><img src="diagrams/sm-006.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<details><summary>Mermaid source</summary><pre>stateDiagram-v2
+    [*] --&gt; Available
+    Available --&gt; Running : start
+    Running --&gt; Running : step returns
+    Running --&gt; Stopping : stop or disappear
+    Stopping --&gt; Finished : settle
+    Running --&gt; Finished : exhaust plan
+    Finished --&gt; Running : new plan</pre></details>
+<h2>Transitions</h2>
+<p>Names describe observable phases. Independent tasks can remain active when the selected operation settles. Each row is traced in <a href="../../../mac/Catalog/BatchRefreshView.swift#L115">BatchRefreshView.swift 115</a> · <a href="../../../mac/Catalog/BatchRefreshView.swift#L292">BatchRefreshView.swift 292</a> · <a href="../../../mac/Catalog/BatchRefreshView.swift#L314">BatchRefreshView.swift 314</a> · <a href="../../../mac/Catalog/BatchRefreshView.swift#L433">BatchRefreshView.swift 433</a> · <a href="../../../mac/Catalog/BatchRefreshView.swift#L695">BatchRefreshView.swift 695</a> · <a href="../../../mac/Catalog/CatalogStore.swift#L418">CatalogStore.swift 418</a> · <a href="../../../mac/Catalog/CatalogStore.swift#L619">CatalogStore.swift 619</a>.</p>
+<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
+<tr><td>Available</td><td>start</td><td>Running</td><td>Require work and no current run. Freeze plan and library baseline. Disable Close and repeat start.</td></tr>
+<tr><td>Running</td><td>step returns</td><td>Running</td><td>Resolve each target, aggregate counts and retain committed partial work. Ordinary failures allow later steps.</td></tr>
+<tr><td>Running</td><td>stop or disappear</td><td>Stopping</td><td>Request cancellation, cancel the task and keep admission closed. Cancellation-like step errors can also request a stop.</td></tr>
+<tr><td>Stopping</td><td>settle</td><td>Finished</td><td>Keep known receipts and deltas. Skip the success timestamp. Do not infer rollback.</td></tr>
+<tr><td>Running</td><td>exhaust plan</td><td>Finished</td><td>Record the refresh time only on clean completion. Otherwise distinguish partial and failed work.</td></tr>
+<tr><td>Finished</td><td>new plan</td><td>Running</td><td>Reset progress and logs for an explicit new run.</td></tr>
+</tbody></table></div>
+<h2>Evidence and limits</h2>
+<p>Tests exercise partial counts and scheduling. Interactive sheet dismissal during a provider wait and restart mid-batch remain unverified.</p>
+<p><a href="../../../tests/CatalogTests.swift#L1772">testBatchRefreshCancellation</a> · <a href="../../../tests/CatalogMutationTests.swift#L810">testCommittedBatchCancellation</a> · <a href="../../../tests/CatalogTests.swift#L1686">testBatchRefreshHappyPath</a> · <a href="../../../tests/CatalogTests.swift#L1133">testCombinedRanksAndFailedRefresh</a></p>
+<p><a href="evidence/2026-12-03.html#sm-006">Execution record</a> distinguishes executed checks from source-only edges.</p>
+<p>Related contracts · <a href="sm-002.html#sm-002">SM-002 · Health check and quiet refresh</a> · <a href="sm-008.html#sm-008">SM-008 · Dashboard analysis and comment admission</a></p>
+</section>
+</main></body></html>

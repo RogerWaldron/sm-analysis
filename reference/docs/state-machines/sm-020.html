@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SM-020 · Hook classification</title><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<h1>SM-020 · Hook classification</h1>
+<nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a></nav>
+<section id="sm-020">
+<h2>SM-020 · Hook classification</h2>
+<p><strong>No defect established on traced paths</strong> · Source trace at aa1ab04</p>
+<p>The breakdown card owns refinement for the current slice and a separate expanded row. Deterministic buckets remain available while a model request is pending.</p>
+<figure><img src="diagrams/sm-020.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<details><summary>Mermaid source</summary><pre>stateDiagram-v2
+    [*] --&gt; Local
+    Local --&gt; Pending : refine
+    Pending --&gt; Settled : matching completion
+    Pending --&gt; Local : input changes
+    Settled --&gt; Local : input changes
+    Settled --&gt; Pending : request again
+    Pending --&gt; Settled : leave with prior result</pre></details>
+<h2>Transitions</h2>
+<p>Names describe observable phases. Independent tasks can remain active when the selected operation settles. Each row is traced in <a href="../../../mac/Catalog/HookPatternBreakdownCard.swift#L310">HookPatternBreakdownCard.swift 310</a> · <a href="../../../mac/Catalog/HookPatternBreakdownCard.swift#L479">HookPatternBreakdownCard.swift 479</a> · <a href="../../../mac/Catalog/AsyncDependencies.swift#L61">AsyncDependencies.swift 61</a>.</p>
+<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
+<tr><td>Local</td><td>refine</td><td>Pending</td><td>Require a nonempty input and no request. Capture input and request identity.</td></tr>
+<tr><td>Pending</td><td>matching completion</td><td>Settled</td><td>Apply checked assignments or retain previous results on failure. Ignore obsolete requests and cancelled task replies.</td></tr>
+<tr><td>Pending</td><td>input changes</td><td>Local</td><td>Reset refinement and expansion. On departure instead cancel the request and restore prior assignments if available.</td></tr>
+<tr><td>Settled</td><td>input changes</td><td>Local</td><td>Recompute for the new slice. Do not reuse old assignments.</td></tr>
+<tr><td>Settled</td><td>request again</td><td>Pending</td><td>A fresh request owns subsequent feedback when enabled.</td></tr>
+<tr><td>Pending</td><td>leave with prior result</td><td>Settled</td><td>Restore the previous assignments and reject the stale request.</td></tr>
+</tbody></table></div>
+<h2>Evidence and limits</h2>
+<p>Request and deadline checks are controlled. No live model or rapid native list recycling was exercised.</p>
+<p><a href="../../../tests/CatalogMutationTests.swift#L1536">testHookPatternRefinementOwnership</a> · <a href="../../../tests/unit/HookEvidenceTests.swift#L11">testHookDeadline</a></p>
+<p><a href="evidence/2026-12-03.html#sm-020">Execution record</a> distinguishes executed checks from source-only edges.</p>
+<p>Related contracts · <a href="sm-007.html#sm-007">SM-007 · Dashboard operation feedback</a> · <a href="sm-019.html#sm-019">SM-019 · Creative brief generation and export</a></p>
+</section>
+</main></body></html>

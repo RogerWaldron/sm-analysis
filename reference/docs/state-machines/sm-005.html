@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SM-005 · Playlist import and selection downloads</title><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<h1>SM-005 · Playlist import and selection downloads</h1>
+<nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a></nav>
+<section id="sm-005">
+<h2>SM-005 · Playlist import and selection downloads</h2>
+<p><strong>No defect established on traced paths</strong> · Source trace at aa1ab04</p>
+<p>The foreground store outlives the import sheet. Import uses one pasted link. Batch download freezes the playlist and selected videos. The window consumes a playlist ID or removes confirmed post keys.</p>
+<figure><img src="diagrams/sm-005.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<details><summary>Mermaid source</summary><pre>stateDiagram-v2
+    [*] --&gt; Available
+    Available --&gt; Active : import or download
+    Active --&gt; Active : next post
+    Active --&gt; Reloading : attempt finished
+    Active --&gt; Available : ordinary import error
+    Reloading --&gt; Available : settle</pre></details>
+<h2>Transitions</h2>
+<p>Names describe observable phases. Independent tasks can remain active when the selected operation settles. Each row is traced in <a href="../../../mac/Catalog/CatalogApp.swift#L643">CatalogApp.swift 643</a> · <a href="../../../mac/Catalog/CatalogApp.swift#L849">CatalogApp.swift 849</a> · <a href="../../../mac/Catalog/CatalogStore.swift#L276">CatalogStore.swift 276</a> · <a href="../../../mac/Catalog/CatalogStore.swift#L330">CatalogStore.swift 330</a>.</p>
+<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
+<tr><td>Available</td><td>import or download</td><td>Active</td><td>Reject busy, or empty downloads. Close an admitted import sheet. Pre-start cancellation skips dispatch.</td></tr>
+<tr><td>Active</td><td>next post</td><td>Active</td><td>Stop on cancellation. Count each confirmed save and invoke its row callback. Accumulate per-post errors and publication warnings.</td></tr>
+<tr><td>Active</td><td>attempt finished</td><td>Reloading</td><td>Reconcile attempted downloads, acknowledged imports and interrupted imports that may have committed, independently of cancellation.</td></tr>
+<tr><td>Active</td><td>ordinary import error</td><td>Available</td><td>Report error and release the foreground slot. No automatic retry.</td></tr>
+<tr><td>Reloading</td><td>settle</td><td>Available</td><td>Navigate only for a decoded ID present after reload and a live import. Report publication and read issues separately. Release the slot.</td></tr>
+</tbody></table></div>
+<h2>Evidence and limits</h2>
+<p>Cancellation tests cover receipt and reload order. No live provider or interactive sheet was used. A missing acknowledgement needs reconciliation before assuming a retry is safe.</p>
+<p><a href="../../../tests/CatalogMutationTests.swift#L5298">testPlaylistImportPublication</a> · <a href="../../../tests/CatalogMutationTests.swift#L5329">testPlaylistImportCancellation</a> · <a href="../../../tests/CatalogMutationTests.swift#L5236">testPlaylistBatchOutcomes</a> · <a href="../../../tests/CatalogMutationTests.swift#L5266">testPlaylistBatchCancellation</a></p>
+<p><a href="evidence/2026-12-03.html#sm-005">Execution record</a> distinguishes executed checks from source-only edges.</p>
+<p>Related contracts · <a href="sm-001.html#sm-001">SM-001 · Catalog loading and foreground commands</a> · <a href="sm-030.html#sm-030">SM-030 · Playlist helper invocation</a></p>
+</section>
+</main></body></html>

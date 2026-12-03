@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SM-029 · Project export and MP4 publication</title><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<h1>SM-029 · Project export and MP4 publication</h1>
+<nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a></nav>
+<section id="sm-029">
+<h2>SM-029 · Project export and MP4 publication</h2>
+<p><strong>No defect established on traced paths</strong> · Source trace at aa1ab04</p>
+<p>The editor submits an immutable board. The filesystem writer serializes project publication. Rendering pins a directory and validates the manifest again before publishing a playable movie.</p>
+<figure><img src="diagrams/sm-029.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<details><summary>Mermaid source</summary><pre>stateDiagram-v2
+    [*] --&gt; Requested
+    Requested --&gt; Publishing : admit
+    Publishing --&gt; Finished : folder only
+    Publishing --&gt; Rendering : render requested
+    Rendering --&gt; Checking : candidate output
+    Checking --&gt; Finished : current snapshot
+    Publishing --&gt; Finished : failure or cancel
+    Rendering --&gt; Finished : failure or cancel
+    Checking --&gt; Finished : replacement or invalid output</pre></details>
+<h2>Transitions</h2>
+<p>Names describe observable phases. Independent tasks can remain active when the selected operation settles. Each row is traced in <a href="../../../mac/Catalog/VideoCreatorView.swift#L224">VideoCreatorView.swift 224</a> · <a href="../../../mac/Catalog/VideoCreatorView.swift#L1421">VideoCreatorView.swift 1421</a> · <a href="../../../mac/Catalog/VideoCreatorEngine.swift#L2255">VideoCreatorEngine.swift 2255</a> · <a href="../../../mac/Catalog/VideoCreatorEngine.swift#L2356">VideoCreatorEngine.swift 2356</a> · <a href="../../../mac/Catalog/VideoCreatorEngine.swift#L2391">VideoCreatorEngine.swift 2391</a> · <a href="../../../mac/Catalog/VideoCreatorEngine.swift#L2490">VideoCreatorEngine.swift 2490</a> · <a href="../../../mac/Catalog/VideoCreatorEngine.swift#L2517">VideoCreatorEngine.swift 2517</a>.</p>
+<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
+<tr><td>Requested</td><td>admit</td><td>Publishing</td><td>Reject a busy editor. Wait cancellably for the writer lock. Stage the submitted project.</td></tr>
+<tr><td>Publishing</td><td>folder only</td><td>Finished</td><td>Return the published directory as the current operation’s artifact.</td></tr>
+<tr><td>Publishing</td><td>render requested</td><td>Rendering</td><td>Keep the published directory identity. Require matching submitted manifest and directory before launching the process.</td></tr>
+<tr><td>Rendering</td><td>candidate output</td><td>Checking</td><td>Validate playable output and reacquire publication authority. Keep unrelated prior output on refusal.</td></tr>
+<tr><td>Checking</td><td>current snapshot</td><td>Finished</td><td>Publish the movie and report its path if the editor still owns the request.</td></tr>
+<tr><td>Publishing</td><td>failure or cancel</td><td>Finished</td><td>Surface a current failure. Cancellation cannot imply that a folder was never published.</td></tr>
+<tr><td>Rendering</td><td>failure or cancel</td><td>Finished</td><td>Stop owned work where possible. The folder can remain after render failure. Retry is explicit.</td></tr>
+<tr><td>Checking</td><td>replacement or invalid output</td><td>Finished</td><td>Reject publication. Do not credit another project with this result.</td></tr>
+</tbody></table></div>
+<h2>Evidence and limits</h2>
+<p>Fixture executables exercise admission and replacement. No live HyperFrames render ran. Arbitrary external asset edits and crash recovery are outside these checks.</p>
+<p><a href="../../../tests/unit/VideoCreatorOutputTests.swift#L217">testRenderSnapshotIdentity</a> · <a href="../../../tests/CatalogMutationTests.swift#L932">testRenderCancellationBoundaries</a> · <a href="../../../tests/CatalogMutationTests.swift#L5060">testRenderArtifactAdmission</a> · <a href="../../../tests/CatalogMutationTests.swift#L4981">testRenderPreparation</a></p>
+<p><a href="evidence/2026-12-03.html#sm-029">Execution record</a> distinguishes executed checks from source-only edges.</p>
+<p>Related contracts · <a href="sm-025.html#sm-025">SM-025 · Video Creator commands and draft</a></p>
+</section>
+</main></body></html>

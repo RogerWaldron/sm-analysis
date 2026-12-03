@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SM-022 · Rising Feed read position</title><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<h1>SM-022 · Rising Feed read position</h1>
+<nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a></nav>
+<section id="sm-022">
+<h2>SM-022 · Rising Feed read position</h2>
+<p><strong>No defect established on traced paths</strong> · Source trace at aa1ab04</p>
+<p>The window owns cutoffs by source scope. Preferences retain them across launches. Feed snapshots calculate the unread badge and provide the observation instant for Mark All Seen.</p>
+<figure><img src="diagrams/sm-022.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<details><summary>Mermaid source</summary><pre>stateDiagram-v2
+    [*] --&gt; Loaded
+    Loaded --&gt; Displayed : evaluate feed
+    Displayed --&gt; Loaded : mark seen
+    Displayed --&gt; Displayed : switch scope or tick</pre></details>
+<h2>Transitions</h2>
+<p>Names describe observable phases. Independent tasks can remain active when the selected operation settles. Each row is traced in <a href="../../../mac/Catalog/RisingFeedView.swift#L63">RisingFeedView.swift 63</a> · <a href="../../../mac/Catalog/RisingFeedView.swift#L132">RisingFeedView.swift 132</a> · <a href="../../../mac/Catalog/CatalogApp.swift#L66">CatalogApp.swift 66</a> · <a href="../../../mac/Catalog/CatalogApp.swift#L379">CatalogApp.swift 379</a>.</p>
+<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
+<tr><td>Loaded</td><td>evaluate feed</td><td>Displayed</td><td>Use the greater of the legacy and selected scope cutoffs. Compute rows and unread count at the supplied instant.</td></tr>
+<tr><td>Displayed</td><td>mark seen</td><td>Loaded</td><td>Read current preferences again. Advance only this scope through the displayed instant, never backwards. Persist the merged map.</td></tr>
+<tr><td>Displayed</td><td>switch scope or tick</td><td>Displayed</td><td>Recompute from that scope. Viewing or opening an item alone does not write a cutoff.</td></tr>
+</tbody></table></div>
+<h2>Evidence and limits</h2>
+<p>Scope and cutoff examples passed. No concurrent cross-process preference write or system clock change was simulated.</p>
+<p><a href="../../../tests/CatalogMutationTests.swift#L1578">testRisingFeedReadScopes</a> · <a href="../../../tests/unit/RisingEvidenceTests.swift#L65">testRisingTopicVisit</a></p>
+<p><a href="evidence/2026-12-03.html#sm-022">Execution record</a> distinguishes executed checks from source-only edges.</p>
+<p>Related contracts · <a href="sm-003.html#sm-003">SM-003 · Topic commands and navigation</a> · <a href="sm-007.html#sm-007">SM-007 · Dashboard operation feedback</a></p>
+</section>
+</main></body></html>

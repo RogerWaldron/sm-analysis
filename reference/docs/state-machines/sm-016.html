@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SM-016 · Ad downloads</title><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<h1>SM-016 · Ad downloads</h1>
+<nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a></nav>
+<section id="sm-016">
+<h2>SM-016 · Ad downloads</h2>
+<p><strong>No defect established on traced paths</strong> · Source trace at aa1ab04</p>
+<p>AdExplorerCoordinator owns one direct or batch task. It freezes commands before dispatch. Store receipts distinguish saved paths, publication warnings and reload warnings. Selected keys belong to the view.</p>
+<figure><img src="diagrams/sm-016.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<details><summary>Mermaid source</summary><pre>stateDiagram-v2
+    [*] --&gt; Available
+    Available --&gt; Busy : submit
+    Busy --&gt; Busy : next item
+    Busy --&gt; Available : finish
+    Busy --&gt; Available : leave</pre></details>
+<h2>Transitions</h2>
+<p>Names describe observable phases. Independent tasks can remain active when the selected operation settles. Each row is traced in <a href="../../../mac/Catalog/AdDownloads.swift#L19">AdDownloads.swift 19</a> · <a href="../../../mac/Catalog/AdDownloads.swift#L168">AdDownloads.swift 168</a> · <a href="../../../mac/Catalog/AdDownloads.swift#L185">AdDownloads.swift 185</a> · <a href="../../../mac/Catalog/AdExplorer.swift#L151">AdExplorer.swift 151</a> · <a href="../../../mac/Catalog/AdExplorer.swift#L465">AdExplorer.swift 465</a> · <a href="../../../mac/Catalog/CatalogStore.swift#L567">CatalogStore.swift 567</a>.</p>
+<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
+<tr><td>Available</td><td>submit</td><td>Busy</td><td>Reject overlap, invalid direct URL or empty selection. Resolve prerequisites before dispatch. A thrown prerequisite returns to the view without a batch write.</td></tr>
+<tr><td>Busy</td><td>next item</td><td>Busy</td><td>Skip unaddressable rows with a diagnostic. Save in order and remove a key only on a live confirmed callback.</td></tr>
+<tr><td>Busy</td><td>finish</td><td>Available</td><td>Release ownership and publish success, partial warning or failure. Another explicit submission may start.</td></tr>
+<tr><td>Busy</td><td>leave</td><td>Available</td><td>Cancel and clear busy state. Suppress later row and terminal callbacks. Store reconciliation of an acknowledged write can continue.</td></tr>
+</tbody></table></div>
+<h2>Evidence and limits</h2>
+<p>No live provider download was exercised. Direct cancellation of a returned task could bypass cancel cleanup. Production teardown calls cancel instead.</p>
+<p><a href="../../../tests/CatalogMutationTests.swift#L6337">testAdURLAdmissionAndRouting</a> · <a href="../../../tests/CatalogMutationTests.swift#L6466">testCancelledAdDownloadEffects</a> · <a href="../../../tests/CatalogMutationTests.swift#L6493">testAdDownloadReceipts</a></p>
+<p><a href="evidence/2026-12-03.html#sm-016">Execution record</a> distinguishes executed checks from source-only edges.</p>
+<p>Related contracts · <a href="sm-017.html#sm-017">SM-017 · Ad inspector tag edits</a> · <a href="sm-018.html#sm-018">SM-018 · Video inspector tools</a></p>
+</section>
+</main></body></html>

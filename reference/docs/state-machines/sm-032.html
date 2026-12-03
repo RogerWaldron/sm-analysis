@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SM-032 · Inline movie preview</title><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<h1>SM-032 · Inline movie preview</h1>
+<nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a></nav>
+<section id="sm-032">
+<h2>SM-032 · Inline movie preview</h2>
+<p><strong>Follow-up check</strong> · Source trace at aa1ab04</p>
+<p>The mounted preview owns an optional AVPlayer. Its input is a filesystem path. Gallery, dashboard and other inspectors provide the selected movie.</p>
+<figure><img src="diagrams/sm-032.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<details><summary>Mermaid source</summary><pre>stateDiagram-v2
+    [*] --&gt; Absent
+    Absent --&gt; Attached : appear with file
+    Attached --&gt; Attached : path changes
+    Attached --&gt; Absent : missing or leave
+    Absent --&gt; Attached : new path or reappear</pre></details>
+<h2>Transitions</h2>
+<p>Names describe observable phases. Independent tasks can remain active when the selected operation settles. Each row is traced in <a href="../../../mac/Catalog/InlineVideoPreview.swift#L5">InlineVideoPreview.swift 5</a> · <a href="../../../mac/Catalog/CatalogApp.swift#L925">CatalogApp.swift 925</a> · <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L521">SearchTermDashboardView.swift 521</a>.</p>
+<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
+<tr><td>Absent</td><td>appear with file</td><td>Attached</td><td>Pause any previous player and construct one from the current URL.</td></tr>
+<tr><td>Attached</td><td>path changes</td><td>Attached</td><td>Pause and replace the player when the new file exists.</td></tr>
+<tr><td>Attached</td><td>missing or leave</td><td>Absent</td><td>Pause and clear the reference. No retry timer runs.</td></tr>
+<tr><td>Absent</td><td>new path or reappear</td><td>Attached</td><td>Recheck existence. An absent file leaves the placeholder.</td></tr>
+</tbody></table></div>
+<h2>Evidence and limits</h2>
+<p>Source only. Candidate for a mounted check if a movie is replaced at the same path. No file revision is observed here. Actual AVPlayer reuse of old bytes is unverified.</p>
+<p>No dedicated suite selector credited.</p>
+<p><a href="evidence/2026-12-03.html#sm-032">Execution record</a> distinguishes executed checks from source-only edges.</p>
+<p>Related contracts · <a href="sm-018.html#sm-018">SM-018 · Video inspector tools</a> · <a href="sm-033.html#sm-033">SM-033 · Gallery cover loading</a></p>
+</section>
+</main></body></html>

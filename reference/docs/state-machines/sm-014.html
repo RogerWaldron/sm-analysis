@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SM-014 · Creator notes and outreach stage</title><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<h1>SM-014 · Creator notes and outreach stage</h1>
+<nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a></nav>
+<section id="sm-014">
+<h2>SM-014 · Creator notes and outreach stage</h2>
+<p><strong>No defect established on traced paths</strong> · Source trace at aa1ab04</p>
+<p>The creator-keyed header overlays optional local notes on saved bytes. The pipeline and header send stage edits to the window store. A catalog refresh supplies the next saved value.</p>
+<figure><img src="diagrams/sm-014.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<details><summary>Mermaid source</summary><pre>stateDiagram-v2
+    [*] --&gt; Saved
+    Saved --&gt; Draft : edit
+    Draft --&gt; Pending : save
+    Saved --&gt; Pending : change stage
+    Pending --&gt; Saved : refresh
+    Pending --&gt; Draft : error or differing edit
+    Draft --&gt; Saved : switch creator</pre></details>
+<h2>Transitions</h2>
+<p>Names describe observable phases. Independent tasks can remain active when the selected operation settles. Each row is traced in <a href="../../../mac/Catalog/CreatorCRMHeader.swift#L3">CreatorCRMHeader.swift 3</a> · <a href="../../../mac/Catalog/CreatorCRMHeader.swift#L58">CreatorCRMHeader.swift 58</a> · <a href="../../../mac/Catalog/CreatorCRMHeader.swift#L115">CreatorCRMHeader.swift 115</a> · <a href="../../../mac/Catalog/CreatorPipelineView.swift#L210">CreatorPipelineView.swift 210</a> · <a href="../../../mac/Catalog/CatalogApp.swift#L398">CatalogApp.swift 398</a> · <a href="../../../mac/Catalog/CatalogApp.swift#L625">CatalogApp.swift 625</a> · <a href="../../../mac/Catalog/CatalogStore.swift#L179">CatalogStore.swift 179</a>.</p>
+<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
+<tr><td>Saved</td><td>edit</td><td>Draft</td><td>Compare exact bytes. An unchanged edit clears the overlay. Trim only when computing the pending write.</td></tr>
+<tr><td>Draft</td><td>save</td><td>Pending</td><td>Submit changed notes. A normalized no-op clears the edit. A busy store refuses admission.</td></tr>
+<tr><td>Saved</td><td>change stage</td><td>Pending</td><td>Send a stage-only edit for that creator. Do not send unrelated notes.</td></tr>
+<tr><td>Pending</td><td>refresh</td><td>Saved</td><td>Reconcile matching or padding-only edits against old and new bytes. Display the published stage.</td></tr>
+<tr><td>Pending</td><td>error or differing edit</td><td>Draft</td><td>Keep a divergent note if present. Store reports command or saved-but-unrefreshed errors. Without a note overlay the view displays the last saved value. No automatic retry.</td></tr>
+<tr><td>Draft</td><td>switch creator</td><td>Saved</td><td>The keyed header is replaced. The next creator receives its own saved text.</td></tr>
+</tbody></table></div>
+<h2>Evidence and limits</h2>
+<p>No independent pending receipt lives in the header. Window busy disables the workspace. Verify native Return delivery around admission and navigation with a pending edit. Unsaved text has no restart guarantee.</p>
+<p><a href="../../../tests/unit/CreatorOutreachNoteTests.swift#L24">testOutreachDraftExactSpelling</a> · <a href="../../../tests/unit/CreatorOutreachNoteTests.swift#L73">testOutreachPaddingPreservesConcurrentNote</a> · <a href="../../../tests/CatalogMutationTests.swift#L2041">testCreatorOutreachWrites</a></p>
+<p><a href="evidence/2026-12-03.html#sm-014">Execution record</a> distinguishes executed checks from source-only edges.</p>
+<p>Related contracts · <a href="sm-012.html#sm-012">SM-012 · Creator account sheet</a> · <a href="sm-015.html#sm-015">SM-015 · Outreach message and contact</a></p>
+</section>
+</main></body></html>

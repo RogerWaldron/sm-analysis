@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SM-012 · Creator account sheet</title><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<h1>SM-012 · Creator account sheet</h1>
+<nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a></nav>
+<section id="sm-012">
+<h2>SM-012 · Creator account sheet</h2>
+<p><strong>Follow-up check</strong> · Source trace at aa1ab04</p>
+<p>A CreatorAccountDraft belongs to a track or link sheet. Link retains creator identity and chosen platform. The parent supplies save and consumes successful reload for filter cleanup.</p>
+<figure><img src="diagrams/sm-012.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<details><summary>Mermaid source</summary><pre>stateDiagram-v2
+    [*] --&gt; Editing
+    Editing --&gt; Scheduled : button or return
+    Scheduled --&gt; Saving : task enters
+    Scheduled --&gt; Editing : guard fails
+    Saving --&gt; Editing : write throws
+    Saving --&gt; Closed : acknowledged
+    Editing --&gt; Closed : cancel</pre></details>
+<h2>Transitions</h2>
+<p>Names describe observable phases. Independent tasks can remain active when the selected operation settles. Each row is traced in <a href="../../../mac/Catalog/CreatorAccountForm.swift#L4">CreatorAccountForm.swift 4</a> · <a href="../../../mac/Catalog/CreatorAccountForm.swift#L19">CreatorAccountForm.swift 19</a> · <a href="../../../mac/Catalog/CreatorAccountForm.swift#L78">CreatorAccountForm.swift 78</a> · <a href="../../../mac/Catalog/CatalogApp.swift#L309">CatalogApp.swift 309</a> · <a href="../../../mac/Catalog/CatalogStore.swift#L893">CatalogStore.swift 893</a> · <a href="../../../mac/Catalog/CatalogStore.swift#L206">CatalogStore.swift 206</a>.</p>
+<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
+<tr><td>Editing</td><td>button or return</td><td>Scheduled</td><td>Schedule work. The view has not yet set isSubmitting.</td></tr>
+<tr><td>Scheduled</td><td>task enters</td><td>Saving</td><td>Require nonblank handle and idle draft. Freeze track or link command and disable interaction. Duplicate task entry while saving does nothing.</td></tr>
+<tr><td>Scheduled</td><td>guard fails</td><td>Editing</td><td>No write from an invalid draft. A duplicate leaves the current owner untouched.</td></tr>
+<tr><td>Saving</td><td>write throws</td><td>Editing</td><td>Retain fields and expose the reason. Allow an explicit retry.</td></tr>
+<tr><td>Saving</td><td>acknowledged</td><td>Closed</td><td>Refresh separately, retain warnings in the store and dismiss. The draft stays blocked. Reopening constructs another owner.</td></tr>
+<tr><td>Editing</td><td>cancel</td><td>Closed</td><td>Dismiss the sheet. A previously scheduled task has no explicit visit check.</td></tr>
+</tbody></table></div>
+<h2>Evidence and limits</h2>
+<p>Candidate only. The view launches Task before submit freezes the command. Cancel has no model close event. Test immediate Return then Cancel or edit before task entry in a mounted sheet. Delivery in that order is unproven.</p>
+<p><a href="../../../tests/CatalogMutationTests.swift#L7478">testCreatorAccountFormRecovery</a> · <a href="../../../tests/CatalogMutationTests.swift#L842">testCommittedReloadFailure</a></p>
+<p><a href="evidence/2026-12-03.html#sm-012">Execution record</a> distinguishes executed checks from source-only edges.</p>
+<p>Related contracts · <a href="sm-001.html#sm-001">SM-001 · Catalog loading and foreground commands</a> · <a href="sm-014.html#sm-014">SM-014 · Creator notes and outreach stage</a></p>
+</section>
+</main></body></html>

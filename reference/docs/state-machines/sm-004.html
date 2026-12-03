@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SM-004 · Favorite changes</title><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<h1>SM-004 · Favorite changes</h1>
+<nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a> · <a href="../../plans/state-machine-repairs.html#phase-2">Implementation phase 2</a></nav>
+<section id="sm-004">
+<h2>SM-004 · Favorite changes</h2>
+<p><strong>Open <a href="../../audits/state-machines/index.html#sm-f01">SM-F01</a></strong> · Source trace at aa1ab04</p>
+<p>Each star click submits the inverse of the displayed value for one platform and post. The CLI updates exactly one matching row or rejects the missing post. The inspector reads the published library.</p>
+<figure><img src="diagrams/sm-004.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<details><summary>Mermaid source</summary><pre>stateDiagram-v2
+    [*] --&gt; Displayed
+    Displayed --&gt; Writing : click
+    Writing --&gt; Refreshing : CLI success
+    Writing --&gt; Displayed : error
+    Refreshing --&gt; Displayed : read succeeds
+    Refreshing --&gt; Displayed : read fails</pre></details>
+<h2>Transitions</h2>
+<p>Names describe observable phases. Independent tasks can remain active when the selected operation settles. Each row is traced in <a href="../../../mac/Catalog/CatalogApp.swift#L704">CatalogApp.swift 704</a> · <a href="../../../mac/Catalog/CatalogApp.swift#L912">CatalogApp.swift 912</a> · <a href="../../../mac/Catalog/CatalogStore.swift#L561">CatalogStore.swift 561</a> · <a href="../../../mac/Catalog/CatalogStore.swift#L655">CatalogStore.swift 655</a> · <a href="../../../mac/Catalog/CatalogClient.swift#L448">CatalogClient.swift 448</a> · <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L502">SearchTermDashboardView.swift 502</a> · <a href="../../../mac/Catalog/NicheExplorer.swift#L2564">NicheExplorer.swift 2564</a> · <a href="../../../cli/src/tiktok/mod.rs#L3203">mod.rs 3203</a>.</p>
+<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
+<tr><td>Displayed</td><td>click</td><td>Writing</td><td>Dispatch the requested Boolean. There is no pending marker or serialization per post.</td></tr>
+<tr><td>Writing</td><td>CLI success</td><td>Refreshing</td><td>The database update has completed. Request the library.</td></tr>
+<tr><td>Writing</td><td>error</td><td>Displayed</td><td>The gallery discards the error. No reload is scheduled. An absent acknowledgement alone cannot prove rollback.</td></tr>
+<tr><td>Refreshing</td><td>read succeeds</td><td>Displayed</td><td>Render the latest accepted snapshot.</td></tr>
+<tr><td>Refreshing</td><td>read fails</td><td>Displayed</td><td>The star can retain the old value without a warning. Manual Reload can reconcile.</td></tr>
+</tbody></table></div>
+<h2>Evidence and limits</h2>
+<p>SM-F01 is open. The probe exercises the store and mirrors the inspector error discard. Dashboard and Explorer catch errors but also lack a distinct saved-with-reload-failure result.</p>
+<p>No dedicated suite selector credited.</p>
+<p><a href="evidence/2026-12-03.html#sm-004">Execution record</a> distinguishes executed checks from source-only edges.</p>
+<h3><a href="../../audits/state-machines/index.html#sm-f01">SM-F01</a> · The gallery silently loses favorite outcomes</h3>
+<p>A failed favorite command disappears at the inspector’s try? boundary. A successful command followed by a failed reload looks identical. In the probe SQLite held true, the library still showed false and the store had no error. The star controls retention when rankings change. Dashboard and Explorer catch errors but cannot distinguish these two stages from the thrown error alone.</p>
+<p><strong>Proposed change</strong> Return a post-specific outcome separating a confirmed write from refresh. Report rejection or uncertainty through the surviving store. Offer a read retry for a confirmed change and retain the submitted target until reconciliation.</p>
+<p><strong>Distinguishing check</strong> Drive the real star action with rejection, successful write followed by failed reload, and success. Inspect SQLite and the visible message. Reload should reconcile without a second write, including after changing inspector selection.</p>
+<p>Related contracts · <a href="sm-001.html#sm-001">SM-001 · Catalog loading and foreground commands</a> · <a href="sm-018.html#sm-018">SM-018 · Video inspector tools</a></p>
+</section>
+</main></body></html>

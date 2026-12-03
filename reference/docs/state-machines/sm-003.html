@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SM-003 · Topic commands and navigation</title><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<h1>SM-003 · Topic commands and navigation</h1>
+<nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a></nav>
+<section id="sm-003">
+<h2>SM-003 · Topic commands and navigation</h2>
+<p><strong>No defect established on traced paths</strong> · Source trace at aa1ab04</p>
+<p>One store queue per normalized term serializes writes. A separate WorkspaceNavigation visit and latest request govern where the window goes. Returning to the same topic creates a fresh visit.</p>
+<figure><img src="diagrams/sm-003.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<details><summary>Mermaid source</summary><pre>stateDiagram-v2
+    [*] --&gt; Viewing
+    Viewing --&gt; Queued : request change
+    Queued --&gt; Delivered : write and reload
+    Queued --&gt; Viewing : failure or leave
+    Delivered --&gt; Viewing : consume</pre></details>
+<h2>Transitions</h2>
+<p>Names describe observable phases. Independent tasks can remain active when the selected operation settles. Each row is traced in <a href="../../../mac/Catalog/AnalyticsCore.swift#L20">AnalyticsCore.swift 20</a> · <a href="../../../mac/Catalog/CatalogApp.swift#L753">CatalogApp.swift 753</a> · <a href="../../../mac/Catalog/CatalogApp.swift#L783">CatalogApp.swift 783</a> · <a href="../../../mac/Catalog/CatalogStore.swift#L221">CatalogStore.swift 221</a> · <a href="../../../mac/Catalog/CatalogStore.swift#L254">CatalogStore.swift 254</a> · <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L648">SearchTermDashboardView.swift 648</a> · <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L1715">SearchTermDashboardView.swift 1715</a>.</p>
+<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
+<tr><td>Viewing</td><td>request change</td><td>Queued</td><td>Capture action, term, visit and request. Ignore an empty normalized key. Wait for the preceding write on that key.</td></tr>
+<tr><td>Queued</td><td>write and reload</td><td>Delivered</td><td>Only a successful reload calls the receiver. A saved change with a warning remains saved. Release only the matching queue tail.</td></tr>
+<tr><td>Queued</td><td>failure or leave</td><td>Viewing</td><td>Report write or refresh issues. A new visit invalidates navigation while queued writes can continue.</td></tr>
+<tr><td>Delivered</td><td>consume</td><td>Viewing</td><td>Reject other visits. Deletion clears matching explorer references even for a superseded same-visit request. Only the latest request can route. Consume it once.</td></tr>
+</tbody></table></div>
+<h2>Evidence and limits</h2>
+<p>A failed request can leave an inert pending ID. No callback is scheduled to replay it. Confirmation uses the captured term. Native alert timing remains unverified.</p>
+<p><a href="../../../tests/CatalogMutationTests.swift#L1782">testDelayedTopicNavigation</a> · <a href="../../../tests/CatalogMutationTests.swift#L1821">testTopicDeletionReferences</a> · <a href="../../../tests/CatalogMutationTests.swift#L385">testOrderedTopicDeletion</a> · <a href="../../../tests/unit/SavedTopicManagementTests.swift#L64">testCapturedTopicDeletion</a></p>
+<p><a href="evidence/2026-12-03.html#sm-003">Execution record</a> distinguishes executed checks from source-only edges.</p>
+<p>Related contracts · <a href="sm-001.html#sm-001">SM-001 · Catalog loading and foreground commands</a> · <a href="sm-031.html#sm-031">SM-031 · Command palette handoff</a></p>
+</section>
+</main></body></html>

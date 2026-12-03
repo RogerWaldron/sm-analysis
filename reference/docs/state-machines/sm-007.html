@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SM-007 · Dashboard operation feedback</title><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<h1>SM-007 · Dashboard operation feedback</h1>
+<nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a> · <a href="../../plans/state-machine-repairs.html#phase-5">Implementation phase 5</a></nav>
+<section id="sm-007">
+<h2>SM-007 · Dashboard operation feedback</h2>
+<p><strong>Open <a href="../../audits/state-machines/index.html#sm-f04">SM-F04</a></strong> · Source trace at aa1ab04</p>
+<p>One dashboard holds independent activity flags and two shared text fields. Stats captures targets, term and scope. Comments, follower lookup, creator resolution and tracking also write the same header.</p>
+<figure><img src="diagrams/sm-007.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<details><summary>Mermaid source</summary><pre>stateDiagram-v2
+    [*] --&gt; Viewing
+    Viewing --&gt; Working : start action
+    Working --&gt; Working : another action or tab
+    Working --&gt; Viewing : completion
+    Viewing --&gt; Viewing : change platform</pre></details>
+<h2>Transitions</h2>
+<p>Names describe observable phases. Independent tasks can remain active when the selected operation settles. Each row is traced in <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L339">SearchTermDashboardView.swift 339</a> · <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L469">SearchTermDashboardView.swift 469</a> · <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L682">SearchTermDashboardView.swift 682</a> · <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L1508">SearchTermDashboardView.swift 1508</a> · <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L1546">SearchTermDashboardView.swift 1546</a> · <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L1599">SearchTermDashboardView.swift 1599</a> · <a href="../../../mac/Catalog/CatalogApp.swift#L442">CatalogApp.swift 442</a> · <a href="../../../mac/Catalog/CatalogApp.swift#L492">CatalogApp.swift 492</a>.</p>
+<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
+<tr><td>Viewing</td><td>start action</td><td>Working</td><td>Check that action’s inputs and busy flag where present. Clear both messages. Start work on captured targets.</td></tr>
+<tr><td>Working</td><td>another action or tab</td><td>Working</td><td>Other kinds can overlap. Term change clears messages. Platform and scope changes permit the original task to continue.</td></tr>
+<tr><td>Working</td><td>completion</td><td>Viewing</td><td>Clear that kind’s flag. Write success, failure or both without checking the displayed slice or request. Other work can still be active.</td></tr>
+<tr><td>Viewing</td><td>change platform</td><td>Viewing</td><td>The previous unqualified message can remain beside a different cohort. There is no durable receipt history.</td></tr>
+</tbody></table></div>
+<h2>Evidence and limits</h2>
+<p>SM-F04 is open. Existing checks concern counts and targets. They do not exercise changing tabs while a completion is pending.</p>
+<p><a href="../../../tests/CatalogMutationTests.swift#L3012">testStatSyncCommittedCounts</a> · <a href="../../../tests/unit/DashboardCohortTests.swift#L126">testDashboardFollowerTargets</a></p>
+<p><a href="evidence/2026-12-03.html#sm-007">Execution record</a> distinguishes executed checks from source-only edges.</p>
+<h3><a href="../../audits/state-machines/index.html#sm-f04">SM-F04</a> · Dashboard feedback follows the visible tab instead of the submitted work</h3>
+<p>Start Sync Stats on one platform and switch tabs before completion. The task saves against captured targets, then sets an unqualified count or error in the shared header of the newly visible platform. The same fields serve followers, comments, resolution and tracking. Overlapping completions can replace another result or combine unrelated success and error text. The demonstrated issue is attribution in presentation.</p>
+<p><strong>Proposed change</strong> Keep each receipt with the submitted topic, platform, scope and action identity. Display it with that context or restrict it to the matching slice. Preserve a legitimate partial success and its warning together. Keep durable reconciliation independent of presentation.</p>
+<p><strong>Distinguishing check</strong> Hold a stats job and a comment job. Switch platform and scope, release in both orders and inspect the header. Repeat after returning to the same slice. Assert exact targets, separate outcomes and no loss of a partial warning.</p>
+<p>Related contracts · <a href="sm-008.html#sm-008">SM-008 · Dashboard analysis and comment admission</a> · <a href="sm-013.html#sm-013">SM-013 · Opportunity keywords</a></p>
+</section>
+</main></body></html>

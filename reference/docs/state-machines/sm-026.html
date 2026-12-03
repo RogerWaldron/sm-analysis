@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SM-026 · Speech synchronization</title><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<h1>SM-026 · Speech synchronization</h1>
+<nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a></nav>
+<section id="sm-026">
+<h2>SM-026 · Speech synchronization</h2>
+<p><strong>No defect established on traced paths</strong> · Source trace at aa1ab04</p>
+<p>Each recognition wait has a first-result bridge. The editor operation owns the submitted script and duration and must still be current before applying a board.</p>
+<figure><img src="diagrams/sm-026.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<details><summary>Mermaid source</summary><pre>stateDiagram-v2
+    [*] --&gt; Requested
+    Requested --&gt; Waiting : start
+    Waiting --&gt; Evaluating : first result
+    Waiting --&gt; Finished : cancel or fail
+    Evaluating --&gt; Generating : usable words
+    Evaluating --&gt; Finished : empty or stale
+    Generating --&gt; Finished : reply
+    Requested --&gt; Finished : denied or cancelled</pre></details>
+<h2>Transitions</h2>
+<p>Names describe observable phases. Independent tasks can remain active when the selected operation settles. Each row is traced in <a href="../../../mac/Catalog/VideoCreatorEngine.swift#L1994">VideoCreatorEngine.swift 1994</a> · <a href="../../../mac/Catalog/VideoCreatorEngine.swift#L2039">VideoCreatorEngine.swift 2039</a> · <a href="../../../mac/Catalog/VideoCreatorView.swift#L197">VideoCreatorView.swift 197</a> · <a href="../../../mac/Catalog/VideoCreatorView.swift#L1400">VideoCreatorView.swift 1400</a>.</p>
+<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
+<tr><td>Requested</td><td>start</td><td>Waiting</td><td>Check cancellation and ownership. Require permission and local support before recognition. Settle rejection without generating.</td></tr>
+<tr><td>Waiting</td><td>first result</td><td>Evaluating</td><td>Consume a single provider result. Ignore duplicates and release the wait handle.</td></tr>
+<tr><td>Waiting</td><td>cancel or fail</td><td>Finished</td><td>Stop waiting, request cancellation where available and retain a current diagnostic. Do not install a board.</td></tr>
+<tr><td>Evaluating</td><td>usable words</td><td>Generating</td><td>Intersect the playable interval. Derive missing script from ordered words. Preserve supplied script.</td></tr>
+<tr><td>Evaluating</td><td>empty or stale</td><td>Finished</td><td>Publish a current silence error or suppress obsolete work. Leave the draft intact.</td></tr>
+<tr><td>Generating</td><td>reply</td><td>Finished</td><td>Check ownership again before one apply. A later sync starts a fresh operation.</td></tr>
+<tr><td>Requested</td><td>denied or cancelled</td><td>Finished</td><td>Do not launch recognition without the required permission.</td></tr>
+</tbody></table></div>
+<h2>Evidence and limits</h2>
+<p>Injected callbacks distinguish silence, provider failure and cancellation. Local settlement cannot establish when the OS stops work or dismisses a permission prompt.</p>
+<p><a href="../../../tests/unit/VideoCreatorEditorTests.swift#L102">testSpeechWait</a> · <a href="../../../tests/unit/VideoCreatorEditorTests.swift#L147">testPlayableSpeech</a> · <a href="../../../tests/unit/VideoCreatorEditorTests.swift#L178">testSpeechFailures</a></p>
+<p><a href="evidence/2026-12-03.html#sm-026">Execution record</a> distinguishes executed checks from source-only edges.</p>
+<p>Related contracts · <a href="sm-025.html#sm-025">SM-025 · Video Creator commands and draft</a></p>
+</section>
+</main></body></html>

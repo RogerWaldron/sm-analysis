@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SM-024 · Research profile edits</title><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<h1>SM-024 · Research profile edits</h1>
+<nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a></nav>
+<section id="sm-024">
+<h2>SM-024 · Research profile edits</h2>
+<p><strong>No defect established on traced paths</strong> · Source trace at aa1ab04</p>
+<p>The manager holds a draft. The store owns profile records, assignments and defaults. Sign-in has a separate one-shot capture contract. Notifications refresh consumers.</p>
+<figure><img src="diagrams/sm-024.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<details><summary>Mermaid source</summary><pre>stateDiagram-v2
+    [*] --&gt; Managing
+    Managing --&gt; Editing : begin edit
+    Editing --&gt; Editing : validation fails
+    Editing --&gt; Managing : accept
+    Managing --&gt; Managing : remove or assign</pre></details>
+<h2>Transitions</h2>
+<p>Names describe observable phases. Independent tasks can remain active when the selected operation settles. Each row is traced in <a href="../../../mac/Catalog/ResearchProfileEditing.swift#L18">ResearchProfileEditing.swift 18</a> · <a href="../../../mac/Catalog/ResearchSession.swift#L663">ResearchSession.swift 663</a> · <a href="../../../mac/Catalog/ResearchSession.swift#L702">ResearchSession.swift 702</a> · <a href="../../../mac/Catalog/ResearchSession.swift#L759">ResearchSession.swift 759</a> · <a href="../../../mac/Catalog/ResearchSession.swift#L1513">ResearchSession.swift 1513</a>.</p>
+<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
+<tr><td>Managing</td><td>begin edit</td><td>Editing</td><td>Capture platform, profile identity and relevant prior fields. New profiles receive a new ID.</td></tr>
+<tr><td>Editing</td><td>validation fails</td><td>Editing</td><td>Reject unreadable records, invalid identity, missing selection or changed expected fields as applicable. Keep failed add input.</td></tr>
+<tr><td>Editing</td><td>accept</td><td>Managing</td><td>Write current records with the selected change. Clear a successful add draft. Sign-in completion must still match its profile revision.</td></tr>
+<tr><td>Managing</td><td>remove or assign</td><td>Managing</td><td>Check current selection and platform. Prepare affected maps before deletion. Refresh consumers. A removed target cannot accept a later edit.</td></tr>
+</tbody></table></div>
+<h2>Evidence and limits</h2>
+<p>Store tests cover stale edits and rejected selections. There is no cross-store crash guarantee. Browser callbacks are documented under SM-Profile-Capture.</p>
+<p><a href="../../../tests/unit/ResearchProfileManagementTests.swift#L23">testUnreadableProfileListRetainsDraft</a> · <a href="../../../tests/unit/ResearchProfileManagementTests.swift#L46">testProfileCommandsUseCurrentRecord</a> · <a href="../../../tests/unit/ResearchProfileManagementTests.swift#L84">testProfileDeletionPreparesAllChanges</a> · <a href="../../../tests/unit/ResearchProfileManagementTests.swift#L113">testMenuRejectsUnavailableProfile</a></p>
+<p><a href="evidence/2026-12-03.html#sm-024">Execution record</a> distinguishes executed checks from source-only edges.</p>
+<p>Related contracts · <a href="sm-002.html#sm-002">SM-002 · Health check and quiet refresh</a> · <a href="../Research%20profile%20sign-in.html#sm-profile-capture">SM-Profile-Capture · Browser cookie capture</a></p>
+</section>
+</main></body></html>

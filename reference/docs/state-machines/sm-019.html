@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SM-019 · Creative brief generation and export</title><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<h1>SM-019 · Creative brief generation and export</h1>
+<nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a></nav>
+<section id="sm-019">
+<h2>SM-019 · Creative brief generation and export</h2>
+<p><strong>No defect established on traced paths</strong> · Source trace at aa1ab04</p>
+<p>A brief sheet shows an immediate document. Optional enhancement and two independent feedback timers live for this presentation. The save panel captures the document being exported.</p>
+<figure><img src="diagrams/sm-019.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<details><summary>Mermaid source</summary><pre>stateDiagram-v2
+    [*] --&gt; Showing
+    Showing --&gt; Enhancing : appear
+    Enhancing --&gt; Showing : current reply
+    Showing --&gt; Showing : copy or export
+    Enhancing --&gt; Enhancing : document action
+    Showing --&gt; Showing : timer
+    Showing --&gt; Closed : done
+    Enhancing --&gt; Closed : leave</pre></details>
+<h2>Transitions</h2>
+<p>Names describe observable phases. Independent tasks can remain active when the selected operation settles. Each row is traced in <a href="../../../mac/Catalog/CreativeBriefGenerator.swift#L545">CreativeBriefGenerator.swift 545</a> · <a href="../../../mac/Catalog/CreativeBriefGenerator.swift#L566">CreativeBriefGenerator.swift 566</a> · <a href="../../../mac/Catalog/CreativeBriefGenerator.swift#L682">CreativeBriefGenerator.swift 682</a> · <a href="../../../mac/Catalog/AsyncDependencies.swift#L61">AsyncDependencies.swift 61</a>.</p>
+<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
+<tr><td>Showing</td><td>appear</td><td>Enhancing</td><td>Skip an already enhanced brief. Otherwise start enhancement from the base document.</td></tr>
+<tr><td>Enhancing</td><td>current reply</td><td>Showing</td><td>Accept checked output and invalidate copy feedback, or keep the original with a reason. Cancelled view tasks suppress updates.</td></tr>
+<tr><td>Showing</td><td>copy or export</td><td>Showing</td><td>Copy records the pasteboard result. A selected destination gets an atomic write and outcome. Cancelling the picker issues no write.</td></tr>
+<tr><td>Enhancing</td><td>document action</td><td>Enhancing</td><td>The action uses the document supplied at invocation. Export feedback belongs to that completed action.</td></tr>
+<tr><td>Showing</td><td>timer</td><td>Showing</td><td>Expire only matching success tokens. A replacement receipt survives.</td></tr>
+<tr><td>Showing</td><td>done</td><td>Closed</td><td>Discard presentation state. A saved file remains.</td></tr>
+<tr><td>Enhancing</td><td>leave</td><td>Closed</td><td>Retire the view task. Provider work may outlast the wait.</td></tr>
+</tbody></table></div>
+<h2>Evidence and limits</h2>
+<p>The deadline and action checks use controlled effects. Native save panel timing, clipboard behavior and a live model remain unverified.</p>
+<p><a href="../../../tests/unit/CreativeEvidenceTests.swift#L25">testBriefSettlement</a> · <a href="../../../tests/unit/CreativeEvidenceTests.swift#L108">testBriefActions</a> · <a href="../../../tests/unit/CreativeEvidenceTests.swift#L73">testBriefResponseChecks</a></p>
+<p><a href="evidence/2026-12-03.html#sm-019">Execution record</a> distinguishes executed checks from source-only edges.</p>
+<p>Related contracts · <a href="sm-020.html#sm-020">SM-020 · Hook classification</a> · <a href="sm-021.html#sm-021">SM-021 · Hook Bank copy and export feedback</a></p>
+</section>
+</main></body></html>

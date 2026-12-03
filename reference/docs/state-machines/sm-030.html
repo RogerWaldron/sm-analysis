@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SM-030 · Playlist helper invocation</title><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<h1>SM-030 · Playlist helper invocation</h1>
+<nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a></nav>
+<section id="sm-030">
+<h2>SM-030 · Playlist helper invocation</h2>
+<p><strong>No defect established on traced paths</strong> · Source trace at aa1ab04</p>
+<p>One process handles list, prepare or verify. Each command produces one encoded response or exits with an error. Rust stages and publishes the lesson. The helper has no retained editor state.</p>
+<figure><img src="diagrams/sm-030.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<details><summary>Mermaid source</summary><pre>stateDiagram-v2
+    [*] --&gt; Started
+    Started --&gt; Paging : list
+    Paging --&gt; Paging : more
+    Paging --&gt; Returned : complete
+    Started --&gt; Selecting : prepare
+    Selecting --&gt; Selecting : tracks
+    Selecting --&gt; Returned : settle
+    Started --&gt; Returned : verify
+    Started --&gt; Rejected : invalid command
+    Paging --&gt; Rejected : invalid page
+    Selecting --&gt; Rejected : invalid selection
+    Started --&gt; Rejected : invalid movie</pre></details>
+<h2>Transitions</h2>
+<p>Names describe observable phases. Independent tasks can remain active when the selected operation settles. Each row is traced in <a href="../../../mac/Playlist/Main.swift#L3">Main.swift 3</a> · <a href="../../../mac/Playlist/TikTokPlaylist.swift#L14">TikTokPlaylist.swift 14</a> · <a href="../../../mac/Playlist/TikTokPlaylist.swift#L317">TikTokPlaylist.swift 317</a> · <a href="../../../mac/Playlist/TikTokPlaylist.swift#L341">TikTokPlaylist.swift 341</a> · <a href="../../../mac/Playlist/TikTokPlaylist.swift#L380">TikTokPlaylist.swift 380</a> · <a href="../../../cli/src/tiktok/playlist.rs#L260">playlist.rs 260</a>.</p>
+<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
+<tr><td>Started</td><td>list</td><td>Paging</td><td>Validate the link and start at cursor zero. Keep visited cursors and first-seen post order.</td></tr>
+<tr><td>Paging</td><td>more</td><td>Paging</td><td>Require successful status, valid entries and the next cursor. Reject repeats. Keep the first occurrence of each post.</td></tr>
+<tr><td>Paging</td><td>complete</td><td>Returned</td><td>Emit the listing only after the final page.</td></tr>
+<tr><td>Started</td><td>prepare</td><td>Selecting</td><td>Check position, refetch the page and revalidate the selected entry. An unavailable download returns an empty offer.</td></tr>
+<tr><td>Selecting</td><td>tracks</td><td>Selecting</td><td>Consider eligible English WebVTT in order. Retain an empty fallback while looking for timed cues. Cancellation propagates at checks.</td></tr>
+<tr><td>Selecting</td><td>settle</td><td>Returned</td><td>Stage selected bytes and describe them. Optional track failures can leave a movie-only response. Rust checks the offer before transfer.</td></tr>
+<tr><td>Started</td><td>verify</td><td>Returned</td><td>Require a playable asset with a video track. Return JSON null on success.</td></tr>
+<tr><td>Started</td><td>invalid command</td><td>Rejected</td><td>Write the diagnostic and exit nonzero. A retry creates a new process.</td></tr>
+<tr><td>Paging</td><td>invalid page</td><td>Rejected</td><td>Do not emit a partial listing.</td></tr>
+<tr><td>Selecting</td><td>invalid selection</td><td>Rejected</td><td>Do not return another post’s offer.</td></tr>
+<tr><td>Started</td><td>invalid movie</td><td>Rejected</td><td>Reject an unplayable asset or missing video track.</td></tr>
+</tbody></table></div>
+<h2>Evidence and limits</h2>
+<p>The protocol fixture checks pagination, selection, subtitle fallback and media validation. No live service, indefinite distinct cursor stream or interrupted filesystem publication was tested. Link identity follows VO-PLAYLIST-001.</p>
+<p><a href="../../../tests/PlaylistProbe.swift">PlaylistProbe.main</a></p>
+<p><a href="evidence/2026-12-03.html#sm-030">Execution record</a> distinguishes executed checks from source-only edges.</p>
+<p>Related contracts · <a href="sm-005.html#sm-005">SM-005 · Playlist import and selection downloads</a></p>
+</section>
+</main></body></html>

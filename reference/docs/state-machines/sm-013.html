@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SM-013 · Opportunity keywords</title><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<h1>SM-013 · Opportunity keywords</h1>
+<nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a></nav>
+<section id="sm-013">
+<h2>SM-013 · Opportunity keywords</h2>
+<p><strong>No defect established on traced paths</strong> · Source trace at aa1ab04</p>
+<p>The editor is keyed by normalized term. Add and remove share a saving flag. Only a successful add clears the phrase. Collapsing the editor is independent of the persisted keyword list.</p>
+<figure><img src="diagrams/sm-013.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<details><summary>Mermaid source</summary><pre>stateDiagram-v2
+    [*] --&gt; Editing
+    Editing --&gt; Editing : invalid input
+    Editing --&gt; Saving : add or remove
+    Saving --&gt; Editing : write rejected
+    Saving --&gt; Editing : acknowledged
+    Editing --&gt; Retired : change term
+    Saving --&gt; Retired : change term</pre></details>
+<h2>Transitions</h2>
+<p>Names describe observable phases. Independent tasks can remain active when the selected operation settles. Each row is traced in <a href="../../../mac/Catalog/OpportunityTriggerEditor.swift#L6">OpportunityTriggerEditor.swift 6</a> · <a href="../../../mac/Catalog/OpportunityTriggerEditor.swift#L20">OpportunityTriggerEditor.swift 20</a> · <a href="../../../mac/Catalog/OpportunityTriggerEditor.swift#L33">OpportunityTriggerEditor.swift 33</a> · <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L447">SearchTermDashboardView.swift 447</a> · <a href="../../../mac/Catalog/CatalogStore.swift#L980">CatalogStore.swift 980</a>.</p>
+<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
+<tr><td>Editing</td><td>invalid input</td><td>Editing</td><td>Reject add below two trimmed characters or removal for another normalized term. Busy requests leave the existing operation alone.</td></tr>
+<tr><td>Editing</td><td>add or remove</td><td>Saving</td><td>Capture term, category and phrase. Disable controls and admit one write.</td></tr>
+<tr><td>Saving</td><td>write rejected</td><td>Editing</td><td>Preserve the draft and publish the error. Release the flag.</td></tr>
+<tr><td>Saving</td><td>acknowledged</td><td>Editing</td><td>Refresh via store. Clear added text only. A refresh warning remains at the parent.</td></tr>
+<tr><td>Editing</td><td>change term</td><td>Retired</td><td>Create fresh state for a different term. A previous owner’s task may finish against its own draft.</td></tr>
+<tr><td>Saving</td><td>change term</td><td>Retired</td><td>The submitted term stays fixed. No automatic resubmission.</td></tr>
+</tbody></table></div>
+<h2>Evidence and limits</h2>
+<p>Tests cover topic replacement and rejection. No mounted stale binding delivery or recovery across process exit was exercised.</p>
+<p><a href="../../../tests/unit/OpportunityTriggerTests.swift#L6">testTriggerDraftRetry</a> · <a href="../../../tests/unit/OpportunityTriggerTests.swift#L97">testTriggerTopicCompletion</a> · <a href="../../../tests/unit/OpportunityTriggerTests.swift#L30">testTriggerWriteOutcomes</a> · <a href="../../../tests/unit/OpportunityTriggerTests.swift#L80">testTriggerPhraseAdmission</a></p>
+<p><a href="evidence/2026-12-03.html#sm-013">Execution record</a> distinguishes executed checks from source-only edges.</p>
+<p>Related contracts · <a href="sm-003.html#sm-003">SM-003 · Topic commands and navigation</a> · <a href="sm-007.html#sm-007">SM-007 · Dashboard operation feedback</a></p>
+</section>
+</main></body></html>

@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SM-002 · Health check and quiet refresh</title><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<h1>SM-002 · Health check and quiet refresh</h1>
+<nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a></nav>
+<section id="sm-002">
+<h2>SM-002 · Health check and quiet refresh</h2>
+<p><strong>No defect established on traced paths</strong> · Source trace at aa1ab04</p>
+<p>The window store owns one health task and a separate quiet UUID. Quiet work permits foreground commands. A schedule timestamp is a success receipt shared with manual refresh.</p>
+<figure><img src="diagrams/sm-002.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<details><summary>Mermaid source</summary><pre>stateDiagram-v2
+    [*] --&gt; Waiting
+    Waiting --&gt; Checking : open or recheck
+    Checking --&gt; Waiting : offline or not due
+    Checking --&gt; Refreshing : online and due
+    Refreshing --&gt; Refreshing : term step
+    Refreshing --&gt; Waiting : settle or replace</pre></details>
+<h2>Transitions</h2>
+<p>Names describe observable phases. Independent tasks can remain active when the selected operation settles. Each row is traced in <a href="../../../mac/Catalog/CatalogStore.swift#L380">CatalogStore.swift 380</a> · <a href="../../../mac/Catalog/CatalogStore.swift#L498">CatalogStore.swift 498</a> · <a href="../../../mac/Catalog/BatchRefreshView.swift#L107">BatchRefreshView.swift 107</a> · <a href="../../../mac/Catalog/CatalogApp.swift#L259">CatalogApp.swift 259</a>.</p>
+<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
+<tr><td>Waiting</td><td>open or recheck</td><td>Checking</td><td>Cancel the previous check and clear the online indicator. Probe the submitted endpoint.</td></tr>
+<tr><td>Checking</td><td>offline or not due</td><td>Waiting</td><td>Ignore cancelled replies. Otherwise publish health, without dispatching a batch.</td></tr>
+<tr><td>Checking</td><td>online and due</td><td>Refreshing</td><td>Wait for foreground loading. Recheck cancellation, loaded state, due date and nonempty kept terms. Capture topic revisions and install a fresh UUID.</td></tr>
+<tr><td>Refreshing</td><td>term step</td><td>Refreshing</td><td>Require current ownership and the saved revision. Collect and save per platform. A foreground label may mask this activity.</td></tr>
+<tr><td>Refreshing</td><td>settle or replace</td><td>Waiting</td><td>Only the current run reports failures or records a clean completion. Clear only its own slot. Prior writes can survive.</td></tr>
+</tbody></table></div>
+<h2>Evidence and limits</h2>
+<p>The fixtures control readiness and replacement. Live service availability and scheduler behavior across sleep are outside the checks.</p>
+<p><a href="../../../tests/unit/BatchRefreshCompletionTests.swift#L37">testBatchStartupReadiness</a> · <a href="../../../tests/CatalogMutationTests.swift#L887">testQuietRefreshReplacement</a> · <a href="../../../tests/unit/BatchRefreshCompletionTests.swift#L225">testBatchTopicRevisions</a> · <a href="../../../tests/unit/BatchRefreshCompletionTests.swift#L198">testBatchRefreshPublication</a></p>
+<p><a href="evidence/2026-12-03.html#sm-002">Execution record</a> distinguishes executed checks from source-only edges.</p>
+<p>Related contracts · <a href="sm-001.html#sm-001">SM-001 · Catalog loading and foreground commands</a> · <a href="sm-006.html#sm-006">SM-006 · Manual batch refresh</a></p>
+</section>
+</main></body></html>

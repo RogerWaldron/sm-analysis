@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SM-033 · Gallery cover loading</title><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<h1>SM-033 · Gallery cover loading</h1>
+<nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a></nav>
+<section id="sm-033">
+<h2>SM-033 · Gallery cover loading</h2>
+<p><strong>Follow-up check</strong> · Source trace at aa1ab04</p>
+<p>Each VideoCard task is keyed by thumbnail path, eligible movie path and observation time. Its optional image is local presentation state.</p>
+<figure><img src="diagrams/sm-033.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<details><summary>Mermaid source</summary><pre>stateDiagram-v2
+    [*] --&gt; Placeholder
+    Placeholder --&gt; Loading : appear or key change
+    Loading --&gt; Showing : current image
+    Loading --&gt; Placeholder : missing or cancelled
+    Showing --&gt; Loading : key changes</pre></details>
+<h2>Transitions</h2>
+<p>Names describe observable phases. Independent tasks can remain active when the selected operation settles. Each row is traced in <a href="../../../mac/Catalog/VideoCard.swift#L107">VideoCard.swift 107</a>.</p>
+<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
+<tr><td>Placeholder</td><td>appear or key change</td><td>Loading</td><td>Clear the previous cover and request a local image or movie preview.</td></tr>
+<tr><td>Loading</td><td>current image</td><td>Showing</td><td>Publish only if the view task is still live.</td></tr>
+<tr><td>Loading</td><td>missing or cancelled</td><td>Placeholder</td><td>Keep the placeholder on a miss. Cancelled work cannot publish to its replacement.</td></tr>
+<tr><td>Showing</td><td>key changes</td><td>Loading</td><td>Start a new view task. Leaving cancels view-owned work.</td></tr>
+</tbody></table></div>
+<h2>Evidence and limits</h2>
+<p>Source only. Test a delayed old load across row reuse and an in-place replacement with unchanged key. The task has no explicit file watcher.</p>
+<p>No dedicated suite selector credited.</p>
+<p><a href="evidence/2026-12-03.html#sm-033">Execution record</a> distinguishes executed checks from source-only edges.</p>
+<p>Related contracts · <a href="sm-032.html#sm-032">SM-032 · Inline movie preview</a></p>
+</section>
+</main></body></html>

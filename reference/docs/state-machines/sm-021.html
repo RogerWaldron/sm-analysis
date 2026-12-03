@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SM-021 · Hook Bank copy and export feedback</title><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<h1>SM-021 · Hook Bank copy and export feedback</h1>
+<nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a></nav>
+<section id="sm-021">
+<h2>SM-021 · Hook Bank copy and export feedback</h2>
+<p><strong>No defect established on traced paths</strong> · Source trace at aa1ab04</p>
+<p>Copy and export each own a receipt ID. A copy target includes the relevant row identity. Dashboard opportunity copy reuses the feedback mechanism.</p>
+<figure><img src="diagrams/sm-021.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<details><summary>Mermaid source</summary><pre>stateDiagram-v2
+    [*] --&gt; Clear
+    Clear --&gt; Showing : action result
+    Showing --&gt; Showing : repeat
+    Showing --&gt; Clear : matching expiry</pre></details>
+<h2>Transitions</h2>
+<p>Names describe observable phases. Independent tasks can remain active when the selected operation settles. Each row is traced in <a href="../../../mac/Catalog/HookBankView.swift#L48">HookBankView.swift 48</a> · <a href="../../../mac/Catalog/HookBankView.swift#L115">HookBankView.swift 115</a> · <a href="../../../mac/Catalog/HookBankView.swift#L442">HookBankView.swift 442</a> · <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L463">SearchTermDashboardView.swift 463</a> · <a href="../../../mac/Catalog/ResearchExporter.swift#L7">ResearchExporter.swift 7</a>.</p>
+<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
+<tr><td>Clear</td><td>action result</td><td>Showing</td><td>Record the target and actual outcome. A cancelled destination creates no successful export.</td></tr>
+<tr><td>Showing</td><td>repeat</td><td>Showing</td><td>Use a new receipt even for the same content. Only the matching target displays its copy result.</td></tr>
+<tr><td>Showing</td><td>matching expiry</td><td>Clear</td><td>Clear that receipt. A cancelled or obsolete timer cannot clear a newer one.</td></tr>
+</tbody></table></div>
+<h2>Evidence and limits</h2>
+<p>Tests distinguish repeated receipts. Native clipboard contention and file picker delivery remain unverified.</p>
+<p><a href="../../../tests/CatalogMutationTests.swift#L5751">testHookBankFeedbackExpiry</a> · <a href="../../../tests/CatalogMutationTests.swift#L5774">testHookBankCopyReceipt</a></p>
+<p><a href="evidence/2026-12-03.html#sm-021">Execution record</a> distinguishes executed checks from source-only edges.</p>
+<p>Related contracts · <a href="sm-007.html#sm-007">SM-007 · Dashboard operation feedback</a> · <a href="sm-025.html#sm-025">SM-025 · Video Creator commands and draft</a></p>
+</section>
+</main></body></html>

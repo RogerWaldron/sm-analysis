@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SM-015 · Outreach message and contact</title><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<h1>SM-015 · Outreach message and contact</h1>
+<nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a></nav>
+<section id="sm-015">
+<h2>SM-015 · Outreach message and contact</h2>
+<p><strong>No defect established on traced paths</strong> · Source trace at aa1ab04</p>
+<p>The sheet owns an editable message, settings, optional refinement and a copy confirmation UUID. Copy and contact are distinct effects. Contact writes through the parent store for the captured creator.</p>
+<figure><img src="diagrams/sm-015.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<details><summary>Mermaid source</summary><pre>stateDiagram-v2
+    [*] --&gt; Editing
+    Editing --&gt; Refining : refine
+    Refining --&gt; Editing : edit or stale reply
+    Refining --&gt; Editing : current result
+    Editing --&gt; Copying : copy
+    Refining --&gt; Copying : copy
+    Copying --&gt; Editing : copy only or error
+    Copying --&gt; Closed : contact confirmed
+    Editing --&gt; Closed : done
+    Refining --&gt; Closed : done</pre></details>
+<h2>Transitions</h2>
+<p>Names describe observable phases. Independent tasks can remain active when the selected operation settles. Each row is traced in <a href="../../../mac/Catalog/CreatorOutreachSheet.swift#L5">CreatorOutreachSheet.swift 5</a> · <a href="../../../mac/Catalog/CreatorOutreachSheet.swift#L247">CreatorOutreachSheet.swift 247</a> · <a href="../../../mac/Catalog/CreatorOutreachSheet.swift#L265">CreatorOutreachSheet.swift 265</a> · <a href="../../../mac/Catalog/CreatorOutreachDrafter.swift#L1">CreatorOutreachDrafter.swift 1</a> · <a href="../../../mac/Catalog/CatalogStore.swift#L884">CatalogStore.swift 884</a> · <a href="../../../mac/Catalog/CatalogApp.swift#L316">CatalogApp.swift 316</a>.</p>
+<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
+<tr><td>Editing</td><td>refine</td><td>Refining</td><td>Require applied settings and no active request. Capture draft, message and request ID.</td></tr>
+<tr><td>Refining</td><td>edit or stale reply</td><td>Editing</td><td>An edit retires the request. Ignore mismatched or cancelled callbacks without clearing a replacement.</td></tr>
+<tr><td>Refining</td><td>current result</td><td>Editing</td><td>Apply checked output or retain the draft with feedback.</td></tr>
+<tr><td>Editing</td><td>copy</td><td>Copying</td><td>Require usable text and resolved settings in the UI. Retire refinement and freeze text and subject. Block dismissal.</td></tr>
+<tr><td>Refining</td><td>copy</td><td>Copying</td><td>Retire the request before clipboard work. A late reply cannot replace submitted text.</td></tr>
+<tr><td>Copying</td><td>copy only or error</td><td>Editing</td><td>Mark copied only on successful matching text. Expire only its own token. A failed copy skips contact. Preserve copy success if contact fails.</td></tr>
+<tr><td>Copying</td><td>contact confirmed</td><td>Closed</td><td>Attempt refresh independently and retain warnings at the store. Dismiss once the contact write succeeds.</td></tr>
+<tr><td>Editing</td><td>done</td><td>Closed</td><td>End this visit. Reopening creates new sheet state.</td></tr>
+<tr><td>Refining</td><td>done</td><td>Closed</td><td>View task cancellation invalidates publication.</td></tr>
+</tbody></table></div>
+<h2>Evidence and limits</h2>
+<p>Tests cover injected clipboard outcomes and refinement identity. A native clipboard write and an external conversation are separate from the CRM update. No external message delivery was tested.</p>
+<p><a href="../../../tests/CatalogMutationTests.swift#L319">testOutreachEdits</a> · <a href="../../../tests/CatalogMutationTests.swift#L2070">testOutreachCopyPrerequisites</a> · <a href="../../../tests/unit/OutreachPitchTests.swift#L46">testPitchCopyFeedback</a> · <a href="../../../tests/CatalogMutationTests.swift#L2250">testOutreachCancellation</a></p>
+<p><a href="evidence/2026-12-03.html#sm-015">Execution record</a> distinguishes executed checks from source-only edges.</p>
+<p>Related contracts · <a href="sm-014.html#sm-014">SM-014 · Creator notes and outreach stage</a> · <a href="sm-019.html#sm-019">SM-019 · Creative brief generation and export</a></p>
+</section>
+</main></body></html>

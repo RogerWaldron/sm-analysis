@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Swift lifecycle evidence · 3 December 2026</title><link rel="stylesheet" href="../style.css"></head>
+<body><main>
+<h1>Swift lifecycle evidence · 3 December 2026</h1>
+<nav><a href="../../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../../audits/state-machines/index.html">Audit findings</a></nav>
+<p>3 December 2026 · Initial inventory on main at <code>aa1ab04d7517f7abfb36e466ecadb82804a8c9d8</code>. The pending functional review and repair-plan edits predate this audit. The application and test sources matched HEAD. The existing sign-in contract retains its original ID, diagram and earlier evidence.</p>
+<h2>Method and scope</h2>
+<p>“First class Swift files” was interpreted as the project’s own Swift sources under mac. The inventory uses git ls-files, the Makefile source lists and searches for state, tasks, mutable transitions, sheets, timers and teardown. Detailed traces follow selected production owners through controls, execution, publication and recovery. Stateless transforms, parsing internals, styling, ephemeral selection and provider internals were screened without a separate contract for each helper. The inventory is broader than the executed transition coverage.</p>
+<p>The window owns presentation and the catalog cache. Rust and SQLite own catalog writes. Preferences, staged media and exported files have separate lifetimes. No canonical validation-case or invariant register was found. Relevant existing value IDs are VO-PLAYLIST-001, VO-CATALOG-001 and VO-CATALOG-002 in the <a href="../../Value%20Object%20Registry.md">value registry</a>. Earlier functional checks remain in the <a href="../../../audits/functional-programming/review.md">functional review</a>.</p>
+<h2>Executed checks</h2>
+<p>macOS 27.2.1 arm64, Apple Swift 6.4, project language mode 6. <code>make test-swift</code> built the locked Rust helper and ran the existing catalog test binary. All 605 groups passed. The Makefile excludes CatalogApp.swift from this test target. <code>target/debug/playlist-probe</code> passed with a nonfatal sysctl diagnostic. The suite provides selected examples, including local WebKit and process fixtures. It does not prove all diagram edges. No full app build, Rust suite, live provider, restart drill or interactive dashboard run was performed in this audit.</p>
+<h2 id="probe">Temporary probes against SQLite</h2>
+<p>The first probe compilation rejected an actor-isolated stream predicate. Moving the wait to a detached task fixed the fixture. The final run exited zero. Its assertions intentionally characterize the defect at this revision. Reverse the incorrect outcome when writing regression tests.</p>
+<ul><li>SM-F05 held the actual CLI result after a committed record-checks operation. A fresh library read found the post. The production coordinator then admitted tracking with a synthetic success closure. After releasing the original reply, the store held the row, the key remained selected and only tracking success was visible. The probe did not perform a second import or drive a native menu.</li>
+<li>SM-F01 used that isolated row and the actual favorite command. Only the subsequent library read was forced to fail. Ignoring the error as the gallery does left a false cached value and no store error. An independent CLI read returned true. The button itself was inspected in source.</li>
+<li>SM-F02 through SM-F04 are source findings. No new executable UI assertion was run for them. Their acceptance checks are proposals.</li></ul>
+<details><summary>Reproduce both probes from the repository root</summary>
+<p>Save the Swift block as Probe.swift in a fresh temporary directory. Set AUDIT_DIR to that directory and run these commands in zsh after make test-swift. The binary finds the copied helper beside it. The fixture creates and removes a temporary database and isolated preferences. Run only against this baseline. The held reply assumes the valid fixture reaches record-checks.</p><pre>cp target/debug/sm-analysis "$AUDIT_DIR/"
+sources=(mac/Catalog/*.swift)
+sources=("${(@)sources:#mac/Catalog/CatalogApp.swift}")
+sources=("${(@)sources:#mac/Catalog/generate_icon.swift}")
+xcrun --sdk macosx swiftc -j 6 -swift-version 6 -target arm64-apple-macosx26.0 -module-cache-path target/swift-modules -parse-as-library -o "$AUDIT_DIR/probe" "$AUDIT_DIR/Probe.swift" "${sources[@]}" mac/Shared/HashtagText.swift
+"$AUDIT_DIR/probe"</pre><pre>import Foundation
+@main struct Probe {
+ @MainActor static func main() async throws {
+  let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+  try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+  defer { try? FileManager.default.removeItem(at: dir) }
+  let db = dir.appending(path: &quot;probe.sqlite3&quot;).path
+  let run: CLICommandRunner = { try await CatalogTool.run([&quot;--database&quot;,db] + $0) }
+  let suite = UUID().uuidString
+  let prefs = UserDefaults(suiteName:suite)!
+  defer { prefs.removePersistentDomain(forName:suite) }
+  let c = NicheExplorerCoordinator()
+  let p = NichePost(rank:1,platform:.youtube,postId:&quot;first000001&quot;,handle:CreatorHandle(&quot;author&quot;),session:.anonymous,caption:&quot;One&quot;,postUrl:&quot;&quot;,thumbnailUrl:nil,publishedAt:nil,hashtags:[],views:1,likes:nil,comments:nil,shares:nil)
+  c.selectedIDs = [p.id]
+  let signal = AsyncStream&lt;Void&gt;.makeStream()
+  let release = AsyncStream&lt;Void&gt;.makeStream()
+  let store = CatalogStore(cliRunner:{ args in
+   let data = try await run(args)
+   if args.first == &quot;record-checks&quot; {
+    signal.continuation.yield(())
+    await Task.detached { await release.stream.first { _ in true } }.value
+   }
+   return data
+  },httpLoader:{ _ in throw URLError(.notConnectedToInternet) },defaults:prefs)
+  let work = c.runOperation(initialStatus:.importing) {
+   await c.importSelection([p]) { try await store.importNichePosts([p],topic:&quot;coffee&quot;,source:&quot;fixture&quot;,session:.anonymous) }
+  }!
+  _ = await Task.detached { await signal.stream.first { _ in true } }.value
+  let v = try await CatalogClient.fetchLibrary(runner:run).videos.first!
+  let tracking = c.runOperation(initialStatus:.tracking) { .succeeded(&quot;tracked&quot;) }!
+  await tracking.value
+  release.continuation.yield(())
+  await work.value
+  precondition(c.selectedIDs.contains(p.id) &amp;&amp; c.status == .succeeded(&quot;tracked&quot;) &amp;&amp; store.library.videos.count == 1)
+  print(&quot;F05: SQLite row exists, catalog refreshed, selection retained, only tracking status visible&quot;)
+  let stale = CatalogStore(cliRunner:{ args in
+   if args == [&quot;library&quot;] { throw URLError(.cannotDecodeContentData) }
+   return try await run(args)
+  },defaults:prefs)
+  stale.library = store.library
+  try? await stale.setFavorite(v,favorite:true)
+  let actual = try await CatalogClient.fetchLibrary(runner:run).videos.first!
+  precondition(actual.favorite &amp;&amp; !stale.library.videos[0].favorite &amp;&amp; stale.error == nil)
+  print(&quot;F01: SQLite favorite true, cached favorite false, store error nil after ignored reload failure&quot;)
+ }
+}
+</pre></details>
+<h2>Documentation checks</h2>
+<p>Mermaid 11.12.0 rendered the new diagrams locally in strict mode. Each page uses an offline SVG and includes the exact source and a readable table. No application dependency was added. The generated rounded node outlines were simplified to equivalent arcs. A local check resolved 931 file, anchor and source references and found 34 distinct contract targets. Headless Chrome loaded all 37 HTML pages and decoded all new diagrams. The first layout pass exposed a long revision overflowing the evidence page at 390 pixels and a check that incorrectly expected a table on the index. After correcting both, the pages fit at 390 and 1080 pixels with wide content scrollable. The Explorer import diagram was also checked visually. These are documentation checks only.
+</p>
+<h2>File inventory</h2>
+<div class="scroll"><table><thead><tr><th scope="col">Tracked source</th><th scope="col">Selected contracts or screening disposition</th></tr></thead><tbody>
+<tr><td><a href="../../../../mac/Catalog/AdDownloads.swift">mac/Catalog/AdDownloads.swift</a></td><td><a href="../sm-016.html#sm-016">SM-016</a></td></tr>
+<tr><td><a href="../../../../mac/Catalog/AdExplorer.swift">mac/Catalog/AdExplorer.swift</a></td><td><a href="../sm-016.html#sm-016">SM-016</a> · <a href="../sm-017.html#sm-017">SM-017</a></td></tr>
+<tr><td><a href="../../../../mac/Catalog/AdExplorerRows.swift">mac/Catalog/AdExplorerRows.swift</a></td><td>Row eligibility and selection inputs to SM-016</td></tr>
+<tr><td><a href="../../../../mac/Catalog/AnalyticsCore.swift">mac/Catalog/AnalyticsCore.swift</a></td><td><a href="../sm-003.html#sm-003">SM-003</a></td></tr>
+<tr><td><a href="../../../../mac/Catalog/AsyncDependencies.swift">mac/Catalog/AsyncDependencies.swift</a></td><td><a href="../sm-019.html#sm-019">SM-019</a> · <a href="../sm-020.html#sm-020">SM-020</a></td></tr>
+<tr><td><a href="../../../../mac/Catalog/BatchRefreshView.swift">mac/Catalog/BatchRefreshView.swift</a></td><td><a href="../sm-002.html#sm-002">SM-002</a> · <a href="../sm-006.html#sm-006">SM-006</a></td></tr>
+<tr><td><a href="../../../../mac/Catalog/BreakoutLift.swift">mac/Catalog/BreakoutLift.swift</a></td><td>Metric calculation</td></tr>
+<tr><td><a href="../../../../mac/Catalog/BreakoutRate.swift">mac/Catalog/BreakoutRate.swift</a></td><td>Metric calculation</td></tr>
+<tr><td><a href="../../../../mac/Catalog/CatalogApp.swift">mac/Catalog/CatalogApp.swift</a></td><td><a href="../sm-001.html#sm-001">SM-001</a> · <a href="../sm-002.html#sm-002">SM-002</a> · <a href="../sm-003.html#sm-003">SM-003</a> · <a href="../sm-004.html#sm-004">SM-004</a> · <a href="../sm-005.html#sm-005">SM-005</a> · <a href="../sm-007.html#sm-007">SM-007</a> · <a href="../sm-011.html#sm-011">SM-011</a> · <a href="../sm-012.html#sm-012">SM-012</a> · <a href="../sm-014.html#sm-014">SM-014</a> · <a href="../sm-015.html#sm-015">SM-015</a> · <a href="../sm-018.html#sm-018">SM-018</a> · <a href="../sm-022.html#sm-022">SM-022</a> · <a href="../sm-023.html#sm-023">SM-023</a> · <a href="../sm-031.html#sm-031">SM-031</a> · <a href="../sm-032.html#sm-032">SM-032</a></td></tr>
+<tr><td><a href="../../../../mac/Catalog/CatalogClient.swift">mac/Catalog/CatalogClient.swift</a></td><td><a href="../sm-004.html#sm-004">SM-004</a></td></tr>
+<tr><td><a href="../../../../mac/Catalog/CatalogHTML.swift">mac/Catalog/CatalogHTML.swift</a></td><td>HTML parsing</td></tr>
+<tr><td><a href="../../../../mac/Catalog/CatalogStore.swift">mac/Catalog/CatalogStore.swift</a></td><td><a href="../sm-001.html#sm-001">SM-001</a> · <a href="../sm-002.html#sm-002">SM-002</a> · <a href="../sm-003.html#sm-003">SM-003</a> · <a href="../sm-004.html#sm-004">SM-004</a> · <a href="../sm-005.html#sm-005">SM-005</a> · <a href="../sm-006.html#sm-006">SM-006</a> · <a href="../sm-008.html#sm-008">SM-008</a> · <a href="../sm-009.html#sm-009">SM-009</a> · <a href="../sm-011.html#sm-011">SM-011</a> · <a href="../sm-012.html#sm-012">SM-012</a> · <a href="../sm-013.html#sm-013">SM-013</a> · <a href="../sm-014.html#sm-014">SM-014</a> · <a href="../sm-015.html#sm-015">SM-015</a> · <a href="../sm-016.html#sm-016">SM-016</a> · <a href="../sm-017.html#sm-017">SM-017</a> · <a href="../sm-018.html#sm-018">SM-018</a></td></tr>
+<tr><td><a href="../../../../mac/Catalog/CommandPaletteSheet.swift">mac/Catalog/CommandPaletteSheet.swift</a></td><td><a href="../sm-031.html#sm-031">SM-031</a></td></tr>
+<tr><td><a href="../../../../mac/Catalog/CommentMiner.swift">mac/Catalog/CommentMiner.swift</a></td><td>Comment collection dependency of SM-007 and SM-018</td></tr>
+<tr><td><a href="../../../../mac/Catalog/CommentPage.swift">mac/Catalog/CommentPage.swift</a></td><td>Document and identity parsing</td></tr>
+<tr><td><a href="../../../../mac/Catalog/CreativeBriefGenerator.swift">mac/Catalog/CreativeBriefGenerator.swift</a></td><td><a href="../sm-019.html#sm-019">SM-019</a></td></tr>
+<tr><td><a href="../../../../mac/Catalog/CreativeDeconstructor.swift">mac/Catalog/CreativeDeconstructor.swift</a></td><td><a href="../sm-008.html#sm-008">SM-008</a></td></tr>
+<tr><td><a href="../../../../mac/Catalog/CreativeEvidence.swift">mac/Catalog/CreativeEvidence.swift</a></td><td>Evidence projection for briefs and outreach</td></tr>
+<tr><td><a href="../../../../mac/Catalog/CreatorAccountForm.swift">mac/Catalog/CreatorAccountForm.swift</a></td><td><a href="../sm-012.html#sm-012">SM-012</a></td></tr>
+<tr><td><a href="../../../../mac/Catalog/CreatorCRMHeader.swift">mac/Catalog/CreatorCRMHeader.swift</a></td><td><a href="../sm-014.html#sm-014">SM-014</a></td></tr>
+<tr><td><a href="../../../../mac/Catalog/CreatorOutreachDrafter.swift">mac/Catalog/CreatorOutreachDrafter.swift</a></td><td><a href="../sm-015.html#sm-015">SM-015</a></td></tr>
+<tr><td><a href="../../../../mac/Catalog/CreatorOutreachSheet.swift">mac/Catalog/CreatorOutreachSheet.swift</a></td><td><a href="../sm-015.html#sm-015">SM-015</a></td></tr>
+<tr><td><a href="../../../../mac/Catalog/CreatorPipelineView.swift">mac/Catalog/CreatorPipelineView.swift</a></td><td><a href="../sm-014.html#sm-014">SM-014</a></td></tr>
+<tr><td><a href="../../../../mac/Catalog/DashboardCohort.swift">mac/Catalog/DashboardCohort.swift</a></td><td>Ranking and filter inputs to SM-007 and SM-008</td></tr>
+<tr><td><a href="../../../../mac/Catalog/DomainTypes.swift">mac/Catalog/DomainTypes.swift</a></td><td>Domain values and collection helpers</td></tr>
+<tr><td><a href="../../../../mac/Catalog/FirecrawlConnection.swift">mac/Catalog/FirecrawlConnection.swift</a></td><td><a href="../sm-023.html#sm-023">SM-023</a></td></tr>
+<tr><td><a href="../../../../mac/Catalog/HelpView.swift">mac/Catalog/HelpView.swift</a></td><td>Local help tab</td></tr>
+<tr><td><a href="../../../../mac/Catalog/HookBankRows.swift">mac/Catalog/HookBankRows.swift</a></td><td>Row and filter projections</td></tr>
+<tr><td><a href="../../../../mac/Catalog/HookBankView.swift">mac/Catalog/HookBankView.swift</a></td><td><a href="../sm-021.html#sm-021">SM-021</a></td></tr>
+<tr><td><a href="../../../../mac/Catalog/HookPatternBreakdownCard.swift">mac/Catalog/HookPatternBreakdownCard.swift</a></td><td><a href="../sm-020.html#sm-020">SM-020</a></td></tr>
+<tr><td><a href="../../../../mac/Catalog/InlineVideoPreview.swift">mac/Catalog/InlineVideoPreview.swift</a></td><td><a href="../sm-032.html#sm-032">SM-032</a></td></tr>
+<tr><td><a href="../../../../mac/Catalog/Library.swift">mac/Catalog/Library.swift</a></td><td><a href="../sm-001.html#sm-001">SM-001</a> · <a href="../sm-009.html#sm-009">SM-009</a></td></tr>
+<tr><td><a href="../../../../mac/Catalog/NicheExplorer.swift">mac/Catalog/NicheExplorer.swift</a></td><td><a href="../sm-004.html#sm-004">SM-004</a> · <a href="../sm-009.html#sm-009">SM-009</a> · <a href="../sm-010.html#sm-010">SM-010</a></td></tr>
+<tr><td><a href="../../../../mac/Catalog/NicheScorecardView.swift">mac/Catalog/NicheScorecardView.swift</a></td><td>Local filters and synchronous export</td></tr>
+<tr><td><a href="../../../../mac/Catalog/ObservationForm.swift">mac/Catalog/ObservationForm.swift</a></td><td><a href="../sm-011.html#sm-011">SM-011</a></td></tr>
+<tr><td><a href="../../../../mac/Catalog/OpportunityTriggerEditor.swift">mac/Catalog/OpportunityTriggerEditor.swift</a></td><td><a href="../sm-013.html#sm-013">SM-013</a></td></tr>
+<tr><td><a href="../../../../mac/Catalog/OutlierDetector.swift">mac/Catalog/OutlierDetector.swift</a></td><td>Metric and signal projection</td></tr>
+<tr><td><a href="../../../../mac/Catalog/PlatformTrafficChartCard.swift">mac/Catalog/PlatformTrafficChartCard.swift</a></td><td>Chart selection feeds the dashboard platform binding</td></tr>
+<tr><td><a href="../../../../mac/Catalog/ResearchCookies.swift">mac/Catalog/ResearchCookies.swift</a></td><td>Validation input to profile capture</td></tr>
+<tr><td><a href="../../../../mac/Catalog/ResearchExporter.swift">mac/Catalog/ResearchExporter.swift</a></td><td><a href="../sm-021.html#sm-021">SM-021</a></td></tr>
+<tr><td><a href="../../../../mac/Catalog/ResearchProfileEditing.swift">mac/Catalog/ResearchProfileEditing.swift</a></td><td><a href="../sm-024.html#sm-024">SM-024</a> · <a href="../../Research%20profile%20sign-in.html#sm-profile-capture">SM-Profile-Capture · Browser cookie capture</a></td></tr>
+<tr><td><a href="../../../../mac/Catalog/ResearchSession.swift">mac/Catalog/ResearchSession.swift</a></td><td><a href="../sm-024.html#sm-024">SM-024</a> · <a href="../../Research%20profile%20sign-in.html#sm-profile-capture">SM-Profile-Capture · Browser cookie capture</a></td></tr>
+<tr><td><a href="../../../../mac/Catalog/RisingFeedView.swift">mac/Catalog/RisingFeedView.swift</a></td><td><a href="../sm-022.html#sm-022">SM-022</a></td></tr>
+<tr><td><a href="../../../../mac/Catalog/SearchTermDashboardView.swift">mac/Catalog/SearchTermDashboardView.swift</a></td><td><a href="../sm-003.html#sm-003">SM-003</a> · <a href="../sm-004.html#sm-004">SM-004</a> · <a href="../sm-007.html#sm-007">SM-007</a> · <a href="../sm-008.html#sm-008">SM-008</a> · <a href="../sm-013.html#sm-013">SM-013</a> · <a href="../sm-018.html#sm-018">SM-018</a> · <a href="../sm-021.html#sm-021">SM-021</a> · <a href="../sm-032.html#sm-032">SM-032</a></td></tr>
+<tr><td><a href="../../../../mac/Catalog/SwissTheme.swift">mac/Catalog/SwissTheme.swift</a></td><td>Reusable controls and visual state</td></tr>
+<tr><td><a href="../../../../mac/Catalog/VideoCard.swift">mac/Catalog/VideoCard.swift</a></td><td><a href="../sm-033.html#sm-033">SM-033</a></td></tr>
+<tr><td><a href="../../../../mac/Catalog/VideoCreatorEngine.swift">mac/Catalog/VideoCreatorEngine.swift</a></td><td><a href="../sm-025.html#sm-025">SM-025</a> · <a href="../sm-026.html#sm-026">SM-026</a> · <a href="../sm-027.html#sm-027">SM-027</a> · <a href="../sm-028.html#sm-028">SM-028</a> · <a href="../sm-029.html#sm-029">SM-029</a></td></tr>
+<tr><td><a href="../../../../mac/Catalog/VideoCreatorView.swift">mac/Catalog/VideoCreatorView.swift</a></td><td><a href="../sm-025.html#sm-025">SM-025</a> · <a href="../sm-026.html#sm-026">SM-026</a> · <a href="../sm-027.html#sm-027">SM-027</a> · <a href="../sm-028.html#sm-028">SM-028</a> · <a href="../sm-029.html#sm-029">SM-029</a></td></tr>
+<tr><td><a href="../../../../mac/Catalog/VideoIntelligencePanels.swift">mac/Catalog/VideoIntelligencePanels.swift</a></td><td><a href="../sm-018.html#sm-018">SM-018</a></td></tr>
+<tr><td><a href="../../../../mac/Catalog/ViewMedian.swift">mac/Catalog/ViewMedian.swift</a></td><td>Metric calculation</td></tr>
+<tr><td><a href="../../../../mac/Catalog/YouTubeScraper.swift">mac/Catalog/YouTubeScraper.swift</a></td><td>Provider parsing and collection, reviewed at caller boundaries</td></tr>
+<tr><td><a href="../../../../mac/Catalog/generate_icon.swift">mac/Catalog/generate_icon.swift</a></td><td>Build utility excluded from the shipped app</td></tr>
+<tr><td><a href="../../../../mac/Playlist/Main.swift">mac/Playlist/Main.swift</a></td><td><a href="../sm-030.html#sm-030">SM-030</a></td></tr>
+<tr><td><a href="../../../../mac/Playlist/TikTokPlaylist.swift">mac/Playlist/TikTokPlaylist.swift</a></td><td><a href="../sm-030.html#sm-030">SM-030</a></td></tr>
+<tr><td><a href="../../../../mac/Shared/HashtagText.swift">mac/Shared/HashtagText.swift</a></td><td>Shared text parsing</td></tr>
+</tbody></table></div>
+<h2>Transition evidence</h2>
+<p>All current tables are source traces. The linked selectors below ran as part of the commands above. Credit extends only to their assertions. No proposed regression is marked passed. No persistent job or audit server is required.</p>
+<section id="sm-001">
+<h3><a href="../sm-001.html#sm-001">SM-001 · Catalog loading and foreground commands</a></h3>
+<p>An older successful read can publish after a later read fails, but cannot overwrite a later published success. Initial foreground ownership survives an independent reload.</p>
+<p>No defect established on traced paths · <a href="../../../../tests/unit/BatchRefreshAdmissionTests.swift#L54">testForegroundAdmissionDuringInitialReload</a> · <a href="../../../../tests/CatalogTests.swift#L1391">testPublicationOrderAndBatchFailures</a> · <a href="../../../../tests/CatalogMutationTests.swift#L842">testCommittedReloadFailure</a></p>
+<p>Request order protects publication against earlier replies. It cannot establish the database snapshot time across processes. A cancelled generic command has no general reconciliation guarantee.</p>
+</section>
+<section id="sm-002">
+<h3><a href="../sm-002.html#sm-002">SM-002 · Health check and quiet refresh</a></h3>
+<p>Readiness, supersession and saved topic revisions gate dispatch and the success timestamp.</p>
+<p>No defect established on traced paths · <a href="../../../../tests/unit/BatchRefreshCompletionTests.swift#L37">testBatchStartupReadiness</a> · <a href="../../../../tests/CatalogMutationTests.swift#L887">testQuietRefreshReplacement</a> · <a href="../../../../tests/unit/BatchRefreshCompletionTests.swift#L225">testBatchTopicRevisions</a> · <a href="../../../../tests/unit/BatchRefreshCompletionTests.swift#L198">testBatchRefreshPublication</a></p>
+<p>The fixtures control readiness and replacement. Live service availability and scheduler behavior across sleep are outside the checks.</p>
+</section>
+<section id="sm-003">
+<h3><a href="../sm-003.html#sm-003">SM-003 · Topic commands and navigation</a></h3>
+<p>Leaving and revisiting the same topic invalidates an earlier navigation request. Same-key writes retain their order.</p>
+<p>No defect established on traced paths · <a href="../../../../tests/CatalogMutationTests.swift#L1782">testDelayedTopicNavigation</a> · <a href="../../../../tests/CatalogMutationTests.swift#L1821">testTopicDeletionReferences</a> · <a href="../../../../tests/CatalogMutationTests.swift#L385">testOrderedTopicDeletion</a> · <a href="../../../../tests/unit/SavedTopicManagementTests.swift#L64">testCapturedTopicDeletion</a></p>
+<p>A failed request can leave an inert pending ID. No callback is scheduled to replay it. Confirmation uses the captured term. Native alert timing remains unverified.</p>
+</section>
+<section id="sm-004">
+<h3><a href="../sm-004.html#sm-004">SM-004 · Favorite changes</a></h3>
+<p>The isolated store probe distinguishes an acknowledged write from failed readback. The button was traced separately.</p>
+<p>Open <a href="../../../audits/state-machines/index.html#sm-f01">SM-F01</a> · No dedicated suite selector credited.</p>
+<p>SM-F01 is open. The probe exercises the store and mirrors the inspector error discard. Dashboard and Explorer catch errors but also lack a distinct saved-with-reload-failure result.</p>
+<p><a href="#probe">SQLite reproduction and fixture</a></p>
+</section>
+<section id="sm-005">
+<h3><a href="../sm-005.html#sm-005">SM-005 · Playlist import and selection downloads</a></h3>
+<p>Interrupted imports reconcile without navigation. Batch cases distinguish confirmed downloads, publication warnings and reload failure.</p>
+<p>No defect established on traced paths · <a href="../../../../tests/CatalogMutationTests.swift#L5298">testPlaylistImportPublication</a> · <a href="../../../../tests/CatalogMutationTests.swift#L5329">testPlaylistImportCancellation</a> · <a href="../../../../tests/CatalogMutationTests.swift#L5236">testPlaylistBatchOutcomes</a> · <a href="../../../../tests/CatalogMutationTests.swift#L5266">testPlaylistBatchCancellation</a></p>
+<p>Cancellation tests cover receipt and reload order. No live provider or interactive sheet was used. A missing acknowledgement needs reconciliation before assuming a retry is safe.</p>
+</section>
+<section id="sm-006">
+<h3><a href="../sm-006.html#sm-006">SM-006 · Manual batch refresh</a></h3>
+<p>Cancellation, ordinary step failure and successful completion have distinct totals and scheduling outcomes.</p>
+<p>No defect established on traced paths · <a href="../../../../tests/CatalogTests.swift#L1772">testBatchRefreshCancellation</a> · <a href="../../../../tests/CatalogMutationTests.swift#L810">testCommittedBatchCancellation</a> · <a href="../../../../tests/CatalogTests.swift#L1686">testBatchRefreshHappyPath</a> · <a href="../../../../tests/CatalogTests.swift#L1133">testCombinedRanksAndFailedRefresh</a></p>
+<p>Tests exercise partial counts and scheduling. Interactive sheet dismissal during a provider wait and restart mid-batch remain unverified.</p>
+</section>
+<section id="sm-007">
+<h3><a href="../sm-007.html#sm-007">SM-007 · Dashboard operation feedback</a></h3>
+<p>The checks cover saved stats counts and eligible targets. They do not switch the rendered dashboard during delivery.</p>
+<p>Open <a href="../../../audits/state-machines/index.html#sm-f04">SM-F04</a> · <a href="../../../../tests/CatalogMutationTests.swift#L3012">testStatSyncCommittedCounts</a> · <a href="../../../../tests/unit/DashboardCohortTests.swift#L126">testDashboardFollowerTargets</a></p>
+<p>SM-F04 is open. Existing checks concern counts and targets. They do not exercise changing tabs while a completion is pending.</p>
+</section>
+<section id="sm-008">
+<h3><a href="../sm-008.html#sm-008">SM-008 · Dashboard analysis and comment admission</a></h3>
+<p>The checks cover cancellation before tagging, download warnings and comment outcomes independently. Neither UI admission parity nor Stop visibility is asserted.</p>
+<p>Open <a href="../../../audits/state-machines/index.html#sm-f02">SM-F02</a>, <a href="../../../audits/state-machines/index.html#sm-f03">SM-F03</a> · <a href="../../../../tests/CatalogMutationTests.swift#L6885">testCreativeBatchCancellationBeforeSave</a> · <a href="../../../../tests/CatalogMutationTests.swift#L6643">testBatchDownloadWarnings</a> · <a href="../../../../tests/CatalogTests.swift#L2427">testRisingFeedBatchDeconAndOutreach</a> · <a href="../../../../tests/CatalogMutationTests.swift#L448">testCommentCollectionOutcomes</a></p>
+<p>SM-F02 and SM-F03 are open. The runner checks cover work ordering and some cancellation boundaries. Both rendered launch paths and empty rankings need interaction coverage. Sync Stats also gates asymmetrically. Intended overlap there is unresolved.</p>
+</section>
+<section id="sm-009">
+<h3><a href="../sm-009.html#sm-009">SM-009 · Explorer commands and import receipts</a></h3>
+<p>Existing tests distinguish full and partial counts, refused work during tracking and cancellation before dispatch. The temporary probe combines tracking with an already committed import.</p>
+<p>Open <a href="../../../audits/state-machines/index.html#sm-f05">SM-F05</a> · <a href="../../../../tests/CatalogMutationTests.swift#L2949">testExplorerImportAcknowledgements</a> · <a href="../../../../tests/CatalogMutationTests.swift#L2911">testExplorerTrackingAdmission</a> · <a href="../../../../tests/CatalogMutationTests.swift#L2878">testExplorerPrestartCancellation</a></p>
+<p>SM-F05 is open. The held CLI probe establishes the lost acknowledgement. Directly cancelling a returned task without cancelAll could also leave busy status, but no such production caller was identified.</p>
+<p><a href="#probe">SQLite reproduction and fixture</a></p>
+</section>
+<section id="sm-010">
+<h3><a href="../sm-010.html#sm-010">SM-010 · Explorer analysis</a></h3>
+<p>Replacement suppresses old analysis. A failed refresh can retain matching insights.</p>
+<p>No defect established on traced paths · <a href="../../../../tests/CatalogTests.swift#L1813">testNicheExplorerAnalysisCancellation</a> · <a href="../../../../tests/CatalogMutationTests.swift#L3631">testFailedSearchRefreshRetainsAnalysis</a> · <a href="../../../../tests/CatalogMutationTests.swift#L2772">testExplorerAnalysisInputChanges</a></p>
+<p>Task cancellation plus input comparison protects replacement paths. Direct cancellation of the returned handle without reset is a caller hazard with no traced UI producer.</p>
+</section>
+<section id="sm-011">
+<h3><a href="../sm-011.html#sm-011">SM-011 · Observation sheet</a></h3>
+<p>The tests distinguish write acknowledgement, publication warning and failed reload, and check the submitted observation session.</p>
+<p>No defect established on traced paths · <a href="../../../../tests/unit/ManualObservationTests.swift#L16">testManualObservationRefreshFailure</a> · <a href="../../../../tests/unit/ManualObservationTests.swift#L101">testManualObservationPublication</a> · <a href="../../../../tests/unit/ManualObservationTests.swift#L133">testManualObservationSessions</a></p>
+<p>The payload and store boundaries have tests. Native dismissal ordering and replay after a lost CLI reply remain unverified. Success leaves saving true until dismissal removes the visit.</p>
+</section>
+<section id="sm-012">
+<h3><a href="../sm-012.html#sm-012">SM-012 · Creator account sheet</a></h3>
+<p>Rejected commands retain editable input. The tests enter the draft directly and do not exercise the scheduling gap at the button.</p>
+<p>Follow-up check · <a href="../../../../tests/CatalogMutationTests.swift#L7478">testCreatorAccountFormRecovery</a> · <a href="../../../../tests/CatalogMutationTests.swift#L842">testCommittedReloadFailure</a></p>
+<p>Candidate only. The view launches Task before submit freezes the command. Cancel has no model close event. Test immediate Return then Cancel or edit before task entry in a mounted sheet. Delivery in that order is unproven.</p>
+</section>
+<section id="sm-013">
+<h3><a href="../sm-013.html#sm-013">SM-013 · Opportunity keywords</a></h3>
+<p>Rejected input stays editable. A previous topic completion cannot clear a replacement draft.</p>
+<p>No defect established on traced paths · <a href="../../../../tests/unit/OpportunityTriggerTests.swift#L6">testTriggerDraftRetry</a> · <a href="../../../../tests/unit/OpportunityTriggerTests.swift#L97">testTriggerTopicCompletion</a> · <a href="../../../../tests/unit/OpportunityTriggerTests.swift#L30">testTriggerWriteOutcomes</a> · <a href="../../../../tests/unit/OpportunityTriggerTests.swift#L80">testTriggerPhraseAdmission</a></p>
+<p>Tests cover topic replacement and rejection. No mounted stale binding delivery or recovery across process exit was exercised.</p>
+</section>
+<section id="sm-014">
+<h3><a href="../sm-014.html#sm-014">SM-014 · Creator notes and outreach stage</a></h3>
+<p>Byte-level acknowledgement and padding-only changes are checked across intervening saved values.</p>
+<p>No defect established on traced paths · <a href="../../../../tests/unit/CreatorOutreachNoteTests.swift#L24">testOutreachDraftExactSpelling</a> · <a href="../../../../tests/unit/CreatorOutreachNoteTests.swift#L73">testOutreachPaddingPreservesConcurrentNote</a> · <a href="../../../../tests/CatalogMutationTests.swift#L2041">testCreatorOutreachWrites</a></p>
+<p>No independent pending receipt lives in the header. Window busy disables the workspace. Verify native Return delivery around admission and navigation with a pending edit. Unsaved text has no restart guarantee.</p>
+</section>
+<section id="sm-015">
+<h3><a href="../sm-015.html#sm-015">SM-015 · Outreach message and contact</a></h3>
+<p>Tests check intervening edits, clipboard prerequisites and stale confirmation expiry.</p>
+<p>No defect established on traced paths · <a href="../../../../tests/CatalogMutationTests.swift#L319">testOutreachEdits</a> · <a href="../../../../tests/CatalogMutationTests.swift#L2070">testOutreachCopyPrerequisites</a> · <a href="../../../../tests/unit/OutreachPitchTests.swift#L46">testPitchCopyFeedback</a> · <a href="../../../../tests/CatalogMutationTests.swift#L2250">testOutreachCancellation</a></p>
+<p>Tests cover injected clipboard outcomes and refinement identity. A native clipboard write and an external conversation are separate from the CRM update. No external message delivery was tested.</p>
+</section>
+<section id="sm-016">
+<h3><a href="../sm-016.html#sm-016">SM-016 · Ad downloads</a></h3>
+<p>Cancelled batches suppress late row callbacks and new dispatch. Saved paths survive refresh warnings.</p>
+<p>No defect established on traced paths · <a href="../../../../tests/CatalogMutationTests.swift#L6337">testAdURLAdmissionAndRouting</a> · <a href="../../../../tests/CatalogMutationTests.swift#L6466">testCancelledAdDownloadEffects</a> · <a href="../../../../tests/CatalogMutationTests.swift#L6493">testAdDownloadReceipts</a></p>
+<p>No live provider download was exercised. Direct cancellation of a returned task could bypass cancel cleanup. Production teardown calls cancel instead.</p>
+</section>
+<section id="sm-017">
+<h3><a href="../sm-017.html#sm-017">SM-017 · Ad inspector tag edits</a></h3>
+<p>Tests distinguish changed and unchanged fields and preserve literal values.</p>
+<p>No defect established on traced paths · <a href="../../../../tests/CatalogMutationTests.swift#L5969">testAdTagFieldOwnership</a> · <a href="../../../../tests/CatalogMutationTests.swift#L5985">testAdTagNoChange</a> · <a href="../../../../tests/CatalogMutationTests.swift#L5996">testAdTagLiteralValues</a></p>
+<p>Field rebasing has coverage. Reappearance calls syncDrafts. Whether an unsubmitted edit can be lost on a transient native disappearance needs a mounted test.</p>
+</section>
+<section id="sm-018">
+<h3><a href="../sm-018.html#sm-018">SM-018 · Video inspector tools</a></h3>
+<p>A replaced selection rejects the old operation. Saved warnings and lesson-only retries have separate cases.</p>
+<p>No defect established on traced paths · <a href="../../../../tests/CatalogMutationTests.swift#L432">testCreativeToolSelection</a> · <a href="../../../../tests/CatalogMutationTests.swift#L6937">testCreativeSaveReceipts</a> · <a href="../../../../tests/CatalogMutationTests.swift#L473">testLessonPublicationRetry</a></p>
+<p>Replacing a selection drops presentation ownership. Verify native selection changes during an actual save. A discarded callback does not undo a write.</p>
+</section>
+<section id="sm-019">
+<h3><a href="../sm-019.html#sm-019">SM-019 · Creative brief generation and export</a></h3>
+<p>The checks distinguish provider expiry, rejected enhancement and document action outcomes.</p>
+<p>No defect established on traced paths · <a href="../../../../tests/unit/CreativeEvidenceTests.swift#L25">testBriefSettlement</a> · <a href="../../../../tests/unit/CreativeEvidenceTests.swift#L108">testBriefActions</a> · <a href="../../../../tests/unit/CreativeEvidenceTests.swift#L73">testBriefResponseChecks</a></p>
+<p>The deadline and action checks use controlled effects. Native save panel timing, clipboard behavior and a live model remain unverified.</p>
+</section>
+<section id="sm-020">
+<h3><a href="../sm-020.html#sm-020">SM-020 · Hook classification</a></h3>
+<p>An obsolete request cannot publish over a replacement. Deadline cases use a controlled provider.</p>
+<p>No defect established on traced paths · <a href="../../../../tests/CatalogMutationTests.swift#L1536">testHookPatternRefinementOwnership</a> · <a href="../../../../tests/unit/HookEvidenceTests.swift#L11">testHookDeadline</a></p>
+<p>Request and deadline checks are controlled. No live model or rapid native list recycling was exercised.</p>
+</section>
+<section id="sm-021">
+<h3><a href="../sm-021.html#sm-021">SM-021 · Hook Bank copy and export feedback</a></h3>
+<p>An earlier expiry cannot clear a later receipt. Feedback reflects the copy result.</p>
+<p>No defect established on traced paths · <a href="../../../../tests/CatalogMutationTests.swift#L5751">testHookBankFeedbackExpiry</a> · <a href="../../../../tests/CatalogMutationTests.swift#L5774">testHookBankCopyReceipt</a></p>
+<p>Tests distinguish repeated receipts. Native clipboard contention and file picker delivery remain unverified.</p>
+</section>
+<section id="sm-022">
+<h3><a href="../sm-022.html#sm-022">SM-022 · Rising Feed read position</a></h3>
+<p>Read cutoffs and topic navigation are checked against the originating scope.</p>
+<p>No defect established on traced paths · <a href="../../../../tests/CatalogMutationTests.swift#L1578">testRisingFeedReadScopes</a> · <a href="../../../../tests/unit/RisingEvidenceTests.swift#L65">testRisingTopicVisit</a></p>
+<p>Scope and cutoff examples passed. No concurrent cross-process preference write or system clock change was simulated.</p>
+</section>
+<section id="sm-023">
+<h3><a href="../sm-023.html#sm-023">SM-023 · Connection settings</a></h3>
+<p>The checks exercise overrides, settings edits and endpoint health with controlled dependencies.</p>
+<p>No defect established on traced paths · <a href="../../../../tests/CatalogMutationTests.swift#L3092">testFirecrawlOverrideEdits</a> · <a href="../../../../tests/CatalogMutationTests.swift#L3121">testFirecrawlCredentialEdits</a> · <a href="../../../../tests/CatalogMutationTests.swift#L3232">testFirecrawlEndpointHealth</a></p>
+<p>Tests use isolated inputs. No live endpoint or crash between file and defaults changes was checked.</p>
+</section>
+<section id="sm-024">
+<h3><a href="../sm-024.html#sm-024">SM-024 · Research profile edits</a></h3>
+<p>The checks distinguish stale profile changes, unavailable selections, failed creation and deletion preparation.</p>
+<p>No defect established on traced paths · <a href="../../../../tests/unit/ResearchProfileManagementTests.swift#L23">testUnreadableProfileListRetainsDraft</a> · <a href="../../../../tests/unit/ResearchProfileManagementTests.swift#L46">testProfileCommandsUseCurrentRecord</a> · <a href="../../../../tests/unit/ResearchProfileManagementTests.swift#L84">testProfileDeletionPreparesAllChanges</a> · <a href="../../../../tests/unit/ResearchProfileManagementTests.swift#L113">testMenuRejectsUnavailableProfile</a></p>
+<p>Store tests cover stale edits and rejected selections. There is no cross-store crash guarantee. Browser callbacks are documented under SM-Profile-Capture.</p>
+</section>
+<section id="sm-025">
+<h3><a href="../sm-025.html#sm-025">SM-025 · Video Creator commands and draft</a></h3>
+<p>Tests hold draft-dependent work across edits, replace panel visits and observe coalesced draft saves.</p>
+<p>No defect established on traced paths · <a href="../../../../tests/unit/VideoCreatorEditorTests.swift#L38">testDraftEditAdmission</a> · <a href="../../../../tests/unit/VideoCreatorEditorTests.swift#L69">testDraftFieldSaves</a> · <a href="../../../../tests/unit/VideoCreatorEditorTests.swift#L270">testSourceChoiceLifetime</a> · <a href="../../../../tests/CatalogMutationTests.swift#L4599">testSeedDraftPublication</a> · <a href="../../../../tests/unit/VideoCreatorEditorTests.swift#L215">testCreatorOperationOwnership</a></p>
+<p>Tests cover delayed actions and obsolete panel replies. Native panel delivery and process exit during a pending defaults save remain unverified. Only the saved draft can be restored.</p>
+</section>
+<section id="sm-026">
+<h3><a href="../sm-026.html#sm-026">SM-026 · Speech synchronization</a></h3>
+<p>Tests exercise first settlement, playable intervals, missing permission, provider failure and silence.</p>
+<p>No defect established on traced paths · <a href="../../../../tests/unit/VideoCreatorEditorTests.swift#L102">testSpeechWait</a> · <a href="../../../../tests/unit/VideoCreatorEditorTests.swift#L147">testPlayableSpeech</a> · <a href="../../../../tests/unit/VideoCreatorEditorTests.swift#L178">testSpeechFailures</a></p>
+<p>Injected callbacks distinguish silence, provider failure and cancellation. Local settlement cannot establish when the OS stops work or dismisses a permission prompt.</p>
+</section>
+<section id="sm-027">
+<h3><a href="../sm-027.html#sm-027">SM-027 · Preview preparation</a></h3>
+<p>Tests hold overlapping stages, check file ownership and reject obsolete preparation results.</p>
+<p>Follow-up check · <a href="../../../../tests/unit/VideoCreatorOutputTests.swift#L132">testPreviewPreparation</a> · <a href="../../../../tests/unit/VideoCreatorOutputTests.swift#L173">testPreviewFileOwnership</a> · <a href="../../../../tests/CatalogMutationTests.swift#L4742">testPendingBeatPublication</a></p>
+<p>Candidate only. Direct task cancellation without replacement or finishEditing can skip clearing preparation. No production caller was found doing this. Source changes between edits are not watched.</p>
+</section>
+<section id="sm-028">
+<h3><a href="../sm-028.html#sm-028">SM-028 · WebKit preview transport</a></h3>
+<p>Tests exercise current and stale document delivery, media failure and recovery in local WebKit or controlled player fixtures.</p>
+<p>No defect established on traced paths · <a href="../../../../tests/CatalogMutationTests.swift#L4368">testStagePlaybackOwnership</a> · <a href="../../../../tests/unit/VideoCreatorOutputTests.swift#L69">testPreviewFailureRecovery</a> · <a href="../../../../tests/unit/VideoCreatorOutputTests.swift#L22">testPlayerFailureOwnership</a></p>
+<p>Local WebKit and controlled messages cover recovery and obsolete delivery. Real process death, audible output and physical transport gestures remain unverified.</p>
+</section>
+<section id="sm-029">
+<h3><a href="../sm-029.html#sm-029">SM-029 · Project export and MP4 publication</a></h3>
+<p>Tests check replacement of submitted content, cancellation and refusal to publish an invalid artifact.</p>
+<p>No defect established on traced paths · <a href="../../../../tests/unit/VideoCreatorOutputTests.swift#L217">testRenderSnapshotIdentity</a> · <a href="../../../../tests/CatalogMutationTests.swift#L932">testRenderCancellationBoundaries</a> · <a href="../../../../tests/CatalogMutationTests.swift#L5060">testRenderArtifactAdmission</a> · <a href="../../../../tests/CatalogMutationTests.swift#L4981">testRenderPreparation</a></p>
+<p>Fixture executables exercise admission and replacement. No live HyperFrames render ran. Arbitrary external asset edits and crash recovery are outside these checks.</p>
+</section>
+<section id="sm-030">
+<h3><a href="../sm-030.html#sm-030">SM-030 · Playlist helper invocation</a></h3>
+<p>Fixture transport supplies listing and caption variants. The probe also checks a local movie.</p>
+<p>No defect established on traced paths · <a href="../../../../tests/PlaylistProbe.swift">PlaylistProbe.main</a></p>
+<p>The protocol fixture checks pagination, selection, subtitle fallback and media validation. No live service, indefinite distinct cursor stream or interrupted filesystem publication was tested. Link identity follows VO-PLAYLIST-001.</p>
+</section>
+<section id="sm-031">
+<h3><a href="../sm-031.html#sm-031">SM-031 · Command palette handoff</a></h3>
+<p>The tests check result selection and search. Parent dismissal and pending sheet consumption are source traces.</p>
+<p>Follow-up check · <a href="../../../../tests/CatalogMutationTests.swift#L1718">testCommandPaletteSelection</a> · <a href="../../../../tests/CatalogMutationTests.swift#L1735">testCommandPaletteSearch</a></p>
+<p>Candidate only. The palette requests dismissal before calling onSelect. The parent relies on onDismiss arriving later. Exercise Return twice, Escape and immediate reopen in a hosted window before concluding that delivery can be missed or duplicated.</p>
+</section>
+<section id="sm-032">
+<h3><a href="../sm-032.html#sm-032">SM-032 · Inline movie preview</a></h3>
+<p>No executed check is credited for same-path replacement or native teardown.</p>
+<p>Follow-up check · No dedicated suite selector credited.</p>
+<p>Source only. Candidate for a mounted check if a movie is replaced at the same path. No file revision is observed here. Actual AVPlayer reuse of old bytes is unverified.</p>
+</section>
+<section id="sm-033">
+<h3><a href="../sm-033.html#sm-033">SM-033 · Gallery cover loading</a></h3>
+<p>No executed check is credited for a cover load crossing view reuse.</p>
+<p>Follow-up check · No dedicated suite selector credited.</p>
+<p>Source only. Test a delayed old load across row reuse and an in-place replacement with unchanged key. The task has no explicit file watcher.</p>
+</section>
+<section id="sm-profile-capture">
+<h3><a href="../../Research%20profile%20sign-in.html#sm-profile-capture">SM-Profile-Capture · Browser cookie capture</a></h3>
+<p>Reused the existing one-shot capture contract. testWebKitCookieCaptureHandoff and testProfileCommandsUseCurrentRecord ran in the passing suite. The transition trace follows LoginCookieCapture.begin, finish and close through the coordinator and manager. No live provider or crash between file and preferences publication was exercised.</p>
+</section>
+</main></body></html>

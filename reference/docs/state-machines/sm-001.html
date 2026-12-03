@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SM-001 · Catalog loading and foreground commands</title><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<h1>SM-001 · Catalog loading and foreground commands</h1>
+<nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a></nav>
+<section id="sm-001">
+<h2>SM-001 · Catalog loading and foreground commands</h2>
+<p><strong>No defect established on traced paths</strong> · Source trace at aa1ab04</p>
+<p>CatalogStore lives with the window. The last published library, foreground task and quiet activity are independent. A foreground label takes precedence. The detached CLI owns execution and SQLite owns the write.</p>
+<figure><img src="diagrams/sm-001.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<details><summary>Mermaid source</summary><pre>stateDiagram-v2
+    [*] --&gt; Available
+    Available --&gt; Busy : open or run
+    Busy --&gt; Reading : write acknowledged
+    Busy --&gt; Reading : read only
+    Reading --&gt; Available : reply
+    Busy --&gt; Available : command throws</pre></details>
+<h2>Transitions</h2>
+<p>Names describe observable phases. Independent tasks can remain active when the selected operation settles. Each row is traced in <a href="../../../mac/Catalog/CatalogStore.swift#L98">CatalogStore.swift 98</a> · <a href="../../../mac/Catalog/CatalogStore.swift#L150">CatalogStore.swift 150</a> · <a href="../../../mac/Catalog/CatalogStore.swift#L187">CatalogStore.swift 187</a> · <a href="../../../mac/Catalog/CatalogStore.swift#L243">CatalogStore.swift 243</a> · <a href="../../../mac/Catalog/CatalogApp.swift#L255">CatalogApp.swift 255</a> · <a href="../../../mac/Catalog/Library.swift#L1180">Library.swift 1180</a>.</p>
+<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
+<tr><td>Available</td><td>open or run</td><td>Busy</td><td>Reject a second foreground request. Show initial loading until the first publication, otherwise a busy label.</td></tr>
+<tr><td>Busy</td><td>write acknowledged</td><td>Reading</td><td>Carry publication warnings. Reload independently of caller cancellation after a confirmed generic change.</td></tr>
+<tr><td>Busy</td><td>read only</td><td>Reading</td><td>Import legacy topic preferences if present. Fetch and decode one library.</td></tr>
+<tr><td>Reading</td><td>reply</td><td>Available</td><td>Publish only above the last successful revision. A failed refresh preserves the prior library. Invoke the completion only on successful reload.</td></tr>
+<tr><td>Busy</td><td>command throws</td><td>Available</td><td>Release the slot in defer. Surface ordinary failures. Generic CancellationError is silent. Reload before relying on an uncertain write.</td></tr>
+</tbody></table></div>
+<h2>Evidence and limits</h2>
+<p>Request order protects publication against earlier replies. It cannot establish the database snapshot time across processes. A cancelled generic command has no general reconciliation guarantee.</p>
+<p><a href="../../../tests/unit/BatchRefreshAdmissionTests.swift#L54">testForegroundAdmissionDuringInitialReload</a> · <a href="../../../tests/CatalogTests.swift#L1391">testPublicationOrderAndBatchFailures</a> · <a href="../../../tests/CatalogMutationTests.swift#L842">testCommittedReloadFailure</a></p>
+<p><a href="evidence/2026-12-03.html#sm-001">Execution record</a> distinguishes executed checks from source-only edges.</p>
+<p>Related contracts · <a href="sm-002.html#sm-002">SM-002 · Health check and quiet refresh</a> · <a href="sm-003.html#sm-003">SM-003 · Topic commands and navigation</a> · <a href="sm-004.html#sm-004">SM-004 · Favorite changes</a> · <a href="sm-005.html#sm-005">SM-005 · Playlist import and selection downloads</a></p>
+</section>
+</main></body></html>

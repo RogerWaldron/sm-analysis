@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SM-025 · Video Creator commands and draft</title><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<h1>SM-025 · Video Creator commands and draft</h1>
+<nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a></nav>
+<section id="sm-025">
+<h2>SM-025 · Video Creator commands and draft</h2>
+<p><strong>No defect established on traced paths</strong> · Source trace at aa1ab04</p>
+<p>The editor owns a continuous draft, coalesced saves, a single active operation token and an independent source panel token. A parent seed is consumed before its initial board is saved and refinement begins.</p>
+<figure><img src="diagrams/sm-025.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<details><summary>Mermaid source</summary><pre>stateDiagram-v2
+    [*] --&gt; Editing
+    Editing --&gt; Working : start
+    Working --&gt; Editing : dependent edit
+    Working --&gt; Editing : current reply
+    Editing --&gt; Editing : field or panel
+    Editing --&gt; Away : leave
+    Working --&gt; Away : leave
+    Away --&gt; Editing : return
+    Working --&gt; Working : incoming seed</pre></details>
+<h2>Transitions</h2>
+<p>Names describe observable phases. Independent tasks can remain active when the selected operation settles. Each row is traced in <a href="../../../mac/Catalog/VideoCreatorView.swift#L270">VideoCreatorView.swift 270</a> · <a href="../../../mac/Catalog/VideoCreatorView.swift#L316">VideoCreatorView.swift 316</a> · <a href="../../../mac/Catalog/VideoCreatorView.swift#L721">VideoCreatorView.swift 721</a> · <a href="../../../mac/Catalog/VideoCreatorView.swift#L1244">VideoCreatorView.swift 1244</a> · <a href="../../../mac/Catalog/VideoCreatorView.swift#L1289">VideoCreatorView.swift 1289</a> · <a href="../../../mac/Catalog/VideoCreatorView.swift#L1339">VideoCreatorView.swift 1339</a> · <a href="../../../mac/Catalog/VideoCreatorEngine.swift#L2094">VideoCreatorEngine.swift 2094</a>.</p>
+<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
+<tr><td>Editing</td><td>start</td><td>Working</td><td>Reject competing ordinary commands. Freeze inputs and issue a fresh UUID. Incoming seeds explicitly permit replacement.</td></tr>
+<tr><td>Working</td><td>dependent edit</td><td>Editing</td><td>Cancel draft-dependent work on a real edit. An independent export stays working.</td></tr>
+<tr><td>Working</td><td>current reply</td><td>Editing</td><td>Only the current token releases the slot. Apply generated content only while its inputs remain current. Keep failures or artifact receipts separately from preview warnings.</td></tr>
+<tr><td>Editing</td><td>field or panel</td><td>Editing</td><td>Coalesce text saves. Consume the matching panel token once. A stale or cancelled choice cannot attach a file.</td></tr>
+<tr><td>Editing</td><td>leave</td><td>Away</td><td>Retire panel and pending tasks, flush pending staging, pause transport and persist the draft.</td></tr>
+<tr><td>Working</td><td>leave</td><td>Away</td><td>Also revoke operation ownership. Published files can survive cancellation.</td></tr>
+<tr><td>Away</td><td>return</td><td>Editing</td><td>Consume an incoming seed or restore available draft state. Prepare missing preview when required.</td></tr>
+<tr><td>Working</td><td>incoming seed</td><td>Working</td><td>Replace the operation and invalidate the old token.</td></tr>
+</tbody></table></div>
+<h2>Evidence and limits</h2>
+<p>Tests cover delayed actions and obsolete panel replies. Native panel delivery and process exit during a pending defaults save remain unverified. Only the saved draft can be restored.</p>
+<p><a href="../../../tests/unit/VideoCreatorEditorTests.swift#L38">testDraftEditAdmission</a> · <a href="../../../tests/unit/VideoCreatorEditorTests.swift#L69">testDraftFieldSaves</a> · <a href="../../../tests/unit/VideoCreatorEditorTests.swift#L270">testSourceChoiceLifetime</a> · <a href="../../../tests/CatalogMutationTests.swift#L4599">testSeedDraftPublication</a> · <a href="../../../tests/unit/VideoCreatorEditorTests.swift#L215">testCreatorOperationOwnership</a></p>
+<p><a href="evidence/2026-12-03.html#sm-025">Execution record</a> distinguishes executed checks from source-only edges.</p>
+<p>Related contracts · <a href="sm-026.html#sm-026">SM-026 · Speech synchronization</a> · <a href="sm-027.html#sm-027">SM-027 · Preview preparation</a> · <a href="sm-029.html#sm-029">SM-029 · Project export and MP4 publication</a></p>
+</section>
+</main></body></html>

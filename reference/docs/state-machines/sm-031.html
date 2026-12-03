@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SM-031 · Command palette handoff</title><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<h1>SM-031 · Command palette handoff</h1>
+<nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a></nav>
+<section id="sm-031">
+<h2>SM-031 · Command palette handoff</h2>
+<p><strong>Follow-up check</strong> · Source trace at aa1ab04</p>
+<p>The window owns activeSheet and one pendingSheet. The palette holds local query and selection. A route acts immediately. Batch Refresh waits for the dismissal callback.</p>
+<figure><img src="diagrams/sm-031.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<details><summary>Mermaid source</summary><pre>stateDiagram-v2
+    [*] --&gt; Window
+    Window --&gt; Palette : open
+    Palette --&gt; Window : route choice
+    Palette --&gt; Pending : batch choice
+    Pending --&gt; Batch : dismiss callback
+    Palette --&gt; Window : escape
+    Batch --&gt; Window : close</pre></details>
+<h2>Transitions</h2>
+<p>Names describe observable phases. Independent tasks can remain active when the selected operation settles. Each row is traced in <a href="../../../mac/Catalog/CommandPaletteSheet.swift#L140">CommandPaletteSheet.swift 140</a> · <a href="../../../mac/Catalog/CatalogApp.swift#L263">CatalogApp.swift 263</a> · <a href="../../../mac/Catalog/CatalogApp.swift#L339">CatalogApp.swift 339</a>.</p>
+<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
+<tr><td>Window</td><td>open</td><td>Palette</td><td>Start a sheet visit. Query changes reset the selected ID. Resolve selection against current results.</td></tr>
+<tr><td>Palette</td><td>route choice</td><td>Window</td><td>Request dismissal and deliver navigation. An empty result has no destination.</td></tr>
+<tr><td>Palette</td><td>batch choice</td><td>Pending</td><td>Request dismissal and set the pending batch sheet in the receiver.</td></tr>
+<tr><td>Pending</td><td>dismiss callback</td><td>Batch</td><td>Clear pending before assigning activeSheet. The consumed handoff does not reopen the palette.</td></tr>
+<tr><td>Palette</td><td>escape</td><td>Window</td><td>Dismiss without a destination.</td></tr>
+<tr><td>Batch</td><td>close</td><td>Window</td><td>End this sheet. A subsequent palette visit starts fresh.</td></tr>
+</tbody></table></div>
+<h2>Evidence and limits</h2>
+<p>Candidate only. The palette requests dismissal before calling onSelect. The parent relies on onDismiss arriving later. Exercise Return twice, Escape and immediate reopen in a hosted window before concluding that delivery can be missed or duplicated.</p>
+<p><a href="../../../tests/CatalogMutationTests.swift#L1718">testCommandPaletteSelection</a> · <a href="../../../tests/CatalogMutationTests.swift#L1735">testCommandPaletteSearch</a></p>
+<p><a href="evidence/2026-12-03.html#sm-031">Execution record</a> distinguishes executed checks from source-only edges.</p>
+<p>Related contracts · <a href="sm-003.html#sm-003">SM-003 · Topic commands and navigation</a> · <a href="sm-006.html#sm-006">SM-006 · Manual batch refresh</a></p>
+</section>
+</main></body></html>

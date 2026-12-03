@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SM-010 · Explorer analysis</title><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<h1>SM-010 · Explorer analysis</h1>
+<nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a></nav>
+<section id="sm-010">
+<h2>SM-010 · Explorer analysis</h2>
+<p><strong>No defect established on traced paths</strong> · Source trace at aa1ab04</p>
+<p>The coordinator owns a separate analysis task and input snapshot. Search, scope and displayed evidence determine which insights may appear. It is a recurring read with no durable write.</p>
+<figure><img src="diagrams/sm-010.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<details><summary>Mermaid source</summary><pre>stateDiagram-v2
+    [*] --&gt; Idle
+    Idle --&gt; Computing : analyze
+    Computing --&gt; Computing : replace
+    Computing --&gt; Ready : current reply
+    Ready --&gt; Computing : refresh same input
+    Ready --&gt; Idle : input invalidated
+    Computing --&gt; Idle : reset or leave</pre></details>
+<h2>Transitions</h2>
+<p>Names describe observable phases. Independent tasks can remain active when the selected operation settles. Each row is traced in <a href="../../../mac/Catalog/NicheExplorer.swift#L1048">NicheExplorer.swift 1048</a> · <a href="../../../mac/Catalog/NicheExplorer.swift#L1147">NicheExplorer.swift 1147</a> · <a href="../../../mac/Catalog/NicheExplorer.swift#L1163">NicheExplorer.swift 1163</a> · <a href="../../../mac/Catalog/NicheExplorer.swift#L1387">NicheExplorer.swift 1387</a> · <a href="../../../mac/Catalog/NicheExplorer.swift#L1455">NicheExplorer.swift 1455</a>.</p>
+<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
+<tr><td>Idle</td><td>analyze</td><td>Computing</td><td>Capture response and content scope. Start the analyzer.</td></tr>
+<tr><td>Computing</td><td>replace</td><td>Computing</td><td>Cancel prior work. Carry previous insights only for equal input.</td></tr>
+<tr><td>Computing</td><td>current reply</td><td>Ready</td><td>Suppress cancelled replies. Render only against matching input.</td></tr>
+<tr><td>Ready</td><td>refresh same input</td><td>Computing</td><td>Keep prior insights while recomputing. Failed search alone need not erase them.</td></tr>
+<tr><td>Ready</td><td>input invalidated</td><td>Idle</td><td>Clear cached state and cancel the old analysis.</td></tr>
+<tr><td>Computing</td><td>reset or leave</td><td>Idle</td><td>Cancel and clear the owner. Late replies have no effect.</td></tr>
+</tbody></table></div>
+<h2>Evidence and limits</h2>
+<p>Task cancellation plus input comparison protects replacement paths. Direct cancellation of the returned handle without reset is a caller hazard with no traced UI producer.</p>
+<p><a href="../../../tests/CatalogTests.swift#L1813">testNicheExplorerAnalysisCancellation</a> · <a href="../../../tests/CatalogMutationTests.swift#L3631">testFailedSearchRefreshRetainsAnalysis</a> · <a href="../../../tests/CatalogMutationTests.swift#L2772">testExplorerAnalysisInputChanges</a></p>
+<p><a href="evidence/2026-12-03.html#sm-010">Execution record</a> distinguishes executed checks from source-only edges.</p>
+<p>Related contracts · <a href="sm-009.html#sm-009">SM-009 · Explorer commands and import receipts</a></p>
+</section>
+</main></body></html>

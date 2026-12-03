@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SM-011 · Observation sheet</title><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<h1>SM-011 · Observation sheet</h1>
+<nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a></nav>
+<section id="sm-011">
+<h2>SM-011 · Observation sheet</h2>
+<p><strong>No defect established on traced paths</strong> · Source trace at aa1ab04</p>
+<p>One form visit holds a draft, saving flag and local error. The parent supplies the selected video or account and passes encoded data to the store. A fresh sheet creates a new draft.</p>
+<figure><img src="diagrams/sm-011.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<details><summary>Mermaid source</summary><pre>stateDiagram-v2
+    [*] --&gt; Editing
+    Editing --&gt; Editing : invalid submission
+    Editing --&gt; Saving : valid submission
+    Saving --&gt; Editing : write throws
+    Saving --&gt; Closed : acknowledged
+    Editing --&gt; Closed : cancel</pre></details>
+<h2>Transitions</h2>
+<p>Names describe observable phases. Independent tasks can remain active when the selected operation settles. Each row is traced in <a href="../../../mac/Catalog/ObservationForm.swift#L82">ObservationForm.swift 82</a> · <a href="../../../mac/Catalog/ObservationForm.swift#L186">ObservationForm.swift 186</a> · <a href="../../../mac/Catalog/ObservationForm.swift#L194">ObservationForm.swift 194</a> · <a href="../../../mac/Catalog/CatalogApp.swift#L321">CatalogApp.swift 321</a> · <a href="../../../mac/Catalog/CatalogStore.swift#L975">CatalogStore.swift 975</a> · <a href="../../../mac/Catalog/CatalogStore.swift#L243">CatalogStore.swift 243</a>.</p>
+<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
+<tr><td>Editing</td><td>invalid submission</td><td>Editing</td><td>Validate timestamp, optional posting date, counts and encoding. Keep the first diagnostic. No command runs.</td></tr>
+<tr><td>Editing</td><td>valid submission</td><td>Saving</td><td>Freeze encoded bytes before launching one write. Block further submission and interactive dismissal.</td></tr>
+<tr><td>Saving</td><td>write throws</td><td>Editing</td><td>Keep input, report the failure and permit explicit retry. Reconcile uncertain writes before assuming absence.</td></tr>
+<tr><td>Saving</td><td>acknowledged</td><td>Closed</td><td>Attempt reload, prune on success and retain publication or reload warnings in the store. Dismiss even when refresh fails.</td></tr>
+<tr><td>Editing</td><td>cancel</td><td>Closed</td><td>Dismiss without a write. No handoff reopens the visit.</td></tr>
+</tbody></table></div>
+<h2>Evidence and limits</h2>
+<p>The payload and store boundaries have tests. Native dismissal ordering and replay after a lost CLI reply remain unverified. Success leaves saving true until dismissal removes the visit.</p>
+<p><a href="../../../tests/unit/ManualObservationTests.swift#L16">testManualObservationRefreshFailure</a> · <a href="../../../tests/unit/ManualObservationTests.swift#L101">testManualObservationPublication</a> · <a href="../../../tests/unit/ManualObservationTests.swift#L133">testManualObservationSessions</a></p>
+<p><a href="evidence/2026-12-03.html#sm-011">Execution record</a> distinguishes executed checks from source-only edges.</p>
+<p>Related contracts · <a href="sm-001.html#sm-001">SM-001 · Catalog loading and foreground commands</a></p>
+</section>
+</main></body></html>

@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SM-028 · WebKit preview transport</title><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<h1>SM-028 · WebKit preview transport</h1>
+<nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a></nav>
+<section id="sm-028">
+<h2>SM-028 · WebKit preview transport</h2>
+<p><strong>No defect established on traced paths</strong> · Source trace at aa1ab04</p>
+<p>HyperframesStageController binds a web view, navigation and document UUID. The generated player owns playback time. Readiness, mute and playhead are separate projections.</p>
+<figure><img src="diagrams/sm-028.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<details><summary>Mermaid source</summary><pre>stateDiagram-v2
+    [*] --&gt; Detached
+    Detached --&gt; Loading : load
+    Loading --&gt; Ready : matching initialization
+    Loading --&gt; Failed : failure
+    Ready --&gt; Ready : command or message
+    Ready --&gt; Failed : media error or termination
+    Failed --&gt; Loading : retry with fresh stage
+    Ready --&gt; Detached : detach
+    Loading --&gt; Detached : detach
+    Failed --&gt; Detached : detach</pre></details>
+<h2>Transitions</h2>
+<p>Names describe observable phases. Independent tasks can remain active when the selected operation settles. Each row is traced in <a href="../../../mac/Catalog/VideoCreatorView.swift#L24">VideoCreatorView.swift 24</a> · <a href="../../../mac/Catalog/VideoCreatorView.swift#L41">VideoCreatorView.swift 41</a> · <a href="../../../mac/Catalog/VideoCreatorView.swift#L78">VideoCreatorView.swift 78</a> · <a href="../../../mac/Catalog/VideoCreatorView.swift#L105">VideoCreatorView.swift 105</a> · <a href="../../../mac/Catalog/VideoCreatorView.swift#L156">VideoCreatorView.swift 156</a> · <a href="../../../mac/Catalog/VideoCreatorView.swift#L698">VideoCreatorView.swift 698</a> · <a href="../../../mac/Catalog/VideoCreatorEngine.swift#L1460">VideoCreatorEngine.swift 1460</a>.</p>
+<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
+<tr><td>Detached</td><td>load</td><td>Loading</td><td>Install a fresh document, hold its stage and choose reset or bounded restored time. Ignore a duplicate revision on the same view.</td></tr>
+<tr><td>Loading</td><td>matching initialization</td><td>Ready</td><td>Require the current navigation, then current view and document on the script reply. Restore mute and seek.</td></tr>
+<tr><td>Loading</td><td>failure</td><td>Failed</td><td>Report matching load or initialization failure. Invalidate document messages and disable transport.</td></tr>
+<tr><td>Ready</td><td>command or message</td><td>Ready</td><td>Gate controls on readiness. Require current main frame, sender, UUID and finite time. Clamp progress. Ignore obsolete messages.</td></tr>
+<tr><td>Ready</td><td>media error or termination</td><td>Failed</td><td>Stop reporting play and readiness. Retire the document.</td></tr>
+<tr><td>Failed</td><td>retry with fresh stage</td><td>Loading</td><td>Load a new revision and clear the diagnostic.</td></tr>
+<tr><td>Ready</td><td>detach</td><td>Detached</td><td>Only the attached view can release the stage and clear readiness. Dismantle removes the handler.</td></tr>
+<tr><td>Loading</td><td>detach</td><td>Detached</td><td>Ignore later navigation and initialization replies from that view.</td></tr>
+<tr><td>Failed</td><td>detach</td><td>Detached</td><td>Clear the detached view’s failure. An independent staging error may remain.</td></tr>
+</tbody></table></div>
+<h2>Evidence and limits</h2>
+<p>Local WebKit and controlled messages cover recovery and obsolete delivery. Real process death, audible output and physical transport gestures remain unverified.</p>
+<p><a href="../../../tests/CatalogMutationTests.swift#L4368">testStagePlaybackOwnership</a> · <a href="../../../tests/unit/VideoCreatorOutputTests.swift#L69">testPreviewFailureRecovery</a> · <a href="../../../tests/unit/VideoCreatorOutputTests.swift#L22">testPlayerFailureOwnership</a></p>
+<p><a href="evidence/2026-12-03.html#sm-028">Execution record</a> distinguishes executed checks from source-only edges.</p>
+<p>Related contracts · <a href="sm-027.html#sm-027">SM-027 · Preview preparation</a></p>
+</section>
+</main></body></html>

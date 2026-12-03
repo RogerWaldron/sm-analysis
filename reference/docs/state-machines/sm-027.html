@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SM-027 · Preview preparation</title><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<h1>SM-027 · Preview preparation</h1>
+<nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a></nav>
+<section id="sm-027">
+<h2>SM-027 · Preview preparation</h2>
+<p><strong>Follow-up check</strong> · Source trace at aa1ab04</p>
+<p>The editor debounces beat changes and owns one preparation task. A staged object retains a unique directory. The WebKit controller separately retains the loaded snapshot.</p>
+<figure><img src="diagrams/sm-027.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<details><summary>Mermaid source</summary><pre>stateDiagram-v2
+    [*] --&gt; Empty
+    Empty --&gt; Preparing : stage
+    Preparing --&gt; Preparing : replace
+    Preparing --&gt; Staged : current success
+    Preparing --&gt; Failed : current failure
+    Failed --&gt; Preparing : retry
+    Staged --&gt; Preparing : new revision
+    Preparing --&gt; Empty : leave</pre></details>
+<h2>Transitions</h2>
+<p>Names describe observable phases. Independent tasks can remain active when the selected operation settles. Each row is traced in <a href="../../../mac/Catalog/VideoCreatorView.swift#L235">VideoCreatorView.swift 235</a> · <a href="../../../mac/Catalog/VideoCreatorView.swift#L343">VideoCreatorView.swift 343</a> · <a href="../../../mac/Catalog/VideoCreatorView.swift#L381">VideoCreatorView.swift 381</a> · <a href="../../../mac/Catalog/VideoCreatorView.swift#L1244">VideoCreatorView.swift 1244</a> · <a href="../../../mac/Catalog/VideoCreatorView.swift#L1339">VideoCreatorView.swift 1339</a> · <a href="../../../mac/Catalog/VideoCreatorEngine.swift#L2112">VideoCreatorEngine.swift 2112</a> · <a href="../../../mac/Catalog/VideoCreatorEngine.swift#L2163">VideoCreatorEngine.swift 2163</a> · <a href="../../../mac/Catalog/VideoCreatorEngine.swift#L2178">VideoCreatorEngine.swift 2178</a>.</p>
+<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
+<tr><td>Empty</td><td>stage</td><td>Preparing</td><td>Cancel the previous task. Clear preview and preparation warning. Snapshot media or reuse unchanged local footage.</td></tr>
+<tr><td>Preparing</td><td>replace</td><td>Preparing</td><td>Ignore obsolete success and failure. An already running copy may finish.</td></tr>
+<tr><td>Preparing</td><td>current success</td><td>Staged</td><td>Install the stage and clear the task. Give the snapshot to the web view.</td></tr>
+<tr><td>Preparing</td><td>current failure</td><td>Failed</td><td>Clear preparation and show an independent warning. Keep operation receipts.</td></tr>
+<tr><td>Failed</td><td>retry</td><td>Preparing</td><td>Stage the current storyboard again.</td></tr>
+<tr><td>Staged</td><td>new revision</td><td>Preparing</td><td>Release the previous reference. Cleanup waits for the last owner.</td></tr>
+<tr><td>Preparing</td><td>leave</td><td>Empty</td><td>Cancel and clear preparation. Reappearance can restage the saved board.</td></tr>
+</tbody></table></div>
+<h2>Evidence and limits</h2>
+<p>Candidate only. Direct task cancellation without replacement or finishEditing can skip clearing preparation. No production caller was found doing this. Source changes between edits are not watched.</p>
+<p><a href="../../../tests/unit/VideoCreatorOutputTests.swift#L132">testPreviewPreparation</a> · <a href="../../../tests/unit/VideoCreatorOutputTests.swift#L173">testPreviewFileOwnership</a> · <a href="../../../tests/CatalogMutationTests.swift#L4742">testPendingBeatPublication</a></p>
+<p><a href="evidence/2026-12-03.html#sm-027">Execution record</a> distinguishes executed checks from source-only edges.</p>
+<p>Related contracts · <a href="sm-025.html#sm-025">SM-025 · Video Creator commands and draft</a> · <a href="sm-028.html#sm-028">SM-028 · WebKit preview transport</a></p>
+</section>
+</main></body></html>

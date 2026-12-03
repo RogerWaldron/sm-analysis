@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SM-018 · Video inspector tools</title><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<h1>SM-018 · Video inspector tools</h1>
+<nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a></nav>
+<section id="sm-018">
+<h2>SM-018 · Video inspector tools</h2>
+<p><strong>No defect established on traced paths</strong> · Source trace at aa1ab04</p>
+<p>Each displayed post owns CreativeToolActivity. One UUID gates download, analysis or comment mining. A report also checks the evidence it describes. The durable store is independent of the selected card.</p>
+<figure><img src="diagrams/sm-018.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<details><summary>Mermaid source</summary><pre>stateDiagram-v2
+    [*] --&gt; Available
+    Available --&gt; Busy : start
+    Busy --&gt; Available : matching reply
+    Busy --&gt; Available : post changes
+    Available --&gt; Available : obsolete reply
+    Busy --&gt; Busy : obsolete reply</pre></details>
+<h2>Transitions</h2>
+<p>Names describe observable phases. Independent tasks can remain active when the selected operation settles. Each row is traced in <a href="../../../mac/Catalog/VideoIntelligencePanels.swift#L404">VideoIntelligencePanels.swift 404</a> · <a href="../../../mac/Catalog/VideoIntelligencePanels.swift#L541">VideoIntelligencePanels.swift 541</a> · <a href="../../../mac/Catalog/VideoIntelligencePanels.swift#L565">VideoIntelligencePanels.swift 565</a> · <a href="../../../mac/Catalog/CatalogStore.swift#L915">CatalogStore.swift 915</a> · <a href="../../../mac/Catalog/CatalogStore.swift#L962">CatalogStore.swift 962</a> · <a href="../../../mac/Catalog/CatalogApp.swift#L696">CatalogApp.swift 696</a> · <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L539">SearchTermDashboardView.swift 539</a>.</p>
+<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
+<tr><td>Available</td><td>start</td><td>Busy</td><td>Reject a second start. Allocate an operation UUID and dispatch the selected action for the captured video.</td></tr>
+<tr><td>Busy</td><td>matching reply</td><td>Available</td><td>Clear only that operation. Show result, saved warning or error. A dismissed picker returns idle. Replace a report only when supplied.</td></tr>
+<tr><td>Busy</td><td>post changes</td><td>Available</td><td>Reset the activity. A previous task may finish its own effects.</td></tr>
+<tr><td>Available</td><td>obsolete reply</td><td>Available</td><td>Ignore the old UUID. Show a retained report only while current for the video.</td></tr>
+<tr><td>Busy</td><td>obsolete reply</td><td>Busy</td><td>Leave replacement work intact.</td></tr>
+</tbody></table></div>
+<h2>Evidence and limits</h2>
+<p>Replacing a selection drops presentation ownership. Verify native selection changes during an actual save. A discarded callback does not undo a write.</p>
+<p><a href="../../../tests/CatalogMutationTests.swift#L432">testCreativeToolSelection</a> · <a href="../../../tests/CatalogMutationTests.swift#L6937">testCreativeSaveReceipts</a> · <a href="../../../tests/CatalogMutationTests.swift#L473">testLessonPublicationRetry</a></p>
+<p><a href="evidence/2026-12-03.html#sm-018">Execution record</a> distinguishes executed checks from source-only edges.</p>
+<p>Related contracts · <a href="sm-008.html#sm-008">SM-008 · Dashboard analysis and comment admission</a> · <a href="sm-032.html#sm-032">SM-032 · Inline movie preview</a></p>
+</section>
+</main></body></html>

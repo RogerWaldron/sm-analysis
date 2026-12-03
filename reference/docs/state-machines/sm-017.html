@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SM-017 · Ad inspector tag edits</title><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<h1>SM-017 · Ad inspector tag edits</h1>
+<nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a></nav>
+<section id="sm-017">
+<h2>SM-017 · Ad inspector tag edits</h2>
+<p><strong>No defect established on traced paths</strong> · Source trace at aa1ab04</p>
+<p>One post-keyed inspector owns baseline tags, editable fields, pending submitted changes and local activity. Store writes and refreshes can outlive that inspector.</p>
+<figure><img src="diagrams/sm-017.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<details><summary>Mermaid source</summary><pre>stateDiagram-v2
+    [*] --&gt; Editing
+    Editing --&gt; Saving : save changes
+    Saving --&gt; Saving : library refresh
+    Saving --&gt; Editing : receipt or error
+    Editing --&gt; Analyzing : analyze
+    Analyzing --&gt; Editing : result
+    Editing --&gt; Retired : new post</pre></details>
+<h2>Transitions</h2>
+<p>Names describe observable phases. Independent tasks can remain active when the selected operation settles. Each row is traced in <a href="../../../mac/Catalog/AdExplorer.swift#L122">AdExplorer.swift 122</a> · <a href="../../../mac/Catalog/AdExplorer.swift#L851">AdExplorer.swift 851</a> · <a href="../../../mac/Catalog/AdExplorer.swift#L906">AdExplorer.swift 906</a> · <a href="../../../mac/Catalog/AdExplorer.swift#L927">AdExplorer.swift 927</a> · <a href="../../../mac/Catalog/CatalogStore.swift#L915">CatalogStore.swift 915</a>.</p>
+<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
+<tr><td>Editing</td><td>save changes</td><td>Saving</td><td>Ignore empty differences. Trim the display and freeze changed fields. Disable competing local buttons.</td></tr>
+<tr><td>Saving</td><td>library refresh</td><td>Saving</td><td>Rebase matching post fields against submitted changes and current edits. A different post gets its own inspector.</td></tr>
+<tr><td>Saving</td><td>receipt or error</td><td>Editing</td><td>Show saved status and warnings, or clear pending fields on failure and retain editable text. Release local activity.</td></tr>
+<tr><td>Editing</td><td>analyze</td><td>Analyzing</td><td>Capture input and changed brand. Reconcile an outstanding lesson first when needed.</td></tr>
+<tr><td>Analyzing</td><td>result</td><td>Editing</td><td>Check current edits before a new tag write. Retain receipt warnings. A changed draft skips submission.</td></tr>
+<tr><td>Editing</td><td>new post</td><td>Retired</td><td>New post identity resets local fields. No pending UI handoff transfers.</td></tr>
+</tbody></table></div>
+<h2>Evidence and limits</h2>
+<p>Field rebasing has coverage. Reappearance calls syncDrafts. Whether an unsubmitted edit can be lost on a transient native disappearance needs a mounted test.</p>
+<p><a href="../../../tests/CatalogMutationTests.swift#L5969">testAdTagFieldOwnership</a> · <a href="../../../tests/CatalogMutationTests.swift#L5985">testAdTagNoChange</a> · <a href="../../../tests/CatalogMutationTests.swift#L5996">testAdTagLiteralValues</a></p>
+<p><a href="evidence/2026-12-03.html#sm-017">Execution record</a> distinguishes executed checks from source-only edges.</p>
+<p>Related contracts · <a href="sm-016.html#sm-016">SM-016 · Ad downloads</a> · <a href="sm-018.html#sm-018">SM-018 · Video inspector tools</a></p>
+</section>
+</main></body></html>

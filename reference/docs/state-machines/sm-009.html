@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SM-009 · Explorer commands and import receipts</title><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<h1>SM-009 · Explorer commands and import receipts</h1>
+<nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a> · <a href="../../plans/state-machine-repairs.html#phase-1">Implementation phase 1</a></nav>
+<section id="sm-009">
+<h2>SM-009 · Explorer commands and import receipts</h2>
+<p><strong>Open <a href="../../audits/state-machines/index.html#sm-f05">SM-F05</a></strong> · Source trace at aa1ab04</p>
+<p>NicheExplorerCoordinator owns a replaceable operation task, status and selected post keys. The import remembers only continuously selected submitted keys. Tracking can replace any nontracking operation.</p>
+<figure><img src="diagrams/sm-009.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<details><summary>Mermaid source</summary><pre>stateDiagram-v2
+    [*] --&gt; Available
+    Available --&gt; Working : ordinary action
+    Working --&gt; Working : selection changes
+    Working --&gt; Available : current reply
+    Working --&gt; Tracking : track creator
+    Available --&gt; Tracking : track creator
+    Tracking --&gt; Available : settle
+    Working --&gt; Available : leave
+    Tracking --&gt; Available : leave or cancel all</pre></details>
+<h2>Transitions</h2>
+<p>Names describe observable phases. Independent tasks can remain active when the selected operation settles. Each row is traced in <a href="../../../mac/Catalog/NicheExplorer.swift#L1087">NicheExplorer.swift 1087</a> · <a href="../../../mac/Catalog/NicheExplorer.swift#L1192">NicheExplorer.swift 1192</a> · <a href="../../../mac/Catalog/NicheExplorer.swift#L1211">NicheExplorer.swift 1211</a> · <a href="../../../mac/Catalog/NicheExplorer.swift#L1497">NicheExplorer.swift 1497</a> · <a href="../../../mac/Catalog/NicheExplorer.swift#L1742">NicheExplorer.swift 1742</a> · <a href="../../../mac/Catalog/NicheExplorer.swift#L2412">NicheExplorer.swift 2412</a> · <a href="../../../mac/Catalog/NicheExplorer.swift#L2445">NicheExplorer.swift 2445</a> · <a href="../../../mac/Catalog/NicheExplorer.swift#L2833">NicheExplorer.swift 2833</a> · <a href="../../../mac/Catalog/CatalogStore.swift#L578">CatalogStore.swift 578</a> · <a href="../../../mac/Catalog/Library.swift#L1180">Library.swift 1180</a>.</p>
+<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
+<tr><td>Available</td><td>ordinary action</td><td>Working</td><td>Reject overlaps. Search checks the live query and source before publishing. Import snapshots posts and intersects selection.</td></tr>
+<tr><td>Working</td><td>selection changes</td><td>Working</td><td>Intersect pending keys again. Reselecting a removed key does not restore its pending acknowledgement.</td></tr>
+<tr><td>Working</td><td>current reply</td><td>Available</td><td>Full count removes continuously selected keys. Partial results retain the selection and warnings. Failures retain retry input. Search and scrape publish their own outcomes.</td></tr>
+<tr><td>Working</td><td>track creator</td><td>Tracking</td><td>Cancel the old task. A detached write can complete. Cancellation discards the old receipt and prevents selection cleanup.</td></tr>
+<tr><td>Available</td><td>track creator</td><td>Tracking</td><td>Start one tracking edit. Reject all competing operation starts during tracking.</td></tr>
+<tr><td>Tracking</td><td>settle</td><td>Available</td><td>Publish tracking status only. No import reconciliation runs here.</td></tr>
+<tr><td>Working</td><td>leave</td><td>Available</td><td>Cancel work and reset status and analysis. No rollback follows from leaving.</td></tr>
+<tr><td>Tracking</td><td>leave or cancel all</td><td>Available</td><td>Clear local ownership. A dispatched write may survive.</td></tr>
+</tbody></table></div>
+<h2>Evidence and limits</h2>
+<p>SM-F05 is open. The held CLI probe establishes the lost acknowledgement. Directly cancelling a returned task without cancelAll could also leave busy status, but no such production caller was identified.</p>
+<p><a href="../../../tests/CatalogMutationTests.swift#L2949">testExplorerImportAcknowledgements</a> · <a href="../../../tests/CatalogMutationTests.swift#L2911">testExplorerTrackingAdmission</a> · <a href="../../../tests/CatalogMutationTests.swift#L2878">testExplorerPrestartCancellation</a></p>
+<p><a href="evidence/2026-12-03.html#sm-009">Execution record</a> distinguishes executed checks from source-only edges.</p>
+<h3><a href="../../audits/state-machines/index.html#sm-f05">SM-F05</a> · Tracking hides a committed import</h3>
+<p>Select one Alexandria post with a resolved creator. Hold the successful record-checks reply and use the row tracking menu. Tracking replaces the import task even though the CLI has already written. The cancelled import drops the full count before clearing the submitted selection. Only tracking feedback remains. The same post is offered for import again. A later submission can create another observation.</p>
+<p><strong>Proposed change</strong> Keep import settlement independent of tracking, or reject tracking while importing in both the coordinator and every menu. Retain the existing rule that tracking can supersede searches. Keep partial counts and refresh warnings. Never infer rollback from cancellation.</p>
+<p><strong>Distinguishing check</strong> Hold a committed reply, attempt tracking and release. Assert one import write, the actual row, a visible import receipt and removal of only continuously selected confirmed keys. Repeat with partial success, a changed selection and failed refresh.</p>
+<p>Related contracts · <a href="sm-010.html#sm-010">SM-010 · Explorer analysis</a> · <a href="sm-001.html#sm-001">SM-001 · Catalog loading and foreground commands</a></p>
+</section>
+</main></body></html>
