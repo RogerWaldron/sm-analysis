@@ -318,7 +318,7 @@ private struct TopicDeletionAlert: ViewModifier {
 struct SearchTermDashboardView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let term: String
-    var scorecardSelection: ScorecardSelection? = nil
+    var dashboardEntry: DashboardEntry? = nil
     let isSavedNiche: Bool
     let isArchived: Bool
     let library: Library
@@ -419,7 +419,7 @@ struct SearchTermDashboardView: View {
                 videos: library.videos,
                 assignedAccountNames: assignedNames,
                 metadataSessions: library.visibleSuggestionRows(for: term).map(\.session),
-                includeAllAccountsOption: true, requestedScope: scorecardSelection?.scope, matching: matchesTopic
+                includeAllAccountsOption: true, requestedScope: dashboardEntry?.scope, matching: matchesTopic
             )
             SwissHairline()
             headerBar(adCount: ads.count, now: now)
@@ -500,7 +500,7 @@ struct SearchTermDashboardView: View {
         .navigationTitle(term)
         .onAppear { selectTopicDefaults() }
         .onReceive(NotificationCenter.default.publisher(for: ResearchSessionStore.didChangeNotification)) { _ in
-            if scorecardSelection == nil { selectTopicDefaults() }
+            if dashboardEntry == nil { selectTopicDefaults() }
         }
         .onChange(of: term) { _, _ in
             statusMessage = nil
@@ -1581,9 +1581,9 @@ struct SearchTermDashboardView: View {
     }
 
     private func selectTopicDefaults() {
-        if let scorecardSelection {
-            let tabs = scorecardSelection.dashboardTabs(for: term, in: library)
-            dataScope = scorecardSelection.scope
+        if let dashboardEntry {
+            let tabs = dashboardEntry.dashboardTabs(for: term, in: library)
+            dataScope = dashboardEntry.scope
             platformFilter = tabs.platform
             youtubeFormatTab = tabs.youtube
             return

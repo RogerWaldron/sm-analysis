@@ -42,8 +42,8 @@ extension CatalogTests {
                 try expectEqual(choices.first { $0.scope == source }?.count, row.term == "tea" ? 1 : 0)
                 try expectEqual(SessionDataScope.preferredAvailableScope(choices.map(\.scope), retaining: source), source)
                 for format in ScorecardFormatFilter.allCases {
-                    navigation.visit(.topic(row.term), scorecard: row.dashboardSelection(for: format))
-                    let submitted = try require(navigation.scorecardSelection)
+                    navigation.visit(.topic(row.term), dashboard: row.dashboardSelection(for: format))
+                    let submitted = try require(navigation.dashboardEntry)
                     try expectEqual(navigation.route, .topic(row.term))
                     try expectEqual(submitted.scope, source)
                     let tabs = submitted.dashboardTabs(for: row.term, in: library)
@@ -60,7 +60,7 @@ extension CatalogTests {
             }
         }
         navigation.visit(.topic("tea"))
-        try expectEqual(navigation.scorecardSelection, nil)
+        try expectEqual(navigation.dashboardEntry, nil)
         let defaults = SessionDataScope.availableScopes(in: videos, includeAllAccountsOption: true) { $0.matchesTerm("tea", in: $1) }
         try expectEqual(SessionDataScope.preferredAvailableScope(defaults.map(\.scope)), .anonymous)
     }

@@ -1,6 +1,6 @@
 # Value object registry
 
-This registry records validated values examined in the functional programming audit. The entries cover playlist links, YouTube channel destinations, catalog observation scopes, refresh intervals, creator concentration and engagement measurements. A covered entry has passing construction and reconstruction checks through its consumer. The TikTok listing response and database playlist row carry fields derived from the playlist link.
+This registry records validated values examined in the functional programming audit. The entries cover playlist links, YouTube channel destinations, catalog observation scopes, refresh intervals, creator concentration, engagement measurements, view changes and breakout rates. A covered entry has passing construction and reconstruction checks through its consumer. The TikTok listing response and database playlist row carry fields derived from the playlist link.
 
 | ID | Value | Status |
 | --- | --- | --- |
@@ -8,8 +8,10 @@ This registry records validated values examined in the functional programming au
 | VO-YT-001 | [ChannelDestination](../../mac/Catalog/YouTubeScraper.swift#L884) | Covered |
 | VO-CATALOG-001 | [SessionDataScope](../../mac/Catalog/ResearchSession.swift#L8) | Covered |
 | VO-CATALOG-002 | [AutoRefreshSchedule](../../mac/Catalog/BatchRefreshView.swift#L34) | Covered |
-| VO-CATALOG-003 | [CreatorConcentration](../../mac/Catalog/AnalyticsCore.swift#L118) | Covered |
+| VO-CATALOG-003 | [CreatorConcentration](../../mac/Catalog/AnalyticsCore.swift#L127) | Covered |
 | VO-CATALOG-004 | [EngagementMetrics](../../mac/Catalog/DomainTypes.swift#L285) | Covered |
+| VO-CATALOG-005 | [ViewMomentum](../../mac/Catalog/DomainTypes.swift#L361) | Covered |
+| VO-CATALOG-006 | [BreakoutRate](../../mac/Catalog/BreakoutRate.swift) | Covered |
 
 ## VO-PLAYLIST-001 · PlaylistLink
 
@@ -45,6 +47,8 @@ A scorecard row retains the source used to project its measurements. Opening the
 
 Saved creator and suggestion rows retain their observation scope even when that source has zero videos. Explorer offers sources for matching creator or visible suggestion rows on the selected platform. The dashboard includes visible suggestions for the topic across both platforms. The picker count continues to count videos. [Source discovery regression](../../tests/unit/CreatorRankingTests.swift#L102)
 
+Opening a Rising Feed video projects the latest gallery library into the source of the feed visit. The gallery omits global outlier evidence until the user returns to all sources. A topic link carries the same source and platform into its dashboard visit. [Navigation checks](../../tests/unit/RisingEvidenceTests.swift)
+
 ## VO-CATALOG-002 · AutoRefreshSchedule
 
 The batch scheduler offers Off, Daily, Every 3d and Weekly. The stored integer is the number of elapsed 24-hour intervals between successful refreshes. Equality is by the selected case. The next run is due at the deadline, regardless of locale or time zone. Off, an invalid interval or a nonfinite evaluation time prevents scheduled work. With an enabled schedule, a missing last-success date makes the next run due.
@@ -62,3 +66,13 @@ The value is constructed only from the scoped posts. Reordering them preserves i
 Catalog analytics represents each of views, likes, comments and shares as an optional nonnegative integer. A measured zero participates in totals and rates. A negative legacy count becomes missing for that field. Equality and hashing use the four resulting counts. Rates require positive views and the relevant engagement evidence from the same observation. The standard and weighted rates use the available engagement components and return no rate when all are missing.
 
 The catalog decoder and account projection construct this value from an observation. The independently dated totals provide the displayed counts. An invalid dated total can fall back to a valid count in the observation. Rates continue to use the observation pair. This read-time normalization leaves the wire format and stored history intact. The regression checks invalid and zero measurements, equality, fallback and the resulting report. [Regression](../../tests/unit/DashboardCohortTests.swift#L68)
+
+## VO-CATALOG-005 · ViewMomentum
+
+The decoder and session projection derive a signed change from two nonnegative counts in observation order. The latest view measurement dates the change. A known previous time may equal that instant because separate checks can share a timestamp. A later previous time invalidates the pair. Zero previous views give a change without a percentage. Equality includes the measurement dates, previous count and derived change.
+
+If an older payload omits the current total, its delta can establish a change only when adding it to the previous count yields a representable nonnegative count. This does not populate the missing total. Stored percentages have no authority over the pair. The dashboard ranks signed changes and the Rising Feed admits only positive changes measured by its evaluation instant. [Reconstruction and consumer checks](../../tests/unit/RisingEvidenceTests.swift)
+
+## VO-CATALOG-006 · BreakoutRate
+
+The detector constructs this ratio from nonnegative likes and positive views measured together. For a creator it sums each side over the same eligible posts. Equality and order compare cross products, so 5/100 and 10/200 compare equal. The detector tests inclusive median lift and the strict upper fence with exact weighted sums before converting accepted values for presentation. The ratio has no stored representation. [Boundary, generated and consumer checks](../../tests/unit/CreatorEvidenceTests.swift)

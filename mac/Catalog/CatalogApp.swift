@@ -384,11 +384,11 @@ struct CatalogView: View {
                     risingReads.markAllSeen(in: feed.scope, through: feed.evaluatedAt)
                 },
                 onOpenVideo: { video in
-                    navigate(to: .allVideos)
+                    navigate(to: .allVideos, galleryScope: feed.scope)
                     filter = GalleryFilter(searchTerm: video.topic)
                     selected = video.id
                 },
-                onOpenTopic: { navigate(to: .topic($0)) },
+                onOpenTopic: { term, entry in navigate(to: .topic(term), dashboard: entry) },
                 onBatchRefresh: { activeSheet = .batchRefresh }
             )
         case .creatorPipeline:
@@ -426,7 +426,7 @@ struct CatalogView: View {
                 allTerms: keptNiches + researchSearchTerms,
                 savedNiches: savedNiches,
                 library: library,
-                onOpenDashboard: { term, selection in navigate(to: .topic(term), scorecard: selection) },
+                onOpenDashboard: { term, selection in navigate(to: .topic(term), dashboard: selection) },
                 onToggleSavedNiche: { toggleSavedNiche($0) },
                 onBatchRefresh: { activeSheet = .batchRefresh }
             )
@@ -442,7 +442,7 @@ struct CatalogView: View {
             let normalized = AnalyticsCore.normalizedTerm(term)
             SearchTermDashboardView(
                 term: term,
-                scorecardSelection: navigation.scorecardSelection,
+                dashboardEntry: navigation.dashboardEntry,
                 isSavedNiche: savedNiches.contains(normalized),
                 isArchived: archivedTopics.contains(normalized),
                 library: library,
@@ -489,7 +489,7 @@ struct CatalogView: View {
                     try await store.setFavorite(video, favorite: favorite)
                 }
             )
-            .id(navigation.scorecardSelection)
+            .id(navigation.dashboardEntry)
         case .nicheExplorer:
             NicheExplorerWorkspace(library: library) { results, mode, scope in
                 NicheExplorerView(
@@ -542,11 +542,12 @@ struct CatalogView: View {
     }
 
     private var galleryDetailView: some View {
-        let rows = filter.scope(library)
+        let galleryLibrary = navigation.galleryLibrary(in: library)
+        let rows = filter.scope(galleryLibrary)
         let choices = filter.pickerChoices(in: rows)
         var resolved = filter
         resolved.reconcile(choices)
-        let visible = resolved.apply(to: rows, outliers: library.outliers)
+        let visible = resolved.apply(to: rows, outliers: galleryLibrary.outliers)
         let downloads = PlaylistDownloadChoices(playlist: playlist, rows: rows, visible: visible)
         let selectedPosts = downloads.selectedPosts(from: visible, chosen: chosen)
         return VStack(alignment: .leading, spacing: 0) {
@@ -564,6 +565,14 @@ struct CatalogView: View {
                         .font(SwissFont.kicker.monospacedDigit())
                         .foregroundStyle(SwissColor.inkSecondary)
                         .padding(.bottom, 4)
+                }
+
+                if let scope = navigation.galleryScope {
+                    HStack {
+                        Text(scope.sourceDescription).font(SwissFont.microStrong)
+                        Button("Show all sources") { navigate(to: .allVideos) }
+                            .buttonStyle(SwissOutlineButtonStyle(compact: true))
+                    }
                 }
 
                 SwissFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
@@ -605,6 +614,8 @@ struct CatalogView: View {
                         filter.outliersOnly.toggle()
                     }
                     .buttonStyle(SwissOutlineButtonStyle(active: filter.outliersOnly, compact: true))
+                    .disabled(navigation.galleryScope != nil)
+                    .help("Topic outliers compare the full library and are available when showing all sources.")
                 }
 
                 if let creator {
@@ -667,7 +678,7 @@ struct CatalogView: View {
         .inspector(isPresented: Binding(get: { selected != nil }, set: { if !$0 { selected = nil } })) {
             if let video = visible.first(where: { $0.id == selected }) {
                 Inspector(video: video,
-                          evidence: library.outliers.filter { $0.platform == video.platform && $0.posts.contains(video.postId) },
+                          evidence: galleryLibrary.outliers.filter { $0.platform == video.platform && $0.posts.contains(video.postId) },
                           selectTag: { filter.hashtag = $0 },
                           record: { activeSheet = .observation(video) },
                           attach: { chooseFile(types: [.movie], startingIn: library.mediaFolder) { run(CatalogClient.attachMovieArguments(to: video.postKey, file: $0)) } },
@@ -739,8 +750,9 @@ struct CatalogView: View {
         }
     }
 
-    private func navigate(to target: WorkspaceRoute, explorerTopic: String? = nil, scorecard: ScorecardSelection? = nil) {
-        navigation.visit(target, explorerTopic: explorerTopic, scorecard: scorecard)
+    private func navigate(to target: WorkspaceRoute, explorerTopic: String? = nil, dashboard: DashboardEntry? = nil,
+                          galleryScope: SessionDataScope? = nil) {
+        navigation.visit(target, explorerTopic: explorerTopic, dashboard: dashboard, galleryScope: galleryScope)
         selected = nil
         chosen.removeAll()
         switch target {
@@ -852,7 +864,7 @@ struct CatalogView: View {
     }
 
     private func pruneStaleFilters() {
-        let choices = filter.pickerChoices(in: filter.scope(library))
+        let choices = filter.pickerChoices(in: filter.scope(navigation.galleryLibrary(in: library)))
         filter.reconcile(choices)
     }
 

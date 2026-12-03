@@ -28,19 +28,26 @@ struct WorkspaceNavigation {
     }
 
     private(set) var route: WorkspaceRoute = .allVideos
-    private(set) var scorecardSelection: ScorecardSelection?
+    private(set) var dashboardEntry: DashboardEntry?
+    private(set) var galleryScope: SessionDataScope?
+
+    func galleryLibrary(in library: Library) -> Library {
+        galleryScope.map { library.scoped(to: $0) } ?? library
+    }
     var nicheQuery = ""
     var adTopic: String?
     private var visitID = UUID()
     private var pending: UUID?
 
-    mutating func visit(_ destination: WorkspaceRoute, explorerTopic: String? = nil, scorecard: ScorecardSelection? = nil) {
+    mutating func visit(_ destination: WorkspaceRoute, explorerTopic: String? = nil, dashboard: DashboardEntry? = nil,
+                        galleryScope: SessionDataScope? = nil) {
         visitID = UUID()
         cancelPendingNavigation()
         route = destination
-        scorecardSelection = nil
+        dashboardEntry = nil
+        self.galleryScope = destination == .allVideos ? galleryScope : nil
         switch destination {
-        case .topic: scorecardSelection = scorecard
+        case .topic: dashboardEntry = dashboard
         case .adExplorer: adTopic = explorerTopic
         case .nicheExplorer: nicheQuery = explorerTopic ?? ""
         default: break
@@ -101,17 +108,19 @@ enum ScorecardFormatFilter: String, CaseIterable, Identifiable, Sendable {
     var id: String { rawValue }
 }
 
-struct ScorecardSelection: Hashable, Sendable {
+struct DashboardEntry: Hashable, Sendable {
     let scope: SessionDataScope
-    let format: ScorecardFormatFilter
+    let platform: Platform?
+    let youtube: YouTubeFormatTab
+
+    init(scope: SessionDataScope, platform: Platform?, youtube: YouTubeFormatTab = .all) {
+        self.scope = scope
+        self.platform = platform
+        self.youtube = youtube
+    }
 
     func dashboardTabs(for term: String, in library: Library) -> (platform: Platform, youtube: YouTubeFormatTab) {
-        switch format {
-        case .all: (library.dashboardPlatform(for: term, scope: scope, retaining: .tiktok), .all)
-        case .tiktok: (.tiktok, .all)
-        case .ytShorts: (.youtube, .shorts)
-        case .ytLong: (.youtube, .longForm)
-        }
+        (platform ?? library.dashboardPlatform(for: term, scope: scope, retaining: .tiktok), youtube)
     }
 }
 
@@ -186,8 +195,13 @@ struct NicheScorecardRow: Identifiable, Sendable {
 
     var id: String { AnalyticsCore.normalizedTerm(term) }
 
-    func dashboardSelection(for format: ScorecardFormatFilter) -> ScorecardSelection {
-        ScorecardSelection(scope: scope, format: format)
+    func dashboardSelection(for format: ScorecardFormatFilter) -> DashboardEntry {
+        switch format {
+        case .all: DashboardEntry(scope: scope, platform: nil)
+        case .tiktok: DashboardEntry(scope: scope, platform: .tiktok)
+        case .ytShorts: DashboardEntry(scope: scope, platform: .youtube, youtube: .shorts)
+        case .ytLong: DashboardEntry(scope: scope, platform: .youtube, youtube: .longForm)
+        }
     }
 
     func metrics(for format: ScorecardFormatFilter) -> FormatSliceMetrics {
@@ -440,7 +454,7 @@ enum AnalyticsCore {
                 pairedViews += Int128(views)
                 pairedLikes += Int128(likes)
             }
-            let rate = pairedViews > 0 ? Double(pairedLikes) / Double(pairedViews) : nil
+            let rate = BreakoutRate(likes: pairedLikes, views: pairedViews)
             return (views: sum(\.views), likes: sum(\.likes), comments: sum(\.comments), shares: sum(\.shares), likeRate: rate)
         }
         let cohortItems = totals.map { handle, counts in

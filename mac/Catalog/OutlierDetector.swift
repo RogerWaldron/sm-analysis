@@ -47,27 +47,27 @@ struct OutlierMetricItem<ID: Hashable & Sendable>: Sendable {
     let comments: Int128?
     let shares: Int128?
 
-    let likeRate: Double?
+    let likeRate: BreakoutRate?
 
     init(id: ID, video: Video) {
         self.init(id: id, counts: EngagementMetrics(views: video.views, likes: video.likes, comments: video.comments, shares: video.shares),
-                  likeRate: video.likeRate)
+                  likeRate: BreakoutRate(video.metrics))
     }
 
-    init(id: ID, counts: EngagementMetrics, likeRate: Double?) {
+    init(id: ID, counts: EngagementMetrics, likeRate: BreakoutRate?) {
         self.init(id: id, totalViews: counts.views.map(Int128.init(_:)), likes: counts.likes.map(Int128.init(_:)),
                   comments: counts.comments.map(Int128.init(_:)), shares: counts.shares.map(Int128.init(_:)), likeRate: likeRate)
     }
 
     init(id: ID, metrics: EngagementMetrics) {
-        self.init(id: id, counts: metrics, likeRate: metrics.likeRate)
+        self.init(id: id, counts: metrics, likeRate: BreakoutRate(metrics))
     }
 
     init(id: ID, views: Int?, likes: Int?, comments: Int?, shares: Int?) {
         self.init(id: id, metrics: EngagementMetrics(views: views, likes: likes, comments: comments, shares: shares))
     }
 
-    init(id: ID, totalViews: Int128?, likes: Int128?, comments: Int128?, shares: Int128?, likeRate: Double?) {
+    init(id: ID, totalViews: Int128?, likes: Int128?, comments: Int128?, shares: Int128?, likeRate: BreakoutRate?) {
         self.id = id
         self.views = totalViews
         self.likes = likes
@@ -81,7 +81,8 @@ enum CohortOutlierDetector {
     /// Minimum cohort size with a known metric before flagging outliers.
     static let minimumCohortSize = 4
     /// Minimum lift above the leave-one-out peer median to count as a meaningful breakout.
-    static let minimumMultiplier = 1.8
+    private static let lift = (numerator: UInt128(9), denominator: UInt128(5))
+    static let minimumMultiplier = Double(lift.numerator) / Double(lift.denominator)
 
     /// Detect breakout outliers within a single-platform cohort using Tukey's upper fence
     /// (`value > Q3 + 1.5 * IQR`) plus a minimum median lift (`>= 1.8×`), evaluated
@@ -96,7 +97,7 @@ enum CohortOutlierDetector {
             }, breakout: countBreakout)
         }
         allSignals += evaluate(metric: "Like rate", isRate: true, entries: items.compactMap { item in
-            item.likeRate.flatMap { $0.isFinite && $0 >= 0 ? (item.id, $0) : nil }
+            item.likeRate.map { (item.id, $0) }
         }, breakout: rateBreakout)
 
         let grouped = Dictionary(grouping: allSignals, by: \.id)
@@ -125,22 +126,35 @@ enum CohortOutlierDetector {
         }
     }
 
-    private static func rateBreakout(_ value: Double, peerCount: Int, peerAt: (Int) -> Double) -> (Double, Double)? {
-        guard let median = AnalyticsCore.quantile(count: peerCount, fraction: 0.5, valueAt: peerAt), median > 0,
-              value / median >= minimumMultiplier,
-              let q1 = AnalyticsCore.quantile(count: peerCount, fraction: 0.25, valueAt: peerAt),
-              let q3 = AnalyticsCore.quantile(count: peerCount, fraction: 0.75, valueAt: peerAt),
-              value > q3 + 1.5 * (q3 - q1) else { return nil }
-        return (value, median)
+    // Offsets for linearly interpolated peer quartiles, in fourths.
+    private static func quartile(_ quarter: Int, span: Int) -> (lower: Int, weight: UInt128) {
+        let remainder = (span % 4) * quarter
+        return ((span / 4) * quarter + remainder / 4, UInt128(remainder % 4))
+    }
+
+    private static func rateBreakout(_ value: BreakoutRate, peerCount: Int, peerAt: (Int) -> BreakoutRate) -> (Double, Double)? {
+        let span = peerCount - 1
+        let lower = peerAt(span / 2), upper = peerAt(peerCount / 2)
+        guard upper.likes > 0, value > lower else { return nil }
+        // 10 × candidate >= 9 × (lower + upper), including an odd cohort's repeated middle.
+        guard BreakoutRate.compare([(value, 2 * lift.denominator)],
+                                   [(lower, lift.numerator), (upper, lift.numerator)]) != .orderedAscending else { return nil }
+
+        func weightedQuartile(_ quarter: Int, factor: UInt128) -> [(BreakoutRate, UInt128)] {
+            let (index, weight) = quartile(quarter, span: span)
+            let first = (peerAt(index), (4 - weight) * factor)
+            return weight == 0 ? [first] : [first, (peerAt(index + 1), weight * factor)]
+        }
+        // 8 × candidate + 12 × Q1 > 20 × Q3, with no rounding at the fence.
+        guard BreakoutRate.compare([(value, 8)] + weightedQuartile(1, factor: 3),
+                                   weightedQuartile(3, factor: 5)) == .orderedDescending else { return nil }
+        return (value.value, (lower.value + upper.value) / 2)
     }
 
     private static func countBreakout(_ value: Int128, peerCount: Int, peerAt: (Int) -> Int128) -> (Double, Double)? {
         let span = peerCount - 1
-        // Interpolated count quartiles have at most two fractional bits.
         func fourTimesQuartile(_ quarter: Int) -> WeightedCount {
-            let remainder = (span % 4) * quarter
-            let lower = (span / 4) * quarter + remainder / 4
-            let weight = UInt128(remainder % 4)
+            let (lower, weight) = quartile(quarter, span: span)
             let base = WeightedCount(peerAt(lower))
             guard weight > 0 else { return base * 4 }
             return base * (4 - weight) + WeightedCount(peerAt(lower + 1)) * weight
@@ -149,7 +163,7 @@ enum CohortOutlierDetector {
         let median4 = fourTimesQuartile(2)
         let candidate = WeightedCount(value)
         // candidate >= 9/5 median, and candidate > (5 Q3 - 3 Q1) / 2.
-        guard median4 > WeightedCount(0), candidate * 20 >= median4 * 9,
+        guard median4 > WeightedCount(0), candidate * (4 * lift.denominator) >= median4 * lift.numerator,
               candidate * 8 + fourTimesQuartile(1) * 3 > fourTimesQuartile(3) * 5 else { return nil }
         let median = (Double(peerAt(span / 2)) + Double(peerAt(peerCount / 2))) / 2
         return (Double(value), median)

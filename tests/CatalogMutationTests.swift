@@ -1625,7 +1625,7 @@ extension CatalogTests {
         let expected = [rising.id.description] + videos.map(\.id.description).sorted()
         for input in [videos + [rising], [rising] + videos.reversed()] {
             let feed = RisingFeedSnapshot(library: Library(videos: input), scope: .anonymous, lastSeenAt: 0, now: Date(timeIntervalSince1970: 1000))
-            try expectEqual(feed.items.prefix(60).map(\.id.description), Array(expected.prefix(60)))
+            try expectEqual(feed.items.map(\.id.description), expected)
             try expectEqual(feed.items.first?.kinds, [.momentum, .breakout, .newAd])
             try expectEqual(feed.items.first?.deltaPercent, 3)
             try expectEqual(feed.unreadCount, 63)

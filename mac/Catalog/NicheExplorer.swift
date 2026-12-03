@@ -843,7 +843,7 @@ struct NicheResultList {
         case .organic: response.organicPosts
         case .sponsored: response.sponsoredPosts
         }
-        let signals = detect(cohort.map { OutlierMetricItem(id: $0.id, counts: $0.latestCounts, likeRate: $0.likeRate) })
+        let signals = detect(cohort.map { OutlierMetricItem(id: $0.id, counts: $0.latestCounts, likeRate: BreakoutRate($0.metrics)) })
         outliers = signals
         let selectedTag = tag.flatMap(ContentClassifier.normalizedHashtag)
         let filtered = cohort.filter { post in

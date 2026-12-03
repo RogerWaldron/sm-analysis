@@ -375,7 +375,7 @@ extension CatalogTests {
                     try expectEqual(v.latestTotals?.views?.checkedAt, time < 3000 ? 1000 : 3000)
                     try expectEqual(v.likeRate, time == 1000 ? 0.2 : nil)
                     let outlier = OutlierMetricItem(id: v.id, video: v)
-                    try expectEqual(outlier.likeRate, v.likeRate)
+                    try expectEqual(outlier.likeRate?.value, v.likeRate)
                     try expectEqual(outlier.views, v.views.map(Int128.init(_:)))
                     try expectEqual(outlier.likes, v.likes.map(Int128.init(_:)))
                 }

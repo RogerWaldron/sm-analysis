@@ -358,19 +358,32 @@ struct ViewCountChange {
     }
 }
 
-/// Correlated view-delta snapshot stats bundled into a single value instead of four loose optionals.
 struct ViewMomentum: Equatable, Sendable {
     let previousViews: Int
     let previousViewsAt: Double?
+    let measuredAt: Double
     let viewsDelta: Int
     let viewsDeltaPercent: Double?
 
-    init?(previousViews: Int?, previousViewsAt: Double?, viewsDelta: Int?, viewsDeltaPercent: Double?) {
-        guard let previousViews, let viewsDelta else { return nil }
+    init?(previousViews: Int?, previousViewsAt: Double?, currentViews: Int?, measuredAt: Double, legacyDelta: Int? = nil) {
+        guard let previousViews, measuredAt.isFinite,
+              previousViewsAt.map({ $0.isFinite && $0 <= measuredAt }) ?? true else { return nil }
+        let current: Int
+        if let currentViews {
+            current = currentViews
+        } else {
+            // Some older payloads omitted the current total but retained the change.
+            guard let legacyDelta else { return nil }
+            let (reconstructed, overflow) = previousViews.addingReportingOverflow(legacyDelta)
+            guard !overflow else { return nil }
+            current = reconstructed
+        }
+        guard let change = ViewCountChange(from: previousViews, to: current) else { return nil }
         self.previousViews = previousViews
         self.previousViewsAt = previousViewsAt
-        self.viewsDelta = viewsDelta
-        self.viewsDeltaPercent = viewsDeltaPercent
+        self.measuredAt = measuredAt
+        viewsDelta = change.views
+        viewsDeltaPercent = change.fraction
     }
 }
 

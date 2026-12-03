@@ -703,7 +703,7 @@ struct Video: Decodable, Identifiable, Sendable {
         case title, topic, thumbnailPath, thumbnailUrl, moviePath, movieIdentity, downloaded
         case brand, creativeFormat, creativeStyle, hookType, ctaText, deconstructionJson
         case checkedAt, adDisclosedAt, lastObservedAt, firstObservedAt, daysActive, observationCount, viewsPerDay
-        case previousViews, previousViewsAt, viewsDelta, viewsDeltaPercent
+        case previousViews, previousViewsAt, viewsDelta
         case adOverride, favorite, publishedAt, hashtags
         case likes, comments, shares, views, latestTotals
         case savedComments, snapshots, observedSessions, windowMemberships, windowRemovals, rankHistory, scopedMetrics
@@ -752,12 +752,6 @@ struct Video: Decodable, Identifiable, Sendable {
         daysActive = try c.decodeIfPresent(Int.self, forKey: .daysActive)
         observationCount = try c.decodeIfPresent(Int.self, forKey: .observationCount)
         viewsPerDay = try c.decodeIfPresent(Double.self, forKey: .viewsPerDay)
-        momentum = ViewMomentum(
-            previousViews: try c.decodeIfPresent(Int.self, forKey: .previousViews),
-            previousViewsAt: try c.decodeIfPresent(Double.self, forKey: .previousViewsAt),
-            viewsDelta: try c.decodeIfPresent(Int.self, forKey: .viewsDelta),
-            viewsDeltaPercent: try c.decodeIfPresent(Double.self, forKey: .viewsDeltaPercent)
-        )
         switch try c.decodeIfPresent(Bool.self, forKey: .adOverride) {
         case .some(true): adOverrideState = .ad
         case .some(false): adOverrideState = .organic
@@ -779,6 +773,15 @@ struct Video: Decodable, Identifiable, Sendable {
             // Older exports may omit the total and still carry a valid delta or daily rate.
             momentum = nil
             viewsPerDay = nil
+        } else {
+            let currentViews = latestTotals?.views?.value ?? metrics.views
+            momentum = ViewMomentum(
+                previousViews: try c.decodeIfPresent(Int.self, forKey: .previousViews),
+                previousViewsAt: try c.decodeIfPresent(Double.self, forKey: .previousViewsAt),
+                currentViews: currentViews,
+                measuredAt: latestTotals?.views?.checkedAt ?? checkedAt,
+                legacyDelta: currentViews == nil ? try c.decodeIfPresent(Int.self, forKey: .viewsDelta) : nil
+            )
         }
         savedComments = try c.decodeIfPresent([SavedComment].self, forKey: .savedComments)
         snapshots = try c.decodeIfPresent([VideoSnapshot].self, forKey: .snapshots)
@@ -804,6 +807,7 @@ struct Video: Decodable, Identifiable, Sendable {
     var sessionBadgeLabel: String { session.badgeLabel }
 
     var views: Int? { latestTotals?.views?.value ?? metrics.views }
+    var viewMeasurementTime: Double { latestTotals?.views?.checkedAt ?? checkedAt }
     var likes: Int? { latestTotals?.likes?.value ?? metrics.likes }
     var comments: Int? { latestTotals?.comments?.value ?? metrics.comments }
     var shares: Int? { latestTotals?.shares?.value ?? metrics.shares }
@@ -912,9 +916,8 @@ struct Video: Decodable, Identifiable, Sendable {
             result.viewsPerDay = Self.onlyInvalidViews(latest.views, total: series.latestTotals?.views) ? nil : series.viewsPerDay
             result.latestTotals = series.latestTotals?.measured
             result.metrics = EngagementMetrics(views: latest.views, likes: latest.likes, comments: latest.comments, shares: latest.shares)
-            let change = ViewCountChange(from: series.previousViews, to: result.views)
             result.momentum = ViewMomentum(previousViews: series.previousViews, previousViewsAt: series.previousViewsAt,
-                                           viewsDelta: change?.views, viewsDeltaPercent: change?.fraction)
+                                           currentViews: result.views, measuredAt: result.viewMeasurementTime)
             result.snapshots = series.snapshots
         } else if !sessions.allSatisfy(scope.matches) {
             // Older CLI payloads identify the latest observation but do not label its history.

@@ -166,3 +166,78 @@ extension CatalogTests {
         }
     }
 }
+
+extension CatalogTests {
+    static func testExactRateBreakouts() throws {
+        typealias Pair = (likes: Int128, views: Int128)
+        try expectEqual(BreakoutRate(likes: 5, views: 100), BreakoutRate(likes: 10, views: 200))
+        try expectEqual(BreakoutRate(likes: 1, views: 0), nil)
+        try expectEqual(BreakoutRate(likes: -1, views: 100), nil)
+        func breakout(_ candidate: Pair, _ peers: [Pair]) -> Bool {
+            let items = ([candidate] + peers).enumerated().map { i, pair in
+                OutlierMetricItem(id: i, totalViews: nil, likes: nil, comments: nil, shares: nil,
+                                  likeRate: BreakoutRate(likes: pair.likes, views: pair.views))
+            }
+            return CohortOutlierDetector.detect(in: items)[0] != nil
+        }
+
+        for unit: Int128 in [1, 100_000_000_000_000_000, Int128.max / 301] {
+            let same: [Pair] = [(5 * unit, 100 * unit), (10 * unit, 200 * unit), (15 * unit, 300 * unit)]
+            let spread: [Pair] = [(2 * unit, 100 * unit), (4 * unit, 200 * unit), (18 * unit, 300 * unit)]
+            for offset: Int128 in [-1, 0, 1] {
+                try expectEqual(breakout((9 * unit + offset, 100 * unit), same), offset >= 0)
+                try expectEqual(breakout((7 * unit + offset, 100 * unit), spread.reversed()), offset > 0)
+            }
+        }
+
+        // Independent oracle. Scale small ratios to whole units of 1/60 before interpolating.
+        let denominators = [3, 4, 5, 6, 10, 12]
+        for size in 3...8 {
+            for seed in 0..<6 {
+                let pairs: [Pair] = (0..<size).map { i in
+                    (Int128((i + seed) % 4), Int128(denominators[(2 * i + seed) % denominators.count]))
+                }
+                let sorted = pairs.map { Int($0.likes) * (60 / Int($0.views)) }.sorted()
+                func quartile(_ fraction: Double) -> Double {
+                    let index = Double(size - 1) * fraction
+                    let a = Double(sorted[Int(index)]), b = Double(sorted[Int(ceil(index))])
+                    return a + (b - a) * (index - floor(index))
+                }
+                let median = quartile(0.5), fence = 2.5 * quartile(0.75) - 1.5 * quartile(0.25)
+                for numerator in 0...90 {
+                    let x = Double(numerator)
+                    let expected = median > 0 && 5 * x >= 9 * median && x > fence
+                    try expectEqual(breakout((Int128(numerator), 60), pairs), expected,
+                                    "size \(size), seed \(seed), numerator \(numerator)")
+                }
+            }
+        }
+    }
+
+    static func testRateBreakoutConsumers() throws {
+        // Vary the denominators without making any count a breakout on its own.
+        let videos = try [(5, 100), (6, 120), (7, 140), (9, 100)].enumerated().map { i, pair in
+            try metricVideo("maker\(i)", ["topic": "tea", "likes": pair.0, "views": pair.1])
+        }
+        for order in [videos, Array(videos.reversed())] {
+            let feed = RisingFeedSnapshot(library: Library(videos: order), scope: .anonymous, lastSeenAt: 0,
+                                          now: Date(timeIntervalSince1970: 1000))
+            try expectEqual(feed.items.map(\.video.postId), ["maker3"])
+            try expectEqual(feed.items.first?.kinds, [.breakout])
+            let row = try require(AnalyticsCore.scorecardRows(for: ["tea"], videos: order, savedNiches: [], scope: .anonymous).first)
+            try expectEqual(row.allSlice.outlierCount, 1)
+        }
+
+        // Two posts per creator push the paired denominator beyond Int.max.
+        let wide = try [5, 5, 5, 9].enumerated().flatMap { i, likes in
+            try (0..<2).map { j in
+                try metricVideo("p\(i)-\(j)", ["handle": "maker\(i)", "views": 8_000_000_000_000_000_000,
+                                               "likes": likes * 80_000_000_000_000_000])
+            }
+        }
+        let creators = AnalyticsCore.deriveTopicCreators(from: wide.map { CreatorAggregationInput(video: $0) },
+                                                         postOutliers: [:], fallbackPlatform: .tiktok)
+        let leader = try require(creators.first { $0.handle.rawValue == "maker3" })
+        try expectEqual(leader.creatorOutlier?.signals.contains { $0.metric == "Like rate" }, true)
+    }
+}

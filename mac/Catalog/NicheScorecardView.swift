@@ -34,7 +34,7 @@ struct NicheScorecardView: View {
     let allTerms: [String]
     let savedNiches: Set<String>
     let library: Library
-    let onOpenDashboard: (String, ScorecardSelection) -> Void
+    let onOpenDashboard: (String, DashboardEntry) -> Void
     let onToggleSavedNiche: (String) -> Void
     let onBatchRefresh: () -> Void
 

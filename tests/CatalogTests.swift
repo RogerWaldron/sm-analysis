@@ -138,6 +138,13 @@ actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Rising Feed scrolls beyond sixty signals", testRisingScrollExtent),
+            ("Rising inspection retains the current source across reloads", testRisingGalleryVisit),
+            ("Rising topics open the same platform and source", testRisingTopicVisit),
+            ("Stored and scoped view changes use the same evidence", testConsistentViewChanges),
+            ("Rising velocity follows the view measurement", testRisingVelocityMeasurementTime),
+            ("Like rate lift and fence compare exact ratios", testExactRateBreakouts),
+            ("Post and creator breakouts include the exact rate threshold", testRateBreakoutConsumers),
             ("Platform search matches creators beyond the first ten", testExplorerCreatorLookupBeyondLeaderboard),
             ("Creator tabs and rows use the same available selection", testCreatorTabAvailability),
             ("Creator counts and breakout peers share the recency cutoff", testDashboardCreatorRecencySnapshot),

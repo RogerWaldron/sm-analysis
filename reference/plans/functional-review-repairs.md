@@ -1260,3 +1260,18 @@ FP-791 also covers the dashboard's source picker and default. Share the visible-
 | FP-798 | Use optional-date ordering in Newest. Verify epoch, pre-epoch, missing, equal dates, tie order and reversed inputs at the ranking entry point. |
 
 Run the catalog and Rust suites, the playlist probe, and build and verify the signed macOS app.
+
+## Rising evidence and downstream decisions at 9c9dde6
+
+| Finding | Repair and evidence to collect |
+| --- | --- |
+| FP-799 | Render the complete filtered result in a lazy stack. Compare hosted scroll content across the old limit and check full order and filter counts. |
+| FP-800 | Carry the source for a feed inspection visit. Project fresh gallery data before resolving the term, selected ID, history and outlier evidence. Show a way back to all sources. Test mixed observations, reload and leaving the visit. |
+| FP-801 | Share the dashboard entry selection with the scorecard. Open the feed's platform and source, keeping both YouTube formats because the feed groups by platform. Reject whitespace topics. Exercise ordinary, named and aggregate visits and render a competing-source case. |
+| FP-802 | Validate momentum once from the count pair and its dates. For an omitted current total accept only a delta that reconstructs a valid count. Test contradictory wire summaries, missing fields, zero, declines, overflow, same-time and reversed checks, scoped projection, sorting and positive feed admission. |
+| FP-803 | Keep paired likes and views through the detector. Compare rational rates and weighted quartiles exactly, including wide creator totals. Convert only for display. Verify inclusive lift and strict fence with adjacent counts, permutations, mixed denominators, generated small cases and public consumers. Retain one sort per metric. |
+| FP-804 | Gate stored growth velocity on its own view timestamp, falling back to the observation date for older payloads. Check admission before and at the measurement and stability across a later likes check. |
+
+Update the value registry and [audit](../audits/functional-programming/review.md#rising-evidence-and-downstream-decisions-at-9c9dde6). Run make check, Rust unit tests, the app build and signature and packaged tool comparisons.
+
+Completed on the working tree over 9c9dde6. All six findings and the packaging checks passed. The linked audit records results and verification limits.

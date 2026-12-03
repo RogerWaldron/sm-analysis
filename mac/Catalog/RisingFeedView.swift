@@ -115,7 +115,7 @@ private struct RisingFeedEvidence {
     var outlierMetrics: OutlierMetricItem<PostKey> {
         OutlierMetricItem(id: video.postKey, totalViews: counts.views.map { Int128($0.value) },
                           likes: counts.likes.map { Int128($0.value) }, comments: counts.comments.map { Int128($0.value) },
-                          shares: counts.shares.map { Int128($0.value) }, likeRate: paired.likeRate)
+                          shares: counts.shares.map { Int128($0.value) }, likeRate: BreakoutRate(paired))
     }
 
     func measuredAt(_ signal: OutlierSignal) -> Double? {
@@ -129,28 +129,12 @@ private struct RisingFeedEvidence {
         }
     }
 
-    private func growth(asOf now: Date) -> (views: Int, percent: Double?, measuredAt: Double)? {
-        let measuredAt = video.latestTotals?.views?.checkedAt ?? video.checkedAt
-        guard let momentum = video.momentum, momentum.previousViews >= 0,
-              measuredAt <= now.timeIntervalSince1970,
-              momentum.previousViewsAt.map({ $0 <= measuredAt }) ?? true else { return nil }
-        let gain: Int
-        if let current = video.views {
-            guard current > momentum.previousViews else { return nil }
-            gain = current - momentum.previousViews
-        } else {
-            // Older payloads can carry the observation delta without its current total.
-            guard momentum.viewsDelta > 0 else { return nil }
-            gain = momentum.viewsDelta
-        }
-        let percent = momentum.previousViews > 0 ? Double(gain) / Double(momentum.previousViews) : nil
-        return (gain, percent, measuredAt)
-    }
-
     func item(outlier: PostOutlierSummary?, lastSeenAt: Double, now: Date) -> RisingFeedItem? {
         var kinds: [RisingSignalKind] = []
         var unread = false
-        let growth = growth(asOf: now)
+        let growth = video.momentum.flatMap { change in
+            change.viewsDelta > 0 && change.measuredAt <= now.timeIntervalSince1970 ? change : nil
+        }
         if let growth {
             kinds.append(.momentum)
             unread = growth.measuredAt > lastSeenAt
@@ -168,12 +152,12 @@ private struct RisingFeedEvidence {
         let velocity: Double?
         if let published = video.publishedAt, let views = counts.views {
             velocity = AnalyticsCore.viewsPerDay(views: views.value, publishedAt: published, now: now)
-        } else if video.checkedAt <= now.timeIntervalSince1970 && video.views == counts.views?.value {
+        } else if video.viewMeasurementTime <= now.timeIntervalSince1970 {
             velocity = AnalyticsCore.effectiveViewsPerDay(for: video, now: now)
         } else {
             velocity = nil
         }
-        return RisingFeedItem(video: video, kinds: kinds, deltaViews: growth?.views, deltaPercent: growth?.percent,
+        return RisingFeedItem(video: video, kinds: kinds, deltaViews: growth?.viewsDelta, deltaPercent: growth?.viewsDeltaPercent,
                               outlierMultiplier: outlier?.maxMultiplier, viewsPerDay: velocity,
                               isUnread: unread, views: counts.views?.value, engagement: paired)
     }
@@ -214,6 +198,11 @@ struct RisingFeedSnapshot {
         counts = Dictionary(uniqueKeysWithValues: RisingFeedFilter.allCases.map { ($0, ranked.count(where: $0.includes)) })
     }
 
+    func topicDestination(for item: RisingFeedItem) -> (term: String, entry: DashboardEntry)? {
+        guard let term = item.video.topic?.trimmingUnicodeWhitespace, !term.isEmpty else { return nil }
+        return (term, DashboardEntry(scope: scope, platform: item.video.platform))
+    }
+
     func count(for filter: RisingFeedFilter) -> Int { counts[filter] ?? 0 }
 
     func rows(for filter: RisingFeedFilter) -> [RisingFeedItem] {
@@ -227,7 +216,7 @@ struct RisingFeedView: View {
     @Binding var dataScope: SessionDataScope
     let onMarkAllSeen: () -> Void
     let onOpenVideo: (Video) -> Void
-    let onOpenTopic: (String) -> Void
+    let onOpenTopic: (String, DashboardEntry) -> Void
     let onBatchRefresh: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -327,7 +316,7 @@ struct RisingFeedView: View {
                             ),
                         ])
 
-                        VStack(spacing: 0) {
+                        LazyVStack(spacing: 0) {
                             SwissTableHeaderRow {
                                 Text("VIDEO / SIGNALS").frame(maxWidth: .infinity, alignment: .leading)
                                 Text("TOPIC").frame(width: 112, alignment: .leading)
@@ -338,7 +327,7 @@ struct RisingFeedView: View {
                                 Text("").frame(width: 68, alignment: .trailing)
                             }
 
-                            ForEach(visible.prefix(60)) { item in
+                            ForEach(visible) { item in
                                 HStack(spacing: 12) {
                                     HStack(alignment: .top, spacing: 8) {
                                         Rectangle()
@@ -373,8 +362,8 @@ struct RisingFeedView: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
 
                                     Group {
-                                        if let topic = item.video.topic, !topic.isEmpty {
-                                            Button(topic) { onOpenTopic(topic) }
+                                        if let destination = feed.topicDestination(for: item) {
+                                            Button(destination.term) { onOpenTopic(destination.term, destination.entry) }
                                                 .buttonStyle(SwissLinkButtonStyle())
                                                 .font(SwissFont.microStrong)
                                                 .foregroundStyle(SwissColor.ink)

@@ -134,10 +134,10 @@ extension CatalogTests {
         }
     }
 
-    @MainActor static func dashboardLabels(term: String, library: Library, selection: ScorecardSelection? = nil,
+    @MainActor static func dashboardLabels(term: String, library: Library, selection: DashboardEntry? = nil,
                                            addKeyword: OpportunityKeywordWrite? = nil, removeKeyword: OpportunityKeywordWrite? = nil) throws -> [String] {
         _ = NSApplication.shared
-        let dashboard = SearchTermDashboardView(term: term, scorecardSelection: selection, isSavedNiche: true, isArchived: false,
+        let dashboard = SearchTermDashboardView(term: term, dashboardEntry: selection, isSavedNiche: true, isArchived: false,
             library: library, onToggleSavedNiche: {}, onArchive: {}, onRestore: {}, onDelete: { _ in },
             onOpenNicheExplorer: { _, _ in }, onOpenAdExplorer: { _, _ in }, onSetTracking: { _, _, _ in },
             onResolveYouTubeCreators: { _, _ in 0 }, onFetchFollowers: { _, _ in 0 },
