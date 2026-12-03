@@ -3,10 +3,19 @@ import Foundation
 import FoundationModels
 import SwiftUI
 
+private var markdownLinkPattern: Regex<(Substring, Substring?, Substring?, Substring?)> {
+    /!?\[([^\]]*)\]\(([^()\s]+)\)|(?:^|\s)((?:https?:\/\/|\/)[^\s)]+)/
+}
+
+/// Linked names and destinations are not measurement labels.
+func markdownMetadata(_ line: String) -> String {
+    line.replacing(markdownLinkPattern, with: " ").replacingOccurrences(of: "**", with: "")
+}
+
 /// Keep each label attached to its destination. A plain-text title may precede the first bare URL.
 func markdownDestinations(_ line: String) -> [(label: String?, url: String, end: String.Index)] {
     var first = true
-    return line.matches(of: /!?\[([^\]]*)\]\(([^()\s]+)\)|(?:^|\s)((?:https?:\/\/|\/)[^\s)]+)/).compactMap { match in
+    return line.matches(of: markdownLinkPattern).compactMap { match in
         defer { first = false }
         guard !match.0.hasPrefix("!") else { return nil }
         if let destination = match.2 { return (match.1.map(String.init), String(destination), match.range.upperBound) }
@@ -3837,11 +3846,15 @@ enum FirecrawlLocalScraper {
         }
         for (index, entries) in cards.enumerated() where !entries.isEmpty {
             let following = lines.indices.dropFirst(index + 1).prefix(3).prefix { !lines[$0].isEmpty && cards[$0].isEmpty }
-            let metadata = entries.count == 1 ? [String(lines[index][entries[0].2...])] + following.map { lines[$0] } : []
+            let metadata = entries.count == 1
+                ? ([String(lines[index][entries[0].2...])] + following.map { lines[$0] }).map(markdownMetadata)
+                : []
             let context = metadata.joined(separator: " ")
+            let views = markdownViews(metadata)
+            let publishedAt = parseTikTokDate(context, now: observedAt)
             for (label, video, _) in entries {
                 appendPost(postId: video.1, handle: video.0, caption: String((label ?? "").prefix(280)),
-                           views: markdownViews(metadata), publishedAt: parseTikTokDate(context, now: observedAt))
+                           views: views, publishedAt: publishedAt)
             }
         }
         for link in page.links {
@@ -3851,12 +3864,9 @@ enum FirecrawlLocalScraper {
     }
 
     private static func markdownViews(_ lines: [String]) -> Int? {
-        let metadata = lines.map { $0.replacingOccurrences(of: "**", with: "") }
-        if let count = AnalyticsCore.videoViewCount(in: metadata.joined(separator: " ")) { return count }
-        for line in metadata {
-            if let count = AnalyticsCore.videoViewCount(in: line, acceptsBareCount: true) { return count }
-            if let token = line.firstMatch(of: /(?i)(?:^|\s)([0-9][0-9.,]*\s*[kmb])(?:\s|$)/),
-               let count = AnalyticsCore.videoViewCount(in: String(token.1), acceptsBareCount: true) { return count }
+        if let count = AnalyticsCore.videoViewCount(in: lines.joined(separator: " ")) { return count }
+        for line in lines {
+            if let count = AnalyticsCore.parseCompactCount(line, includingZero: true) { return count }
         }
         return nil
     }
@@ -3983,11 +3993,10 @@ enum FirecrawlLocalScraper {
             let start: String.Index
             var destinations = Set<String>()
             var alt: String?, title: String?
-            var views: Int?, likes: Int?, strongCount: Int?
+            var views: Int?, likes: Int?
             var date: Date?
-            var text = ""
         }
-        enum Field { case views, likes, date, strong }
+        enum Field { case views, likes, date }
         struct Frame {
             let name: String
             let isCard: Bool
@@ -4005,23 +4014,24 @@ enum FirecrawlLocalScraper {
         CatalogHTML.visitPageElements(in: html) { element in
             switch element {
             case let .text(text):
-                for i in cards.indices { cards[i].text += " " + text }
                 for i in frames.indices where frames[i].field != nil { frames[i].text += text }
             case let .tag(name, attributes, _):
                 if name.hasPrefix("/") {
                     guard let frame = frames.last, name == "/" + frame.name else { return false }
                     frames.removeLast()
                     if let field = frame.field {
-                        let count = AnalyticsCore.videoViewCount(in: frame.text, acceptsBareCount: true)
-                        for i in cards.indices {
-                            switch field {
-                            case .views: cards[i].views = cards[i].views ?? count
-                            case .likes: cards[i].likes = cards[i].likes ?? count
-                            case .date: cards[i].date = cards[i].date ?? parseTikTokDate(frame.text, now: observedAt)
-                            case .strong:
-                                if frame.text.range(of: #"[kmb]\s*$"#, options: [.regularExpression, .caseInsensitive]) != nil {
-                                    cards[i].strongCount = cards[i].strongCount ?? count
-                                }
+                        let text = CatalogHTML.decodeHTMLEntities(frame.text).trimmingCharacters(in: .whitespacesAndNewlines)
+                        switch field {
+                        case .date:
+                            let date = parseTikTokDate(text, now: observedAt)
+                            for i in cards.indices where cards[i].date == nil { cards[i].date = date }
+                        case .views, .likes:
+                            let unit = field == .views ? /\s+views?$/ : /\s+likes?$/
+                            let token = text.lowercased().replacing(unit, with: "")
+                            let count = AnalyticsCore.parseCompactCount(token, includingZero: true)
+                            for i in cards.indices {
+                                if field == .views { cards[i].views = cards[i].views ?? count }
+                                else { cards[i].likes = cards[i].likes ?? count }
                             }
                         }
                     }
@@ -4029,8 +4039,8 @@ enum FirecrawlLocalScraper {
                        let path = card.destinations.first,
                        let match = path.wholeMatch(of: /\/@([A-Za-z0-9._]{2,40})\/video\/(\d{6,25})\/?/) {
                         let post = RenderedTikTokPost(id: String(match.2), handle: String(match.1),
-                            caption: card.alt ?? card.title ?? "", views: card.views ?? card.strongCount,
-                            likes: card.likes, publishedAt: card.date ?? parseTikTokDate(card.text, now: observedAt))
+                            caption: card.alt ?? card.title ?? "", views: card.views,
+                            likes: card.likes, publishedAt: card.date)
                         if !post.caption.isEmpty || post.views != nil || post.likes != nil || post.publishedAt != nil {
                             results.append((card.start, post))
                         }
@@ -4047,7 +4057,7 @@ enum FirecrawlLocalScraper {
                 case "video-views": .views
                 case "like-count", "search-card-like-container": .likes
                 case "search-card-time", "video-time": .date
-                default: name == "strong" && !frames.contains(where: { $0.field != nil }) ? .strong : nil
+                default: nil
                 }
                 let selfClosing = !isCard && attributes.hasSuffix("/")
                 if !voidElements.contains(name) && !selfClosing {

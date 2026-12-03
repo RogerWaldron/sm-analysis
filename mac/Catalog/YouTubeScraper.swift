@@ -339,7 +339,7 @@ enum YouTubeLocalScraper {
 
             var prefix: [NichePost] = []
             for id in order {
-                guard let evidence = cards[id], let card = rankedCard(evidence) else { break }
+                guard let evidence = cards[id], let card = mergedCard(evidence) else { break }
                 prefix.append(card)
             }
             var posts: [NichePost] = []
@@ -381,9 +381,10 @@ enum YouTubeLocalScraper {
     }
 
     // Rank belongs to the first appearance. Repeated cards can refine its format and measurements.
-    private static func rankedCard(_ evidence: [NichePost]) -> NichePost? {
+    private static func mergedCard(_ evidence: [NichePost]) -> NichePost? {
         if evidence.count == 1 { return evidence.first }
-        guard Set(evidence.map(\.handle).filter { !$0.isPlaceholder }).count <= 1 else { return nil }
+        let owners = Set(evidence.lazy.map(\.handle).filter { !$0.isPlaceholder })
+        guard owners.count <= 1 else { return nil }
         let confirmed = evidence.filter { $0.knownYouTubeShort != nil }
         let strongest = confirmed.isEmpty ? evidence : confirmed
         guard Set(strongest.map(\.isYouTubeShort)).count == 1 else { return nil }
@@ -399,7 +400,7 @@ enum YouTubeLocalScraper {
         }
         guard let card = strongest.min(by: precedes) else { return nil }
         let titled = card.hasObservedCaption ? card : evidence.filter(\.hasObservedCaption).min(by: precedes)
-        return card.updating(caption: titled?.caption, publishedAt: evidence.compactMap(\.publishedAt).min(),
+        return card.updating(handle: owners.agreedValue, caption: titled?.caption, publishedAt: evidence.compactMap(\.publishedAt).min(),
                               hashtags: titled?.hashtags,
                               views: evidence.compactMap(\.views).max(), likes: evidence.compactMap(\.likes).max(),
                               comments: evidence.compactMap(\.comments).max(), shares: evidence.compactMap(\.shares).max())
@@ -1091,6 +1092,13 @@ enum YouTubeLocalScraper {
         var text = ""
         var owner: String?
         var cardText = ""
+        var cardLabels: [String]?
+
+        func labelMetadata(for title: String) -> String? {
+            let prefix = title + " by "
+            guard !title.isEmpty, label.hasPrefix(prefix) else { return nil }
+            return String(label.dropFirst(prefix.count))
+        }
 
         var explicitTitle: String {
             if !title.isEmpty { return title }
@@ -1117,50 +1125,54 @@ enum YouTubeLocalScraper {
             "ytd-rich-item-renderer", "ytd-reel-item-renderer", "yt-lockup-view-model", "ytm-shorts-lockup-view-model"]
         var cards: [RenderedCard] = []
         var links: [RenderedVideoLink] = []
-        var activeLink: Int?
+        enum Anchor { case outside, other, video(Int) }
+        var anchor = Anchor.outside
         CatalogHTML.visitPageElements(in: html) { element in
             switch element {
             case let .text(text):
-                if activeLink == nil, !cards.isEmpty { cards[cards.count - 1].text += " " + text }
-                if let activeLink { links[activeLink].text += text }
+                switch anchor {
+                case .outside:
+                    if !cards.isEmpty { cards[cards.count - 1].text += " " + text }
+                case .video(let index): links[index].text += text
+                case .other: break
+                }
             case let .tag(name, attributesText, _):
                 if cardNames.contains(name) {
                     cards.append(RenderedCard(name: name))
-                    activeLink = nil
                 } else if name.hasPrefix("/"), cards.last?.name == String(name.dropFirst()), let card = cards.popLast() {
                     // A shelf can contain several videos. Only a single-video card owns its siblings' metadata.
                     if Set(card.links.map { links[$0].id }).count == 1 {
                         let owner = card.owners.agreedValue
                         let anchors = card.links.map { links[$0] }
-                        let titles = [anchors.map(\.title), anchors.map { CatalogHTML.decodeHTMLEntities($0.text) }, anchors.map(\.anchorTitle)]
-                        let title = titles.lazy.map { tier in
-                            tier.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping }
-                                .filter { !$0.isEmpty }.sorted().first
-                        }.compactMap { $0 }.first ?? ""
+                        func preferred(_ values: [String]) -> String? {
+                            values.lazy.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping }
+                                .filter { !$0.isEmpty }.min()
+                        }
+                        let explicit = preferred(anchors.map(\.title)) ?? preferred(anchors.map { CatalogHTML.decodeHTMLEntities($0.text) })
+                        let title = explicit ?? preferred(anchors.map(\.anchorTitle)) ?? ""
                         let hasShortsDestination = anchors.contains(where: \.short)
+                        let labels = explicit.map { title in anchors.compactMap { $0.labelMetadata(for: title) } } ?? []
                         for index in card.links {
                             links[index].short = hasShortsDestination
                             links[index].owner = owner
                             links[index].cardText = card.text
+                            links[index].cardLabels = labels
                             links[index].cardTitle = title
                         }
                     }
-                    activeLink = nil
                 } else if name == "/a" {
-                    activeLink = nil
+                    anchor = .outside
                 } else if name == "a" {
-                    activeLink = nil
+                    anchor = .other
                     let fields = CatalogHTML.attributes(in: attributesText)
                     guard let href = fields["href"] else { return false }
                     if let video = videoDestination(href), video.id.wholeMatch(of: /[A-Za-z0-9_-]{11}/) != nil {
                         let index = links.count
                         links.append(RenderedVideoLink(id: video.id, short: video.short,
                             title: CatalogHTML.decodeHTMLEntities(fields["title"] ?? ""), label: CatalogHTML.decodeHTMLEntities(fields["aria-label"] ?? "")))
-                        activeLink = index
+                        anchor = .video(index)
                         if !cards.isEmpty { cards[cards.count - 1].links.append(index) }
-                    } else if !cards.isEmpty, let url = URLComponents(string: href),
-                              url.host.map({ $0.lowercased() == "youtube.com" || $0.lowercased().hasSuffix(".youtube.com") }) ?? true,
-                              url.path.hasPrefix("/@"), let owner = validatedHandle(String(url.path.dropFirst(2))) {
+                    } else if !cards.isEmpty, let owner = ChannelDestination(href)?.handle {
                         cards[cards.count - 1].owners.insert(owner)
                     }
                 }
@@ -1171,73 +1183,51 @@ enum YouTubeLocalScraper {
         return links
     }
 
+    private static func searchPost(
+        rank: Int, videoId: String, handle: String, title: String, knownShort: Bool?,
+        views: Int?, publishedAt: Date?, thumbnailUrl: String? = nil
+    ) -> NichePost {
+        let owner = validatedHandle(handle) ?? (knownShort == true ? "youtube_shorts" : "youtube_creator")
+        let tags = ContentClassifier.titleTags(title).sorted()
+        let short = knownShort ?? (tags.contains("shorts") || tags.contains("short"))
+        let url = short ? "https://www.youtube.com/shorts/\(videoId)" : "https://www.youtube.com/watch?v=\(videoId)"
+        return NichePost(rank: rank, platform: .youtube, postId: videoId, handle: CreatorHandle(owner),
+                         session: .anonymous, caption: title, postUrl: url,
+                         thumbnailUrl: thumbnailUrl ?? "https://i.ytimg.com/vi/\(videoId)/hqdefault.jpg",
+                         publishedAt: publishedAt, hashtags: tags, views: views, likes: nil, comments: nil,
+                         shares: nil, knownYouTubeShort: knownShort)
+    }
+
     static func parseVideos(from page: FirecrawlLocalScraper.PageResult, now: Date = Date()) -> [NichePost] {
         var posts: [NichePost] = []
         var seen = Set<String>()
 
-        func appendPost(
-            videoId: String,
-            handle rawHandle: String,
-            title: String,
-            isShort: Bool = false,
-            views: Int? = nil,
-            publishedAt: Date? = nil,
-            thumbnailUrl: String? = nil,
-            knownYouTubeShort: Bool? = nil
-        ) {
-            guard !videoId.isEmpty,
-                  videoId.count >= 6 && videoId.count <= 20,
-                  videoId.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || [45, 95].contains($0) }),
-                  seen.insert(videoId).inserted else { return }
-            let safeHandle = validatedHandle(rawHandle) ?? (isShort ? "youtube_shorts" : "youtube_creator")
-            let tags = ContentClassifier.titleTags(title).sorted()
-            let detectedShort = knownYouTubeShort ?? (isShort || tags.contains("shorts") || tags.contains("short"))
-            let postUrl = detectedShort
-                ? "https://www.youtube.com/shorts/\(videoId)"
-                : "https://www.youtube.com/watch?v=\(videoId)"
-
-            posts.append(NichePost(
-                rank: posts.count + 1,
-                platform: .youtube,
-                postId: videoId,
-                handle: CreatorHandle(safeHandle),
-                session: .anonymous,
-                caption: title,
-                postUrl: postUrl,
-                thumbnailUrl: thumbnailUrl ?? "https://i.ytimg.com/vi/\(videoId)/hqdefault.jpg",
-                publishedAt: publishedAt,
-                hashtags: tags,
-                views: views,
-                likes: nil,
-                comments: nil,
-                shares: nil,
-                knownYouTubeShort: knownYouTubeShort ?? (isShort ? true : nil)
-            ))
+        func appendPost(videoId: String, handle: String, title: String, isShort: Bool,
+                        views: Int? = nil, publishedAt: Date? = nil) {
+            guard validVideoID(videoId), seen.insert(videoId).inserted else { return }
+            posts.append(searchPost(rank: posts.count + 1, videoId: videoId, handle: handle, title: title,
+                                    knownShort: isShort ? true : nil, views: views, publishedAt: publishedAt))
         }
 
         if let initial = extractYTInitialData(from: page.html) {
-            for post in parseVideos(fromItems: searchResults(in: initial).items, now: now).posts {
-                appendPost(
-                    videoId: post.postId,
-                    handle: post.handle.rawValue,
-                    title: post.caption,
-                    isShort: post.knownYouTubeShort == true,
-                    views: post.views,
-                    publishedAt: post.publishedAt,
-                    thumbnailUrl: post.thumbnailUrl,
-                    knownYouTubeShort: post.knownYouTubeShort
-                )
+            let decoded = parseVideos(fromItems: searchResults(in: initial).items, now: now).posts
+            let groups = Dictionary(grouping: decoded, by: \.postId)
+            // Reserve disputed IDs too, so a weaker fallback cannot silently choose their owner.
+            for post in decoded where seen.insert(post.postId).inserted {
+                if let evidence = groups[post.postId], let merged = mergedCard(evidence) {
+                    posts.append(merged.withRank(posts.count + 1))
+                }
             }
         }
 
         for link in renderedVideoLinks(in: page.html) where !seen.contains(link.id) {
-            let labelMetadata = !link.explicitTitle.isEmpty && link.label.hasPrefix(link.explicitTitle + " by ")
-                ? String(link.label.dropFirst(link.explicitTitle.count + 4)) : ""
-            let context = (link.cardText + " " + labelMetadata).lowercased()
-            let views = AnalyticsCore.videoViewCount(in: context)
+            let labels = link.cardLabels ?? [link.labelMetadata(for: link.explicitTitle)].compactMap { $0 }
+            let views = viewCount(link.cardText) ?? Set(labels.compactMap { viewCount($0) }).agreedValue
+            let date = parseRelativeDate(link.cardText, now: now)
+                ?? Set(labels.compactMap { parseRelativeDate($0, now: now) }).agreedValue
             guard !link.anchorTitle.isEmpty || link.owner != nil || views != nil else { continue }
-            appendPost(videoId: link.id, handle: link.owner ?? (link.short ? "youtube_shorts" : "youtube_creator"),
-                       title: link.anchorTitle, isShort: link.short, views: views, publishedAt: parseRelativeDate(context, now: now))
+            appendPost(videoId: link.id, handle: link.owner ?? "",
+                       title: link.anchorTitle, isShort: link.short, views: views, publishedAt: date)
         }
 
         // Markdown fallback if ytInitialData and DOM extraction missed a video.
@@ -1245,22 +1235,20 @@ enum YouTubeLocalScraper {
         let links = lines.map(markdownDestinations)
         for (index, row) in links.enumerated() {
             let videos = row.compactMap { link in videoDestination(link.url).map { (link, $0) } }
+            guard videos.contains(where: { !seen.contains($0.1.id) }) else { continue }
             let single = Set(videos.map { $0.1.id }).count == 1
             let end = lines.indices.dropFirst(index + 1).prefix(4).prefix {
                 !lines[$0].isEmpty && !links[$0].contains { videoDestination($0.url) != nil }
             }.last ?? index
             // The title can itself mention counts or dates. Only read metadata after the video destination.
             let suffix = videos.last.map { String(lines[index][$0.0.end...]) } ?? ""
-            let context = single ? ([suffix] + lines[index...end].dropFirst()).joined(separator: " ") : ""
-            let owner = single ? links[index...end].joined().compactMap { link -> String? in
-                guard let url = URLComponents(string: link.url),
-                      url.host.map({ $0.lowercased() == "youtube.com" || $0.lowercased().hasSuffix(".youtube.com") }) ?? true,
-                      url.path.hasPrefix("/@") else { return nil }
-                return validatedHandle(String(url.path.dropFirst(2)))
-            }.first : nil
+            let context = single ? ([suffix] + lines[index...end].dropFirst()).map(markdownMetadata).joined(separator: " ") : ""
+            let owner = single ? Set(links[index...end].joined().compactMap { ChannelDestination($0.url)?.handle }).agreedValue : nil
+            let views = viewCount(context)
+            let publishedAt = parseRelativeDate(context, now: now)
             for (link, video) in videos {
                 appendPost(videoId: video.id, handle: owner ?? "", title: String((link.label ?? "").prefix(160)),
-                           isShort: video.short, views: AnalyticsCore.videoViewCount(in: context), publishedAt: parseRelativeDate(context, now: now))
+                           isShort: video.short, views: views, publishedAt: publishedAt)
             }
         }
         for link in page.links {
@@ -1432,6 +1420,29 @@ enum YouTubeLocalScraper {
         return (numbers.count == 3 && numbers[0] > 0) || minutes > 3 || (minutes == 3 && numbers.last != 0)
     }
 
+    private static func viewCount(_ text: String, bare: Bool = false) -> Int? {
+        if let count = AnalyticsCore.videoViewCount(in: text, acceptsBareCount: bare) { return count }
+        let zero = bare ? /(?i)^\s*no views\s*$/ : /(?i)\bno views\s*(?:$|[·•|,])/
+        return text.firstMatch(of: zero) == nil ? nil : 0
+    }
+
+    private static func rendererViews(_ value: Any?) -> Int? {
+        let simple = (value as? [String: Any])?["simpleText"] as? String
+        return simple.flatMap { viewCount($0, bare: true) } ?? runsText(value).flatMap { viewCount($0, bare: true) }
+    }
+
+    private static func accessibleShortViews(_ label: String, title: String?) -> Int? {
+        var metadata = label[...]
+        if let title, !title.isEmpty, label.hasPrefix(title) {
+            metadata = label.dropFirst(title.count)
+            guard let separator = metadata.prefixMatch(of: /(?:\s*[,·–—]\s*|\s+-\s+|\s+)/) else { return nil }
+            metadata = metadata[separator.range.upperBound...]
+        }
+        // Without a distinct caption boundary only a standalone count is evidence.
+        guard metadata.wholeMatch(of: /(?i)(?:no|[0-9][0-9.,]*\s*[kmb]?)\s+views?\s*/) != nil else { return nil }
+        return viewCount(String(metadata))
+    }
+
     private static func validVideoID(_ id: String) -> Bool {
         (6...20).contains(id.utf8.count) && id.utf8.allSatisfy {
             (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
@@ -1459,31 +1470,9 @@ enum YouTubeLocalScraper {
                 identifiedAll = false
                 return
             }
-            let knownYouTubeShort: Bool? = tooLong ? false : (isShort ? true : nil)
-            let safeHandle = validatedHandle(rawHandle) ?? (isShort ? "youtube_shorts" : "youtube_creator")
-            let tags = ContentClassifier.titleTags(title).sorted()
-            let detectedShort = knownYouTubeShort ?? (isShort || tags.contains("shorts") || tags.contains("short"))
-            let postUrl = detectedShort
-                ? "https://www.youtube.com/shorts/\(videoId)"
-                : "https://www.youtube.com/watch?v=\(videoId)"
-
-            posts.append(NichePost(
-                rank: posts.count + 1,
-                platform: .youtube,
-                postId: videoId,
-                handle: CreatorHandle(safeHandle),
-                session: .anonymous,
-                caption: title,
-                postUrl: postUrl,
-                thumbnailUrl: thumbnailUrl ?? "https://i.ytimg.com/vi/\(videoId)/hqdefault.jpg",
-                publishedAt: publishedAt,
-                hashtags: tags,
-                views: views,
-                likes: nil,
-                comments: nil,
-                shares: nil,
-                knownYouTubeShort: knownYouTubeShort
-            ))
+            let knownShort: Bool? = tooLong ? false : (isShort ? true : nil)
+            posts.append(searchPost(rank: posts.count + 1, videoId: videoId, handle: rawHandle, title: title,
+                                    knownShort: knownShort, views: views, publishedAt: publishedAt, thumbnailUrl: thumbnailUrl))
         }
 
         for item in items {
@@ -1494,11 +1483,7 @@ enum YouTubeLocalScraper {
                 let title = runsText(r["title"]) ?? ((r["title"] as? [String: Any])?["simpleText"] as? String) ?? ""
                 let canonical = (((((r["ownerText"] as? [String: Any])?["runs"] as? [[String: Any]])?.first?["navigationEndpoint"] as? [String: Any])?["browseEndpoint"] as? [String: Any])?["canonicalBaseUrl"] as? String) ?? ""
                 let handle = canonical.hasPrefix("/@") ? String(canonical.dropFirst(2)) : ""
-                let viewsText = ((r["viewCountText"] as? [String: Any])?["simpleText"] as? String)
-                    ?? runsText(r["viewCountText"])
-                    ?? ((r["shortViewCountText"] as? [String: Any])?["simpleText"] as? String)
-                    ?? runsText(r["shortViewCountText"])
-                    ?? ""
+                let views = rendererViews(r["viewCountText"]) ?? rendererViews(r["shortViewCountText"])
                 let publishedText = ((r["publishedTimeText"] as? [String: Any])?["simpleText"] as? String)
                     ?? runsText(r["publishedTimeText"])
                     ?? ""
@@ -1513,7 +1498,7 @@ enum YouTubeLocalScraper {
                     handle: handle,
                     title: title,
                     isShort: isReel,
-                    views: AnalyticsCore.videoViewCount(in: viewsText, acceptsBareCount: true),
+                    views: views,
                     publishedAt: parseRelativeDate(publishedText, now: now),
                     thumbnailUrl: thumb
                 )
@@ -1524,9 +1509,8 @@ enum YouTubeLocalScraper {
                     continue
                 }
                 let title = ((r["headline"] as? [String: Any])?["simpleText"] as? String) ?? runsText(r["headline"]) ?? ""
-                let viewsText = ((r["viewCountText"] as? [String: Any])?["simpleText"] as? String) ?? runsText(r["viewCountText"]) ?? ""
                 let thumb = (((r["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]])?.last?["url"] as? String)
-                push(renderer: r, videoId: videoId, handle: "youtube_shorts", title: title, isShort: true, views: AnalyticsCore.videoViewCount(in: viewsText, acceptsBareCount: true), publishedAt: nil, thumbnailUrl: thumb)
+                push(renderer: r, videoId: videoId, handle: "youtube_shorts", title: title, isShort: true, views: rendererViews(r["viewCountText"]), publishedAt: nil, thumbnailUrl: thumb)
             } else if let lockup = item["lockupViewModel"] as? [String: Any] {
                 let context = lockup["rendererContext"] as? [String: Any]
                 let commands = context?["commandContext"] as? [String: Any]
@@ -1572,12 +1556,11 @@ enum YouTubeLocalScraper {
                     continue
                 }
                 let overlay = r["overlayMetadata"] as? [String: Any]
-                let title = ((overlay?["primaryText"] as? [String: Any])?["content"] as? String)
-                    ?? (r["accessibilityText"] as? String) ?? ""
-                let viewsText = ((overlay?["secondaryText"] as? [String: Any])?["content"] as? String)
-                    ?? (r["accessibilityText"] as? String) ?? ""
-                let views = AnalyticsCore.videoViewCount(in: viewsText)
-                push(renderer: r, videoId: videoId, handle: "youtube_shorts", title: title, isShort: true, views: views, publishedAt: nil, thumbnailUrl: nil)
+                let title = (overlay?["primaryText"] as? [String: Any])?["content"] as? String
+                let label = r["accessibilityText"] as? String ?? ""
+                let secondary = (overlay?["secondaryText"] as? [String: Any])?["content"] as? String
+                let views = secondary.flatMap { viewCount($0, bare: true) } ?? accessibleShortViews(label, title: title)
+                push(renderer: r, videoId: videoId, handle: "youtube_shorts", title: title ?? label, isShort: true, views: views, publishedAt: nil, thumbnailUrl: nil)
             } else {
                 identifiedAll = false
             }
@@ -1697,11 +1680,13 @@ enum YouTubeLocalScraper {
 
     static func parseRelativeDate(_ raw: String, now: Date = Date()) -> Date? {
         let lower = raw.lowercased()
-        if lower.contains("yesterday") {
-            return now.addingTimeInterval(-86_400)
+        func elapsed(_ seconds: Double) -> Date? {
+            let date = now.addingTimeInterval(-seconds)
+            return date.timeIntervalSince1970.isFinite ? date : nil
         }
+        if lower.firstMatch(of: /\byesterday\b/) != nil { return elapsed(86_400) }
         guard let match = lower.firstMatch(
-            of: /(\d+)\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|weeks?|wks?|months?|mos?|mo|years?|yrs?|yr|d|w|h|y)\s+ago/
+            of: /(?:^|[^\w.,+−\-])([0-9]+)\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|weeks?|wks?|months?|mos?|mo|years?|yrs?|yr|d|w|h|y)\s+ago\b/
         ) else {
             return nil
         }
@@ -1725,7 +1710,7 @@ enum YouTubeLocalScraper {
         } else {
             return nil
         }
-        return now.addingTimeInterval(-Double(count) * secondsPerUnit)
+        return elapsed(Double(count) * secondsPerUnit)
     }
 
     private static func runsText(_ value: Any?) -> String? {

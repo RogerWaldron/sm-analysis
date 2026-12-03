@@ -70,6 +70,8 @@ Catalog analytics represents each of views, likes, comments and shares as an opt
 
 The catalog decoder and account projection construct this value from an observation. The independently dated totals provide the displayed counts. An invalid dated total can fall back to a valid count in the observation. Rates continue to use the observation pair. This read-time normalization leaves the wire format and stored history intact. The regression checks invalid and zero measurements, equality, fallback and the resulting report. [Regression](../../tests/unit/DashboardCohortTests.swift#L68)
 
+Search readers scale compact decimal counts before rounding to the nearest whole engagement, with half ties rounded up. Follower estimates use the same scale but require a whole result. Counts outside the native integer range after rounding are unavailable. The readers retain explicit zero and keep a missing measurement absent. [Search evidence checks](../../tests/unit/SearchObservationTests.swift#L23)
+
 ## VO-CATALOG-005 · ViewMomentum
 
 The decoder and session projection derive a signed change from two nonnegative counts in observation order. The latest view measurement dates the change. A known previous time may equal that instant because separate checks can share a timestamp. A later previous time invalidates the pair. Zero previous views give a change without a percentage. Equality includes the measurement dates, previous count and derived change.

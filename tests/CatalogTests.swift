@@ -138,6 +138,16 @@ actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Decimal search counts and exact follower estimates", testDecimalSearchCounts),
+            ("TikTok Markdown metric units", testMarkdownMetricUnits),
+            ("TikTok rendered field ownership", testRenderedMetricUnits),
+            ("Shorts accessibility measurements", testShortsAccessibleMeasurements),
+            ("Relative publication tokens", testRelativeSearchTokens),
+            ("Duplicate discovery evidence and replay", testDiscoveryDuplicateEvidence),
+            ("Independent Short owner and format", testIndependentShortOwner),
+            ("Rendered link measurement agreement", testRenderedLinkMeasurements),
+            ("Linked channel identity and metadata", testLinkedChannelEvidence),
+            ("YouTube view count alternatives", testYouTubeViewAlternatives),
             ("Rising Feed scrolls beyond sixty signals", testRisingScrollExtent),
             ("Rising inspection retains the current source across reloads", testRisingGalleryVisit),
             ("Rising topics open the same platform and source", testRisingTopicVisit),

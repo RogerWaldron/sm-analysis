@@ -1311,3 +1311,26 @@ The [review](../audits/functional-programming/review.md#catalog-analysis-and-exp
 Update the value registry. Run the catalog suite, playlist and Rust checks, build and verify the app and bundled helpers, then review the diff and record results and limits.
 
 Completed on the working tree over df65970. All six findings are verified. The linked review records seven new regression cases, independent arithmetic and evaluation checks, the final native run, package verification and evidence limits.
+
+## Search observation repairs at 1cee12d
+
+The [review](../audits/functional-programming/review.md#functional-review-at-1cee12d) records the counterexamples and the existing observation contract. Retain the existing Swift 6 parser and effect boundaries.
+
+| Finding | Repair and proof |
+| --- | --- |
+| FP-819 | Share checked decimal scaling between views and followers. Test half ties on each side, grouped input, very long fractions, exact followers, zero and Int.max including rounding overflow. |
+| FP-820 | Restrict Markdown views to labeled views and standalone counts. Check unrelated metrics and bold plain and compact rows. |
+| FP-821 | Dispatch TikTok rendered fields by role and keep caption text out of dates. Check nested markup, wrong units, missing data and explicit dates. |
+| FP-822 | Prefer Shorts secondary text and separate verified title prefixes from accessible count metadata. Exercise both readers with a numeric title and actual, absent and zero counts. |
+| FP-823 | Bound relative time tokens and reject nonfinite results. Test invalid substrings, elapsed boundaries, both readers and existing payload bounds. |
+| FP-824 | Group structured discoveries in first appearance order. Reuse the ranked merge and prevent a fallback from readmitting a disputed ID. Check both orders, contiguous ranks, separate IDs and a database replay. |
+| FP-825 | Carry the agreed owner independently of confirmed format. Test both permutations, disagreement and unavailable or conflicting player evidence. |
+| FP-826 | Resolve single-card metadata across anchors before emitting a result. Check reversal, split fields, conflict and unknowns. |
+| FP-827 | Isolate link text and profile identity in HTML and Markdown. Test conflicting, repeated and distinct profile links, count-like names and real trailing metadata. |
+| FP-828 | Try parsed YouTube count fields in order. Preserve explicit zero, test simple text, runs, invalid primary and absent alternatives. |
+
+Run regression fixtures against the original readers and repaired code. Check the catalog suite, playlist and Rust suites, build and verify the signed app and packaged helpers, inspect the diff and record results and limits.
+
+FP-822 and FP-828 follow-up. Preserve a numeric sign after the title separator. Admit the complete zero label in dedicated fields and distinguish unavailable prose. Check signed counts and fallback to a measured alternate, then repeat the affected native checks.
+
+Completed on the working tree over 1cee12d. FP-819 through FP-828 are verified. The linked review records the ten original failures, SQLite replay, independent decimal comparisons, boundary follow-up, passing native checks and the limits of fixture evidence.

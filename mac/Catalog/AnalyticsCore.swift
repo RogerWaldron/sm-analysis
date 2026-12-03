@@ -314,37 +314,39 @@ enum AnalyticsCore {
         raw.trimmingUnicodeWhitespace.lowercased().precomposedStringWithCanonicalMapping
     }
 
-    /// Parses compact metric strings such as `"42.5K"`, `"1.2M"`, `"12,400"`, or `"2B"`.
-    static func parseCompactCount(_ raw: String, includingZero: Bool = false) -> Int? {
-        let cleaned = raw
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-            .replacingOccurrences(of: ",", with: "")
-        guard let match = cleaned.firstMatch(of: /([0-9]+(?:\.[0-9]+)?)\s*([kmb])?/),
-              let base = Double(match.1) else { return nil }
-        let mult: Double = switch match.2.map(String.init) {
-        case "k": 1_000
-        case "m": 1_000_000
-        case "b": 1_000_000_000
-        default: 1
+    /// Scale the decimal digits before rounding. Converting to Double first can move a half tie.
+    static func parseCompactCount(_ raw: String, includingZero: Bool = false, requireExact: Bool = false) -> Int? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let match = text.wholeMatch(of: /([0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.([0-9]+))?\s*([kmb])?/) else { return nil }
+        guard requireExact || match.2 == nil || match.3 != nil else { return nil }
+        let scale = switch match.3 {
+        case "k": 3
+        case "m": 6
+        case "b": 9
+        default: 0
         }
-        if mult == 1, !match.1.contains(".") {
-            return Int(match.1).flatMap { includingZero || $0 > 0 ? $0 : nil }
+        let fraction = match.2 ?? ""
+        let retained = fraction.prefix(scale)
+        let remainder = fraction.dropFirst(scale)
+        if requireExact && remainder.contains(where: { $0 != "0" }) { return nil }
+        let whole = match.1.replacingOccurrences(of: ",", with: "")
+        let digits = whole + retained + String(repeating: "0", count: scale - retained.count)
+        guard let count = Int(digits) else { return nil }
+        if let next = remainder.first, next >= "5" {
+            return count < Int.max ? count + 1 : nil
         }
-        guard let total = Int(exactly: (base * mult).rounded()) else { return nil }
-        return includingZero || total > 0 ? total : nil
+        return includingZero || count > 0 ? count : nil
     }
 
     static func videoViewCount(in text: String, acceptsBareCount: Bool = false) -> Int? {
         let lower = text.lowercased()
         let token: String
-        if let match = lower.firstMatch(of: /(?:^|[^\w.,+\-])([0-9][0-9.,]*\s*[kmb]?)\s+views?\b/) {
-            token = match.1.trimmingCharacters(in: .whitespaces)
+        if let match = lower.firstMatch(of: /(?:^|[^\w.,+−\-])([0-9][0-9.,]*\s*[kmb]?)\s+views?\b/) {
+            token = String(match.1)
         } else if acceptsBareCount {
             token = lower.trimmingCharacters(in: .whitespacesAndNewlines)
         } else { return nil }
-        guard token.wholeMatch(of: /(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+\s*[kmb]|\s*[kmb])?/) != nil else { return nil }
-        return AnalyticsCore.parseCompactCount(token, includingZero: true)
+        return parseCompactCount(token, includingZero: true)
     }
 
     static func computeFormatSlice(
