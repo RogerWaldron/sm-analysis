@@ -12,34 +12,67 @@ final class HyperframesStageController: NSObject, WKScriptMessageHandler, WKNavi
     var duration: Double = 30
     var isPlaying: Bool = false
     var isMuted: Bool = false
-    var isReady: Bool = false
+    private(set) var isReady = false
+    private(set) var failure: String?
 
     private weak var webView: WKWebView?
-    private var loadedRevision: Int?
+    private var preview: VideoCreatorWorkspaceIO.StagedPreview?
+    private var loadedURL: URL?
     private var navigation: WKNavigation?
     private var documentID = UUID()
 
-    func load(in view: WKWebView, htmlURL: URL, readAccessURL: URL, duration: Double, revision: Int, preservePlayhead: Bool = false) {
-        let sameRevision = revision == loadedRevision
+    func load(in view: WKWebView, preview: VideoCreatorWorkspaceIO.StagedPreview, duration: Double, preservePlayhead: Bool = false) {
+        let sameRevision = preview.htmlURL == loadedURL
         guard view !== webView || !sameRevision else { return }
         pause()
         self.duration = max(1, duration)
         currentTime = preservePlayhead || sameRevision ? min(currentTime, self.duration) : 0
         webView = view
-        loadedRevision = revision
+        self.preview = preview
+        loadedURL = preview.htmlURL
         documentID = UUID()
+        failure = nil
         isReady = false
         isPlaying = false
-        navigation = view.loadFileURL(htmlURL, allowingReadAccessTo: readAccessURL)
+        navigation = view.loadFileURL(preview.htmlURL, allowingReadAccessTo: preview.readAccessURL)
+        if navigation == nil { fail("The preview could not start loading.") }
     }
 
     func detach(_ view: WKWebView) {
         guard view === webView else { return }
         pause()
         webView = nil
+        preview = nil
+        failure = nil
         navigation = nil
         isReady = false
         isPlaying = false
+    }
+
+    private func fail(_ message: String) {
+        documentID = UUID()
+        navigation = nil
+        isReady = false
+        isPlaying = false
+        failure = message
+    }
+
+    private func navigationFailed(_ view: WKWebView, _ load: WKNavigation?, _ error: Error) {
+        guard view === webView, let load, load === navigation else { return }
+        fail(error.localizedDescription)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        navigationFailed(webView, navigation, error)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        navigationFailed(webView, navigation, error)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard webView === self.webView, navigation != nil else { return }
+        fail("The preview player stopped unexpectedly.")
     }
 
     func togglePlay() {
@@ -76,6 +109,7 @@ final class HyperframesStageController: NSObject, WKScriptMessageHandler, WKNavi
               let time = body["time"] as? Double, time.isFinite,
               let playing = body["playing"] as? Bool else { return }
         currentTime = min(duration, max(0, time))
+        if let message = body["failure"] as? String { fail(message); return }
         isPlaying = playing
     }
 
@@ -89,17 +123,16 @@ final class HyperframesStageController: NSObject, WKScriptMessageHandler, WKNavi
         """
         webView.evaluateJavaScript(initialize) { [weak self, weak webView] _, error in
             guard let self, let webView, webView === self.webView, id == documentID else { return }
-            isReady = error == nil
+            if let error { fail("The preview player could not start. \(error.localizedDescription)") }
+            else { isReady = true }
         }
     }
 }
 
 private struct HyperframesStageWebView: NSViewRepresentable {
     let controller: HyperframesStageController
-    let htmlURL: URL?
-    let readAccessURL: URL?
+    let preview: VideoCreatorWorkspaceIO.StagedPreview
     let duration: Double
-    let revision: Int
     let preservePlayhead: Bool
 
     func makeNSView(context: Context) -> WKWebView {
@@ -112,28 +145,11 @@ private struct HyperframesStageWebView: NSViewRepresentable {
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = controller
         webView.setValue(false, forKey: "drawsBackground")
-        if let htmlURL, let readAccessURL {
-            controller.load(
-                in: webView, htmlURL: htmlURL,
-                readAccessURL: readAccessURL,
-                duration: duration,
-                revision: revision,
-                preservePlayhead: preservePlayhead
-            )
-        }
         return webView
     }
 
     func updateNSView(_ webView: WKWebView, context: Context) {
-        if let htmlURL, let readAccessURL {
-            controller.load(
-                in: webView, htmlURL: htmlURL,
-                readAccessURL: readAccessURL,
-                duration: duration,
-                revision: revision,
-                preservePlayhead: preservePlayhead
-            )
-        }
+        controller.load(in: webView, preview: preview, duration: duration, preservePlayhead: preservePlayhead)
     }
 
     func makeCoordinator() -> HyperframesStageController { controller }
@@ -163,6 +179,10 @@ enum VideoCreatorStatus: Equatable, Sendable {
 final class VideoCreatorCoordinator {
     private(set) var status: VideoCreatorStatus = .idle
     private(set) var previewFailure: String?
+    private(set) var preview: VideoCreatorWorkspaceIO.StagedPreview?
+    private let stager = VideoCreatorWorkspaceIO.PreviewStager()
+    private var preparation: Task<Void, Never>?
+    var isPreparingPreview: Bool { preparation != nil }
 
     private struct Operation {
         let token: UUID
@@ -200,24 +220,43 @@ final class VideoCreatorCoordinator {
         }
     }
 
-    func exportProject(_ board: HyperframesStoryboard, to parentDir: URL) {
-        guard !status.isBusy else { return }
-        do {
-            let projectDir = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: parentDir)
-            status = .succeeded("Exported HyperFrames project to \(projectDir.path)", artifact: projectDir)
-        } catch {
-            status = .failed("Export failed: \(error.localizedDescription)")
+    @discardableResult
+    func exportProject(_ board: HyperframesStoryboard, to parentDir: URL) -> Task<Void, Never>? {
+        runOperation(activity: "Exporting HyperFrames project…") {
+            do {
+                let projectDir = try await VideoCreatorWorkspaceIO.exportFolder(storyboard: board, to: parentDir)
+                return .succeeded("Exported HyperFrames project to \(projectDir.path)", artifact: projectDir)
+            } catch {
+                return .failed("Export failed: \(error.localizedDescription)")
+            }
         }
     }
 
-    func stagePreview(stage: () throws -> Void, clearPreview: () -> Void) {
-        do {
-            try stage()
-            previewFailure = nil
-        } catch {
-            clearPreview()
-            previewFailure = "Preview unavailable. \(error.localizedDescription)"
+    func preparePreview(_ board: HyperframesStoryboard) {
+        preparePreview { [stager] in try await stager.stage(board) }
+    }
+
+    @discardableResult
+    func preparePreview(
+        using prepare: @escaping @MainActor () async throws -> VideoCreatorWorkspaceIO.StagedPreview
+    ) -> Task<Void, Never> {
+        preparation?.cancel()
+        preview = nil
+        previewFailure = nil
+        let task = Task { @MainActor [weak self] in
+            guard !Task.isCancelled else { return }
+            do {
+                let stage = try await prepare()
+                guard !Task.isCancelled else { return }
+                self?.preview = stage
+            } catch {
+                guard !Task.isCancelled else { return }
+                self?.previewFailure = "Preview unavailable. \(error.localizedDescription)"
+            }
+            self?.preparation = nil
         }
+        preparation = task
+        return task
     }
 
     func copyHTML(_ html: String?, write: (String) -> Bool) {
@@ -307,6 +346,8 @@ final class VideoCreatorCoordinator {
         draftSaveTask?.cancel()
         draftSaveTask = nil
         flushPreviewStage()
+        preparation?.cancel()
+        preparation = nil
     }
 
     func discardPendingPreviewStage() {
@@ -617,10 +658,8 @@ struct VideoCreatorView: View {
     @State private var transcribedWords: [TimedWord] = []
 
     @State private var storyboard: HyperframesStoryboard? = nil
-    @State private var compiledBundle: HyperframesBundle? = nil
-    @State private var stagedHTMLURL: URL? = nil
-    @State private var stagedAccessURL: URL? = nil
-    @State private var stageRevision: Int = 0
+    private var preview: VideoCreatorWorkspaceIO.StagedPreview? { coordinator.preview }
+    private var compiledBundle: HyperframesBundle? { preview?.bundle }
     @State private var preservePlayheadOnReload: Bool = false
     @State private var stageController = HyperframesStageController()
 
@@ -656,12 +695,16 @@ struct VideoCreatorView: View {
             headerBar
             SwissHairline(strong: true)
             statusBanner
-            if let failure = coordinator.previewFailure {
-                Text(failure)
-                    .font(SwissFont.micro)
-                    .foregroundStyle(SwissColor.accent)
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, 8)
+            if let failure = coordinator.previewFailure ?? stageController.failure {
+                HStack {
+                    Text(failure).font(SwissFont.micro).foregroundStyle(SwissColor.accent)
+                    Button("Retry Preview") {
+                        if let storyboard { commitStoryboard(storyboard, preservePlayhead: true) }
+                    }
+                    .buttonStyle(SwissLinkButtonStyle())
+                }
+                .padding(.horizontal, 24)
+                .padding(.vertical, 8)
             }
             HSplitView {
                 leftAuthoringPane
@@ -1076,13 +1119,11 @@ struct VideoCreatorView: View {
                     let stageSize = fitAspectSize(container: geo.size, ratio: aspect.ratio)
                     ZStack {
                         Rectangle().fill(Color(red: 0.06, green: 0.07, blue: 0.09))
-                        if stagedHTMLURL != nil {
+                        if let preview {
                             HyperframesStageWebView(
                                 controller: stageController,
-                                htmlURL: stagedHTMLURL,
-                                readAccessURL: stagedAccessURL,
+                                preview: preview,
                                 duration: storyboard?.durationSeconds ?? parsedDirectives.targetDurationSeconds,
-                                revision: stageRevision,
                                 preservePlayhead: preservePlayheadOnReload
                             )
                             .frame(width: stageSize.width, height: stageSize.height)
@@ -1091,6 +1132,9 @@ struct VideoCreatorView: View {
                                 Rectangle().strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
                             }
                             .shadow(color: Color.black.opacity(0.35), radius: 18, y: 8)
+                        } else if coordinator.isPreparingPreview {
+                            ProgressView("Preparing preview…")
+                                .colorScheme(.dark)
                         } else {
                             VStack(spacing: 10) {
                                 SwissKicker("HYPERFRAMES STAGE")
@@ -1108,7 +1152,7 @@ struct VideoCreatorView: View {
                     controller: stageController,
                     storyboard: storyboard,
                     hasSourceVideo: sourceVideoPath != nil,
-                    hasStagedHTML: stagedHTMLURL != nil
+                    hasStagedHTML: preview != nil
                 )
             }
             .padding(16)
@@ -1200,6 +1244,9 @@ struct VideoCreatorView: View {
     private func bootstrapIfNeeded() {
         guard !didBootstrap else {
             applyIncomingSeedIfPresent()
+            if preview == nil, !coordinator.isPreparingPreview, let storyboard {
+                coordinator.preparePreview(storyboard)
+            }
             return
         }
         didBootstrap = true
@@ -1269,7 +1316,7 @@ struct VideoCreatorView: View {
             let modeLabel = board.generatedByModel ? "Apple Intelligence" : "deterministic HyperFrames"
             let terminalNote = board.directives.noTerminalMode ? " (no terminal commands run)" : ""
             let success = VideoCreatorStatus.succeeded("Generated \(board.beats.count) beats + \(board.punchIns.count) punch-ins via \(modeLabel)\(terminalNote).")
-            if board == initial, stagedHTMLURL != nil { return success }
+            if board == initial, preview != nil || coordinator.isPreparingPreview { return success }
             commitStoryboard(board, preservePlayhead: initial != nil)
             return success
         }
@@ -1296,19 +1343,9 @@ struct VideoCreatorView: View {
     ) {
         coordinator.discardPendingPreviewStage()
         storyboard = board
-        defer { if saveDraft { persistDraftNow() } }
-        coordinator.stagePreview {
-            let staged = try VideoCreatorWorkspaceIO.stagePreview(storyboard: board)
-            compiledBundle = staged.bundle
-            stagedHTMLURL = staged.htmlURL
-            stagedAccessURL = staged.readAccessURL
-            preservePlayheadOnReload = preservePlayhead
-            stageRevision += 1
-        } clearPreview: {
-            compiledBundle = nil
-            stagedHTMLURL = nil
-            stagedAccessURL = nil
-        }
+        if saveDraft { persistDraftNow() }
+        preservePlayheadOnReload = preservePlayhead
+        coordinator.preparePreview(board)
     }
 
     private var draftState: VideoCreatorWorkspaceIO.DraftState {

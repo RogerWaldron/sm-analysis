@@ -61,8 +61,7 @@ extension CatalogTests {
             var board = HyperframesStoryboardGenerator.deterministicStoryboard(script: "Original", prompt: "", sourceVideoPath: src.path)
             let dest = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: root)
             let oldHTML = try Data(contentsOf: dest.appending(path: "index.html"))
-            let preview = try VideoCreatorWorkspaceIO.stagePreview(storyboard: board)
-            defer { try? fm.removeItem(at: preview.readAccessURL) }
+            _ = try VideoCreatorWorkspaceIO.stagePreview(storyboard: board)
             try fm.removeItem(at: src)
             board.sourceVideoPath = replacement.path
             let next = try VideoCreatorWorkspaceIO.stagePreview(storyboard: board)
@@ -784,19 +783,28 @@ extension CatalogTests {
         try expectEqual(estimated.timedWords.map(\.word), ["word"])
     }
 
-    @MainActor static func testCreatorSuccessArtifact() throws {
-        try withDirectory { root in
-            let coordinator = VideoCreatorCoordinator()
-            let board = HyperframesStoryboardGenerator.deterministicStoryboard(script: "Coffee", prompt: "")
-            coordinator.exportProject(board, to: root)
-            guard case .succeeded(_, let folder?) = coordinator.status else { throw TestFailure(description: "Missing exported folder") }
-            try expect(FileManager.default.fileExists(atPath: folder.appending(path: "index.html").path), "Missing exported file")
-            let receipt = coordinator.status
-            coordinator.stagePreview(stage: {}, clearPreview: {})
-            try expectEqual(coordinator.status, receipt, "Restaging must preserve the export receipt")
-            coordinator.dismissStatus()
-            try expectEqual(coordinator.status, .idle)
-        }
+    @MainActor static func testCreatorSuccessArtifact() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let coordinator = VideoCreatorCoordinator()
+        let board = HyperframesStoryboardGenerator.deterministicStoryboard(script: "Coffee", prompt: "")
+        let export = try require(coordinator.exportProject(board, to: root))
+        try expect(coordinator.status.isBusy, "Folder export must own the operation until publication")
+        try expect(coordinator.exportProject(board, to: root) == nil, "Overlapping export was admitted")
+        coordinator.draftChanged()
+        await export.value
+        guard case .succeeded(_, let folder?) = coordinator.status else { throw TestFailure(description: "Missing exported folder") }
+        try expect(FileManager.default.fileExists(atPath: folder.appending(path: "index.html").path), "Missing exported file")
+        let receipt = coordinator.status
+        await coordinator.preparePreview { try VideoCreatorWorkspaceIO.stagePreview(storyboard: board) }.value
+        try expectEqual(coordinator.status, receipt, "Restaging must preserve the export receipt")
+        coordinator.dismissStatus()
+        try expectEqual(coordinator.status, .idle)
+        var missing = board
+        missing.sourceVideoPath = root.appending(path: "missing.mp4").path
+        let failed = try require(coordinator.exportProject(missing, to: root))
+        await failed.value
+        guard case .failed = coordinator.status else { throw TestFailure(description: "Missing export failure") }
     }
 
     @MainActor static func testCommittedBatchCancellation() async throws {
@@ -4284,7 +4292,7 @@ extension CatalogTests {
 }
 
 extension CatalogTests {
-    private static func transportRuntime(export: Bool = false, media: Bool = false) throws -> JSContext {
+    static func transportRuntime(export: Bool = false, media: Bool = false) throws -> JSContext {
         let board = HyperframesStoryboardGenerator.deterministicStoryboard(script: "Opening", prompt: "6s")
         let bundle = HyperframesHTMLCompiler.compile(board, previewVideoSrc: media ? "clip.mp4" : nil,
                                                     exportVideoRelativeSrc: media ? "assets/clip.mp4" : nil)
@@ -4296,6 +4304,7 @@ extension CatalogTests {
             let state = {}, serial = 0, frames = new Map();
             const window = {addEventListener(){}, webkit:{messageHandlers:{hfPlayer:{postMessage(s){state = s}}}}};
             const video = {duration:3, currentTime:0, paused:true, ended:false,
+                addEventListener(name, callback){this[name + "Handler"] = callback},
                 play(){this.paused=false; this.ended=false; return Promise.resolve()}, pause(){this.paused=true}};
             const document = {querySelectorAll(){return []}, getElementById(id){
                 if(id==='stage') return {style:{}};
@@ -4357,12 +4366,8 @@ extension CatalogTests {
     }
 
     @MainActor static func testStagePlaybackOwnership() async throws {
-        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
         let board = HyperframesStoryboardGenerator.deterministicStoryboard(script: "Ready?", prompt: "6s")
-        let url = dir.appending(path: "preview.html")
-        try HyperframesHTMLCompiler.compile(board).previewHTML.write(to: url, atomically: true, encoding: .utf8)
+        let preview = try VideoCreatorWorkspaceIO.stagePreview(storyboard: board)
         let controller = HyperframesStageController()
         func makeView() -> WKWebView {
             let config = WKWebViewConfiguration()
@@ -4377,7 +4382,7 @@ extension CatalogTests {
             try expect(condition(), "Timed out waiting for the preview bridge")
         }
         let first = makeView()
-        controller.load(in: first, htmlURL: url, readAccessURL: dir, duration: 6, revision: 1)
+        controller.load(in: first, preview: preview, duration: 6)
         controller.seek(to: 4)
         try expectEqual(controller.currentTime, 0)
         try await waitUntil { controller.isReady }
@@ -4391,7 +4396,7 @@ extension CatalogTests {
             true
             """)
         let next = makeView()
-        controller.load(in: next, htmlURL: url, readAccessURL: dir, duration: 6, revision: 1)
+        controller.load(in: next, preview: preview, duration: 6)
         controller.detach(first)
         try expect(!controller.isReady, "A replacement must initialize its own document")
         try await waitUntil { controller.isReady }
@@ -4403,7 +4408,7 @@ extension CatalogTests {
         try expect(firstID != nextID, "The replacement needs its own bridge identity")
         _ = try await next.evaluateJavaScript("window.hfPlayer.pause(); true")
         try expectEqual(controller.currentTime, 2.5)
-        controller.load(in: next, htmlURL: url, readAccessURL: dir, duration: 6, revision: 2)
+        controller.load(in: next, preview: try VideoCreatorWorkspaceIO.stagePreview(storyboard: board), duration: 6)
         try await waitUntil { controller.isReady }
         let receipt = PlaybackTestReceipt()
         next.configuration.userContentController.add(receipt, name: "received")
@@ -4417,7 +4422,7 @@ extension CatalogTests {
         try expect(!controller.isPlaying, "A superseded document cannot resume the new preview")
         _ = try await next.evaluateJavaScript("window.hfPlayer.seek(3); true")
         try await waitUntil { controller.currentTime == 3 }
-        controller.load(in: next, htmlURL: url, readAccessURL: dir, duration: 6, revision: 3, preservePlayhead: true)
+        controller.load(in: next, preview: try VideoCreatorWorkspaceIO.stagePreview(storyboard: board), duration: 6, preservePlayhead: true)
         try await waitUntil { controller.isReady }
         try expectEqual(controller.currentTime, 3)
     }
@@ -4594,7 +4599,6 @@ extension CatalogTests {
     @MainActor static func testSeedDraftPublication() throws {
         let previous = priorTeaserDraft()
         let seed = VideoCreatorSeed(copy: "Brew fresh tea\nSave this recipe", topic: "Tea")
-        defer { removeTestPreview(seed.id.uuidString) }
         let suite = UUID().uuidString, defaults = try require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         VideoCreatorWorkspaceIO.saveDraft(previous, defaults: defaults)
@@ -4680,11 +4684,6 @@ extension CatalogTests {
         }
     }
 
-    private static func removeTestPreview(_ id: String) {
-        let preview = FileManager.default.temporaryDirectory.appending(path: "SMAnalysis-Hyperframes-Preview").appending(path: id)
-        try? FileManager.default.removeItem(at: preview)
-    }
-
     @MainActor private static func textField(_ placeholder: String, in view: NSView) -> NSTextField? {
         if let field = view as? NSTextField, field.placeholderString == placeholder { return field }
         return view.subviews.lazy.compactMap { textField(placeholder, in: $0) }.first
@@ -4746,15 +4745,12 @@ extension CatalogTests {
         var stages = 0
         var stagedHTML = ""
         var failure: (any Error)?
-        var preview: URL?
-        defer { if let preview { try? FileManager.default.removeItem(at: preview) } }
         func queue(_ value: String) {
             board.beats[0].subtitle = value
             coordinator.schedulePreviewStage(delayNanoseconds: 60_000_000_000, currentStoryboard: { board }) { latest in
                 stages += 1
                 do {
                     let staged = try VideoCreatorWorkspaceIO.stagePreview(storyboard: latest)
-                    preview = staged.readAccessURL
                     stagedHTML = staged.bundle.exportHTML
                 } catch { failure = error }
             }
@@ -4787,7 +4783,6 @@ extension CatalogTests {
         let suite = UUID().uuidString, defaults = try require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let board = HyperframesStoryboardGenerator.deterministicStoryboard(script: "Open the carton", prompt: "")
-        defer { removeTestPreview(board.id) }
         VideoCreatorWorkspaceIO.saveDraft(.init(prompt: board.prompt, script: board.script, aspect: board.aspect,
                                               style: board.style, storyboard: board), defaults: defaults)
         _ = NSApplication.shared
@@ -4823,7 +4818,6 @@ extension CatalogTests {
                 script: "Brew green tea", prompt: "6s captions and punch-ins", sourceVideoPath: source.path
             )
             let preview = try VideoCreatorWorkspaceIO.stagePreview(storyboard: board)
-            defer { try? FileManager.default.removeItem(at: preview.readAccessURL) }
             let project = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: root)
             let html = try String(contentsOf: project.appending(path: "index.html"), encoding: .utf8)
             try expectEqual(preview.bundle.exportHTML, html)
@@ -4841,7 +4835,7 @@ extension CatalogTests {
         }
     }
 
-    @MainActor private static func loadPlayerHTML(_ html: String, baseURL: URL? = nil) async throws -> WKWebView {
+    @MainActor static func loadPlayerHTML(_ html: String, baseURL: URL? = nil) async throws -> WKWebView {
         let view = WKWebView()
         _ = view.loadHTMLString(html, baseURL: baseURL)
         let deadline = ContinuousClock.now + .seconds(10)
@@ -4882,7 +4876,7 @@ extension CatalogTests {
             try data.write(to: source)
             let board = HyperframesStoryboardGenerator.deterministicStoryboard(script: "Tea", prompt: "", sourceVideoPath: source.path)
             let stage = try VideoCreatorWorkspaceIO.stagePreview(storyboard: board)
-            defer { try? fm.removeItem(at: stage.readAccessURL) }
+            defer { withExtendedLifetime(stage) {} }
             let project = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: root)
             let index = project.appending(path: "index.html")
             for url in [stage.htmlURL, index] {
@@ -4954,15 +4948,12 @@ extension CatalogTests {
         try withDirectory { root in
             let source = root.appending(path: "original.mov")
             var board = HyperframesStoryboardGenerator.deterministicStoryboard(script: "Tea", prompt: "", sourceVideoPath: source.path)
-            defer { removeTestPreview(board.id) }
-            let coordinator = VideoCreatorCoordinator()
             for path in [source.path, root.path] {
                 board.sourceVideoPath = path
-                var cleared = false
-                coordinator.stagePreview {
+                do {
                     _ = try VideoCreatorWorkspaceIO.stagePreview(storyboard: board)
-                } clearPreview: { cleared = true }
-                guard coordinator.previewFailure != nil, cleared else { throw TestFailure(description: "Unavailable attachment staged successfully") }
+                    throw TestFailure(description: "Unavailable attachment staged successfully")
+                } catch is CocoaError {}
                 do {
                     _ = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: root)
                     throw TestFailure(description: "Unavailable attachment exported successfully")
@@ -4982,7 +4973,7 @@ extension CatalogTests {
 }
 
 extension CatalogTests {
-    private static func writeRenderer(_ body: String, to url: URL) throws {
+    static func writeRenderer(_ body: String, to url: URL) throws {
         try ("#!/bin/sh\nset -e\n" + body + "\n").write(to: url, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
     }
@@ -5005,7 +4996,6 @@ extension CatalogTests {
         guard fd >= 0 else { throw TestFailure(description: "Cannot open test export directory") }
         defer { close(fd) }
         try expectEqual(flock(fd, LOCK_EX), 0)
-        let (attempts, attempt) = AsyncStream<Void>.makeStream()
         final class ObservedDirectory: FileManager, @unchecked Sendable {
             let attempt: AsyncStream<Void>.Continuation
             init(_ attempt: AsyncStream<Void>.Continuation) { self.attempt = attempt }
@@ -5015,21 +5005,29 @@ extension CatalogTests {
                 attempt.yield()
             }
         }
-        let cancelled = RecordingBox<Bool>()
-        let task = Task {
-            do {
-                _ = try await VideoCreatorWorkspaceIO.exportAndRenderMP4(storyboard: board, to: root, npxURL: renderer,
-                                                                        fileManager: ObservedDirectory(attempt))
-                await cancelled.append(false)
-            } catch is CancellationError { await cancelled.append(true) }
+        for render in [false, true] {
+            let (attempts, attempt) = AsyncStream<Void>.makeStream()
+            let cancelled = RecordingBox<Bool>()
+            let task = Task {
+                let files = ObservedDirectory(attempt)
+                do {
+                    if render {
+                        _ = try await VideoCreatorWorkspaceIO.exportAndRenderMP4(storyboard: board, to: root, npxURL: renderer,
+                                                                               fileManager: files)
+                    } else {
+                        _ = try await VideoCreatorWorkspaceIO.exportFolder(storyboard: board, to: root, fileManager: files)
+                    }
+                    await cancelled.append(false)
+                } catch is CancellationError { await cancelled.append(true) }
+            }
+            for await _ in attempts { break }
+            task.cancel()
+            let deadline = ContinuousClock.now + .seconds(3)
+            while await cancelled.snapshot().isEmpty && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            try expectEqual(await cancelled.snapshot(), [true], "Export must finish cancellation while the lock is held")
+            try await task.value
+            try expectEqual(try fm.contentsOfDirectory(atPath: root.path), [])
         }
-        for await _ in attempts { break }
-        task.cancel()
-        let deadline = ContinuousClock.now + .seconds(3)
-        while await cancelled.snapshot().isEmpty && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
-        try expectEqual(await cancelled.snapshot(), [true], "Render must finish cancellation while the lock is held")
-        try await task.value
-        try expectEqual(try fm.contentsOfDirectory(atPath: root.path), [])
         try expectEqual(flock(fd, LOCK_UN), 0)
         try fm.copyItem(at: URL(fileURLWithPath: "fixtures/role-study.mp4"), to: root.appending(path: "fixture.mp4"))
         try writeRenderer("cp ../fixture.mp4 \"$5\"", to: renderer)

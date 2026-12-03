@@ -1359,6 +1359,8 @@ enum HyperframesHTMLCompiler {
           let lastFrameTs = null;
           let rafId = null;
           let displayedCaptionIndex = null;
+          let playRequest = null;
+          let mediaFailure = null;
 
           function fitStage() {
             const vw = window.innerWidth || \(w);
@@ -1455,12 +1457,24 @@ enum HyperframesHTMLCompiler {
 
           }
 
+          function failMedia(message) {
+            if (mediaFailure) return;
+            mediaFailure = message;
+            stopPlayback();
+            sourceVideo.pause();
+            notifyHost();
+          }
+
           function syncSource() {
-            if (!sourceVideo) return;
+            playRequest = null;
+            if (!sourceVideo || mediaFailure) return;
             const end = Number.isFinite(sourceVideo.duration) ? sourceVideo.duration : Infinity;
             try { sourceVideo.currentTime = Math.min(currentTime, end); } catch (_) {}
             if (playing && currentTime < end) {
-              sourceVideo.play().catch(function() {});
+              const request = playRequest = {};
+              sourceVideo.play().catch(function() {
+                if (request === playRequest) failMedia('The attached video could not start playing.');
+              });
             } else {
               sourceVideo.pause();
             }
@@ -1472,6 +1486,7 @@ enum HyperframesHTMLCompiler {
                 documentID: window.hfDocumentID,
                 time: currentTime,
                 playing: playing,
+                failure: mediaFailure,
                 duration: DURATION
               });
             }
@@ -1484,8 +1499,9 @@ enum HyperframesHTMLCompiler {
             const dt = (ts - lastFrameTs) / 1000;
             lastFrameTs = ts;
             let nextTime = currentTime + dt;
-            if (sourceVideo && !sourceVideo.paused && !sourceVideo.ended && isFinite(sourceVideo.currentTime)) {
-              nextTime = sourceVideo.currentTime;
+            if (sourceVideo && Number.isFinite(sourceVideo.currentTime)) {
+              if (sourceVideo.ended) nextTime = Math.max(nextTime, sourceVideo.currentTime);
+              else if (!sourceVideo.paused) nextTime = sourceVideo.currentTime;
             }
             if (nextTime >= DURATION) {
               seek(DURATION);
@@ -1508,7 +1524,7 @@ enum HyperframesHTMLCompiler {
           }
 
           function play() {
-            if (playing) return;
+            if (playing || mediaFailure) return;
             if (currentTime >= DURATION) renderFrame(0);
             playing = true;
             lastFrameTs = null;
@@ -1517,10 +1533,15 @@ enum HyperframesHTMLCompiler {
             rafId = requestAnimationFrame(tick);
           }
 
-          function pause() {
+          function stopPlayback() {
+            playRequest = null;
             playing = false;
             if (rafId !== null) cancelAnimationFrame(rafId);
             rafId = null;
+          }
+
+          function pause() {
+            stopPlayback();
             syncSource();
             notifyHost();
           }
@@ -1534,6 +1555,11 @@ enum HyperframesHTMLCompiler {
             }
           };
 
+          if (sourceVideo) {
+            const unavailable = () => failMedia('The attached video could not be loaded. Check the file or choose another video.');
+            sourceVideo.addEventListener('error', unavailable);
+            if (sourceVideo.error) unavailable();
+          }
           renderFrame(0);
         })();
         </script>
@@ -1733,8 +1759,12 @@ enum HyperframesHTMLCompiler {
               font-size: \(subSize)px;
               font-weight: 500;
               line-height: 1.35;
+              color: \(palette.cardInk);
+            }
+            .hf-hook .hf-sub {
               color: \(palette.subInk);
             }
+            .hf-cta-card .hf-sub { color: inherit; }
             .hf-cta-card {
               background: \(palette.ctaBg);
               color: \(palette.ctaInk);
@@ -2074,42 +2104,98 @@ enum VideoCreatorWorkspaceIO {
         return decoded
     }
 
-    /// Stages a live preview HTML file (plus local video copy/link if attached) inside a temp directory
-    /// so `WKWebView.loadFileURL` can play local footage seamlessly without CORS errors.
-    static func stagePreview(
-        storyboard: HyperframesStoryboard,
-        fileManager: FileManager = .default
-    ) throws -> (htmlURL: URL, readAccessURL: URL, bundle: HyperframesBundle) {
-        let root = fileManager.temporaryDirectory
-            .appending(path: "SMAnalysis-Hyperframes-Preview", directoryHint: .isDirectory)
-            .appending(path: storyboard.id, directoryHint: .isDirectory)
-        try fileManager.createDirectory(at: root, withIntermediateDirectories: true)
+    /// Each editor serializes staging away from the main actor. Reuse only the last
+    /// local movie, including when a newer edit arrived during the initial copy.
+    actor PreviewStager {
+        private var last: StagedPreview?
 
-        var previewVideoSrc: String? = nil
-        var exportVideoSrc: String? = nil
-        if let path = storyboard.sourceVideoPath {
-            let srcURL = try readableSource(path, fileManager: fileManager)
-            let stagedName = sourceAssetName(path)
-            let stagedURL = root.appending(path: stagedName)
-            let link = root.appending(path: UUID().uuidString)
-            defer { try? fileManager.removeItem(at: link) }
-            try fileManager.createSymbolicLink(at: link, withDestinationURL: srcURL)
-            guard rename(link.path, stagedURL.path) == 0 else {
-                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        func stage(_ board: HyperframesStoryboard) throws -> StagedPreview {
+            try Task.checkCancellation()
+            do {
+                let next = try stagePreview(storyboard: board, reusing: last)
+                last = next
+                return next
+            } catch {
+                last = nil
+                throw error
             }
-            let reference = assetURLPath(stagedName)
-            previewVideoSrc = reference
-            exportVideoSrc = "assets/\(reference)"
+        }
+    }
+
+    fileprivate struct MovieVersion: Equatable, Sendable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let modifiedSeconds, modifiedNanos, changedSeconds, changedNanos: Int
+
+        init(_ source: URL) throws {
+            var info = stat()
+            guard stat(source.path, &info) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+            device = info.st_dev
+            inode = info.st_ino
+            size = info.st_size
+            modifiedSeconds = info.st_mtimespec.tv_sec
+            modifiedNanos = info.st_mtimespec.tv_nsec
+            changedSeconds = info.st_ctimespec.tv_sec
+            changedNanos = info.st_ctimespec.tv_nsec
+        }
+    }
+
+    fileprivate struct PreviewMovie: Sendable {
+        let source: URL
+        let url: URL
+        let version: MovieVersion
+
+        func materialize(reusing cached: Self?, fileManager: FileManager) throws {
+            // WebKit cannot follow a symlink outside the granted directory. Hard links
+            // between our own snapshots keep repeated text edits cheap across volumes.
+            if let cached, cached.version == version, link(cached.url.path, url.path) == 0 { return }
+            try fileManager.copyItem(at: source, to: url)
+            guard try MovieVersion(source) == version else {
+                throw CocoaError(.fileReadUnknown, userInfo: [
+                    NSLocalizedDescriptionKey: "The attached video changed while preparing the preview. Try again."
+                ])
+            }
+        }
+    }
+
+    /// The editor and WebKit retain this directory for as long as they need its files.
+    final class StagedPreview: Sendable {
+        let readAccessURL: URL
+        let bundle: HyperframesBundle
+        fileprivate let movie: PreviewMovie?
+        var htmlURL: URL { readAccessURL.appending(path: "index.html") }
+
+        fileprivate init(directory: URL, bundle: HyperframesBundle, movie: PreviewMovie?) {
+            readAccessURL = directory
+            self.bundle = bundle
+            self.movie = movie
         }
 
+        deinit { try? FileManager.default.removeItem(at: readAccessURL) }
+    }
+
+    static func stagePreview(
+        storyboard: HyperframesStoryboard,
+        fileManager: FileManager = .default,
+        reusing previous: StagedPreview? = nil
+    ) throws -> StagedPreview {
+        let root = fileManager.temporaryDirectory
+            .appending(path: "SMAnalysis-Hyperframes-Preview", directoryHint: .isDirectory)
+            .appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        let movie = try storyboard.sourceVideoPath.map { path in
+            let source = try readableSource(path, fileManager: fileManager)
+            return PreviewMovie(source: source, url: root.appending(path: sourceAssetName(path)), version: try MovieVersion(source))
+        }
+        let reference = movie.map { assetURLPath($0.url.lastPathComponent) }
         let bundle = HyperframesHTMLCompiler.compile(
-            storyboard,
-            previewVideoSrc: previewVideoSrc,
-            exportVideoRelativeSrc: exportVideoSrc
+            storyboard, previewVideoSrc: reference, exportVideoRelativeSrc: reference.map { "assets/" + $0 }
         )
-        let htmlURL = root.appending(path: "index.html")
-        try bundle.previewHTML.write(to: htmlURL, atomically: true, encoding: .utf8)
-        return (htmlURL, root, bundle)
+        try fileManager.createDirectory(at: root, withIntermediateDirectories: true)
+        let preview = StagedPreview(directory: root, bundle: bundle, movie: movie)
+        try movie?.materialize(reusing: previous?.movie, fileManager: fileManager)
+        try bundle.previewHTML.write(to: preview.htmlURL, atomically: true, encoding: .utf8)
+        return preview
     }
 
     private static func readableSource(_ path: String, fileManager: FileManager) throws -> URL {
@@ -2242,9 +2328,7 @@ enum VideoCreatorWorkspaceIO {
         try bundle.configJSON.write(to: projectDir.appending(path: "hyperframes.json"), atomically: true, encoding: .utf8)
         try bundle.readmeMarkdown.write(to: projectDir.appending(path: "README.md"), atomically: true, encoding: .utf8)
         try storyboard.prompt.write(to: projectDir.appending(path: "PROMPT.txt"), atomically: true, encoding: .utf8)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let storyboardData = try encoder.encode(storyboard)
+        let storyboardData = try manifestData(storyboard)
         try storyboardData.write(to: projectDir.appending(path: "storyboard.json"), options: .atomic)
         try Task.checkCancellation()
         let flags = UInt32(template == destination ? RENAME_SWAP : RENAME_EXCL)
@@ -2252,6 +2336,12 @@ enum VideoCreatorWorkspaceIO {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
         return destination
+    }
+
+    private static func manifestData(_ storyboard: HyperframesStoryboard) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode(storyboard)
     }
 
     static func defaultExportParentDirectory(mediaFolder: String?, fileManager: FileManager = .default) -> URL {
@@ -2280,16 +2370,32 @@ enum VideoCreatorWorkspaceIO {
         return try perform()
     }
 
+    @concurrent private static func withPublishedProject<Value: Sendable>(
+        _ storyboard: HyperframesStoryboard, to parentDirectory: URL, fileManager: FileManager,
+        capture: @Sendable (URL) throws -> Value
+    ) async throws -> Value {
+        try Task.checkCancellation()
+        try fileManager.createDirectory(at: parentDirectory, withIntermediateDirectories: true)
+        return try await withRenderLock(in: parentDirectory) {
+            let url = try publishProject(storyboard: storyboard, to: parentDirectory, fileManager: fileManager)
+            return try capture(url)
+        }
+    }
+
+    static func exportFolder(
+        storyboard: HyperframesStoryboard, to parentDirectory: URL, fileManager: FileManager = .default
+    ) async throws -> URL {
+        try await withPublishedProject(storyboard, to: parentDirectory, fileManager: fileManager) { $0 }
+    }
+
     @concurrent static func exportAndRenderMP4(
         storyboard: HyperframesStoryboard, to parentDirectory: URL, npxURL: URL? = nil,
         fileManager: FileManager = .default
     ) async throws -> URL {
-        try Task.checkCancellation()
-        try fileManager.createDirectory(at: parentDirectory, withIntermediateDirectories: true)
-        let project = try await withRenderLock(in: parentDirectory) {
-            try publishProject(storyboard: storyboard, to: parentDirectory, fileManager: fileManager)
+        let project = try await withPublishedProject(storyboard, to: parentDirectory, fileManager: fileManager) {
+            try RenderProject($0)
         }
-        return try await renderMP4(projectDir: project, storyboard: storyboard, npxURL: npxURL, fileManager: fileManager)
+        return try await renderMP4(project: project, storyboard: storyboard, npxURL: npxURL, fileManager: fileManager)
     }
 
     /// Each queue owns its pipe reader and retains only the end of the renderer's log.
@@ -2368,6 +2474,34 @@ enum VideoCreatorWorkspaceIO {
         }
     }
 
+    /// Pin the published directory before releasing the writer lock. A later export can
+    /// have the same manifest and different footage at the very same URL.
+    struct RenderProject: Sendable {
+        let url: URL
+        private let directory: FileHandle
+
+        init(_ url: URL) throws {
+            let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+            directory = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            self.url = url
+        }
+
+        func requireCurrent(manifest expected: Data) throws {
+            var original = stat(), current = stat()
+            let changed = NSError(domain: "VideoCreator", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "The project changed during rendering. Render the current edit again."
+            ])
+            guard fstat(directory.fileDescriptor, &original) == 0, lstat(url.path, &current) == 0,
+                  original.st_dev == current.st_dev, original.st_ino == current.st_ino else { throw changed }
+            let data = try Data(contentsOf: url.appending(path: "storyboard.json"))
+            if data == expected { return }
+            // Legacy writers used a different key order. Keep exact text bytes when comparing.
+            let saved = try JSONDecoder().decode(HyperframesStoryboard.self, from: data)
+            guard try manifestData(saved) == expected else { throw changed }
+        }
+    }
+
     /// Optional one-click MP4 render via `npx hyperframes render` (only invoked when the user clicks Render MP4).
     /// Drains stdout/stderr concurrently without blocking Swift concurrency threads and honors `Task` cancellation.
     static func renderMP4(
@@ -2377,15 +2511,18 @@ enum VideoCreatorWorkspaceIO {
         fileManager: FileManager = .default
     ) async throws -> URL {
         try Task.checkCancellation()
+        return try await renderMP4(project: RenderProject(projectDir), storyboard: storyboard, npxURL: npxURL, fileManager: fileManager)
+    }
+
+    static func renderMP4(
+        project: RenderProject, storyboard: HyperframesStoryboard, npxURL: URL?, fileManager: FileManager = .default
+    ) async throws -> URL {
+        try Task.checkCancellation()
+        let projectDir = project.url
         let outputFilename = HyperframesHTMLCompiler.slugify(storyboard.title) + ".mp4"
         let outputURL = projectDir.appending(path: outputFilename)
-        let projectFD = open(projectDir.path, O_RDONLY | O_DIRECTORY)
-        guard projectFD >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
-        defer { close(projectFD) }
-        let manifest = try Data(contentsOf: projectDir.appending(path: "storyboard.json"))
-        guard try JSONDecoder().decode(HyperframesStoryboard.self, from: manifest) == storyboard else {
-            throw CocoaError(.fileWriteFileExists)
-        }
+        let manifest = try manifestData(storyboard)
+        try project.requireCurrent(manifest: manifest)
         let parent = projectDir.deletingLastPathComponent()
         let staging = parent.appending(path: ".render-" + UUID().uuidString)
         try fileManager.createDirectory(at: staging, withIntermediateDirectories: false)
@@ -2451,11 +2588,7 @@ enum VideoCreatorWorkspaceIO {
                     throw error
                 }
                 return try await withRenderLock(in: parent) {
-                    var original = stat(), current = stat()
-                    guard fstat(projectFD, &original) == 0, lstat(projectDir.path, &current) == 0,
-                          original.st_dev == current.st_dev, original.st_ino == current.st_ino else {
-                        throw NSError(domain: "VideoCreator", code: 2, userInfo: [NSLocalizedDescriptionKey: "The project changed during rendering. Render the current edit again."])
-                    }
+                    try project.requireCurrent(manifest: manifest)
                     try Task.checkCancellation()
                     guard renamex_np(stagedMovie.path, outputURL.path, UInt32(RENAME_EXCL)) == 0 else {
                         throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))

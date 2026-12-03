@@ -1505,3 +1505,24 @@ The [review](../audits/functional-programming/review.md#video-creator-at-c9a3cd2
 Run the native catalog, playlist and Rust tests, build and check the app signature, inspect the diff and verify links. Record results and limits here and in the review.
 
 FP-899 through FP-909 are **Verified** on c9a3cd2 plus working changes. The playlist probe, 135 Rust integration tests and nine Rust unit tests passed. The initial Swift test build exposed a callback isolation error. Inheriting caller isolation resolved it and all 598 Swift groups passed. The final app build, strict signature check, packaged helper comparisons, new links and whitespace checks passed. The review records the exact source versions and limits of testing with substitute speech, panel and clipboard callbacks. No scoped repair remains open.
+
+## Video Creator output at 8b0320a
+
+The [review](../audits/functional-programming/review.md#video-creator-output-at-8b0320a) records the original cases. Use the existing Swift 6 editor, WebKit bridge, embedded player, directory lock and native test runner.
+
+| ID | Repair and distinguishing verification |
+| --- | --- |
+| FP-910 | Run folder publication through the coordinator and the same cancellable background lock as render. Exercise contention, cancellation, competing admission, failure and a real successful receipt. |
+| FP-911 | Retire failed document identities, stop transport and expose an explicit preview retry. Exercise missing player, process loss, late reports and successful reload in WebKit. |
+| FP-912 | Compare deterministic encodings of the submitted and decoded manifests. Check spelling changes in both directions before launch and equivalent reformatted JSON. |
+| FP-913 | Select subtitle ink by surface. Check computed card, CTA and hook colors across styles with and without video. |
+| FP-914 | Honor the final media sample as a lower bound when playback ends. Exercise delayed first frame, later seeks, tail progress and replay in both documents. |
+| FP-915 | Stop and report current media failures, including errors before bridge startup. Invalidate superseded play requests. Check failed, obsolete and normal requests, frame ownership and host delivery. |
+| FP-916 | Give staged files one lifetime owner per load and release unused directories. Verify overlapping same-board documents, links, independent retirement and failed staging cleanup. |
+| FP-917 | Hold the exported directory identity from inside the writer lock. Validate it and the manifest before launching and committing. Test a replacement with identical metadata and an in-place change during rendering. |
+
+Run the native suites, build and verify the signed app, check both helper copies, links and whitespace. Record results, source identity and limits in the review.
+
+**FP-918** was confirmed by the follow-up WebKit playback probe. Materialize a regular file in each preview. Serialize preparation off the main actor per editor, reusing the previous staged file for unchanged footage and copying again when source metadata changes. Only the current request may publish a preview or failure. Keep draft saving independent. Check playback of the repository MP4 through the real bridge, reuse and replacement, failed copy cleanup, stale completion and departure. Re-run affected Swift and app checks.
+
+FP-910 through FP-918 are **Verified** on 8b0320a plus working changes. All 605 Swift groups, 135 Rust integration tests, nine Rust unit tests and the playlist probe passed. The signed app, packaged helper comparisons, record links and whitespace checks passed. The review records the initial build and test failures, the playback probe that changed the staging design, the tested source versions and the limits of the controlled renderer checks. No scoped repair remains open.

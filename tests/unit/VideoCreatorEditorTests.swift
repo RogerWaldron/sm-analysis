@@ -215,12 +215,11 @@ extension CatalogTests {
     @MainActor static func testCreatorOperationOwnership() async throws {
         let coordinator = VideoCreatorCoordinator()
         let receipt = VideoCreatorStatus.succeeded("Rendered", artifact: URL(fileURLWithPath: "/tmp/movie.mp4"))
-        var drafts = 0, clears = 0
+        var drafts = 0
         var writes: [Data] = []
         let html = "<p>cafe\u{301}</p>"
-        func failStage() {
-            coordinator.stagePreview { throw CocoaError(.fileWriteOutOfSpace) } clearPreview: { clears += 1 }
-        }
+        let board = HyperframesStoryboardGenerator.deterministicStoryboard(script: "Tea", prompt: "")
+        let stage = try VideoCreatorWorkspaceIO.stagePreview(storyboard: board)
         for cancel in [true, false] {
             let gate = AsyncGate()
             let render = try require(coordinator.runOperation(activity: "Render") {
@@ -229,7 +228,8 @@ extension CatalogTests {
             })
             await gate.waitUntilStarted()
             coordinator.draftChanged()
-            failStage()
+            await coordinator.preparePreview { throw CocoaError(.fileWriteOutOfSpace) }.value
+            try expect(coordinator.preview == nil, "A failed stage must retire its predecessor")
             coordinator.dismissStatus()
             coordinator.autoDraft { drafts += 1 }
             coordinator.copyHTML(html) { writes.append(Data($0.utf8)); return true }
@@ -241,11 +241,11 @@ extension CatalogTests {
             try expectEqual(render.isCancelled, cancel)
             try expectEqual(coordinator.status, cancel ? .idle : receipt)
             try expect(coordinator.previewFailure != nil, "Operation completion hid the preview failure")
-            coordinator.stagePreview(stage: {}, clearPreview: { clears += 1 })
+            await coordinator.preparePreview { stage }.value
+            try expect(coordinator.preview === stage, "Successful retry did not publish its preview")
             try expectEqual(coordinator.previewFailure, nil)
             try expectEqual(coordinator.status, cancel ? .idle : receipt)
         }
-        try expectEqual(clears, 2)
         try expectEqual(drafts, 0)
         coordinator.autoDraft { drafts += 1 }
         try expectEqual(drafts, 1)

@@ -376,6 +376,13 @@ struct CatalogTests {
             ("Player owns a single animation frame", testSinglePlaybackLoop),
             ("Playback starts and replays at exact boundaries", testPlaybackEndpoints),
             ("Both seek controls synchronize shorter footage", testPlayerMediaSeeks),
+            ("Ended footage hands its final time to the composition", testEndedMediaClock),
+            ("Only current media failures stop playback", testPlayerFailureOwnership),
+            ("Subtitle colors follow their card surfaces", testSubtitleSurfaces),
+            ("Preview failures retire transport until retry", testPreviewFailureRecovery),
+            ("Overlapping previews retain independent documents and media", testPreviewFileOwnership),
+            ("Preview preparation reuses current footage and rejects stale work", testPreviewPreparation),
+            ("Rendering requires the submitted directory and exact copy", testRenderSnapshotIdentity),
             ("Preview readiness belongs to the loaded document", testStagePlaybackOwnership),
             ("Video timecodes carry across minutes", testVideoTimecodeCarry),
             ("Model beat counts fit the storyboard timeline", testRefinementBeatCounts),
@@ -3542,16 +3549,15 @@ struct CatalogTests {
             try expectEqual(generated, !editDuringRecognition)
             try expect(!committed, "Stale transcription modified the editor")
         }
-        var cleared = false
+        var preparation: Task<Void, Never>?
         let sync = await VideoCreatorCoordinator.transcribe(
             script: "", duration: 30, isCurrent: { true }, recognize: { words }, generate: { _, _ in board },
             apply: { _, _, _ in
-                coordinator.stagePreview {
-                    throw CocoaError(.fileWriteOutOfSpace)
-                } clearPreview: { cleared = true }
+                preparation = coordinator.preparePreview { throw CocoaError(.fileWriteOutOfSpace) }
             }
         )
-        try expect(cleared, "A staging failure must clear the old preview")
+        await preparation?.value
+        try expect(coordinator.preview == nil, "A staging failure must clear the old preview")
         guard case .succeeded = sync else { throw TestFailure(description: "Completed transcription was lost") }
         try expect(coordinator.previewFailure?.contains(CocoaError(.fileWriteOutOfSpace).localizedDescription) == true,
                    "The independent staging failure must remain visible")
