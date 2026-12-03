@@ -260,7 +260,7 @@ struct HyperframesStoryboard: Identifiable, Codable, Equatable, Sendable {
         _ beatID: String, from origin: Self, field: TeaserBeat.CopyField, to value: String
     ) -> Bool {
         guard let index = beatIndex(beatID, from: origin),
-              beats[index][keyPath: field.keyPath] != value else { return false }
+              !beats[index][keyPath: field.keyPath].utf8.elementsEqual(value.utf8) else { return false }
         beats[index][keyPath: field.keyPath] = value
         let beat = beats[index]
         if field == .keyword, beat.kind == .keywordTitle,
@@ -1962,33 +1962,40 @@ enum HyperframesHTMLCompiler {
 // MARK: - On-Device Word-Level Transcription (Effect Shell)
 
 enum VideoWordTranscriber {
-    private final class TaskBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var task: SFSpeechRecognitionTask?
-        private var resumed = false
-
-        func store(_ task: SFSpeechRecognitionTask) {
-            lock.lock(); self.task = task; lock.unlock()
+    // The waiter owns the cancellation handle. The provider retains only the stream output.
+    static func firstResult<Value: Sendable>(
+        isolation: isolated (any Actor)? = #isolation,
+        _ start: (@escaping @Sendable (Result<Value, Error>) -> Void) -> (() -> Void)?
+    ) async throws -> Value {
+        try Task.checkCancellation()
+        let (results, output) = AsyncStream<Result<Value, Error>>.makeStream(bufferingPolicy: .bufferingOldest(1))
+        defer { output.finish() }
+        let cancel = start { result in
+            output.yield(result)
+            output.finish()
         }
-
-        func cancel() {
-            lock.lock(); let t = task; lock.unlock()
-            t?.cancel()
+        var iterator = results.makeAsyncIterator()
+        guard let result = await iterator.next(), !Task.isCancelled else {
+            cancel?()
+            throw CancellationError()
         }
-
-        func resume(_ continuation: CheckedContinuation<[TimedWord], Never>, with value: [TimedWord]) {
-            lock.lock()
-            guard !resumed else { lock.unlock(); return }
-            resumed = true
-            lock.unlock()
-            continuation.resume(returning: value)
-        }
+        return try result.get()
     }
 
     enum LocalSpeechError: LocalizedError {
+        case permission
         case unavailable
 
-        var errorDescription: String? { "On-device speech recognition is unavailable. You can paste your script instead." }
+        var errorDescription: String? {
+            switch self {
+            case .permission: "Speech Recognition permission is missing. Check System Settings or paste your script."
+            case .unavailable: "On-device speech recognition is unavailable. You can paste your script instead."
+            }
+        }
+    }
+
+    static func requireAuthorization(_ status: SFSpeechRecognizerAuthorizationStatus) throws {
+        guard status == .authorized else { throw LocalSpeechError.permission }
     }
 
     static func localRequest(for url: URL, supported: Bool) throws -> SFSpeechURLRecognitionRequest {
@@ -2000,46 +2007,32 @@ enum VideoWordTranscriber {
     }
 
     static func transcribeWords(from url: URL, maxDuration: Double = 35.0) async throws -> [TimedWord] {
-        let status = await withCheckedContinuation { continuation in
-            SFSpeechRecognizer.requestAuthorization { auth in
-                continuation.resume(returning: auth)
-            }
+        let status: SFSpeechRecognizerAuthorizationStatus = try await firstResult { finish in
+            SFSpeechRecognizer.requestAuthorization { finish(.success($0)) }
+            return nil
         }
-        guard status == .authorized,
-              let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US")),
+        try requireAuthorization(status)
+        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US")),
               recognizer.isAvailable else {
-            return []
+            throw LocalSpeechError.unavailable
         }
         let request = try localRequest(for: url, supported: recognizer.supportsOnDeviceRecognition)
-        let box = TaskBox()
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                let task = recognizer.recognitionTask(with: request) { result, error in
-                    if let result, result.isFinal {
-                        let words = result.bestTranscription.segments
-                            .filter { $0.timestamp <= maxDuration }
-                            .enumerated()
-                            .map { idx, seg in
-                                TimedWord(
-                                    id: "speech-\(idx)",
-                                    word: seg.substring,
-                                    start: seg.timestamp,
-                                    duration: max(0.12, seg.duration)
-                                )
-                            }
-                        box.resume(continuation, with: words)
-                    } else if error != nil {
-                        box.resume(continuation, with: [])
-                    }
-                }
-                box.store(task)
-                if Task.isCancelled {
-                    box.cancel()
-                    box.resume(continuation, with: [])
+        return try await firstResult { finish in
+            let task = recognizer.recognitionTask(with: request) { result, error in
+                if let result, result.isFinal {
+                    let words = result.bestTranscription.segments
+                        .filter { $0.timestamp <= maxDuration }
+                        .enumerated()
+                        .map { idx, seg in
+                            TimedWord(id: "speech-\(idx)", word: seg.substring, start: seg.timestamp,
+                                      duration: max(0.12, seg.duration))
+                        }
+                    finish(.success(words))
+                } else if let error {
+                    finish(.failure(error))
                 }
             }
-        } onCancel: {
-            box.cancel()
+            return { task.cancel() }
         }
     }
 }

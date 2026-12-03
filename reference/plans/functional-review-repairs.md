@@ -1483,3 +1483,25 @@ The [review](../audits/functional-programming/review.md#creator-outreach-at-305e
 Build the app, check its signature, run the playlist, Rust and Swift suites, inspect the diff and verify the record links. Record actual results and limits in both records.
 
 FP-889 through FP-898 are **Verified** on 305e26c plus working changes. The final check passed all 589 Swift groups, 135 Rust integration tests and the playlist probe. Nine separate Rust unit tests passed. The native build, strict deep signature, helper comparisons, record links and whitespace checks passed. The audit records the delayed-timer boundary, the selected account and CRM identity rule, and the limits of verification with injected model and pasteboard effects. No scoped repair remains open.
+
+## Video Creator at c9a3cd2
+
+The [review](../audits/functional-programming/review.md#video-creator-at-c9a3cd2) records the original cases. Use Swift 6 and the existing editor, draft schema and test runner.
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-899 | Compare editable beat bytes. Round trip both spellings through every field, the keyword cue, defaults and compiled output. |
+| FP-900 | Invalidate draft-dependent work synchronously on edits, preserving independent render work. Hold recognition and generation across changes, undo and unchanged completion. |
+| FP-901 | Give permission and recognition cancellable single-result waits. Exercise cancellation around registration, silent providers, late callbacks and ordinary completion. |
+| FP-902 | Schedule saves at the bindings for prompt, script and niche. Check each field independently through defaults. |
+| FP-903 | Separate preview failure from operation activity. Check failed staging, cancellation, artifact retention and successful restaging. |
+| FP-904 | Guard auto-draft before changing the script. Check work counts while busy and after settlement. Keep explicit seed replacement. |
+| FP-905 | Check copy admission and the write result. Exercise busy, absent HTML, refusal and successful copy with exact text. |
+| FP-906 | Use the composition interval for script selection and reported word count. Keep lookahead for reuse. Exercise the endpoint, partial overlaps, order, silence and a supplied script. |
+| FP-907 | Separate permission, availability, provider errors and silence. Verify distinct messages and no generation on failure. |
+| FP-908 | Give panel completions a single current owner. Test replacement, dismissal, departure, duplicate and fresh delivery. |
+| FP-909 | Select the first twenty eligible movies once using catalog tie breaks. Check input reversal, missing measurements and the limit. |
+
+Run the native catalog, playlist and Rust tests, build and check the app signature, inspect the diff and verify links. Record results and limits here and in the review.
+
+FP-899 through FP-909 are **Verified** on c9a3cd2 plus working changes. The playlist probe, 135 Rust integration tests and nine Rust unit tests passed. The initial Swift test build exposed a callback isolation error. Inheriting caller isolation resolved it and all 598 Swift groups passed. The final app build, strict signature check, packaged helper comparisons, new links and whitespace checks passed. The review records the exact source versions and limits of testing with substitute speech, panel and clipboard callbacks. No scoped repair remains open.

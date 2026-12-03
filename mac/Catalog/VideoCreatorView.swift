@@ -161,36 +161,47 @@ enum VideoCreatorStatus: Equatable, Sendable {
 @MainActor
 @Observable
 final class VideoCreatorCoordinator {
-    var status: VideoCreatorStatus = .idle
+    private(set) var status: VideoCreatorStatus = .idle
+    private(set) var previewFailure: String?
 
-    private var activeTask: Task<Void, Never>? = nil
-    private var activeToken: UUID? = nil
+    private struct Operation {
+        let token: UUID
+        let task: Task<Void, Never>
+        let dependsOnDraft: Bool
+    }
+    private var active: Operation?
+    private var sourceChoice: UUID?
     private var draftSaveTask: Task<Void, Never>? = nil
     private var stageDebounceTask: Task<Void, Never>? = nil
     private var pendingPreviewStage: (@MainActor () -> Void)?
 
     static func transcribe(
         script: String,
+        duration: Double,
         isCurrent: () -> Bool,
         recognize: () async throws -> [TimedWord],
         generate: (String, [TimedWord]) async -> HyperframesStoryboard,
-        apply: (String, [TimedWord], HyperframesStoryboard) -> VideoCreatorStatus
+        apply: (String, [TimedWord], HyperframesStoryboard) -> Void
     ) async -> VideoCreatorStatus {
         do {
+            guard !Task.isCancelled, isCurrent() else { return .idle }
             let words = try await recognize()
             guard !Task.isCancelled, isCurrent() else { return .idle }
-            guard !words.isEmpty else { return .failed("Could not transcribe speech from this clip. Check Speech Recognition permission or paste your script.") }
+            let playable = TimedWord.timeline(words, within: duration)
+            guard !playable.isEmpty else { return .failed("No speech was recognized within this teaser. Try a longer duration or paste your script.") }
             let copy = script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? words.map(\.word).joined(separator: " ") : script
-            let board = await generate(copy, words)
+                ? playable.map(\.word).joined(separator: " ") : script
+            let board = await generate(copy, playable)
             guard !Task.isCancelled, isCurrent() else { return .idle }
-            return apply(copy, words, board)
+            apply(copy, words, board)
+            return .succeeded("Synced \(playable.count) spoken words across \(board.beats.count) beats.")
         } catch {
             return Task.isCancelled || !isCurrent() ? .idle : .failed(error.localizedDescription)
         }
     }
 
     func exportProject(_ board: HyperframesStoryboard, to parentDir: URL) {
+        guard !status.isBusy else { return }
         do {
             let projectDir = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: parentDir)
             status = .succeeded("Exported HyperFrames project to \(projectDir.path)", artifact: projectDir)
@@ -199,52 +210,99 @@ final class VideoCreatorCoordinator {
         }
     }
 
-    func stagePreview(success: VideoCreatorStatus, stage: () throws -> Void, clearPreview: () -> Void) -> VideoCreatorStatus {
+    func stagePreview(stage: () throws -> Void, clearPreview: () -> Void) {
         do {
             try stage()
-            return success
+            previewFailure = nil
         } catch {
             clearPreview()
-            let failure = VideoCreatorStatus.failed("Failed to stage the edited preview: \(error.localizedDescription)")
-            status = failure
-            return failure
+            previewFailure = "Preview unavailable. \(error.localizedDescription)"
         }
     }
 
+    func copyHTML(_ html: String?, write: (String) -> Bool) {
+        guard !status.isBusy, let html else { return }
+        status = write(html) ? .succeeded("Copied HyperFrames index.html to clipboard.")
+                             : .failed("Could not copy index.html to the clipboard.")
+    }
+
+    func autoDraft(_ action: () -> Void) {
+        guard !status.isBusy else { return }
+        action()
+    }
+
+    func dismissStatus() {
+        guard !status.isBusy else { return }
+        status = .idle
+    }
+
+    func beginSourceChoice() -> UUID {
+        let id = UUID()
+        sourceChoice = id
+        return id
+    }
+
+    func finishSourceChoice(_ id: UUID, path: String?, attach: (String) -> Void) {
+        guard sourceChoice == id else { return }
+        sourceChoice = nil
+        if let path { attach(path) }
+    }
+
+    func discardSourceChoice() { sourceChoice = nil }
+
+    func draftChanged() {
+        if active?.dependsOnDraft == true { cancelActive() }
+    }
+
+    func draftText(_ field: Binding<String>, save: @escaping @MainActor () -> Void) -> Binding<String> {
+        draftField(field, equal: { $0.utf8.elementsEqual($1.utf8) }, save: save)
+    }
+
+    func draftTopic(_ field: Binding<String?>, save: @escaping @MainActor () -> Void) -> Binding<String?> {
+        draftField(field, equal: ==, save: save)
+    }
+
+    private func draftField<Value>(_ field: Binding<Value>, equal: @escaping (Value, Value) -> Bool,
+                                   save: @escaping @MainActor () -> Void) -> Binding<Value> {
+        Binding(get: { field.wrappedValue }, set: { next in
+            guard !equal(field.wrappedValue, next) else { return }
+            self.draftChanged()
+            field.wrappedValue = next
+            self.scheduleDraftSave(action: save)
+        })
+    }
+
+    @discardableResult
     func runOperation(
         activity: String,
-        replaceExisting: Bool = true,
+        replaceExisting: Bool = false,
+        dependsOnDraft: Bool = false,
         work: @escaping @MainActor () async -> VideoCreatorStatus
-    ) {
-        if !replaceExisting && status.isBusy { return }
-        activeTask?.cancel()
+    ) -> Task<Void, Never>? {
+        if !replaceExisting && status.isBusy { return nil }
+        active?.task.cancel()
         let token = UUID()
-        activeToken = token
         status = .busy(activity)
-        activeTask = Task { @MainActor [weak self] in
-            guard !Task.isCancelled else { return }
-            let outcome = await work()
-            guard let self, self.activeToken == token else { return }
-            self.activeTask = nil
-            self.activeToken = nil
-            if Task.isCancelled {
-                if case .busy = self.status { self.status = .idle }
-                return
-            }
-            self.status = outcome
+        let task = Task { @MainActor [weak self] in
+            let outcome: VideoCreatorStatus = Task.isCancelled ? .idle : await work()
+            guard let self, self.active?.token == token else { return }
+            self.active = nil
+            self.status = Task.isCancelled ? .idle : outcome
         }
+        active = Operation(token: token, task: task, dependsOnDraft: dependsOnDraft)
+        return task
     }
 
     func cancelActive() {
-        activeTask?.cancel()
-        activeTask = nil
-        activeToken = nil
+        active?.task.cancel()
+        active = nil
         if case .busy = status {
             status = .idle
         }
     }
 
     func finishEditing() {
+        discardSourceChoice()
         cancelActive()
         draftSaveTask?.cancel()
         draftSaveTask = nil
@@ -574,10 +632,11 @@ struct VideoCreatorView: View {
         DiscoveredCopyCollector.topics(in: library)
     }
 
-    private var downloadedCatalogVideos: [Video] {
+    static func sourceChoices(in library: Library) -> ArraySlice<Video> {
         library.videos
             .filter { $0.downloaded && $0.moviePath != nil }
-            .sorted { ($0.views ?? -1) > ($1.views ?? -1) }
+            .sorted(by: Video.byViewsThenKey)
+            .prefix(20)
     }
 
     private var parsedDirectives: HyperframesPromptDirectives {
@@ -597,6 +656,13 @@ struct VideoCreatorView: View {
             headerBar
             SwissHairline(strong: true)
             statusBanner
+            if let failure = coordinator.previewFailure {
+                Text(failure)
+                    .font(SwissFont.micro)
+                    .foregroundStyle(SwissColor.accent)
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 8)
+            }
             HSplitView {
                 leftAuthoringPane
                     .frame(minWidth: 390, idealWidth: 460, maxWidth: 580)
@@ -617,16 +683,23 @@ struct VideoCreatorView: View {
         .onChange(of: incomingSeed) { _, _ in
             applyIncomingSeedIfPresent()
         }
-        .onChange(of: aspect) { _, newAspect in
-            guard var current = storyboard, current.aspect != newAspect else { return }
-            current.aspect = newAspect
-            commitStoryboard(current, preservePlayhead: true)
-        }
-        .onChange(of: style) { _, newStyle in
-            guard var current = storyboard, current.style != newStyle else { return }
-            current.style = newStyle
-            commitStoryboard(current, preservePlayhead: true)
-        }
+    }
+
+    private func presentationField<Value: Equatable>(
+        _ field: Binding<Value>, _ key: WritableKeyPath<HyperframesStoryboard, Value>
+    ) -> Binding<Value> {
+        Binding(get: { field.wrappedValue }, set: { next in
+            guard field.wrappedValue != next else { return }
+            coordinator.draftChanged()
+            field.wrappedValue = next
+            guard var board = storyboard else { scheduleDraftSave(); return }
+            board[keyPath: key] = next
+            commitStoryboard(board, preservePlayhead: true)
+        })
+    }
+
+    private func copyField(_ field: Binding<String>) -> Binding<String> {
+        coordinator.draftText(field, save: persistDraftNow)
     }
 
     // MARK: - Header
@@ -645,7 +718,7 @@ struct VideoCreatorView: View {
                 Spacer()
 
                 HStack(spacing: 8) {
-                    Picker("Aspect", selection: $aspect) {
+                    Picker("Aspect", selection: presentationField($aspect, \.aspect)) {
                         ForEach(VideoAspectRatio.allCases) { ratio in
                             Text(ratio.rawValue).tag(ratio)
                         }
@@ -654,7 +727,7 @@ struct VideoCreatorView: View {
                     .labelsHidden()
                     .frame(width: 158)
 
-                    Picker("Style", selection: $style) {
+                    Picker("Style", selection: presentationField($style, \.style)) {
                         ForEach(TeaserVisualStyle.allCases) { item in
                             Text(item.rawValue).tag(item)
                         }
@@ -728,7 +801,7 @@ struct VideoCreatorView: View {
                     }
                     .buttonStyle(SwissLinkButtonStyle())
                 }
-                Button("Dismiss") { coordinator.status = .idle }
+                Button("Dismiss") { coordinator.dismissStatus() }
                     .buttonStyle(SwissLinkButtonStyle())
             }
             .padding(.horizontal, 24)
@@ -740,7 +813,7 @@ struct VideoCreatorView: View {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(SwissColor.accent)
                 Text(message).font(SwissFont.micro).foregroundStyle(SwissColor.ink)
                 Spacer()
-                Button("Dismiss") { coordinator.status = .idle }
+                Button("Dismiss") { coordinator.dismissStatus() }
                     .buttonStyle(SwissLinkButtonStyle())
             }
             .padding(.horizontal, 24)
@@ -784,20 +857,24 @@ struct VideoCreatorView: View {
 
                 Spacer()
 
-                if !allTopics.isEmpty {
-                    Picker("Niche", selection: $selectedTopic) {
+                let topics = allTopics
+                if !topics.isEmpty {
+                    Picker("Niche", selection: coordinator.draftTopic($selectedTopic, save: persistDraftNow)) {
                         Text("All niches").tag(String?.none)
-                        ForEach(allTopics, id: \.self) { Text($0).tag(Optional($0)) }
+                        ForEach(topics, id: \.self) { Text($0).tag(Optional($0)) }
                     }
                     .labelsHidden()
                     .frame(width: 120)
                 }
 
                 Button("Auto-Draft Script") {
-                    script = DiscoveredCopyCollector.autoDraftScript(from: library, topic: selectedTopic)
-                    scheduleDraftSave()
-                    generateTeaser()
+                    coordinator.autoDraft {
+                        script = DiscoveredCopyCollector.autoDraftScript(from: library, topic: selectedTopic)
+                        scheduleDraftSave()
+                        generateTeaser()
+                    }
                 }
+                .disabled(coordinator.status.isBusy)
                 .buttonStyle(SwissOutlineButtonStyle(compact: true))
                 .help("Assemble a 30-second 3-point opener script from discovered hooks, opportunities, and VoC quotes.")
             }
@@ -845,6 +922,7 @@ struct VideoCreatorView: View {
                                         }
                                         .buttonStyle(SwissLinkButtonStyle())
                                         Button("Use") {
+                                            coordinator.draftChanged()
                                             script = snippet.body
                                             if let t = snippet.topic { selectedTopic = t }
                                             scheduleDraftSave()
@@ -876,8 +954,7 @@ struct VideoCreatorView: View {
                 Menu("Presets") {
                     ForEach(HyperframesPromptPreset.all) { preset in
                         Button(preset.name) {
-                            prompt = preset.prompt
-                            scheduleDraftSave()
+                            copyField($prompt).wrappedValue = preset.prompt
                         }
                     }
                 }
@@ -885,14 +962,13 @@ struct VideoCreatorView: View {
                 .font(SwissFont.microStrong)
             }
 
-            TextEditor(text: $prompt)
+            TextEditor(text: copyField($prompt))
                 .font(.system(size: 12.5, weight: .regular))
                 .scrollContentBackground(.hidden)
                 .padding(8)
                 .frame(height: 82)
                 .background(SwissColor.canvas)
                 .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
-                .onChange(of: prompt) { _, _ in scheduleDraftSave() }
         }
     }
 
@@ -906,14 +982,13 @@ struct VideoCreatorView: View {
                     .foregroundStyle(estimatedSpeakingSeconds > Int(parsedDirectives.targetDurationSeconds) + 6 ? SwissColor.accent : SwissColor.inkSecondary)
             }
 
-            TextEditor(text: $script)
+            TextEditor(text: copyField($script))
                 .font(.system(size: 13))
                 .scrollContentBackground(.hidden)
                 .padding(8)
                 .frame(minHeight: 150, maxHeight: 230)
                 .background(SwissColor.canvas)
                 .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
-                .onChange(of: script) { _, _ in scheduleDraftSave() }
 
             Text("Tip: Use `1.`, `2.`, `3.` lines to trigger bold numbered-point graphic cards automatically.")
                 .font(SwissFont.micro)
@@ -940,9 +1015,10 @@ struct VideoCreatorView: View {
                 }
                 .buttonStyle(SwissOutlineButtonStyle(compact: true))
 
-                if !downloadedCatalogVideos.isEmpty {
+                let choices = Self.sourceChoices(in: library)
+                if !choices.isEmpty {
                     Menu("From Catalog") {
-                        ForEach(downloadedCatalogVideos.prefix(20)) { video in
+                        ForEach(choices) { video in
                             Button("@\(video.handle) · \(String(video.name.prefix(34)))") {
                                 replaceSourceFootage(video.moviePath)
                             }
@@ -1052,12 +1128,14 @@ struct VideoCreatorView: View {
                     })
                 )
                 Spacer()
-                if inspectorTab == .code, let html = compiledBundle?.exportHTML {
+                if inspectorTab == .code, compiledBundle != nil {
                     Button("Copy index.html") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(html, forType: .string)
-                        coordinator.status = .succeeded("Copied HyperFrames index.html to clipboard.")
+                        coordinator.copyHTML(compiledBundle?.exportHTML) { html in
+                            NSPasteboard.general.clearContents()
+                            return NSPasteboard.general.setString(html, forType: .string)
+                        }
                     }
+                    .disabled(coordinator.status.isBusy)
                     .buttonStyle(SwissOutlineButtonStyle(compact: true))
                     .padding(.bottom, 4)
                 }
@@ -1150,6 +1228,7 @@ struct VideoCreatorView: View {
     }
 
     private func openDraft(_ draft: VideoCreatorWorkspaceIO.DraftState, saveDraft: Bool) {
+        coordinator.discardSourceChoice()
         prompt = draft.prompt
         script = draft.script
         selectedTopic = draft.topic
@@ -1170,13 +1249,13 @@ struct VideoCreatorView: View {
 
     private func appendCopy(_ snippet: String) {
         let trimmed = script.trimmingCharacters(in: .whitespacesAndNewlines)
-        script = trimmed.isEmpty ? snippet : "\(trimmed)\n\(snippet)"
-        scheduleDraftSave()
+        copyField($script).wrappedValue = trimmed.isEmpty ? snippet : "\(trimmed)\n\(snippet)"
     }
 
     private func generateTeaser(refining initial: HyperframesStoryboard? = nil) {
         let input = draftState
-        coordinator.runOperation(activity: "Building HyperFrames opener composition…") {
+        coordinator.runOperation(activity: "Building HyperFrames opener composition…",
+                                 replaceExisting: initial != nil, dependsOnDraft: true) {
             guard !Task.isCancelled else { return .idle }
             let board = if let initial {
                 await HyperframesStoryboardGenerator.refining(initial)
@@ -1191,7 +1270,8 @@ struct VideoCreatorView: View {
             let terminalNote = board.directives.noTerminalMode ? " (no terminal commands run)" : ""
             let success = VideoCreatorStatus.succeeded("Generated \(board.beats.count) beats + \(board.punchIns.count) punch-ins via \(modeLabel)\(terminalNote).")
             if board == initial, stagedHTMLURL != nil { return success }
-            return commitStoryboard(board, preservePlayhead: initial != nil, success: success)
+            commitStoryboard(board, preservePlayhead: initial != nil)
+            return success
         }
     }
 
@@ -1201,6 +1281,7 @@ struct VideoCreatorView: View {
         _ id: String, from origin: HyperframesStoryboard, field: TeaserBeat.CopyField, to value: String
     ) {
         guard var board = storyboard, board.editBeat(id, from: origin, field: field, to: value) else { return }
+        coordinator.draftChanged()
         storyboard = board
         coordinator.schedulePreviewStage(currentStoryboard: { storyboard }) { latest in
             commitStoryboard(latest, saveDraft: true, preservePlayhead: true)
@@ -1208,17 +1289,15 @@ struct VideoCreatorView: View {
         if inspectorTab == .code { coordinator.flushPreviewStage() }
     }
 
-    @discardableResult
     private func commitStoryboard(
         _ board: HyperframesStoryboard,
         saveDraft: Bool = true,
-        preservePlayhead: Bool = false,
-        success: VideoCreatorStatus = .idle
-    ) -> VideoCreatorStatus {
+        preservePlayhead: Bool = false
+    ) {
         coordinator.discardPendingPreviewStage()
         storyboard = board
         defer { if saveDraft { persistDraftNow() } }
-        return coordinator.stagePreview(success: success) {
+        coordinator.stagePreview {
             let staged = try VideoCreatorWorkspaceIO.stagePreview(storyboard: board)
             compiledBundle = staged.bundle
             stagedHTMLURL = staged.htmlURL
@@ -1256,16 +1335,18 @@ struct VideoCreatorView: View {
         panel.allowedContentTypes = [.movie]
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
+        let choice = coordinator.beginSourceChoice()
         panel.begin { response in
-            guard response == .OK, let url = panel.url else { return }
-            Task { @MainActor in
-                replaceSourceFootage(url.path)
+            coordinator.finishSourceChoice(choice, path: response == .OK ? panel.url?.path : nil) {
+                replaceSourceFootage($0)
             }
         }
     }
 
     private func replaceSourceFootage(_ path: String?) {
+        coordinator.discardSourceChoice()
         guard sourceVideoPath != path else { return }
+        coordinator.draftChanged()
         sourceVideoPath = path
         transcribedWords = []
         if let board = storyboard {
@@ -1278,12 +1359,13 @@ struct VideoCreatorView: View {
 
     private func transcribeAttachedFootage() {
         guard let path = sourceVideoPath else { return }
-        let maxDuration = parsedDirectives.targetDurationSeconds + 2.0
+        let duration = parsedDirectives.targetDurationSeconds
         let input = draftState
-        coordinator.runOperation(activity: "Transcribing spoken words on-device for timing sync…") {
+        coordinator.runOperation(activity: "Transcribing spoken words on-device for timing sync…",
+                                 dependsOnDraft: true) {
             await VideoCreatorCoordinator.transcribe(
-                script: input.script, isCurrent: { draftState == input },
-                recognize: { try await VideoWordTranscriber.transcribeWords(from: URL(fileURLWithPath: path), maxDuration: maxDuration) },
+                script: input.script, duration: duration, isCurrent: { draftState == input },
+                recognize: { try await VideoWordTranscriber.transcribeWords(from: URL(fileURLWithPath: path), maxDuration: duration + 2) },
                 generate: { copy, words in
                     await HyperframesStoryboardGenerator.generate(
                         script: copy, prompt: input.prompt, topic: input.topic, aspect: input.aspect,
@@ -1293,7 +1375,7 @@ struct VideoCreatorView: View {
                 apply: { copy, words, board in
                     script = copy
                     transcribedWords = words
-                    return commitStoryboard(board, success: .succeeded("Synced \(words.count) spoken words across \(board.beats.count) beats."))
+                    commitStoryboard(board)
                 }
             )
         }

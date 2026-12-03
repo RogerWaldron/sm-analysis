@@ -726,6 +726,15 @@ struct CatalogTests {
             ("Account session storage, keyword routing & creator overrides", testAccountSessionRoutingAndCookieStorage),
             ("Scoped observations and Rising Feed momentum", testScopedMomentum),
             ("Video Creator speech, delayed edits and asset replacement", testVideoCreatorEffects),
+            ("Video Creator preserves exact beat copy", testExactBeatCopy),
+            ("Video Creator draft edits invalidate dependent work", testDraftEditAdmission),
+            ("Video Creator saves individual authoring fields", testDraftFieldSaves),
+            ("Video Creator speech cancellation and callback lifetime", testSpeechWait),
+            ("Video Creator sync uses playable speech", testPlayableSpeech),
+            ("Video Creator distinguishes speech failures", testSpeechFailures),
+            ("Video Creator preview, auto-draft and clipboard ownership", testCreatorOperationOwnership),
+            ("Video Creator source panel lifetime", testSourceChoiceLifetime),
+            ("Video Creator catalog movie ordering", testSourceChoiceOrder),
             ("Video Creator HyperFrames prompt parser, storyboard & HTML compiler", testVideoCreatorHyperframesEngine),
         ]
 
@@ -3513,7 +3522,7 @@ struct CatalogTests {
             var committed = false
             let task = Task { @MainActor in
                 await VideoCreatorCoordinator.transcribe(
-                    script: copy, isCurrent: { copy == "original" && sourcePath == source.path },
+                    script: copy, duration: 30, isCurrent: { copy == "original" && sourcePath == source.path },
                     recognize: {
                         if editDuringRecognition { try await gate.signalStartedAndWait() }
                         return words
@@ -3523,7 +3532,7 @@ struct CatalogTests {
                         if !editDuringRecognition { try? await gate.signalStartedAndWait() }
                         return board
                     },
-                    apply: { _, _, _ in committed = true; return .succeeded("unexpected") }
+                    apply: { _, _, _ in committed = true }
                 )
             }
             await gate.waitUntilStarted()
@@ -3534,17 +3543,18 @@ struct CatalogTests {
             try expect(!committed, "Stale transcription modified the editor")
         }
         var cleared = false
-        let failedStage = await VideoCreatorCoordinator.transcribe(
-            script: "", isCurrent: { true }, recognize: { words }, generate: { _, _ in board },
+        let sync = await VideoCreatorCoordinator.transcribe(
+            script: "", duration: 30, isCurrent: { true }, recognize: { words }, generate: { _, _ in board },
             apply: { _, _, _ in
-                coordinator.stagePreview(success: .succeeded("Synced")) {
+                coordinator.stagePreview {
                     throw CocoaError(.fileWriteOutOfSpace)
                 } clearPreview: { cleared = true }
             }
         )
         try expect(cleared, "A staging failure must clear the old preview")
-        guard case .failed = failedStage else { throw TestFailure(description: "Staging failure was lost") }
-        try expectEqual(coordinator.status, failedStage)
+        guard case .succeeded = sync else { throw TestFailure(description: "Completed transcription was lost") }
+        try expect(coordinator.previewFailure?.contains(CocoaError(.fileWriteOutOfSpace).localizedDescription) == true,
+                   "The independent staging failure must remain visible")
         let staged: HyperframesStoryboard = await withCheckedContinuation { completion in
             coordinator.schedulePreviewStage(delayNanoseconds: 0, currentStoryboard: { board }) { latest in
                 completion.resume(returning: latest)
@@ -3655,7 +3665,7 @@ struct CatalogTests {
                 try? await Task.sleep(for: .seconds(5))
                 return .succeeded("stale")
             }
-            coordinator.runOperation(activity: "Fresh run") {
+            coordinator.runOperation(activity: "Fresh run", replaceExisting: true) {
                 return .succeeded("fresh")
             }
         }

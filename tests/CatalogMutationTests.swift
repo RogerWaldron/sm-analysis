@@ -791,12 +791,11 @@ extension CatalogTests {
             coordinator.exportProject(board, to: root)
             guard case .succeeded(_, let folder?) = coordinator.status else { throw TestFailure(description: "Missing exported folder") }
             try expect(FileManager.default.fileExists(atPath: folder.appending(path: "index.html").path), "Missing exported file")
-            coordinator.status = coordinator.stagePreview(success: .succeeded("Generated Tea"), stage: {}, clearPreview: {})
-            try expectEqual(coordinator.status, .succeeded("Generated Tea", artifact: nil))
-            let mp4 = folder.appending(path: "tea.mp4")
-            coordinator.status = .succeeded("Rendered", artifact: mp4)
-            guard case .succeeded(_, let selected) = coordinator.status else { throw TestFailure(description: "Missing render success") }
-            try expectEqual(selected, mp4)
+            let receipt = coordinator.status
+            coordinator.stagePreview(stage: {}, clearPreview: {})
+            try expectEqual(coordinator.status, receipt, "Restaging must preserve the export receipt")
+            coordinator.dismissStatus()
+            try expectEqual(coordinator.status, .idle)
         }
     }
 
@@ -4960,10 +4959,10 @@ extension CatalogTests {
             for path in [source.path, root.path] {
                 board.sourceVideoPath = path
                 var cleared = false
-                let result = coordinator.stagePreview(success: .succeeded("Ready")) {
+                coordinator.stagePreview {
                     _ = try VideoCreatorWorkspaceIO.stagePreview(storyboard: board)
                 } clearPreview: { cleared = true }
-                guard case .failed = result, cleared else { throw TestFailure(description: "Unavailable attachment staged successfully") }
+                guard coordinator.previewFailure != nil, cleared else { throw TestFailure(description: "Unavailable attachment staged successfully") }
                 do {
                     _ = try VideoCreatorWorkspaceIO.exportProject(storyboard: board, to: root)
                     throw TestFailure(description: "Unavailable attachment exported successfully")
