@@ -138,6 +138,10 @@ actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Favorite survives failed reload", testFavoriteRecovery),
+            ("Favorite rejection, lost reply and conflicting snapshot", testFavoriteOutcomes),
+            ("Concurrent favorites and stale reads", testFavoriteOrdering),
+            ("Cancelled favorite waiter and missing snapshot row", testFavoriteCancelledWaiter),
             ("VoC quotation evidence", testVoCQuotes),
             ("Distinct VoC rows", testVoCDistinctLines),
             ("VoC fallback boundaries", testVoCFallback),
@@ -2987,10 +2991,11 @@ struct CatalogTests {
 
         // 2. CatalogClient.setFavorite & syncWindow CLI invocation + report decoding
         let cliCalls = RecordingBox<[String]>()
-        try await CatalogClient.setFavorite(video: topVid, favorite: true) { args in
+        let reply = try await CatalogClient.setFavorite(post: topVid.postKey, favorite: true) { args in
             await cliCalls.append(args)
-            return Data()
+            return Data(#""saved""#.utf8)
         }
+        try expectEqual(reply, .saved)
         let samplePost = NichePost(
             rank: 1,
             platform: .youtube,
@@ -3020,7 +3025,7 @@ struct CatalogTests {
         try expectEqual(syncReport.saved, 1)
         try expectEqual(syncReport.top50Count, 1)
         let recordedCLI = await cliCalls.snapshot()
-        try expect(recordedCLI.contains(["set-favorite", "--platform", "tiktok", "--favorite", "true", "--", "v1"]), "Must invoke set-favorite CLI command")
+        try expect(recordedCLI.contains(["set-favorite", "--report", "--platform", "tiktok", "--favorite", "true", "--", "v1"]), "Must invoke set-favorite CLI command")
         try expect(recordedCLI.contains { $0.first == "sync-window" }, "Must invoke sync-window CLI command")
 
         // 3. YouTube Innertube continuation pagination across pages

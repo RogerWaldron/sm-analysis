@@ -1426,7 +1426,7 @@ struct NicheExplorerView: View {
     let importBlock: String?
     let onImport: ([NichePost], String, String, SessionContext) async throws -> Int
     var onSyncWindow: ((RankingWindowScrape, String, RankingWindow, String, SessionContext) async throws -> SyncWindowReport)? = nil
-    var onToggleFavorite: ((Video, Bool) async throws -> Void)? = nil
+    let favoriteStore: CatalogStore
     let onSaveNiche: (String, Platform, SessionContext, [String]?, [ScrapedNicheUser]?) async throws -> Void
     let onSetTracking: (CreatorHandle, Platform, CreatorTrackingEdit) async throws -> Void
     var onSyncStats: (([Video], String, SessionDataScope) async throws -> (videosUpdated: Int, followersUpdated: Int))? = nil
@@ -1606,6 +1606,7 @@ struct NicheExplorerView: View {
             } else {
                 VStack {
                     ContentUnavailableView("Video unavailable in this source", systemImage: "film")
+                    FavoriteFeedback(store: favoriteStore, key: selection.postKey)
                     Button("Close") { coordinator.inspectingVideo = nil }
                 }
                 .padding()
@@ -1674,17 +1675,11 @@ struct NicheExplorerView: View {
                             .foregroundStyle(SwissColor.ink)
                     }
                     Spacer()
-                    if let onToggleFavorite {
-                        Button {
-                            toggleFavoriteWithFeedback(video, nextFavorite: !video.favorite, action: onToggleFavorite)
-                        } label: {
-                            Label(video.favorite ? "Favorited" : "Favorite", systemImage: video.favorite ? "star.fill" : "star")
-                        }
-                        .buttonStyle(SwissOutlineButtonStyle(active: video.favorite, compact: true))
-                    }
+                    FavoriteButton(store: favoriteStore, key: video.postKey, style: .labeled)
                     Button("Close") { coordinator.inspectingVideo = nil }
                         .buttonStyle(SwissOutlineButtonStyle(compact: true))
                 }
+                FavoriteFeedback(store: favoriteStore, key: video.postKey)
                 SwissHairline(strong: true)
                 SwissKPIStrip(items: [
                     SwissKPIItem(label: "Views", value: video.views.map { SwissNumber.compact($0) } ?? "—", detail: video.viewsDelta.flatMap { $0 > 0 ? "+\(SwissNumber.compact($0)) delta" : nil } ?? "Total"),
@@ -2525,16 +2520,8 @@ struct NicheExplorerView: View {
                     .frame(width: 72, alignment: .trailing)
 
                     HStack(spacing: 8) {
-                        if let catalogVideo, let onToggleFavorite {
-                            Button {
-                                toggleFavoriteWithFeedback(catalogVideo, nextFavorite: !catalogVideo.favorite, action: onToggleFavorite)
-                            } label: {
-                                Image(systemName: catalogVideo.favorite ? "star.fill" : "star")
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(catalogVideo.favorite ? SwissColor.accent : SwissColor.inkTertiary)
-                            }
-                            .buttonStyle(SwissIconButtonStyle())
-                            .help(catalogVideo.favorite ? "Unfavorite video" : "Favorite to preserve permanently")
+                        if let catalogVideo {
+                            FavoriteButton(store: favoriteStore, key: catalogVideo.postKey, style: .row)
                         }
                         ExplorerTrackingMenu(coordinator: coordinator, handle: post.handle, platform: post.platform,
                                              tracking: tracking, save: onSetTracking)
@@ -2674,20 +2661,6 @@ struct NicheExplorerView: View {
                 return .partial(message: "Saved \(issues.saved) \(issues.unit.rawValue).", warning: issues.errors.joined(separator: " · "))
             } catch {
                 return .failed(message: error.localizedDescription)
-            }
-        }
-    }
-
-    private func toggleFavoriteWithFeedback(
-        _ video: Video,
-        nextFavorite: Bool,
-        action: @escaping (Video, Bool) async throws -> Void
-    ) {
-        Task {
-            do {
-                try await action(video, nextFavorite)
-            } catch {
-                coordinator.feedbackError = "Could not update favorite: \(error.localizedDescription)"
             }
         }
     }

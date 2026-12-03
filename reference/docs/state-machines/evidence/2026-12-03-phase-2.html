@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Favorite change verification</title><link rel="stylesheet" href="../style.css"></head>
+<body><main>
+<h1>Phase 2 · Favorite changes through reload</h1>
+<nav><a href="../sm-004.html#sm-004">SM-004 contract</a> · <a href="../../../audits/state-machines/index.html#sm-f01">SM-F01</a> · <a href="../../../plans/state-machine-repairs.html#phase-2">Plan</a> · <a href="2026-12-03.html#probe">Original probe</a></nav>
+<p>3 December 2026 · Working tree based on main at 952c87f · Apple Silicon, macOS 27.2.1, Swift 6.4 in Swift 6 mode. This pass covers favorite changes. Two existing functional review document edits are outside scope.</p>
+<h2>Reproduction</h2>
+<p>Before the repair, the new regression invoked the old store operation with the gallery’s error discard. The real CLI wrote to a temporary SQLite catalog. Only the subsequent library read failed. A separate CLI read observed the saved value. The regression failed with “Committed favorite left a stale star with no recovery message”. The maintained test now presses the shared inspector star.</p>
+<h2>Registered regressions</h2>
+<ul>
+<li><a href="../../../../tests/unit/FavoriteTests.swift#L78">testFavoriteRecovery</a> presses the inspector star, changes the displayed post and checks rendered feedback. It attempts all three star styles during recovery, retries the read twice, dismisses the result and removes the favorite. The command log proves the two retries sent no write. Independent reads verify both changes. Old retry, click and dismissal events cannot affect a replacement.</li>
+<li><a href="../../../../tests/unit/FavoriteTests.swift#L145">testFavoriteOutcomes</a> checks cancellation before dispatch, a lost reply after a real commit, a failed read and recovery via ordinary reload. A matching snapshot preserves uncertainty. An empty reply also stays uncertain. A second writer reverses a confirmed change before the read. A separate empty catalog proves a missing post rejection and later return.</li>
+<li><a href="../../../../tests/unit/FavoriteTests.swift#L213">testFavoriteOrdering</a> holds an earlier snapshot and then a failing post-write read. It checks same-post exclusion, another post proceeding, a shared fresh publication, a replacement change and the obsolete failure. Duplicate and foreign events leave the original read unchanged.</li>
+<li><a href="../../../../tests/unit/FavoriteTests.swift#L268">testFavoriteCancelledWaiter</a> cancels while a committed reply is held. A controlled empty snapshot removes the star action. A real reload restores the row and retains the confirmed outcome.</li>
+</ul>
+<h2>Window interaction</h2>
+<p>A temporary native host used the app’s <a href="../../../../mac/Catalog/CatalogApp.swift">CatalogView</a> with an initializer for a fixture store and selected post. It used an isolated SQLite database, disabled live HTTP and failed the first read after the write. Pressing the gallery star showed the filled disabled star, the original post ID, the saved outcome and the reload error. Pressing Reload Library updated the gallery card, retained the saved value and offered Dismiss. The registered tests also use local AppKit events and Vision to locate rendered recovery controls.</p>
+<p>The dashboard and Explorer call sites were traced to the shared controls. Their complete navigation flows and live services were outside this check. The temporary host exercised the gallery view separately from the signed bundle. A later read establishes the displayed value only. It cannot identify the writer of an unacknowledged change.</p>
+<h2>Project checks</h2>
+<p><code>make test-swift</code> passed all 612 groups. <code>make app</code> built and signed the macOS bundle. <code>make check</code> passed the playlist probe, all 135 Rust integration cases and all 612 Swift groups. <code>git diff --check</code> passed.</p>
+<p>The initial sandboxed build could not load Swift macros. Native runs supplied the behavioral evidence. An intermediate build caught a dismissal key typo. A build interrupted by edits was rerun on the final sources. The hosted regression locates the rendered retry and dismissal labels after a native subview lookup failed to find those SwiftUI controls.</p>
+<p>Validated 268 local references. Headless Chrome loaded ten diagrams across eight pages at widths of 390 and 1080 pixels without page overflow.</p>
+</main></body></html>

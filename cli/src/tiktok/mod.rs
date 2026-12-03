@@ -354,6 +354,9 @@ enum CatalogCommand {
         platform: Platform,
         #[arg(long, action = clap::ArgAction::Set)]
         favorite: bool,
+        /// Return a JSON disposition, including when the post no longer exists.
+        #[arg(long)]
+        report: bool,
     },
     /// Atomically sync a ranked Top-100 window (tiktok, youtube_shorts, or youtube_long):
     /// records ranks & stats for 1..100, freezes dropped favorites unless back in Top 50,
@@ -3204,13 +3207,21 @@ pub fn run(args: CatalogArgs) -> Result<()> {
             post_id,
             platform,
             favorite,
+            report,
         } => {
             let flag: i64 = if favorite { 1 } else { 0 };
             let updated = db.execute(
                 "UPDATE video SET favorite = ?1 WHERE platform = ?2 AND post = ?3",
                 params![flag, platform.as_str(), &post_id],
             )?;
-            ensure!(updated == 1, "unknown post ID {post_id} on {}", platform.as_str());
+            if report && updated == 0 {
+                println!("{}", serde_json::json!("missing"));
+            } else {
+                ensure!(updated == 1, "unknown post ID {post_id} on {}", platform.as_str());
+                if report {
+                    println!("{}", serde_json::json!("saved"));
+                }
+            }
         }
         CatalogCommand::SyncWindow { file } => {
             let report = sync_window(&mut db, &file)?;

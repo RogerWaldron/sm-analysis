@@ -207,7 +207,7 @@ extension CatalogTests {
                 try require(try await CatalogClient.fetchLibrary(runner: runner).videos.first { $0.postId == String(id) })
             }
             _ = try await sync(page([id], views: 42), at: 1000)
-            try await CatalogClient.setFavorite(video: favorite(), favorite: true, runner: runner)
+            try expectEqual(try await CatalogClient.setFavorite(post: favorite().postKey, favorite: true, runner: runner), .saved)
             let store = CatalogStore(cliRunner: runner, httpLoader: { req in
                 let url = req.url!
                 if url.path.contains("/video/") {
@@ -6033,7 +6033,7 @@ extension CatalogTests {
                 "source": "fixture", "singlePost": true, "status": "complete", "videos": [["postId": id, "views": 12]]]
             try await store.recordRawCheck(JSONSerialization.data(withJSONObject: check))
             let video = try require(store.library.videos.first)
-            try await store.setFavorite(video, favorite: true)
+            await store.toggleFavorite(store.favoriteStar(video.postKey))?.value
             try await store.setAdOverride(video, state: .ad)
             try expectEqual(try await store.resolveYouTubeCreators([video], topic: "coffee"), 1)
             let movie = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString + ".mov")

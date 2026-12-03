@@ -252,6 +252,7 @@ struct CatalogView: View {
                 .keyboardShortcut("r")
         }
         .disabled(loadState.isBusy)
+        .safeAreaInset(edge: .bottom, spacing: 0) { FavoriteFeedback(store: store) }
         .onChange(of: availableScopes, initial: true) { _, available in
             guard !library.videos.isEmpty, risingScope.map(available.contains) != true else { return }
             let preferred = SessionDataScope.preferredScope(videos: library.videos, allowAllAccounts: true)
@@ -485,9 +486,7 @@ struct CatalogView: View {
                 onSyncStats: { videos, topic, scope in
                     try await store.enrichVideoStats(videos: videos, topic: topic, scope: scope)
                 },
-                onToggleFavorite: { video, favorite in
-                    try await store.setFavorite(video, favorite: favorite)
-                }
+                favoriteStore: store
             )
             .id(navigation.dashboardEntry)
         case .nicheExplorer:
@@ -502,9 +501,7 @@ struct CatalogView: View {
                     onSyncWindow: { posts, topic, window, source, session in
                         try await store.syncWindowPosts(posts, topic: topic, window: window, source: source, session: session)
                     },
-                    onToggleFavorite: { video, favorite in
-                        try await store.setFavorite(video, favorite: favorite)
-                    },
+                    favoriteStore: store,
                     onSaveNiche: { query, platform, session, suggestions, users in
                         try await saveNicheMetadata(query: query, platform: platform, session: session, suggestions: suggestions, users: users)
                     },
@@ -700,9 +697,7 @@ struct CatalogView: View {
                           onSaveComments: { v, comments in
                               try await saveVideoComments(v, comments: comments)
                           },
-                          onToggleFavorite: { v, favorite in
-                              try await store.setFavorite(v, favorite: favorite)
-                          })
+                          favoriteStore: store)
                     .inspectorColumnWidth(min: 270, ideal: 315, max: 380)
             }
         }
@@ -885,7 +880,7 @@ private struct Inspector: View {
     let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> CreativeTagReceipt
     let onReconcileLesson: @MainActor (PostKey) async throws -> Void
     let onSaveComments: CommentWriter
-    var onToggleFavorite: ((Video, Bool) async throws -> Void)? = nil
+    let favoriteStore: CatalogStore
 
     var body: some View {
         ScrollView {
@@ -901,18 +896,7 @@ private struct Inspector: View {
                             .foregroundStyle(SwissColor.inkSecondary)
                     }
                     Spacer()
-                    if let onToggleFavorite {
-                        Button {
-                            let nextFav = !video.favorite
-                            Task { try? await onToggleFavorite(video, nextFav) }
-                        } label: {
-                            Image(systemName: video.favorite ? "star.fill" : "star")
-                                .font(.system(size: 13))
-                                .foregroundStyle(video.favorite ? SwissColor.accent : SwissColor.inkTertiary)
-                        }
-                        .buttonStyle(SwissIconButtonStyle())
-                        .help(video.favorite ? "Remove from Favorites" : "Favorite to preserve permanently")
-                    }
+                    FavoriteButton(store: favoriteStore, key: video.postKey, style: .inspector)
                 }
 
                 SwissHairline(strong: true)

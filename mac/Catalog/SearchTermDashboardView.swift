@@ -326,7 +326,7 @@ struct SearchTermDashboardView: View {
     var onAddOpportunityKeyword: OpportunityKeywordWrite? = nil
     var onRemoveOpportunityKeyword: OpportunityKeywordWrite? = nil
     var onSyncStats: (([Video], String, SessionDataScope) async throws -> (videosUpdated: Int, followersUpdated: Int))? = nil
-    var onToggleFavorite: ((Video, Bool) async throws -> Void)? = nil
+    let favoriteStore: CatalogStore
 
     @State private var platformFilter: Platform = .tiktok
     @State private var youtubeFormatTab: YouTubeFormatTab = .longForm
@@ -499,25 +499,11 @@ struct SearchTermDashboardView: View {
                             .foregroundStyle(SwissColor.ink)
                     }
                     Spacer()
-                    if let onToggleFavorite {
-                        Button {
-                            let nextFav = !video.favorite
-                            Task {
-                                do {
-                                    try await onToggleFavorite(video, nextFav)
-                                } catch {
-                                    errorMessage = error.localizedDescription
-                                }
-                            }
-                        } label: {
-                            Label(video.favorite ? "Favorited" : "Favorite", systemImage: video.favorite ? "star.fill" : "star")
-                        }
-                        .buttonStyle(SwissOutlineButtonStyle(active: video.favorite, compact: true))
-                        .help(video.favorite ? "Keep permanently even if it drops out of Top 100" : "Favorite to preserve in DB if dropped from Top 100")
-                    }
+                    FavoriteButton(store: favoriteStore, key: video.postKey, style: .labeled)
                     Button("Close") { inspectingPost = nil }
                         .buttonStyle(SwissOutlineButtonStyle(compact: true))
                 }
+                FavoriteFeedback(store: favoriteStore, key: video.postKey)
                 SwissHairline(strong: true)
                 if video.downloaded, let path = video.moviePath {
                     InlineVideoPreview(moviePath: path)
@@ -1094,24 +1080,7 @@ struct SearchTermDashboardView: View {
                             .frame(width: 34, alignment: .trailing)
 
                         HStack(spacing: 8) {
-                            if let onToggleFavorite {
-                                Button {
-                                    let nextFav = !video.favorite
-                                    Task {
-                                        do {
-                                            try await onToggleFavorite(video, nextFav)
-                                        } catch {
-                                            errorMessage = error.localizedDescription
-                                        }
-                                    }
-                                } label: {
-                                    Image(systemName: video.favorite ? "star.fill" : "star")
-                                        .font(.system(size: 11.5))
-                                        .foregroundStyle(video.favorite ? SwissColor.accent : SwissColor.inkTertiary)
-                                }
-                                .buttonStyle(SwissIconButtonStyle())
-                                .help(video.favorite ? "Unfavorite video" : "Favorite to keep in DB even if dropped from Top 100")
-                            }
+                            FavoriteButton(store: favoriteStore, key: video.postKey, style: .row)
                             CreatorTrackingMenu(tracksContent: tracking.content, tracksAds: tracking.ads, observedHandle: video.handle) { edit in
                                 updateTracking(handle: video.handle, platform: video.platform, edit: edit)
                             }

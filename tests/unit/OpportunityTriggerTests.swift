@@ -137,6 +137,8 @@ extension CatalogTests {
     @MainActor static func dashboardLabels(term: String, library: Library, selection: DashboardEntry? = nil,
                                            addKeyword: OpportunityKeywordWrite? = nil, removeKeyword: OpportunityKeywordWrite? = nil) throws -> [String] {
         _ = NSApplication.shared
+        let store = CatalogStore()
+        store.library = library
         let dashboard = SearchTermDashboardView(term: term, dashboardEntry: selection, isSavedNiche: true, isArchived: false,
             library: library, onToggleSavedNiche: {}, onArchive: {}, onRestore: {}, onDelete: { _ in },
             onOpenNicheExplorer: { _, _ in }, onOpenAdExplorer: { _, _ in }, onSetTracking: { _, _, _ in },
@@ -144,7 +146,7 @@ extension CatalogTests {
             batchDeconstruction: { _ in fatalError("Unexpected deconstruction") },
             onDownloadVideo: { _ in throw CancellationError() }, onTagVideo: { _, _, _, _, _, _ in throw CancellationError() },
             onReconcileLesson: { _ in }, onSaveComments: { _, _ in .init(saved: 0, refresh: .available([])) },
-            onAddOpportunityKeyword: addKeyword, onRemoveOpportunityKeyword: removeKeyword)
+            onAddOpportunityKeyword: addKeyword, onRemoveOpportunityKeyword: removeKeyword, favoriteStore: store)
         let host = NSHostingView(rootView: dashboard)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 1500),
                               styleMask: .borderless, backing: .buffered, defer: false)

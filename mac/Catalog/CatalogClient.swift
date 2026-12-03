@@ -445,16 +445,19 @@ enum CatalogClient {
         return try publicationWarning(data)
     }
 
+    enum FavoriteReply: String, Decodable { case saved, missing }
+
     static func setFavorite(
-        video: Video,
+        post: PostKey,
         favorite: Bool,
         runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
-    ) async throws {
-        _ = try await runner([
-            "set-favorite",
-            "--platform", video.platform.rawValue,
-            "--favorite", String(favorite), "--", video.postId,
+    ) async throws -> FavoriteReply {
+        let data = try await runner([
+            "set-favorite", "--report",
+            "--platform", post.platform.rawValue,
+            "--favorite", String(favorite), "--", post.postId,
         ])
+        return try JSONDecoder().decode(FavoriteReply.self, from: data)
     }
 
     static func syncWindow(

@@ -91,8 +91,13 @@ struct CatalogTopics {
 @Observable
 final class CatalogStore {
     var library = Library() {
-        didSet { topics = CatalogTopics(library: library) }
+        didSet {
+            topics = CatalogTopics(library: library)
+            favoriteValues = Dictionary(library.videos.map { ($0.postKey, $0.favorite) }, uniquingKeysWith: { first, _ in first })
+        }
     }
+    private(set) var favoriteValues: [PostKey: Bool] = [:]
+    private(set) var favoriteChanges: [PostKey: FavoriteChange] = [:]
     private(set) var topics = CatalogTopics(library: Library())
     private var foregroundActivity: CatalogLoadState?
     private var quietRefresh: (id: UUID, label: String)?
@@ -169,10 +174,17 @@ final class CatalogStore {
             SavedNicheStore.save([], defaults: defaults)
             ArchivedTopicStore.save([], defaults: defaults)
         }
+        try await publishLibrary(revision: revision)
+    }
+
+    private func publishLibrary(revision: Int) async throws {
         let decoded = try await CatalogClient.fetchLibrary(runner: cliRunner)
         guard revision > publishedRevision else { return }
         publishedRevision = revision
         library = decoded
+        for key in favoriteChanges.keys {
+            favoriteChanges[key]?.published(revision: revision)
+        }
         if case .needsReload(let previous, _) = explorerImport, revision > previous {
             explorerImport = .available
         }
@@ -573,12 +585,6 @@ final class CatalogStore {
         }
     }
 
-    private func mutateAndReload<T>(_ mutation: () async throws -> T) async throws -> T {
-        let result = try await mutation()
-        try await reload()
-        return result
-    }
-
     func downloadVideo(_ command: MediaDownloadCommand) async throws -> MediaDownloadReceipt {
         var receipt = try await CatalogClient.downloadVideo(command, runner: cliRunner)
         do {
@@ -702,10 +708,64 @@ final class CatalogStore {
         return report
     }
 
-    func setFavorite(_ video: Video, favorite: Bool) async throws {
-        try await mutateAndReload {
-            try await CatalogClient.setFavorite(video: video, favorite: favorite, runner: cliRunner)
+    func favoriteStar(_ key: PostKey) -> FavoriteStar {
+        let current = favoriteValues[key]
+        let change = favoriteChanges[key]
+        let value = if let change { change.displayedValue(current: current) } else { current }
+        return FavoriteStar(key: key, value: value, canToggle: current != nil && (change?.allowsChange ?? true),
+                            changeID: change?.id, libraryRevision: publishedRevision)
+    }
+
+    @discardableResult
+    func toggleFavorite(_ star: FavoriteStar) -> Task<Void, Never>? {
+        let key = star.key
+        guard star == favoriteStar(key), star.canToggle, let value = star.value else { return nil }
+        let change = FavoriteChange(id: UUID(), key: key, target: !value)
+        favoriteChanges[key] = change
+        return Task {
+            guard favoriteChanges[key] == change else { return }
+            guard !Task.isCancelled else {
+                favoriteChanges[key]?.cancelBeforeDispatch()
+                return
+            }
+            let outcome: FavoriteChange.Outcome
+            do {
+                switch try await CatalogClient.setFavorite(post: key, favorite: change.target, runner: cliRunner) {
+                case .saved: outcome = .saved
+                case .missing: outcome = .rejected("Post was missing when saving.")
+                }
+            } catch {
+                outcome = .uncertain(error.localizedDescription)
+            }
+            guard favoriteChanges[key] == change else { return }
+            let readID = UUID()
+            favoriteChanges[key]?.received(outcome, after: reloadRevision, readID: readID)
+            // A cancelled waiter can still have committed. Give reconciliation its own task.
+            await readFavorite(key, readID: readID).value
         }
+    }
+
+    @discardableResult
+    func retryFavoriteRead(_ change: FavoriteChange) -> Task<Void, Never>? {
+        guard favoriteChanges[change.key] == change, change.needsReload else { return nil }
+        let id = UUID()
+        favoriteChanges[change.key]?.retry(id: id)
+        return readFavorite(change.key, readID: id)
+    }
+
+    private func readFavorite(_ key: PostKey, readID: UUID) -> Task<Void, Never> {
+        Task {
+            guard case .reading(let read) = favoriteChanges[key]?.phase, read.id == readID else { return }
+            // Recovery is read-only, including when legacy topic migration is pending.
+            reloadRevision += 1
+            do { try await publishLibrary(revision: reloadRevision) }
+            catch { favoriteChanges[key]?.failed(readID: readID, reason: error.localizedDescription) }
+        }
+    }
+
+    func dismissFavorite(_ change: FavoriteChange) {
+        guard change.allowsChange, favoriteChanges[change.key] == change else { return }
+        favoriteChanges[change.key] = nil
     }
 
     private func backfillMissingFollowers(for posts: [NichePost], session: SessionContext, baseURL: String?) async {
