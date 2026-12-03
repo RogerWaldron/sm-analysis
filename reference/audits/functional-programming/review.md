@@ -3702,3 +3702,67 @@ FP-829 through FP-840 are verified on the working tree over 9b603f4. The source 
 The final make check passed the playlist probe, all 134 Rust integration tests and all 539 Swift catalog tests, including the nested error regression and the twelve new suites. The nine Rust unit tests passed separately. The revised make app build passed strict deep signature verification. Both bundled helpers matched their debug executables byte for byte. The diff passed Git's whitespace check.
 
 The tests use local provider fixtures and temporary catalogs. They establish behavior for the covered response shapes and task schedules. Live provider markup was not sampled. The repairs affect future collection and leave existing catalog history intact.
+
+## 3 December 2026 · Functional review from cd6000e
+
+This pass started on clean main and followed YouTube evidence from discovery and ranked requests through player enrichment, merging and storage. The previous pass covered the primary search reader. The [repair plan](../../plans/functional-review-repairs.md#watch-evidence-from-cd6000e) maps the findings below to their checks.
+
+### Findings at baseline
+
+| ID | Evidence and expected behavior |
+| --- | --- |
+| FP-841 · Verified | In YouTubeScraper.swift, fetchVideoDetails checks hasAnyValue using the agreed handle. Two matching players naming Bob and Carol with no other fields disappear. That allows a card naming Alice or an oEmbed fallback to claim the post. Adding 42 views makes the same dispute survive. Retain nonempty owner evidence regardless of measurements and test both orders through ingestion. |
+| FP-842 · Verified | watchActionLikes checks only watchEndpoint. A foreign reelWatchEndpoint or an empty watchEndpoint can supply 777 likes as unidentified evidence. Even a canonical link naming a different video permits unattributed actions. Share document and endpoint identity checks with the title fallback. Keep explicitly matched actions and test legacy pages, mixed identities and malformed endpoints. |
+| FP-843 · Verified | primaryActionLikes takes the first primary row and reduces disagreements to absence before combining assignments. Swapping primary rows with 7 and 9 changes the count. Splitting a disputed set across scripts can restore one value. Combine all eligible evidence before resolving exact counts and fallback labels. Verify permutations, duplicates and zero. |
+| FP-844 · Verified | primaryActionLikes strips every comma from an arbitrary digit/comma sequence and accepts an unfinished “other” word. A label containing 1,2 other people becomes 12 likes. Require complete grouped or ungrouped numbers and a word boundary. Test malformed labels, overflow and valid zero. |
+| FP-845 · Verified | documentTitle picks the first nonempty meta title or title element. Two same-priority titles, Coffee and Coffee #shorts, change ranking when reversed. Preserve conflicting format evidence, including when no single caption can be published. Test reversed alternatives, metadata precedence and equivalent Unicode. |
+| FP-846 · Verified | documentTitle removes every occurrence of the platform suffix. A title of “Coffee - YouTube Studio - YouTube” becomes “Coffee Studio”. Strip only one terminal suffix, preserving interior text, and verify plain and repeated branding. |
+| FP-847 · Verified | parseISODate accepts invalid or partial instants. On this host the day formatter rolled February 30 into March and accepted a timestamp with hour 25 as midnight. The timestamp formatter accepted trailing junk. Require a complete valid day or zoned timestamp. Verify leap days, offsets, fractions and invalid fields. |
+| FP-848 · Verified | parseWatchPageDetails selects raw publishDate before decoding, so a blank value suppresses a valid uploadDate. It also merges a fallback upload with a separate primary publication and loses the latter when they differ. Select the best valid tier across matching players before agreement. Check split and combined forms and genuine disputes. |
+| FP-849 · Verified | Both finalizeParsedPosts and CatalogStore.enrichVideoStats accept a future player date before CatalogClient discards it. It can displace a valid search date, hide a second player's usable date or trigger a dashboard write with no measurement. Pass the captured observation instant through enrichment and check eligibility before agreement and admission, as for FP-592. |
+| FP-850 · Verified | parseWatchPageDetails reads lengthSeconds only in videoDetails. Moving 181 seconds to the same identified player's playerMicroformatRenderer lets a contradictory reel pass ranking. Combine positive durations from both locations. Exercise 180, 181, conflicting tiers, unrelated players and complete-window eligibility. |
+| FP-851 · Verified | The player owner branch rejects /@Bob before VO-YT-001 can resolve it. The same relative profile on a card is valid. An Alice card then escapes a contradiction, or the scraper fetches an unnecessary oEmbed fallback. Resolve root-relative player profiles in the known YouTube context and check request counts and conflicting evidence. |
+| FP-852 · Verified | standaloneWatchResponse permits leading metadata. With og:url naming another video, an ID-less JSON body can still contribute views, likes, publication and owner to the requested ID. A foreign title is already withheld. Apply the document identity requirement to otherwise unbound measurements too. Verify legacy responses without a link and independently identified matching players. |
+
+### Scope and decisions
+
+Inspection complete on cd6000e. CatalogStore.batch refresh, dashboard stat sync and Niche Explorer supply topic, window, session and observation time. YouTubeLocalScraper owns HTTP, per-operation caches and pagination. The pure reader reduces evidence for one requested ID. Discovery can retain independent facts. Ranking stops on uncertain placement and only a successful 100-row result authorizes removal. CatalogClient serializes observations and the Rust CLI owns the SQLite transaction. Dashboard owner-only repairs remain separate from measurements. The same parser feeds all three paths.
+
+FP-841, 842, 848 and 852 concern composition and the distinction between missing and disputed inputs. FP-843 and 845 need order-independent collection reductions. FP-844 and 846 require complete tokens. FP-847 and 849 concern valid instants at the captured observation second. FP-850 affects the transition from a partial to a complete ranking. FP-851 reuses VO-YT-001. Test bounded permutations and exact boundaries with independent expected values. Keep local accumulators, existing concurrency limits and the frozen-favorite rule. Avoid decoding document fallbacks when player facts suffice. The earlier search review covers cancellation during collection. No new state machine, stored type or migration is called for. Live provider responses and unrelated app features are outside this pass.
+
+The findings and keyed plan were saved before changing the reader.
+
+### Baseline verification
+
+The sandbox prevented Observation macro expansion. A native Swift 6 build used the original production files and a temporary runner selecting the twelve new suites and continuing after failures. All twelve failed at the intended assertions, in ID order. It admitted Alice, imported 777 foreign likes, selected the first 7, converted 1,2 to 12, selected Coffee, deleted interior branding, normalized February 30 to March 2, lost a valid upload, displaced a card date with a future instant, admitted a 181-second reel, lost Bob and retained unbound foreign facts. No repair had been applied. Next implement the saved plan.
+
+### Repair checkpoint
+
+The first make check passed the playlist and Rust integration tests, then compilation rejected an overloaded integer initializer for the optional offset components. Explicit conversions resolved the ambiguity. The nine Rust unit tests passed separately.
+
+The next run passed the first eight new suites. The dashboard test then expected two chart points after two date-only observations. The [chart projection](../../../cli/src/tiktok/library.rs#L221) retains only the last point when there are no engagement measurements. The corrected assertion reads observationCount, which counts the stored rows, and still checks the returned save count and publication time. The ranking test also reopens the catalog after sync.
+
+### Verified repairs
+
+| ID | Decision and executable evidence |
+| --- | --- |
+| FP-841 | [Player admission](../../../mac/Catalog/YouTubeScraper.swift#L43) retains disputed owners. [Both orders](../../../tests/unit/WatchEvidenceTests.swift#L39) keep the placeholder with or without measurements, skip oEmbed and allow a later Bob observation to establish ownership in SQLite. |
+| FP-842 | [WatchIdentity](../../../mac/Catalog/YouTubeScraper.swift#L746) distinguishes missing, matching and disputed destinations. [Mixed pages](../../../tests/unit/WatchEvidenceTests.swift#L63) reject unbound foreign likes and retain a directly matched zero. |
+| FP-843 | [ActionLikes](../../../mac/Catalog/YouTubeScraper.swift#L780) combines primary rows before selecting exact counts or labels. [Reordering and regrouping](../../../tests/unit/WatchEvidenceTests.swift#L84) leave disputes unresolved, preserve duplicates and prefer exact evidence. |
+| FP-844 | [Accessible counts](../../../mac/Catalog/YouTubeScraper.swift#L807) reuse grouped decimal validation and collect all complete labels. [Boundary cases](../../../tests/unit/WatchEvidenceTests.swift#L98) include malformed separators, disagreement, zero, Int.max and overflow. |
+| FP-845 | [WatchHead](../../../mac/Catalog/YouTubeScraper.swift#L813) retains normalized alternatives from the preferred tier. [Reversals](../../../tests/unit/WatchEvidenceTests.swift#L112) stop ranking on format disagreement and preserve a Short when both titles imply it. Canonically equivalent text produces the same bytes. |
+| FP-846 | The same reader removes one terminal suffix. [Title cases](../../../tests/unit/WatchEvidenceTests.swift#L131) preserve interior branding and decode entities. |
+| FP-847 | [Date parsing](../../../mac/Catalog/YouTubeScraper.swift#L879) validates the Gregorian day and consumes the whole time and offset. [Leap and offset cases](../../../tests/unit/WatchEvidenceTests.swift#L139) compare against a known UTC instant including a quarter second. |
+| FP-848 | [Player reduction](../../../mac/Catalog/YouTubeScraper.swift#L693) keeps publication and upload candidates separate. [Split and combined records](../../../tests/unit/WatchEvidenceTests.swift#L153) preserve the publication, allow upload fallback on invalid input and withhold a disputed publication. |
+| FP-849 | [Enrichment](../../../mac/Catalog/YouTubeScraper.swift#L604) takes the captured instant from discovery, ranking and [dashboard sync](../../../mac/Catalog/CatalogStore.swift#L706). [Fixed-clock checks](../../../tests/unit/WatchEvidenceTests.swift#L166) retain a valid card or second player date. A future-only reply leaves one stored observation and an exact-cutoff reply raises it to two. |
+| FP-850 | [Duration collection](../../../mac/Catalog/YouTubeScraper.swift#L682) feeds both sources into the existing ranking decision. [Window checks](../../../tests/unit/WatchEvidenceTests.swift#L194) reject contradictory reels in both formats. A fresh catalog read retains all 100 incumbent IDs with no removals. |
+| FP-851 | [Player profiles](../../../mac/Catalog/YouTubeScraper.swift#L695) reuse VO-YT-001. [Request recording](../../../tests/unit/WatchEvidenceTests.swift#L225) shows zero fallback calls for resolved profiles and one for an unrelated or opaque destination. |
+| FP-852 | [Standalone admission](../../../mac/Catalog/YouTubeScraper.swift#L671) checks the leading document identity before accepting unbound facts. [Raw and wrapped JSON](../../../tests/unit/WatchEvidenceTests.swift#L242) retain compatible legacy facts and independently identified measurements. |
+
+The reductions retain distinct candidates for the current page. They traverse eligible primary rows once, so a later disagreement cannot be hidden by an early match. Document fallback is skipped when the player already supplies both fields. The concurrency helper already deduplicates IDs before scheduling, so the redundant pass in enrichment was removed. Tests enumerate fixed examples and permutations without timers or random seeds. No schema, background operation or external dependency changed.
+
+### Final verification on cd6000e plus working changes
+
+FP-841 through FP-852 are verified. The tested Git blobs are YouTubeScraper 03e2c94, CatalogStore b37acf4, CatalogTests 70f6dd2 and WatchEvidenceTests 862cd9d. The final make check passed the playlist probe, 134 Rust integration tests and 551 Swift catalog suites. All nine Rust unit tests passed separately. The app built and passed strict deep signature verification. Both packaged helpers matched their debug binaries byte for byte. Git whitespace checks passed.
+
+No finding remains open in this pass. These checks use local provider fixtures and disposable catalogs. They do not sample live markup or repair previously stored observations.

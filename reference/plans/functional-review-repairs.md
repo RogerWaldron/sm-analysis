@@ -1357,3 +1357,26 @@ The [audit](../audits/functional-programming/review.md#3-december-2026--function
 Run each counterexample against the baseline and repaired reader. Run make check, Rust unit tests, make app, bundle verification and diff checks. Record actual evidence, any deviations and remaining limits in the audit.
 
 Verification also covered repeated anchors (FP-830), empty object gaps (FP-833), malformed continuation renderers (FP-834), nested primary errors (FP-835) and configuration-only discovery (FP-840). The first repaired run exposed a nested error that still reached batch writes. After correcting that path, the complete suite, app build, signature, packaged helper comparisons and diff checks passed. FP-829 through FP-840 are verified on the working tree over 9b603f4.
+
+## Watch evidence from cd6000e
+
+Use the [functional review](../audits/functional-programming/review.md#3-december-2026--functional-review-from-cd6000e) for baseline examples. Keep player facts independent of document fallbacks and pass the observation time already owned by each caller.
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-841 | Retain owner-only conflicts. Reverse two owners, compare with a measured control and resolve a later real owner through SQLite. |
+| FP-842 | Check watch, reel and web destinations together. Accept explicitly matched actions independently. Admit legacy actions only on a compatible document. Check mixed, absent, malformed and foreign identities. |
+| FP-843 | Aggregate all primary action rows and assignments before selecting the exact or accessible tier. Reverse and regroup agreeing, sparse and conflicting rows. |
+| FP-844 | Parse complete accessible counts with validated grouping. Exercise punctuation, overflow, zero and repeated labels. |
+| FP-845 | Keep normalized alternatives at the strongest document title tier. Reverse both kinds, check agreement and observe the ranking barrier. |
+| FP-846 | Remove one terminal platform suffix from the HTML title. Test embedded, repeated and absent suffixes. |
+| FP-847 | Validate the whole date and Gregorian components in UTC with explicit offsets for timestamps. Exercise leap years, invalid times, trailing junk, fractions and equivalent offsets. |
+| FP-848 | Prefer usable publication evidence across players and consult upload evidence only as fallback. Reverse separate assignments and compare combined and disputed inputs. |
+| FP-849 | Filter dates at the captured catalog second before reducing them. Verify search fallback, boundary agreement and zero writes for a future-only dashboard result. |
+| FP-850 | Include matched microformat durations in the existing format decision. Check both windows, conflict, invalid durations and SQLite retention at the tracked limit. |
+| FP-851 | Apply ChannelDestination to player profiles including root-relative paths. Test agreement, conflict, foreign routes and fallback request counts. |
+| FP-852 | Check leading metadata before using an unidentified standalone body. Test both wrappers, matching and unrelated documents and independent player evidence. |
+
+Run regressions on cd6000e and the repair, then make check, Rust unit tests, make app, strict bundle verification and Git whitespace checks. Record the results in the audit.
+
+FP-841 through FP-852 are verified on cd6000e plus the working changes. All twelve counterexamples failed on the original reader and passed after repair. The full suite, app build, signature and diff checks passed. The audit records the corrected observation-count assertion, source identities and coverage limits.

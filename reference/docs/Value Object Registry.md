@@ -5,7 +5,7 @@ This registry records validated values examined in the functional programming au
 | ID | Value | Status |
 | --- | --- | --- |
 | VO-PLAYLIST-001 | [PlaylistLink](../../mac/Playlist/TikTokPlaylist.swift#L14) | Covered |
-| VO-YT-001 | [ChannelDestination](../../mac/Catalog/YouTubeScraper.swift#L961) | Covered |
+| VO-YT-001 | [ChannelDestination](../../mac/Catalog/YouTubeScraper.swift#L1074) | Covered |
 | VO-CATALOG-001 | [SessionDataScope](../../mac/Catalog/ResearchSession.swift#L8) | Covered |
 | VO-CATALOG-002 | [AutoRefreshSchedule](../../mac/Catalog/BatchRefreshView.swift#L34) | Covered |
 | VO-CATALOG-003 | [CreatorConcentration](../../mac/Catalog/AnalyticsCore.swift#L127) | Covered |
@@ -28,7 +28,9 @@ The regression probe covers normalization, malformed input, URL reconstruction, 
 
 YouTube creator search reads a profile handle or an opaque channel ID from a complete channel URL. A root-relative route and its bare, www or mobile YouTube HTTP(S) URL yield the same destination. An optional trailing slash, query or fragment does not change its identity. Explicit ports must match the scheme default. Profile handles follow the catalog’s ASCII alphabet and compare in lowercase. Channel IDs retain their case and never supply a handle by themselves.
 
-[Video search](../../mac/Catalog/YouTubeScraper.swift#L1488) also checks profile destinations across the owner label. A single distinct handle supplies the owner. Missing handles allow later enrichment. Conflicting handles exclude the card from discovery and stop the verified ranking at that position. [Owner agreement tests](../../tests/unit/SearchObservationTests.swift#L399)
+[Video search](../../mac/Catalog/YouTubeScraper.swift#L1601) also checks profile destinations across the owner label. A single distinct handle supplies the owner. Missing handles allow later enrichment. Conflicting handles exclude the card from discovery and stop the verified ranking at that position. [Owner agreement tests](../../tests/unit/SearchObservationTests.swift#L399)
+
+[Watch enrichment](../../mac/Catalog/YouTubeScraper.swift#L646) resolves root-relative and absolute player profiles with the same rule. Disagreement across players or with a named card leaves the creator unresolved and suppresses oEmbed lookup, even when no counts are present. [Owner dispute tests](../../tests/unit/WatchEvidenceTests.swift#L39) · [Profile route tests](../../tests/unit/WatchEvidenceTests.swift#L225)
 
 The scraper constructs this value from the channel card’s navigation fields and rendered profile links. It passes only an agreed handle to the catalog writer. Credentials, foreign hosts, channel tabs and encoded path separators yield no destination. The type is private to the scraper and has no serialized or stored representation. [Creator audit](../audits/functional-programming/review.md#youtube-creator-replacement-at-9bf0586)
 

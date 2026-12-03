@@ -41,7 +41,7 @@ struct YouTubeVideoDetails: Equatable, Sendable {
     }
 
     var hasAnyValue: Bool {
-        !titles.isEmpty || views != nil || likes != nil || publishedAt != nil || handle != nil || !durations.isEmpty
+        !titles.isEmpty || views != nil || likes != nil || publishedAt != nil || !owners.isEmpty || !durations.isEmpty
     }
 }
 
@@ -249,7 +249,7 @@ enum YouTubeLocalScraper {
             throw FirecrawlError.invalidResponse("Could not verify the YouTube video results.")
         }
         var cache = EnrichmentCache()
-        let posts = await finalizeParsedPosts(parsed, authHeader: authHeader, skipEnrichmentIDs: [], cache: &cache, httpLoader: httpLoader)
+        let posts = await finalizeParsedPosts(parsed, observedAt: now, authHeader: authHeader, skipEnrichmentIDs: [], cache: &cache, httpLoader: httpLoader)
         try Task.checkCancellation()
         return posts
     }
@@ -337,7 +337,7 @@ enum YouTubeLocalScraper {
                 let limit = posts.count < RankingWindow.visibleLimit ? min(targetCount, RankingWindow.visibleLimit) : targetCount
                 let batch = candidates.prefix(limit - posts.count)
                 let ranked = batch.enumerated().map { $0.element.withRank(posts.count + $0.offset + 1) }
-                let enriched = await finalizeParsedPosts(ranked, authHeader: authHeader, skipEnrichmentIDs: skipEnrichmentIDs,
+                let enriched = await finalizeParsedPosts(ranked, observedAt: now, authHeader: authHeader, skipEnrichmentIDs: skipEnrichmentIDs,
                                                          cache: &cache, httpLoader: httpLoader)
                 for (card, post) in zip(ranked, enriched) {
                     let player = cache.details[card.postId]
@@ -514,6 +514,7 @@ enum YouTubeLocalScraper {
 
     private static func finalizeParsedPosts(
         _ parsed: [NichePost],
+        observedAt: Date,
         authHeader: String?,
         skipEnrichmentIDs: Set<String>,
         cache: inout EnrichmentCache,
@@ -526,7 +527,7 @@ enum YouTubeLocalScraper {
         }
         let ids = parsed.filter { !frozen($0) || $0.knownYouTubeShort != false }.map(\.postId)
             .filter { cache.requestedPlayers.insert($0).inserted }
-        let fetched = await enrichVideoDetails(for: ids, authHeader: authHeader, httpLoader: httpLoader)
+        let fetched = await enrichVideoDetails(for: ids, observedAt: observedAt, authHeader: authHeader, httpLoader: httpLoader)
         cache.details.merge(fetched) { _, new in new }
         let afterWatchEnrichment: [NichePost] = parsed.map { post in
             guard let player = cache.details[post.postId] else { return post }
@@ -602,17 +603,18 @@ enum YouTubeLocalScraper {
     /// Fetches exact views, likes, publish timestamp, and canonical `@handle` from YouTube watch pages in parallel.
     static func enrichVideoDetails(
         for videoIds: [String],
+        observedAt: Date,
         authHeader: String? = nil,
         httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async -> [String: YouTubeVideoDetails] {
-        let uniqueIds = videoIds.uniqued()
-        return await concurrentCompactMapValues(uniqueIds, maxConcurrency: 8) { videoId in
-            await fetchVideoDetails(videoId: videoId, authHeader: authHeader, httpLoader: httpLoader)
+        await concurrentCompactMapValues(videoIds, maxConcurrency: 8) { videoId in
+            await fetchVideoDetails(videoId: videoId, observedAt: observedAt, authHeader: authHeader, httpLoader: httpLoader)
         }
     }
 
     private static func fetchVideoDetails(
         videoId: String,
+        observedAt: Date,
         authHeader: String?,
         httpLoader: HTTPDataLoader
     ) async -> YouTubeVideoDetails? {
@@ -636,21 +638,29 @@ enum YouTubeLocalScraper {
         guard let (data, response) = try? await httpLoader(request),
               let final = completeResponseURL(response), identifiesVideo(final, id: videoId),
               let html = String(data: data, encoding: .utf8) else { return nil }
-        let details = parseWatchPageDetails(html: html, expectedVideoID: videoId)
+        let details = parseWatchPageDetails(html: html, expectedVideoID: videoId, observedAt: observedAt)
         return details.hasAnyValue ? details : nil
     }
 
     /// Pure parser for exact YouTube watch-page HTML stats (works for both Long-Form and Shorts).
-    static func parseWatchPageDetails(html: String, expectedVideoID: String? = nil) -> YouTubeVideoDetails {
+    static func parseWatchPageDetails(html: String, expectedVideoID: String? = nil, observedAt: Date? = nil) -> YouTubeVideoDetails {
         // Legacy responses can prefix a JSON object with real HTML metadata. Text inside the
         // JSON object belongs to the player and must never enter the HTML or script scanner.
         let standalone = standaloneWatchResponse(in: html)
         let document = standalone?.metadata ?? html
+        let standaloneHead = standalone.map { WatchHead($0.metadata) }
         let players = standalone.map { [$0.player] } ?? scriptObjects(from: html, assignment: "ytInitialPlayerResponse")
             .compactMap { $0 as? [String: Any] }
 
         var titles = Set<String>(), views = Set<Int>(), likes = Set<Int>(), durations = Set<Int>()
-        var dates = Set<Date>(), handles = Set<CreatorHandle>()
+        var publications = Set<Date>(), uploads = Set<Date>(), handles = Set<CreatorHandle>()
+        func eligibleDate(_ value: Any?) -> Date? {
+            guard let raw = value as? String, let date = parseISODate(raw) else { return nil }
+            guard let observedAt else { return date }
+            guard let second = ObservationTime.unixSeconds(observedAt.timeIntervalSince1970),
+                  CatalogClient.publicationTimestamp(date, observedAt: second) != nil else { return nil }
+            return date
+        }
         var sawForeignPlayer = false
         var matchedID: String?
         for player in expectedVideoID == nil ? players.prefix(1) : players[...] {
@@ -661,24 +671,28 @@ enum YouTubeLocalScraper {
                     sawForeignPlayer = true
                     continue
                 }
-                if ids.isEmpty && standalone == nil { continue }
+                if ids.isEmpty {
+                    guard standaloneHead?.identity.allows(expectedVideoID, requireMatch: false) == true else { continue }
+                }
             }
 
             let id = (video?["videoId"] ?? player["videoId"]) as? String
             if let id { matchedID = id }
+            let microformat = (player["microformat"] as? [String: Any])?["playerMicroformatRenderer"] as? [String: Any]
             if id != nil || expectedVideoID == nil {
                 if let title = (video?["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !title.isEmpty { titles.insert(title.precomposedStringWithCanonicalMapping) }
-                if let seconds = nonnegativeInteger(video?["lengthSeconds"]), seconds > 0 { durations.insert(seconds) }
+                for raw in [video?["lengthSeconds"], microformat?["lengthSeconds"]] {
+                    if let seconds = nonnegativeInteger(raw), seconds > 0 { durations.insert(seconds) }
+                }
             }
             let rawViews = video == nil ? standalone?.player["viewCount"] : video?["viewCount"]
             if let count = nonnegativeInteger(rawViews) { views.insert(count) }
             if id != nil || (standalone != nil && video != nil) {
                 if let count = nonnegativeInteger(video?["likeCount"] ?? standalone?.player["likeCount"]) { likes.insert(count) }
-                let microformat = (player["microformat"] as? [String: Any])?["playerMicroformatRenderer"] as? [String: Any]
-                if let raw = (microformat?["publishDate"] ?? microformat?["uploadDate"]) as? String,
-                   let date = parseISODate(raw) { dates.insert(date) }
-                if let raw = microformat?["ownerProfileUrl"] as? String, !raw.hasPrefix("/"),
+                if let date = eligibleDate(microformat?["publishDate"]) { publications.insert(date) }
+                if let date = eligibleDate(microformat?["uploadDate"]) { uploads.insert(date) }
+                if let raw = microformat?["ownerProfileUrl"] as? String,
                    let name = ChannelDestination(raw)?.handle {
                     let owner = CreatorHandle(name)
                     if !owner.isPlaceholder { handles.insert(owner) }
@@ -686,12 +700,12 @@ enum YouTubeLocalScraper {
             }
         }
 
-        if titles.isEmpty, matchedID != nil || !sawForeignPlayer,
-           let fallback = documentTitle(in: document, expectedID: expectedVideoID, needsDocumentID: sawForeignPlayer) {
-            titles.insert(fallback.precomposedStringWithCanonicalMapping)
-        }
-        if likes.isEmpty, let matchedID, standalone == nil, let count = watchActionLikes(in: html, videoID: matchedID) {
-            likes.insert(count)
+        let actionID = likes.isEmpty && standalone == nil ? matchedID : nil
+        if (matchedID != nil || !sawForeignPlayer) && (titles.isEmpty || actionID != nil) {
+            let fallback = watchFallbacks(document: document, head: standaloneHead ?? WatchHead(document),
+                                          expectedID: expectedVideoID, needsDocumentID: sawForeignPlayer, actionID: actionID)
+            if titles.isEmpty { titles = fallback.titles }
+            if let count = fallback.likes { likes.insert(count) }
         }
         if expectedVideoID == nil && standalone == nil && players.first?["videoDetails"] == nil {
             let counts = html.matches(of: /"viewCount"\s*:\s*"(\d+)"/)
@@ -700,18 +714,19 @@ enum YouTubeLocalScraper {
         if expectedVideoID == nil && players.isEmpty && !html.localizedCaseInsensitiveContains("<script") && !html.contains("\"videoId\"") {
             if let match = html.firstMatch(of: /"likeCount"\s*:\s*"?(\d+)"?/), let count = Int(match.1) {
                 likes.insert(count)
-            } else if let match = html.firstMatch(of: /(?i)\blike this video along with ([0-9,]+) other/),
-                      let count = Int(match.1.replacingOccurrences(of: ",", with: "")) { likes.insert(count) }
-            let rawDate = html.firstMatch(of: /"publishDate"\s*:\s*"([^"]{8,40})"/)?.1
-                ?? html.firstMatch(of: /"uploadDate"\s*:\s*"([^"]{8,40})"/)?.1
-            if let rawDate, let date = parseISODate(String(rawDate)) { dates.insert(date) }
+            } else { likes.formUnion(accessibleLikes(in: html)) }
+            for match in html.matches(of: /"(publishDate|uploadDate)"\s*:\s*"([^"]+)"/) {
+                guard let date = eligibleDate(String(match.2)) else { continue }
+                if match.1 == "publishDate" { publications.insert(date) } else { uploads.insert(date) }
+            }
             if let match = html.firstMatch(of: /"ownerProfileUrl"\s*:\s*"https?:\/\/(?:www\.)?youtube\.com\/@([A-Za-z0-9._-]{2,50})"/) {
                 let handle = CreatorHandle(String(match.1))
                 if !handle.isPlaceholder { handles.insert(handle) }
             }
         }
         return YouTubeVideoDetails(titles: titles, views: views.agreedValue, likes: likes.agreedValue,
-                                   publishedAt: dates.agreedValue, owners: handles, durations: durations)
+                                   publishedAt: (publications.isEmpty ? uploads : publications).agreedValue,
+                                   owners: handles, durations: durations)
     }
 
     private static func standaloneWatchResponse(in html: String) -> (player: [String: Any], metadata: String)? {
@@ -727,46 +742,132 @@ enum YouTubeLocalScraper {
         return (object, metadata)
     }
 
-    /// Prefer actions explicitly bound to this video. Older single-video pages lack an endpoint.
-    private static func watchActionLikes(in html: String, videoID: String) -> Int? {
-        var matched = Set<Int>(), unidentified = Set<Int>()
-        var hasIdentifiedActions = false
-        for case let data as [String: Any] in scriptObjects(from: html, assignment: "ytInitialData") {
-            let endpoint = (data["currentVideoEndpoint"] as? [String: Any])?["watchEndpoint"] as? [String: Any]
-            if let id = endpoint?["videoId"] {
-                hasIdentifiedActions = true
-                if id as? String == videoID, let count = primaryActionLikes(in: data) { matched.insert(count) }
-            } else if let count = primaryActionLikes(in: data) {
-                unidentified.insert(count)
-            }
+    // Missing identity permits a legacy fallback. Invalid or conflicting identity never does.
+    private enum WatchIdentity: Equatable {
+        case missing, video(String), disputed
+
+        mutating func include(_ other: Self) {
+            if other == .missing || self == other { return }
+            self = self == .missing ? other : .disputed
         }
-        return hasIdentifiedActions ? matched.agreedValue : unidentified.agreedValue
+
+        func allows(_ id: String, requireMatch: Bool) -> Bool {
+            self == .video(id) || (self == .missing && !requireMatch)
+        }
+
+        static func identified(by id: String?) -> Self {
+            guard let id, !id.isEmpty else { return .disputed }
+            return .video(id)
+        }
+
+        static func endpoint(_ raw: Any?) -> Self {
+            guard let raw else { return .missing }
+            guard let endpoint = raw as? [String: Any] else { return .disputed }
+            var identity = Self.missing
+            for key in ["watchEndpoint", "reelWatchEndpoint"] where endpoint[key] != nil {
+                let watch = endpoint[key] as? [String: Any]
+                identity.include(.identified(by: watch?["videoId"] as? String))
+            }
+            let metadata = endpoint["commandMetadata"] as? [String: Any]
+            let web = metadata?["webCommandMetadata"] as? [String: Any]
+            if let raw = web?["url"] {
+                identity.include(.identified(by: (raw as? String).flatMap(videoDestination)?.id))
+            }
+            return identity == .missing ? .disputed : identity
+        }
     }
 
-    private static func primaryActionLikes(in data: [String: Any]) -> Int? {
-        let contents = data["contents"] as? [String: Any]
-        let watch = contents?["twoColumnWatchNextResults"] as? [String: Any]
-        let results = (watch?["results"] as? [String: Any])?["results"] as? [String: Any]
-        guard let rows = results?["contents"] as? [[String: Any]],
-              let primary = rows.compactMap({ $0["videoPrimaryInfoRenderer"] as? [String: Any] }).first,
-              let actions = primary["videoActions"] as? [String: Any] else { return nil }
+    private struct ActionLikes {
         var counts = Set<Int>()
         var labels = Set<Int>()
-        func collect(_ value: Any) {
+        var value: Int? { (counts.isEmpty ? labels : counts).agreedValue }
+
+        mutating func includePrimaryRows(in data: [String: Any]) {
+            let contents = data["contents"] as? [String: Any]
+            let watch = contents?["twoColumnWatchNextResults"] as? [String: Any]
+            let results = (watch?["results"] as? [String: Any])?["results"] as? [String: Any]
+            for case let row as [String: Any] in results?["contents"] as? [Any] ?? [] {
+                let primary = row["videoPrimaryInfoRenderer"] as? [String: Any]
+                if let actions = primary?["videoActions"] as? [String: Any] { collect(actions) }
+            }
+        }
+
+        private mutating func collect(_ value: Any) {
             if let object = value as? [String: Any] {
                 if let count = nonnegativeInteger(object["likeCount"]) { counts.insert(count) }
                 for child in object.values { collect(child) }
             } else if let items = value as? [Any] {
                 for item in items { collect(item) }
-            } else if let text = value as? String,
-                      let match = text.firstMatch(of: /(?i)\blike this video along with ([0-9,]+) other/),
-                      let count = Int(match.1.replacingOccurrences(of: ",", with: "")) {
-                labels.insert(count)
+            } else if let text = value as? String {
+                labels.formUnion(accessibleLikes(in: text))
             }
         }
-        collect(actions)
-        let evidence = counts.isEmpty ? labels : counts
-        return evidence.count == 1 ? evidence.first : nil
+    }
+
+    private static func accessibleLikes(in text: String) -> Set<Int> {
+        Set(text.matches(of: /(?i)\blike this video along with ([0-9,]+) other\b/).compactMap {
+            AnalyticsCore.parseCompactCount(String($0.1), includingZero: true)
+        })
+    }
+
+    private struct WatchHead {
+        var identity = WatchIdentity.missing
+        var metadata = Set<String>()
+        var titles = Set<String>()
+        var preferredTitles: Set<String> { metadata.isEmpty ? titles : metadata }
+
+        init(_ html: String) {
+            CatalogHTML.visitPageElements(in: html) { element in
+                switch element {
+                case let .tag("link", text, true):
+                    let fields = CatalogHTML.attributes(in: text)
+                    if fields["rel"]?.lowercased().split(whereSeparator: \.isWhitespace).contains("canonical") == true {
+                        identity.include(.identified(by: fields["href"].flatMap(videoDestination)?.id))
+                    }
+                case let .tag("meta", text, true):
+                    let fields = CatalogHTML.attributes(in: text)
+                    if fields["property"]?.lowercased() == "og:url" {
+                        identity.include(.identified(by: fields["content"].flatMap(videoDestination)?.id))
+                    }
+                    if fields["name"]?.lowercased() == "title", let content = fields["content"] {
+                        let title = CatalogHTML.decodeHTMLEntities(content).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !title.isEmpty { metadata.insert(title.precomposedStringWithCanonicalMapping) }
+                    }
+                case let .title(body):
+                    var title = CatalogHTML.decodeHTMLEntities(String(body)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let suffix = " - YouTube"
+                    if title.hasSuffix(suffix) {
+                        title.removeLast(suffix.count)
+                        title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    if !title.isEmpty && title.lowercased() != "youtube" {
+                        titles.insert(title.precomposedStringWithCanonicalMapping)
+                    }
+                default: break
+                }
+                return false
+            }
+        }
+    }
+
+    private static func watchFallbacks(
+        document: String, head: WatchHead, expectedID: String?, needsDocumentID: Bool, actionID: String?
+    ) -> (titles: Set<String>, likes: Int?) {
+        guard actionID != nil || !head.preferredTitles.isEmpty else { return ([], nil) }
+        var endpoints = WatchIdentity.missing
+        var matched = ActionLikes(), legacy = ActionLikes()
+        for case let data as [String: Any] in scriptObjects(from: document, assignment: "ytInitialData") {
+            let identity = WatchIdentity.endpoint(data["currentVideoEndpoint"])
+            endpoints.include(identity)
+            guard let actionID else { continue }
+            if identity == .video(actionID) { matched.includePrimaryRows(in: data) }
+            else if identity == .missing { legacy.includePrimaryRows(in: data) }
+        }
+        var documentID = head.identity
+        documentID.include(endpoints)
+        let compatible = expectedID.map { documentID.allows($0, requireMatch: needsDocumentID) } ?? true
+        let likes = endpoints == .missing && compatible ? legacy.value : matched.value
+        return (compatible ? head.preferredTitles : [], likes)
     }
 
     private static func nonnegativeInteger(_ raw: Any?) -> Int? {
@@ -776,16 +877,28 @@ enum YouTubeLocalScraper {
     }
 
     private static func parseISODate(_ raw: String) -> Date? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isoFractional = ISO8601DateFormatter()
-        isoFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = isoFractional.date(from: trimmed) { return d }
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime]
-        if let d = iso.date(from: trimmed) { return d }
-        let dayOnly = ISO8601DateFormatter()
-        dayOnly.formatOptions = [.withFullDate]
-        return dayOnly.date(from: trimmed)
+        // A day denotes UTC midnight. Never reinterpret a malformed timestamp as its day prefix.
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let day = text.prefixMatch(of: /([0-9]{4})-([0-9]{2})-([0-9]{2})/),
+              let year = Int(day.1), year > 0, let month = Int(day.2), let number = Int(day.3) else { return nil }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .gmt
+        let components = DateComponents(year: year, month: month, day: number)
+        guard components.isValidDate(in: calendar), let midnight = calendar.date(from: components) else { return nil }
+        let rest = text[day.range.upperBound...]
+        if rest.isEmpty { return midnight }
+        let clockAndZone = #/
+            [Tt] ([01][0-9]|2[0-3]) : ([0-5][0-9]) : ([0-5][0-9](?:\.[0-9]+)?)
+            (?: [Zz] | ([+-]) ([01][0-9]|2[0-3]) :? ([0-5][0-9]) )
+            /#
+        guard let time = rest.wholeMatch(of: clockAndZone),
+              let hours = Int(time.1), let minutes = Int(time.2), let seconds = Double(time.3) else { return nil }
+        var offset = 0
+        if let sign = time.4 {
+            guard let h = time.5.flatMap({ Int($0) }), let m = time.6.flatMap({ Int($0) }) else { return nil }
+            offset = (sign == "-" ? -1 : 1) * (h * 60 + m)
+        }
+        return midnight.addingTimeInterval(Double((hours * 60 + minutes - offset) * 60) + seconds)
     }
 
     /// Resolves real YouTube channel handles for Shorts/videos whose search shelf omitted the author.
@@ -1633,43 +1746,6 @@ enum YouTubeLocalScraper {
         if parts.count == 2, parts[0] == "shorts" { return (String(parts[1]), true) }
         guard url.path == "/watch", let id = singleQueryValue("v", in: url) else { return nil }
         return (id, false)
-    }
-
-    private static func documentTitle(in html: String, expectedID: String?, needsDocumentID: Bool) -> String? {
-        var ids = Set<String>()
-        var fallback: String?, metadata: String?
-        CatalogHTML.visitPageElements(in: html) { element in
-            switch element {
-            case let .tag("link", text, true):
-                let fields = CatalogHTML.attributes(in: text)
-                if fields["rel"]?.lowercased().split(whereSeparator: \.isWhitespace).contains("canonical") == true {
-                    ids.insert(fields["href"].flatMap(videoDestination)?.id ?? "")
-                }
-            case let .tag("meta", text, true):
-                let fields = CatalogHTML.attributes(in: text)
-                if fields["property"]?.lowercased() == "og:url" {
-                    ids.insert(fields["content"].flatMap(videoDestination)?.id ?? "")
-                }
-                guard fields["name"]?.lowercased() == "title", let content = fields["content"] else { return false }
-                let title = CatalogHTML.decodeHTMLEntities(content).trimmingCharacters(in: .whitespacesAndNewlines)
-                if metadata == nil, !title.isEmpty { metadata = title }
-            case let .title(body) where fallback == nil:
-                let title = CatalogHTML.decodeHTMLEntities(String(body)).replacingOccurrences(of: " - YouTube", with: "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if !title.isEmpty && title.lowercased() != "youtube" { fallback = title }
-            default: break
-            }
-            return false
-        }
-        guard let title = metadata ?? fallback, let expectedID else { return metadata ?? fallback }
-        for case let data as [String: Any] in scriptObjects(from: html, assignment: "ytInitialData") {
-            if let endpoint = data["currentVideoEndpoint"] as? [String: Any] {
-                for key in ["watchEndpoint", "reelWatchEndpoint"] {
-                    if let watch = endpoint[key] as? [String: Any] { ids.insert(watch["videoId"] as? String ?? "") }
-                }
-            }
-        }
-        return (ids.isEmpty ? !needsDocumentID : ids == [expectedID]) ? title : nil
     }
 
     static func scriptObjects(from html: String, assignment name: String, includeMalformed: Bool = false) -> [Any] {

@@ -138,6 +138,18 @@ actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Owner conflicts without measurements", testOwnerOnlyDispute),
+            ("Watch action identity", testWatchActionIdentity),
+            ("Primary action agreement", testPrimaryActionAgreement),
+            ("Accessible like counts", testAccessibleLikes),
+            ("Document title agreement", testDocumentTitles),
+            ("Terminal title suffix", testTitleSuffix),
+            ("Strict player publication dates", testPlayerDates),
+            ("Publication and upload precedence", testPlayerDatePrecedence),
+            ("Player observation cutoff", testPlayerCutoff),
+            ("Microformat duration and ranking retention", testMicroformatRanking),
+            ("Relative player profiles", testPlayerProfiles),
+            ("Standalone document identity", testStandaloneIdentity),
             ("Unique watch destinations", testUniqueWatch),
             ("Fallback discovery replay", testFallbackReplay),
             ("Rejected discovery identities", testRejectedDiscovery),

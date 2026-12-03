@@ -703,7 +703,7 @@ final class CatalogStore {
         }
 
         let ytVideos = eligible.filter { $0.platform == .youtube }
-        let details = await YouTubeLocalScraper.enrichVideoDetails(for: ytVideos.map(\.postId), httpLoader: httpLoader)
+        let details = await YouTubeLocalScraper.enrichVideoDetails(for: ytVideos.map(\.postId), observedAt: observedAt, httpLoader: httpLoader)
         for video in ytVideos {
             guard let d = details[video.postId] else { continue }
             let handle = video.handle.isPlaceholder ? d.handle ?? video.handle : video.handle
