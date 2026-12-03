@@ -1220,3 +1220,15 @@ Run the catalog suite and repository checks, build the macOS app and inspect its
 FP-779 and FP-781 share the row's measurement source. Project the input videos once inside the scorecard builder and include that source on each immutable row. Both consumers can then read it directly, including deferred CSV writes. The dashboard picker must retain an explicitly requested zero-count source throughout that visit.
 
 For FP-778 verify dashboard report summary and per-post values as well. Reuse the nonnegative view projection already applied by the traffic and hook cards. For FP-779 render the dashboard with an explicit source and Shorts handoff and inspect the selected source and format on screen.
+
+## Scorecard opportunity scoring and outlier evidence at dfd3970
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-782 | Apply the existing placeholder rule before attributing creator identity. Keep all posts in post statistics. Suppress the top-creator share when any positive measured views lack an owner. Verify unresolved-only and mixed cohorts, unknown owners with zero views, owner resolution, scorecard highlights and exports, and the creator ranking consumed by both research screens. |
+| FP-783 | Put the documented concentration bands in the analytics decision. Compare exact counts at 35% and 65% before formatting. Test below, at and above both boundaries, including a one-view change at large totals. |
+| FP-784 | Admit nonnegative counts independently before creator sums and maxima. Require both valid measurements for the paired rate. Carry an absent total to the views cell and sort it after measured zero. Compare invalid legacy counts, genuine zero, independently usable metrics and a valid rate among partially invalid observations. |
+| FP-785 | Select a tied post signal by stable post identity, and select a stable observed spelling for the account. Verify reversed inputs and a strictly stronger post in either position. |
+| FP-786 | Keep count cohorts integral when testing Tukey's strict upper fence and the inclusive nine-fifths lift. Keep the floating rate calculation and presentation values. Verify adjacent counts at both boundaries, fractional quartiles, permutations, and widened creator totals. Compare against a simple leave-one-out oracle for small cohorts. |
+
+Run the catalog suite and repository checks. Build the macOS app to cover the SwiftUI consumers and inspect its signature.

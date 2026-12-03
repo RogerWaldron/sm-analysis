@@ -1,6 +1,6 @@
 # Value object registry
 
-This registry records validated values examined in the functional programming audit. The entries cover playlist links, YouTube channel destinations, catalog observation scopes and refresh intervals. A covered entry has passing construction and reconstruction checks through its consumer. The TikTok listing response and database playlist row carry fields derived from the playlist link.
+This registry records validated values examined in the functional programming audit. The entries cover playlist links, YouTube channel destinations, catalog observation scopes, refresh intervals and creator concentration. A covered entry has passing construction and reconstruction checks through its consumer. The TikTok listing response and database playlist row carry fields derived from the playlist link.
 
 | ID | Value | Status |
 | --- | --- | --- |
@@ -8,6 +8,7 @@ This registry records validated values examined in the functional programming au
 | VO-YT-001 | [ChannelDestination](../../mac/Catalog/YouTubeScraper.swift#L884) | Covered |
 | VO-CATALOG-001 | [SessionDataScope](../../mac/Catalog/ResearchSession.swift#L8) | Covered |
 | VO-CATALOG-002 | [AutoRefreshSchedule](../../mac/Catalog/BatchRefreshView.swift#L34) | Covered |
+| VO-CATALOG-003 | [CreatorConcentration](../../mac/Catalog/AnalyticsCore.swift#L118) | Covered |
 
 ## VO-PLAYLIST-001 · PlaylistLink
 
@@ -46,3 +47,9 @@ A scorecard row retains the source used to project its measurements. Opening the
 The batch scheduler offers Off, Daily, Every 3d and Weekly. The stored integer is the number of elapsed 24-hour intervals between successful refreshes. Equality is by the selected case. The next run is due at the deadline, regardless of locale or time zone. Off, an invalid interval or a nonfinite evaluation time prevents scheduled work. With an enabled schedule, a missing last-success date makes the next run due.
 
 The settings buttons store the enum's raw integer. The preference reader also accepts exactly equivalent decimal strings, including scientific notation. Booleans, unsupported numbers and fractions that round to a supported number resolve to Off. The regression exercises all offered intervals and the instants immediately before, at and after each deadline. [Preference reader](../../mac/Catalog/BatchRefreshView.swift#L80) · [Regression](../../tests/unit/BatchRefreshCompletionTests.swift#L156)
+
+## VO-CATALOG-003 · CreatorConcentration
+
+The scorecard derives the leading creator's handle, measured views and total measured views from posts in the selected topic, source and format. Posts linked to one catalog creator ID contribute to the same total. Each input with positive views must have a known owner. An unresolved owner with positive views, or a slice with no positive views, yields no concentration. Zero and missing counts add no views to the denominator.
+
+The value is constructed only from the scoped posts. Reordering them preserves its value. Equality includes the displayed handle and both exact counts. Ordering by share compares the ratios, so equal shares can describe different measurements. The two concentration boundaries use exact integer comparisons. Both 35% and 65% are Moderate. The scorecard renders a rounded percentage and the CSV writes a blank when the measurement is unavailable. The value is derived on each read and has no stored representation. [Ownership and equality checks](../../tests/unit/CreatorEvidenceTests.swift#L4) · [Boundary and ranking checks](../../tests/unit/CreatorEvidenceTests.swift#L46)

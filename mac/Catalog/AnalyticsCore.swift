@@ -115,13 +115,54 @@ struct ScorecardSelection: Hashable, Sendable {
     }
 }
 
+struct CreatorConcentration: Equatable, Sendable {
+    enum Band { case open, moderate, dominated }
+
+    let handle: String
+    private let views: Int128
+    private let totalViews: Int128
+
+    static func measured(in videos: [Video]) -> Self? {
+        var byCreator: [String: (handle: String, views: Int128)] = [:]
+        var total: Int128 = 0
+        for post in videos {
+            guard let views = post.measuredViews, views > 0 else { continue }
+            guard !post.handle.isPlaceholder else { return nil }
+            var creator = byCreator[post.creatorId] ?? (post.handle.rawValue, 0)
+            creator.handle = min(creator.handle, post.handle.rawValue)
+            creator.views += Int128(views)
+            byCreator[post.creatorId] = creator
+            total += Int128(views)
+        }
+        let leader = byCreator.max { lhs, rhs in
+            if lhs.value.views != rhs.value.views { return lhs.value.views < rhs.value.views }
+            return lhs.key > rhs.key
+        }
+        return leader.map { Self(handle: $0.value.handle, views: $0.value.views, totalViews: total) }
+    }
+
+    var share: Double { Double(views) / Double(totalViews) }
+
+    var band: Band {
+        let scaled = views.multipliedFullWidth(by: 20)
+        if scaled < totalViews.multipliedFullWidth(by: 7) { return .open }
+        if scaled <= totalViews.multipliedFullWidth(by: 13) { return .moderate }
+        return .dominated
+    }
+
+    func hasLowerShare(than other: Self) -> Bool {
+        views.multipliedFullWidth(by: other.totalViews) < other.views.multipliedFullWidth(by: totalViews)
+    }
+}
+
 struct FormatSliceMetrics: Equatable, Sendable {
     let videoCount: Int
     let outlierCount: Int
     let adCount: Int
     let adPercent: Double?
-    let topCreatorHandle: String?
-    let topCreatorShare: Double?
+    let concentration: CreatorConcentration?
+    var topCreatorHandle: String? { concentration?.handle }
+    var topCreatorShare: Double? { concentration?.share }
     let uniqueCreators: Int
     let medianViews: Double?
     let maxViews: Int?
@@ -189,9 +230,10 @@ struct NicheScorecardRow: Identifiable, Sendable {
 
     static func mostOpen(in rows: [Self], format: ScorecardFormatFilter) -> Self? {
         rows.lazy.compactMap { row in
-            row.metrics(for: format).topCreatorShare.map { (row: row, share: $0) }
+            row.metrics(for: format).concentration.map { (row: row, concentration: $0) }
         }.min {
-            if $0.share != $1.share { return $0.share < $1.share }
+            if $0.concentration.hasLowerShare(than: $1.concentration) { return true }
+            if $1.concentration.hasLowerShare(than: $0.concentration) { return false }
             return $0.row.id < $1.row.id
         }?.row
     }
@@ -210,7 +252,7 @@ struct DerivedTopicCreator: Identifiable, Sendable {
     let handle: CreatorHandle
     let videoCount: Int
     let sponsoredCount: Int
-    let totalViews: Int128
+    let totalViews: Int128?
     let bestViews: Int?
     let outlierVideoCount: Int
     let bestVideoOutlier: PostOutlierSummary?
@@ -306,24 +348,12 @@ enum AnalyticsCore {
         let adCount = videos.filter(\.isLikelyAd).count
         let adPercent = videos.isEmpty ? nil : Double(adCount) / Double(videos.count)
 
-        let withViews = videos.filter { ($0.views ?? 0) > 0 }
-        let byCreator = Dictionary(grouping: withViews, by: \.creatorId)
-        let shares: [(id: String, handle: String, views: Int128)] = byCreator.map { id, group in
-            let handle = group.map(\.handle.rawValue).min() ?? ""
-            let views = group.compactMap(\.views).reduce(Int128.zero) { $0 + Int128($1) }
-            return (id, handle, views)
-        }
-        let totalViews = shares.reduce(Int128.zero) { $0 + $1.views }
-        let topCreator = shares.max { a, b in a.views == b.views ? a.id > b.id : a.views < b.views }
-        let topShare: Double? = (totalViews > 0)
-            ? topCreator.map { Double($0.views) / Double(totalViews) }
-            : nil
-
+        let concentration = CreatorConcentration.measured(in: videos)
         let measuredViews = videos.compactMap(\.measuredViews)
         let med = medianOverride ?? median(measuredViews)
         let bestMed = med ?? 0
         let reachScore = bestMed > 0 ? min(45.0, max(0.0, (log10(bestMed) - 2.0) * 11.25)) : 0.0
-        let opennessScore = topShare.map { (1.0 - min(1.0, max(0.0, $0))) * 25.0 } ?? 10.0
+        let opennessScore = concentration.map { (1 - $0.share) * 25 } ?? 10
         let breakoutRate = videos.isEmpty ? 0.0 : Double(outlierCount) / Double(videos.count)
         let breakoutScore = min(15.0, breakoutRate * 60.0)
         let commercialScore = min(15.0, (adPercent ?? 0) * 75.0)
@@ -334,9 +364,8 @@ enum AnalyticsCore {
             outlierCount: outlierCount,
             adCount: adCount,
             adPercent: adPercent,
-            topCreatorHandle: topCreator?.handle,
-            topCreatorShare: topShare,
-            uniqueCreators: Set(videos.map(\.creatorId)).count,
+            concentration: concentration,
+            uniqueCreators: Set(videos.lazy.filter { !$0.handle.isPlaceholder }.map(\.creatorId)).count,
             medianViews: med,
             maxViews: measuredViews.max(),
             opportunityScore: score
@@ -398,16 +427,16 @@ enum AnalyticsCore {
         fallbackPlatform: Platform
     ) -> [DerivedTopicCreator] {
         guard !items.isEmpty else { return [] }
-        let grouped = Dictionary(grouping: items, by: \.handle)
+        let grouped = Dictionary(grouping: items.filter { !$0.handle.isPlaceholder }, by: \.handle)
 
         let totals = grouped.mapValues { group in
             func sum(_ metric: KeyPath<EngagementMetrics, Int?>) -> Int128? {
-                let counts = group.compactMap { $0.counts[keyPath: metric] }
+                let counts = group.compactMap { $0.counts[keyPath: metric] }.filter { $0 >= 0 }
                 return counts.isEmpty ? nil : counts.reduce(Int128.zero) { $0 + Int128($1) }
             }
             var pairedViews: Int128 = 0, pairedLikes: Int128 = 0
             for item in group {
-                guard let views = item.pairedMetrics.views, views > 0, let likes = item.pairedMetrics.likes else { continue }
+                guard let views = item.pairedMetrics.views, views > 0, let likes = item.pairedMetrics.likes, likes >= 0 else { continue }
                 pairedViews += Int128(views)
                 pairedLikes += Int128(likes)
             }
@@ -421,19 +450,27 @@ enum AnalyticsCore {
         let creatorOutliers = CohortOutlierDetector.detect(in: cohortItems)
 
         let derived: [DerivedTopicCreator] = grouped.map { handle, group in
-            let displayHandle = group.first?.handle ?? handle
+            let displayHandle = group.map(\.handle).min { $0.rawValue < $1.rawValue } ?? handle
             let platform = group.first?.platform ?? fallbackPlatform
-            let viewsList = group.compactMap(\.counts.views)
-            let matchingOutliers = group.compactMap { postOutliers[$0.postKey] }
+            let viewsList = group.compactMap(\.counts.views).filter { $0 >= 0 }
+            let matchingOutliers = group.compactMap { item in
+                postOutliers[item.postKey].map { (key: item.postKey, summary: $0) }
+            }
+            let bestPost = matchingOutliers.min {
+                if $0.summary.maxMultiplier != $1.summary.maxMultiplier {
+                    return $0.summary.maxMultiplier > $1.summary.maxMultiplier
+                }
+                return ($0.key.platform.rawValue, $0.key.postId) < ($1.key.platform.rawValue, $1.key.postId)
+            }
             return DerivedTopicCreator(
                 platform: platform,
                 handle: displayHandle,
                 videoCount: group.count,
                 sponsoredCount: group.filter(\.isLikelyAd).count,
-                totalViews: totals[handle]?.views ?? 0,
+                totalViews: totals[handle]?.views,
                 bestViews: viewsList.max(),
                 outlierVideoCount: matchingOutliers.count,
-                bestVideoOutlier: matchingOutliers.max { $0.maxMultiplier < $1.maxMultiplier },
+                bestVideoOutlier: bestPost?.summary,
                 creatorOutlier: creatorOutliers[handle]
             )
         }
@@ -443,7 +480,7 @@ enum AnalyticsCore {
                 return lhs.bestOutlierMultiplier > rhs.bestOutlierMultiplier
             }
             if lhs.totalViews != rhs.totalViews {
-                return lhs.totalViews > rhs.totalViews
+                return (lhs.totalViews ?? -1) > (rhs.totalViews ?? -1)
             }
             if lhs.videoCount != rhs.videoCount {
                 return lhs.videoCount > rhs.videoCount

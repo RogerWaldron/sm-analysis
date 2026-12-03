@@ -489,11 +489,11 @@ struct SearchTermDashboardView: View {
                 let lRatio = library.punchAboveWeight(views: lhs.bestViews, platform: lhs.platform, handle: lhs.handle, in: dataScope)?.ratio ?? -1
                 let rRatio = library.punchAboveWeight(views: rhs.bestViews, platform: rhs.platform, handle: rhs.handle, in: dataScope)?.ratio ?? -1
                 if lRatio != rRatio { return lRatio > rRatio }
-                return lhs.totalViews > rhs.totalViews
+                return (lhs.totalViews ?? -1) > (rhs.totalViews ?? -1)
             }
         case .totalViews:
             derived.sorted { lhs, rhs in
-                if lhs.totalViews != rhs.totalViews { return lhs.totalViews > rhs.totalViews }
+                if lhs.totalViews != rhs.totalViews { return (lhs.totalViews ?? -1) > (rhs.totalViews ?? -1) }
                 return lhs.videoCount > rhs.videoCount
             }
         default:
@@ -1349,7 +1349,7 @@ struct SearchTermDashboardView: View {
                             .foregroundStyle(SwissColor.inkSecondary)
                             .frame(width: 52, alignment: .trailing)
 
-                        Text(SwissNumber.compact(Double(creator.totalViews)))
+                        Text(creator.totalViews.map { SwissNumber.compact(Double($0)) } ?? "—")
                             .font(SwissFont.tabularStrong)
                             .foregroundStyle(SwissColor.ink)
                             .frame(width: 68, alignment: .trailing)

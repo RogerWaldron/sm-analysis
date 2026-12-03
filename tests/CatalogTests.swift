@@ -138,6 +138,11 @@ actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Unattributed views stay in the scorecard without inventing a creator", testUnattributedScorecardViews),
+            ("Concentration bands use exact shares and documented boundaries", testScorecardConcentrationBoundaries),
+            ("Creator totals and paired signals exclude invalid measurements", testCreatorMeasuredCounts),
+            ("Creator breakout badges survive reorderings", testCreatorBreakoutOrder),
+            ("Count breakouts use exact lift and Tukey boundaries", testExactCountBreakouts),
             ("Scorecard maximum requires measured views", testScorecardMeasuredMaximum),
             ("Scorecard links carry the row source and format", testScorecardDashboardVisit),
             ("Dashboard opens the account and format shown on the scorecard", testScorecardDashboardPresentation),

@@ -20,11 +20,13 @@ private enum ScorecardSort: String, CaseIterable, Identifiable {
 
 private extension NicheScorecardRow {
     func concentrationLabel(for format: ScorecardFormatFilter) -> (text: String, color: Color) {
-        guard let share = metrics(for: format).topCreatorShare else { return ("—", SwissColor.inkTertiary) }
-        let pct = (share * 100).formatted(.number.precision(.fractionLength(0)))
-        if share < 0.35 { return ("Open · \(pct)%", SwissColor.positive) }
-        if share < 0.65 { return ("Moderate · \(pct)%", SwissColor.caution) }
-        return ("Dominated · \(pct)%", SwissColor.accent)
+        guard let concentration = metrics(for: format).concentration else { return ("—", SwissColor.inkTertiary) }
+        let pct = (concentration.share * 100).formatted(.number.precision(.fractionLength(0)))
+        switch concentration.band {
+        case .open: return ("Open · \(pct)%", SwissColor.positive)
+        case .moderate: return ("Moderate · \(pct)%", SwissColor.caution)
+        case .dominated: return ("Dominated · \(pct)%", SwissColor.accent)
+        }
     }
 }
 
@@ -72,7 +74,9 @@ struct NicheScorecardView: View {
             }
         case .leastSaturated:
             return built.sorted {
-                ($0.metrics(for: activeFormat).topCreatorShare ?? 2.0) < ($1.metrics(for: activeFormat).topCreatorShare ?? 2.0)
+                guard let lhs = $0.metrics(for: activeFormat).concentration else { return false }
+                guard let rhs = $1.metrics(for: activeFormat).concentration else { return true }
+                return lhs.hasLowerShare(than: rhs)
             }
         case .breakouts:
             return built.sorted {
@@ -220,7 +224,7 @@ struct NicheScorecardView: View {
             SwissKPIItem(
                 label: "Most Open · \(active.rawValue)",
                 value: mostOpen?.term ?? "—",
-                detail: mostOpen.map { "\($0.concentrationLabel(for: active).text) · \($0.metrics(for: active).uniqueCreators) creators" } ?? "Need view data"
+                detail: mostOpen.map { "\($0.concentrationLabel(for: active).text) · \($0.metrics(for: active).uniqueCreators) creators" } ?? "Need views with known creators"
             ),
             SwissKPIItem(
                 label: "Highest Commercial Intent",
@@ -344,7 +348,7 @@ struct NicheScorecardView: View {
                     Text(conc.text)
                         .font(SwissFont.microTabular)
                         .foregroundStyle(conc.color)
-                        .help(slice.topCreatorHandle.map { "Top \(active.rawValue) creator @\($0) holds this share of views" } ?? "No views recorded yet")
+                        .help(slice.topCreatorHandle.map { "Top \(active.rawValue) creator @\($0) holds this share of views" } ?? "Concentration requires measured views with known creators")
                         .frame(width: concW, alignment: .trailing)
 
                     Button("Open", action: open)
