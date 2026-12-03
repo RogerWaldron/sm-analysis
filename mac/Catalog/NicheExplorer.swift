@@ -4080,7 +4080,7 @@ enum FirecrawlLocalScraper {
         return results.sorted { $0.0 < $1.0 }.map(\.1)
     }
 
-    private static func successfulEnvelope(_ object: [String: Any]) -> Bool {
+    static func successfulEnvelope(_ object: [String: Any]) -> Bool {
         ["status_code", "statusCode"].allSatisfy { key in
             object[key] == nil || exactCount(object[key]) == 0
         }

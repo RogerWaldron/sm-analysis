@@ -138,6 +138,15 @@ actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Comment endpoint agreement", testCommentEndpointAgreement),
+            ("Comment document locations", testCommentDocumentLocations),
+            ("Duplicate comment evidence", testDuplicateCommentEvidence),
+            ("Comment envelope status", testCommentEnvelopeStatus),
+            ("Comment detail ownership", testCommentDetailOwnership),
+            ("Comment author evidence", testCommentAuthorEvidence),
+            ("Comment JSON fallback", testCommentJSONFallback),
+            ("Nested rendered comments", testNestedRenderedComments),
+            ("Comment document agreement", testCommentDocumentAgreement),
             ("Owner conflicts without measurements", testOwnerOnlyDispute),
             ("Watch action identity", testWatchActionIdentity),
             ("Primary action agreement", testPrimaryActionAgreement),

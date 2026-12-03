@@ -1380,3 +1380,23 @@ Use the [functional review](../audits/functional-programming/review.md#3-decembe
 Run regressions on cd6000e and the repair, then make check, Rust unit tests, make app, strict bundle verification and Git whitespace checks. Record the results in the audit.
 
 FP-841 through FP-852 are verified on cd6000e plus the working changes. All twelve counterexamples failed on the original reader and passed after repair. The full suite, app build, signature and diff checks passed. The audit records the corrected observation-count assertion, source identities and coverage limits.
+
+## Comment collection at 7d6bba9
+
+The [review](../audits/functional-programming/review.md#3-december-2026--functional-review-from-7d6bba9) records the original behavior. Preserve the established first processable wording and source order.
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-853 | Share YouTube endpoint reconciliation with the watch reader. Test conflicting web routes, malformed values, absent identity and matching aliases. |
+| FP-854 | Check active canonical and Open Graph URLs with platform route rules. Exercise both providers, ignored markup, relative aliases, mixed declarations and fresh SQLite reads. |
+| FP-855 | Keep ordered selections and accumulate agreeing metadata across identical copies, including anonymous quotes. Test both orders, disagreements, later evidence past 30, unrelated wording and a saved measurement. |
+| FP-856 | Reuse TikTok envelope status validation for each inherited branch. Test both spellings, malformed values, failed replies, rendered echoes and a successful sibling. |
+| FP-857 | Carry primary detail IDs into sibling comment decisions. Exercise both detail shapes, hydration, nested replies, contradictory IDs and independent matching branches. |
+| FP-858 | Read nonblank author alternatives and complete runs. Verify anonymous separation and retention of saved attribution after a blank refresh. |
+| FP-859 | When HTML is blank, try a whole JSON Markdown body. Test both platforms, plain prose and HTML precedence. |
+| FP-860 | Track nested rendered quotes independently in opening order. Test nested tags, malformed closure, breaks and mixed structured data. |
+| FP-861 | Defer unbound admission until the page's primary identities are known. Reverse assignments, preserve direct matches and check recommendation isolation. |
+
+Run the new cases against the original reader and after repair. Run make check, the separate Rust unit tests, make app, strict signature verification and Git whitespace checks. Record actual outcomes in the review.
+
+FP-853 through FP-861 are verified. All nine regression groups reproduced their original defects and passed after repair. The full checks, app build, signature and whitespace checks passed. The linked review records the tested source identities, individual results and limits.

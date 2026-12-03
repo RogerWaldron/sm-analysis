@@ -6,6 +6,19 @@ enum CatalogHTML {
         case tag(name: String, attributes: Substring, inHead: Bool)
         case text(Substring)
         case title(Substring)
+
+        // An empty declaration still supplies evidence and cannot identify a post.
+        var declaredLocation: String? {
+            guard case let .tag(name, text, true) = self, name == "link" || name == "meta" else { return nil }
+            let fields = CatalogHTML.attributes(in: text)
+            if name == "link", fields["rel"]?.lowercased().split(whereSeparator: \.isWhitespace).contains("canonical") == true {
+                return fields["href"] ?? ""
+            }
+            if name == "meta", fields["property"]?.lowercased() == "og:url" {
+                return fields["content"] ?? ""
+            }
+            return nil
+        }
     }
 
     // Only active elements may contribute player assignments or document metadata.

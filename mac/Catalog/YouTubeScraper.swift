@@ -742,39 +742,20 @@ enum YouTubeLocalScraper {
         return (object, metadata)
     }
 
-    // Missing identity permits a legacy fallback. Invalid or conflicting identity never does.
-    private enum WatchIdentity: Equatable {
-        case missing, video(String), disputed
-
-        mutating func include(_ other: Self) {
-            if other == .missing || self == other { return }
-            self = self == .missing ? other : .disputed
+    static func watchEndpointIdentity(_ raw: Any?) -> PostIdentityEvidence {
+        guard let raw else { return .missing }
+        guard let endpoint = raw as? [String: Any] else { return .disputed }
+        var identity = PostIdentityEvidence.missing
+        for key in ["watchEndpoint", "reelWatchEndpoint"] where endpoint[key] != nil {
+            let watch = endpoint[key] as? [String: Any]
+            identity.include(.identified(by: watch?["videoId"] as? String))
         }
-
-        func allows(_ id: String, requireMatch: Bool) -> Bool {
-            self == .video(id) || (self == .missing && !requireMatch)
+        let metadata = endpoint["commandMetadata"] as? [String: Any]
+        let web = metadata?["webCommandMetadata"] as? [String: Any]
+        if let raw = web?["url"] {
+            identity.include(.identified(by: (raw as? String).flatMap(videoDestination)?.id))
         }
-
-        static func identified(by id: String?) -> Self {
-            guard let id, !id.isEmpty else { return .disputed }
-            return .video(id)
-        }
-
-        static func endpoint(_ raw: Any?) -> Self {
-            guard let raw else { return .missing }
-            guard let endpoint = raw as? [String: Any] else { return .disputed }
-            var identity = Self.missing
-            for key in ["watchEndpoint", "reelWatchEndpoint"] where endpoint[key] != nil {
-                let watch = endpoint[key] as? [String: Any]
-                identity.include(.identified(by: watch?["videoId"] as? String))
-            }
-            let metadata = endpoint["commandMetadata"] as? [String: Any]
-            let web = metadata?["webCommandMetadata"] as? [String: Any]
-            if let raw = web?["url"] {
-                identity.include(.identified(by: (raw as? String).flatMap(videoDestination)?.id))
-            }
-            return identity == .missing ? .disputed : identity
-        }
+        return identity == .missing ? .disputed : identity
     }
 
     private struct ActionLikes {
@@ -811,24 +792,19 @@ enum YouTubeLocalScraper {
     }
 
     private struct WatchHead {
-        var identity = WatchIdentity.missing
+        var identity = PostIdentityEvidence.missing
         var metadata = Set<String>()
         var titles = Set<String>()
         var preferredTitles: Set<String> { metadata.isEmpty ? titles : metadata }
 
         init(_ html: String) {
             CatalogHTML.visitPageElements(in: html) { element in
+                if let location = element.declaredLocation {
+                    identity.include(.identified(by: videoDestination(location)?.id))
+                }
                 switch element {
-                case let .tag("link", text, true):
-                    let fields = CatalogHTML.attributes(in: text)
-                    if fields["rel"]?.lowercased().split(whereSeparator: \.isWhitespace).contains("canonical") == true {
-                        identity.include(.identified(by: fields["href"].flatMap(videoDestination)?.id))
-                    }
                 case let .tag("meta", text, true):
                     let fields = CatalogHTML.attributes(in: text)
-                    if fields["property"]?.lowercased() == "og:url" {
-                        identity.include(.identified(by: fields["content"].flatMap(videoDestination)?.id))
-                    }
                     if fields["name"]?.lowercased() == "title", let content = fields["content"] {
                         let title = CatalogHTML.decodeHTMLEntities(content).trimmingCharacters(in: .whitespacesAndNewlines)
                         if !title.isEmpty { metadata.insert(title.precomposedStringWithCanonicalMapping) }
@@ -854,10 +830,10 @@ enum YouTubeLocalScraper {
         document: String, head: WatchHead, expectedID: String?, needsDocumentID: Bool, actionID: String?
     ) -> (titles: Set<String>, likes: Int?) {
         guard actionID != nil || !head.preferredTitles.isEmpty else { return ([], nil) }
-        var endpoints = WatchIdentity.missing
+        var endpoints = PostIdentityEvidence.missing
         var matched = ActionLikes(), legacy = ActionLikes()
         for case let data as [String: Any] in scriptObjects(from: document, assignment: "ytInitialData") {
-            let identity = WatchIdentity.endpoint(data["currentVideoEndpoint"])
+            let identity = watchEndpointIdentity(data["currentVideoEndpoint"])
             endpoints.include(identity)
             guard let actionID else { continue }
             if identity == .video(actionID) { matched.includePrimaryRows(in: data) }
@@ -1749,18 +1725,40 @@ enum YouTubeLocalScraper {
     }
 
     static func scriptObjects(from html: String, assignment name: String, includeMalformed: Bool = false) -> [Any] {
-        // Tokenize only inline JavaScript. The first alternative consumes strings and comments
-        // so assignment-like examples inside them never enter the JSON decoder.
-        let assignment = #"(?<![\w.$])(?:(?:window\s*\.\s*)?\#(name)|window\s*\[\s*["']\#(name)["']\s*\])\s*=(?!=|>)\s*"# + (includeMalformed ? "" : #"(?=[{\[])"#)
-        let skipped = #"//[^\r\n]*|/\*[\s\S]*?(?:\*/|$)|"(?:\\[\s\S]|[^"\\])*"|\x27(?:\\[\s\S]|[^\x27\\])*\x27|`(?:\\[\s\S]|[^`\\])*`"#
-        guard let tokens = try? NSRegularExpression(pattern: skipped + "|(" + assignment + ")") else { return [] }
+        let reader = ScriptAssignments(name, includeMalformed: includeMalformed)
         var objects: [Any] = []
         CatalogHTML.visitPageElements(in: html) { element in
             guard case let .script(text, script) = element, script.contains(name) else { return false }
-            let fields = CatalogHTML.attributes(in: text)
-            let type = fields["type"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-            guard fields["src"] == nil, ["", "module", "text/javascript", "application/javascript",
-                "text/ecmascript", "application/ecmascript"].contains(type) else { return false }
+            objects += reader.objects(in: script, attributes: CatalogHTML.attributes(in: text))
+            return false
+        }
+        return objects
+    }
+
+    struct ScriptAssignments {
+        static let initialData = Self("ytInitialData")
+        static let player = Self("ytInitialPlayerResponse")
+
+        private let name: String
+        private let includeMalformed: Bool
+        private let tokens: NSRegularExpression?
+
+        init(_ name: String, includeMalformed: Bool = false) {
+            self.name = name
+            self.includeMalformed = includeMalformed
+            // Tokenize only inline JavaScript. The first alternative consumes strings and comments
+            // so assignment-like examples inside them never enter the JSON decoder.
+            let assignment = #"(?<![\w.$])(?:(?:window\s*\.\s*)?\#(name)|window\s*\[\s*["']\#(name)["']\s*\])\s*=(?!=|>)\s*"# + (includeMalformed ? "" : #"(?=[{\[])"#)
+            let skipped = #"//[^\r\n]*|/\*[\s\S]*?(?:\*/|$)|"(?:\\[\s\S]|[^"\\])*"|\x27(?:\\[\s\S]|[^\x27\\])*\x27|`(?:\\[\s\S]|[^`\\])*`"#
+            tokens = try? NSRegularExpression(pattern: skipped + "|(" + assignment + ")")
+        }
+
+        func objects(in script: Substring, attributes: [String: String]) -> [Any] {
+            guard let tokens, attributes["src"] == nil, script.contains(name) else { return [] }
+            let type = attributes["type"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            guard ["", "module", "text/javascript", "application/javascript",
+                   "text/ecmascript", "application/ecmascript"].contains(type) else { return [] }
+            var objects: [Any] = []
             let source = String(script)
             tokens.enumerateMatches(in: source, range: NSRange(source.startIndex..., in: source)) { match, _, _ in
                 guard let match, let range = Range(match.range(at: 1), in: source) else { return }
@@ -1771,9 +1769,8 @@ enum YouTubeLocalScraper {
                     objects.append(NSNull())
                 }
             }
-            return false
+            return objects
         }
-        return objects
     }
 
     private static func jsonObject(at start: String.Index, in source: String) -> Any? {

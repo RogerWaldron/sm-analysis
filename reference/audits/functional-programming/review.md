@@ -3766,3 +3766,60 @@ The reductions retain distinct candidates for the current page. They traverse el
 FP-841 through FP-852 are verified. The tested Git blobs are YouTubeScraper 03e2c94, CatalogStore b37acf4, CatalogTests 70f6dd2 and WatchEvidenceTests 862cd9d. The final make check passed the playlist probe, 134 Rust integration tests and 551 Swift catalog suites. All nine Rust unit tests passed separately. The app built and passed strict deep signature verification. Both packaged helpers matched their debug binaries byte for byte. Git whitespace checks passed.
 
 No finding remains open in this pass. These checks use local provider fixtures and disposable catalogs. They do not sample live markup or repair previously stored observations.
+
+## 3 December 2026 · Functional review from 7d6bba9
+
+The review started on clean main at 7d6bba9. This pass follows TikTok and YouTube comments from the shared Swift reader into catalog writes and customer quotes. The [repair plan](../../plans/functional-review-repairs.md#comment-collection-at-7d6bba9) was saved before implementation.
+
+### Comment collection findings
+
+DashboardCommentBatch.collect, VideoIntelligencePanels and AdExplorer call [CommentMiner](../../../mac/Catalog/CommentMiner.swift). CatalogStore hands the resulting rows to CatalogClient and the [SQLite upsert](../../../cli/src/tiktok/mod.rs#L800). Quotes, opportunity counts and exports read the saved rows. The review follows this shared path on both platforms. The examples below describe the original code.
+
+- **FP-853 · Verified · Composition.** matchesPost accepts a YouTube currentVideoEndpoint containing a matching watch ID and a web destination for another post. It also treats a non-object endpoint as absent. Reuse the watch reader's endpoint decision. Exercise all three destination forms and malformed values.
+- **FP-854 · Verified · Functional core.** scrapeComments checks reported transport locations, but parseComments ignores canonical links and Open Graph locations. A foreign document with no transport metadata supplies unbound rendered TikTok or structured YouTube quotes. Check active head declarations and keep independently identified matches separate. Verify with both platforms and a fresh catalog read.
+- **FP-855 · Verified · Collection reduction.** The first occurrence of a comment ID wins. Reversing a sparse and measured copy loses or gains the author and zero likes. A later copy can also carry conflicting metadata. Check all copies of the selected wording, including copies beyond the first 30 eligible identities. Test reversals, disputed fields, duplicates beyond the cutoff and persistence.
+
+The existing [normalized identity regression](../../../tests/CatalogMutationTests.swift#L5532) explicitly requires the first processable wording when one ID has competing texts. Preserve that choice for FP-855. Merge only evidence for the selected wording. Distinct wordings cannot supply each other's author or likes. Preserve first appearance order across IDs.
+
+- **FP-856 · Verified · Composition.** A TikTok response with status_code 1 and a comments array still supplies quotes and replies. The detail reader already requires successful status fields. Apply that rule down each branch, including the comment itself. Check failed parents, malformed statuses, valid siblings and rendered duplicates.
+- **FP-857 · Verified · Composition.** An itemInfo.itemStruct for post 456 beside a comments array leaves the array unbound on a request for 123. The same applies to aweme_detail. Propagate explicit detail ownership to siblings, including the primary detail in hydration data, without assigning a related list to the whole page. Check mixed posts, nested replies and independently bound copies.
+- **FP-858 · Verified · Valid values.** A blank TikTok unique_id masks a usable uniqueId or nickname. A blank YouTube author overwrites a saved author through COALESCE. YouTube complete author runs are also lost. Trim nonblank attribution, keep complete runs and leave unknown authors absent. Verify persistence, fallback order and distinct anonymous authors.
+- **FP-859 · Verified · Composition.** parseComments only reads html. A whole JSON response delivered in Firecrawl's markdown field produces no comments when HTML is empty. Other TikTok readers already support this representation. Decode only whole JSON as the fallback and verify HTML precedence and prose exclusion.
+- **FP-860 · Verified · State transitions.** One rendered tag and a depth counter combine a nested TikTok reply with its parent, inventing a single quotation. Track open comment elements separately, keep opening order, and require a closing tag for each quote. Check same-tag nesting, different tags, breaks and incomplete markup.
+- **FP-861 · Verified · Functional core.** Separate YouTube assignments are walked in isolation. A foreign current endpoint or player beside an unqualified comment still supplies that comment. The same problem affects an unbound rendered quote beside foreign TikTok primary detail. Collect document evidence independently of traversal order. Keep positively identified branches, exclude contradictory parents and avoid treating recommendations as document identity.
+
+### Inspection checkpoint
+
+Inspection identified nine gaps in the shared Swift comment path. The previous review covered transport location checks, active scripts, exact integer IDs, counts and batch acknowledgements (FP-624 through FP-633). Those checks still apply. The gaps occur between document admission, branch ownership, attribution and selection. The Swift 6 parser is synchronous and receives an immutable page. Local traversal state is appropriate. The HTTP loader and CLI writer own effects. Keep the existing post key and save acknowledgement boundary. No scheduling or expiry decision depends on time here. SQLite owns the scrape timestamp.
+
+Check totality on malformed fields and unclosed elements. Distinguish failed, absent and matching evidence. Verify order independence for document conflicts and same-wording duplicates, while preserving source order for distinct comments. Later copies can change an earlier decision, so inspect all source evidence but bound the selected output and avoid redundant decoding. Keep the current database schema, existing anonymous key format and 30-comment limit. No new public value or workflow needs a registry entry. The audit uses local provider fixtures, the native runner and disposable catalogs. It does not sample live markup, assess generated model prose or rewrite historical comments.
+
+### Baseline
+
+The system make lacks --eval, so a temporary makefile built the same Swift 6 source set with a runner selecting the first nine groups and continuing after failures. The sandbox prevented Observation macro expansion. The native build succeeded. All nine groups failed at their intended assertions on 7d6bba9. In ID order the parser admitted a conflicting web endpoint, saved a foreign document quote, lost viewer, emitted three failed quotes, admitted two foreign detail quotes, kept blank authors, lost the JSON body, joined the parent and reply, and admitted an unbound quote beside foreign active evidence. The runner's denominator includes unselected groups.
+
+### Repair checkpoint
+
+[CommentPage](../../../mac/Catalog/CommentPage.swift) now owns the pure page decision. The transport checks remain in scrapeComments. The [shared identity reduction](../../../mac/Catalog/DomainTypes.swift#L15) distinguishes missing, agreed and disputed evidence. The [inline assignment reader](../../../mac/Catalog/YouTubeScraper.swift#L1738) allows comment collection to visit HTML once while retaining plain JSON precedence. A stack tracks rendered quotes. The ordered selection retains at most 30 identities and reads later evidence for those identities. Input traversal and candidate storage still scale with page size.
+
+An intermediate focused build stopped because the source changed during compilation. The full runner includes the nine new groups and additional checks for contradictory detail fields and script precedence. The playlist probe, 134 integration tests and nine Rust unit tests passed.
+
+### Verified comment decisions
+
+| ID | Repair and observed regression result |
+| --- | --- |
+| FP-853 | The [endpoint reader](../../../mac/Catalog/YouTubeScraper.swift#L745) now serves both callers. [Mixed destinations](../../../tests/unit/CommentEvidenceTests.swift#L22) and malformed endpoints produced zero quotes. Matching web and watch destinations admitted one. |
+| FP-854 | [Active head declarations](../../../mac/Catalog/CatalogHTML.swift#L10) feed the same route checks as the requested post. [Dashboard collection](../../../tests/unit/CommentEvidenceTests.swift#L34) saved zero posts for foreign, mixed and empty declarations on both platforms. Fresh catalogs remained empty. Matching relative URLs and independently identified comments survived. |
+| FP-855 | [Ordered selection](../../../mac/Catalog/CommentPage.swift#L225) retained the first 30 IDs in both orders and recovered viewer and zero likes from a later agreeing copy. [Disputed copies](../../../tests/unit/CommentEvidenceTests.swift#L58) supplied neither field and preserved the saved values. A different wording supplied no metadata. Anonymous duplicates retained four likes. |
+| FP-856 | [Branch admission](../../../mac/Catalog/CommentPage.swift#L116) reuses TikTok status validation. [Failed envelopes](../../../tests/unit/CommentEvidenceTests.swift#L92), their replies and a rendered echo disappeared. The successful sibling survived. |
+| FP-857 | [Detail ownership](../../../mac/Catalog/CommentPage.swift#L95) includes the primary detail aliases. [Matching details](../../../tests/unit/CommentEvidenceTests.swift#L102) retained both parent and reply. Foreign and contradictory details yielded neither. A list with two owners retained only the matching branch. |
+| FP-858 | [Author decoding](../../../mac/Catalog/CommentPage.swift#L123) preserved two distinct anonymous authors and joined complete YouTube runs. [Refreshing](../../../tests/unit/CommentEvidenceTests.swift#L120) with blank and incomplete attribution left the original author in a fresh catalog read. |
+| FP-859 | [Document selection](../../../mac/Catalog/CommentPage.swift#L32) recovered [whole JSON arrays](../../../tests/unit/CommentEvidenceTests.swift#L138) on both platforms. Prose and Markdown beside nonempty HTML contributed nothing. |
+| FP-860 | [Rendered collection](../../../mac/Catalog/CommentPage.swift#L267) returned the parent followed by the reply with separate wording for both tag shapes. [An unclosed parent](../../../tests/unit/CommentEvidenceTests.swift#L146) left only the complete reply. A trailing JSON record still contributed its own quote. |
+| FP-861 | [Page admission](../../../mac/Catalog/CommentPage.swift#L208) retained only the directly matched quote in both orders beside a foreign endpoint or player. [Document permutations](../../../tests/unit/CommentEvidenceTests.swift#L156) also excluded unbound TikTok text beside foreign primary details, ignored recommendations and inert scripts, and preserved the original source precedence. |
+
+### Final verification on 7d6bba9 plus working changes
+
+All nine findings are verified. The final make check passed the playlist probe, 134 Rust integration tests and 560 Swift catalog groups. All nine Rust unit tests passed separately. The macOS app built, passed strict deep code signature verification and contained byte-identical copies of both debug helpers. Git whitespace checks passed, including the new Swift files.
+
+The tested Git blobs are CatalogHTML 965cf9f, CommentMiner 0e2d40f, CommentPage b133f1a, DomainTypes 5509fc0, NicheExplorer b820461, YouTubeScraper fb57a69, CatalogTests 3f56128 and CommentEvidenceTests 19b7b1d. No repair remains open in this pass. The fixtures cover the supported representations and disposable SQLite writes. Live provider responses and previously stored quotes were outside verification.

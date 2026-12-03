@@ -11,6 +11,25 @@ extension String {
     }
 }
 
+// Missing identity permits a legacy fallback. Invalid or conflicting identity never does.
+enum PostIdentityEvidence: Equatable, Sendable {
+    case missing, video(String), disputed
+
+    mutating func include(_ other: Self) {
+        if other == .missing || self == other { return }
+        self = self == .missing ? other : .disputed
+    }
+
+    func allows(_ id: String, requireMatch: Bool) -> Bool {
+        self == .video(id) || (self == .missing && !requireMatch)
+    }
+
+    static func identified(by id: String?) -> Self {
+        guard let id, !id.isEmpty else { return .disputed }
+        return .video(id)
+    }
+}
+
 /// Supported social platforms as a strongly-typed domain value.
 enum Platform: String, CaseIterable, Codable, Hashable, Identifiable, Sendable {
     case tiktok
