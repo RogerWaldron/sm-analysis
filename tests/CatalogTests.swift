@@ -138,6 +138,18 @@ actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Unique watch destinations", testUniqueWatch),
+            ("Fallback discovery replay", testFallbackReplay),
+            ("Rejected discovery identities", testRejectedDiscovery),
+            ("Mixed duration overlays", testMixedDurations),
+            ("Malformed primary rank and SQLite retention", testMalformedRank),
+            ("Agreed primary pagination", testAgreedPagination),
+            ("Failed search responses", testFailedSearch),
+            ("Complete renderer text", testCompleteRendererText),
+            ("Standalone Shorts counts preserve disclosures", testStandaloneShortCount),
+            ("Owner destination agreement", testOwnerDestinations),
+            ("Search cancellation boundaries", testSearchCancellation),
+            ("Primary assignment agreement", testPrimaryAgreement),
             ("Decimal search counts and exact follower estimates", testDecimalSearchCounts),
             ("TikTok Markdown metric units", testMarkdownMetricUnits),
             ("TikTok rendered field ownership", testRenderedMetricUnits),

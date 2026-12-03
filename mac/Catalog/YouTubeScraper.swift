@@ -141,17 +141,8 @@ enum YouTubeLocalScraper {
 
     private static func rendererText(_ value: Any?) -> String? {
         guard let fields = value as? [String: Any] else { return nil }
-        let text: String
-        if let simple = fields["simpleText"] as? String {
-            text = simple
-        } else {
-            guard let runs = fields["runs"] as? [[String: Any]] else { return nil }
-            let parts = runs.compactMap { $0["text"] as? String }
-            guard parts.count == runs.count else { return nil }
-            text = parts.joined()
-        }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+        let text = fields["simpleText"] as? String ?? runsText(fields)
+        return nonblank(text)?.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// An absent assignment permits a rendered fallback. An unusable assignment cannot authorize a replacement.
@@ -252,12 +243,15 @@ enum YouTubeLocalScraper {
         components.queryItems = [URLQueryItem(name: "search_query", value: trimmed)]
         guard let url = components.formQueryURL else { throw FirecrawlError.invalidResponse("Invalid YouTube search URL.") }
         let page = try await searchPage(at: url, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
-        let parsed = parseVideos(from: page, now: now)
-        guard !parsed.isEmpty || confirmsEmptyVideos(page) else {
+        let initial = try initialSearch(page, now: now, ranked: false)
+        let parsed = discoveries(from: page, initial: initial, now: now)
+        guard !parsed.isEmpty || initial?.confirmsEmpty == true else {
             throw FirecrawlError.invalidResponse("Could not verify the YouTube video results.")
         }
         var cache = EnrichmentCache()
-        return await finalizeParsedPosts(parsed, authHeader: authHeader, skipEnrichmentIDs: [], cache: &cache, httpLoader: httpLoader)
+        let posts = await finalizeParsedPosts(parsed, authHeader: authHeader, skipEnrichmentIDs: [], cache: &cache, httpLoader: httpLoader)
+        try Task.checkCancellation()
+        return posts
     }
 
     /// Scrapes up to `targetCount` (default 100) YouTube search results dedicated to a single window
@@ -292,12 +286,11 @@ enum YouTubeLocalScraper {
 
         // Try direct Safari-UA fetch first (fast and preserves full Innertube API key + continuation tokens);
         // fall back to Firecrawl Local when direct HTTP fails or omits ytInitialData.
+        try Task.checkCancellation()
         var html = await fetchDirectHTML(url: searchURL, authHeader: authHeader, httpLoader: httpLoader) ?? ""
-        var initial = extractYTInitialData(from: html)
+        try Task.checkCancellation()
+        var initial = try? initialSearch(.init(markdown: "", html: html, links: []), now: now, ranked: true)
         if initial == nil {
-            if !html.isEmpty && confirmsEmptyVideos(.init(markdown: "", html: html, links: [])) {
-                return RankingWindowScrape(posts: [], window: window, observedAt: now, collectionSucceeded: true)
-            }
             let fcPage = try await searchPage(
                 at: searchURL,
                 localBaseURL: localBaseURL,
@@ -305,16 +298,12 @@ enum YouTubeLocalScraper {
                 httpLoader: httpLoader
             )
             html = fcPage.html
-            initial = extractYTInitialData(from: html)
-            if initial == nil && !confirmsEmptyVideos(fcPage) {
-                throw FirecrawlError.invalidResponse("Could not verify the order of YouTube search results.")
-            }
+            initial = try initialSearch(fcPage, now: now, ranked: true)
         }
 
-        guard let initial else {
-            return RankingWindowScrape(posts: [], window: window, observedAt: now, collectionSucceeded: true)
+        guard var page = initial else {
+            throw FirecrawlError.invalidResponse("Could not verify the order of YouTube search results.")
         }
-        var page = searchResults(in: initial)
         let targets = page.targets
         let apiKey = extractInnertubeAPIKey(from: html)
         let clientVersion = extractInnertubeClientVersion(from: html) ?? "2.20261125.00.00"
@@ -325,10 +314,9 @@ enum YouTubeLocalScraper {
 
         while true {
             try Task.checkCancellation()
-            let decoded = parseVideos(fromItems: page.items, now: now, stopAtMissingID: true)
+            let decoded = page.videos
             if visitedTokens.isEmpty && decoded.posts.isEmpty && decoded.identifiedAll {
-                let fallback = FirecrawlLocalScraper.PageResult(markdown: "", html: html, links: [])
-                guard confirmsEmptyVideos(fallback) || (page.hasContinuation && !page.unrecognized && page.skippedNonVideo) else {
+                guard page.confirmsEmpty || (page.hasContinuation && !page.unrecognized && page.skippedNonVideo) else {
                     throw FirecrawlError.invalidResponse("Could not identify YouTube search results.")
                 }
             }
@@ -339,7 +327,7 @@ enum YouTubeLocalScraper {
 
             var prefix: [NichePost] = []
             for id in order {
-                guard let evidence = cards[id], let card = mergedCard(evidence) else { break }
+                guard !decoded.rejectedIDs.contains(id), let evidence = cards[id], let card = mergedCard(evidence) else { break }
                 prefix.append(card)
             }
             var posts: [NichePost] = []
@@ -375,8 +363,10 @@ enum YouTubeLocalScraper {
                 try Task.checkCancellation()
                 return result
             }
-            page = searchResults(in: continuation, targets: targets)
-            guard page.receivedContinuation else { return result }
+            try Task.checkCancellation()
+            guard let next = searchResults(in: continuation, now: now, ranked: true, targets: targets),
+                  next.receivedContinuation else { return result }
+            page = next
         }
     }
 
@@ -423,17 +413,23 @@ enum YouTubeLocalScraper {
         return page
     }
 
-    private static func confirmsEmptyVideos(_ page: FirecrawlLocalScraper.PageResult) -> Bool {
+    // An absent assignment allows rendered discovery. A failed or disputed page cannot supply evidence.
+    private static func initialSearch(_ page: FirecrawlLocalScraper.PageResult, now: Date, ranked: Bool) throws -> SearchResults? {
         let roots = scriptObjects(from: page.html, assignment: "ytInitialData", includeMalformed: true)
         if roots.isEmpty {
-            return page.hasStandaloneNotice(for: .videos, rejecting: { videoDestination($0) != nil })
+            guard page.hasStandaloneNotice(for: .videos, rejecting: { videoDestination($0) != nil }) else { return nil }
+            return SearchResults(primaryEmpty: true)
         }
-        return roots.allSatisfy { value in
-            guard let root = value as? [String: Any], root["error"] == nil, root["contents"] != nil else { return false }
-            let result = searchResults(in: root)
-            return result.items.isEmpty && !result.unrecognized && !result.hasContinuation
-                && (result.primaryEmpty || result.skippedNonVideo)
+        let invalid = FirecrawlError.invalidResponse("Could not verify the YouTube search response.")
+        var selected: SearchResults?
+        for value in roots {
+            guard let root = value as? [String: Any], root["error"] == nil else { throw invalid }
+            guard root["contents"] != nil else { continue }
+            guard let result = searchResults(in: root, now: now, ranked: ranked),
+                  selected == nil || selected == result else { throw invalid }
+            selected = result
         }
+        return selected
     }
 
     private static func fetchDirectHTML(
@@ -1125,6 +1121,7 @@ enum YouTubeLocalScraper {
             "ytd-rich-item-renderer", "ytd-reel-item-renderer", "yt-lockup-view-model", "ytm-shorts-lockup-view-model"]
         var cards: [RenderedCard] = []
         var links: [RenderedVideoLink] = []
+        var redundant = Set<Int>()
         enum Anchor { case outside, other, video(Int) }
         var anchor = Anchor.outside
         CatalogHTML.visitPageElements(in: html) { element in
@@ -1141,7 +1138,7 @@ enum YouTubeLocalScraper {
                     cards.append(RenderedCard(name: name))
                 } else if name.hasPrefix("/"), cards.last?.name == String(name.dropFirst()), let card = cards.popLast() {
                     // A shelf can contain several videos. Only a single-video card owns its siblings' metadata.
-                    if Set(card.links.map { links[$0].id }).count == 1 {
+                    if let index = card.links.first, card.links.allSatisfy({ links[$0].id == links[index].id }) {
                         let owner = card.owners.agreedValue
                         let anchors = card.links.map { links[$0] }
                         func preferred(_ values: [String]) -> String? {
@@ -1152,13 +1149,12 @@ enum YouTubeLocalScraper {
                         let title = explicit ?? preferred(anchors.map(\.anchorTitle)) ?? ""
                         let hasShortsDestination = anchors.contains(where: \.short)
                         let labels = explicit.map { title in anchors.compactMap { $0.labelMetadata(for: title) } } ?? []
-                        for index in card.links {
-                            links[index].short = hasShortsDestination
-                            links[index].owner = owner
-                            links[index].cardText = card.text
-                            links[index].cardLabels = labels
-                            links[index].cardTitle = title
-                        }
+                        links[index].short = hasShortsDestination
+                        links[index].owner = owner
+                        links[index].cardText = card.text
+                        links[index].cardLabels = labels
+                        links[index].cardTitle = title
+                        redundant.formUnion(card.links.dropFirst())
                     }
                 } else if name == "/a" {
                     anchor = .outside
@@ -1180,7 +1176,7 @@ enum YouTubeLocalScraper {
             }
             return false
         }
-        return links
+        return links.indices.compactMap { redundant.contains($0) ? nil : links[$0] }
     }
 
     private static func searchPost(
@@ -1199,26 +1195,37 @@ enum YouTubeLocalScraper {
     }
 
     static func parseVideos(from page: FirecrawlLocalScraper.PageResult, now: Date = Date()) -> [NichePost] {
-        var posts: [NichePost] = []
-        var seen = Set<String>()
-
-        func appendPost(videoId: String, handle: String, title: String, isShort: Bool,
-                        views: Int? = nil, publishedAt: Date? = nil) {
-            guard validVideoID(videoId), seen.insert(videoId).inserted else { return }
-            posts.append(searchPost(rank: posts.count + 1, videoId: videoId, handle: handle, title: title,
-                                    knownShort: isShort ? true : nil, views: views, publishedAt: publishedAt))
+        do {
+            return discoveries(from: page, initial: try initialSearch(page, now: now, ranked: false), now: now)
+        } catch {
+            return []
         }
+    }
 
-        if let initial = extractYTInitialData(from: page.html) {
-            let decoded = parseVideos(fromItems: searchResults(in: initial).items, now: now).posts
-            let groups = Dictionary(grouping: decoded, by: \.postId)
-            // Reserve disputed IDs too, so a weaker fallback cannot silently choose their owner.
-            for post in decoded where seen.insert(post.postId).inserted {
+    private static func discoveries(from page: FirecrawlLocalScraper.PageResult, initial: SearchResults?, now: Date) -> [NichePost] {
+        var posts: [NichePost] = []
+        var seen = initial?.videos.rejectedIDs ?? []
+        var candidates = initial?.videos.posts ?? []
+
+        // Finish a source before consulting a weaker one. Disputed IDs stay reserved.
+        func finishSource() {
+            let groups = Dictionary(grouping: candidates, by: \.postId)
+            for post in candidates where seen.insert(post.postId).inserted {
                 if let evidence = groups[post.postId], let merged = mergedCard(evidence) {
                     posts.append(merged.withRank(posts.count + 1))
                 }
             }
+            candidates = []
         }
+
+        func appendPost(videoId: String, handle: String, title: String, isShort: Bool,
+                        views: Int? = nil, publishedAt: Date? = nil) {
+            guard validVideoID(videoId), !seen.contains(videoId) else { return }
+            candidates.append(searchPost(rank: candidates.count + 1, videoId: videoId, handle: handle, title: title,
+                                         knownShort: isShort ? true : nil, views: views, publishedAt: publishedAt))
+        }
+
+        finishSource()
 
         for link in renderedVideoLinks(in: page.html) where !seen.contains(link.id) {
             let labels = link.cardLabels ?? [link.labelMetadata(for: link.explicitTitle)].compactMap { $0 }
@@ -1230,6 +1237,7 @@ enum YouTubeLocalScraper {
                        title: link.anchorTitle, isShort: link.short, views: views, publishedAt: date)
         }
 
+        finishSource()
         // Markdown fallback if ytInitialData and DOM extraction missed a video.
         let lines = page.markdown.components(separatedBy: .newlines)
         let links = lines.map(markdownDestinations)
@@ -1251,29 +1259,49 @@ enum YouTubeLocalScraper {
                            isShort: video.short, views: views, publishedAt: publishedAt)
             }
         }
+        finishSource()
         for link in page.links {
             if let video = videoDestination(link) {
                 appendPost(videoId: video.id, handle: "", title: "", isShort: video.short)
             }
         }
+        finishSource()
         return posts
     }
 
-    private struct SearchResults {
-        var items: [[String: Any]] = []
-        var nextToken: String?
-        var hasContinuation = false
+    private struct DecodedVideos: Equatable {
+        var posts: [NichePost] = []
+        var rejectedIDs: Set<String> = []
+        var identifiedAll = true
+
+        mutating func reject(_ id: String) {
+            identifiedAll = false
+            if validVideoID(id) { rejectedIDs.insert(id) }
+        }
+    }
+
+    private struct SearchResults: Equatable {
+        var videos = DecodedVideos()
+        // A missing token is evidence too. It prevents agreement with a usable sibling.
+        var successors = Set<String?>()
+        var hasContinuation: Bool { !successors.isEmpty }
+        var nextToken: String? { successors.agreedValue ?? nil }
         var receivedContinuation = false
         var primaryEmpty = false
         var unrecognized = false
         var skippedNonVideo = false
-        var targets: Set<String>
+        var targets: Set<String> = ["search-feed"]
+        var confirmsEmpty: Bool {
+            videos.posts.isEmpty && videos.identifiedAll && !unrecognized && !hasContinuation && (primaryEmpty || skippedNonVideo)
+        }
     }
 
     /// Follow primary result containers in display order. Shelves can supply ranked
     /// videos, but their own continuations paginate only that shelf.
-    private static func searchResults(in root: Any, targets: Set<String> = ["search-feed"]) -> SearchResults {
+    private static func searchResults(in root: Any, now: Date, ranked: Bool, targets: Set<String> = ["search-feed"]) -> SearchResults? {
         var page = SearchResults(targets: targets)
+        var items: [[String: Any]] = []
+        var failed = false
         let videoTypes = ["videoRenderer", "videoWithContextRenderer", "reelItemRenderer", "shortsLockupViewModel", "lockupViewModel"]
         func containsVideo(_ value: Any) -> Bool {
             if let rows = value as? [Any] { return rows.contains(where: containsVideo) }
@@ -1282,12 +1310,18 @@ enum YouTubeLocalScraper {
                 || videoTypes.contains { object[$0] != nil } || object.values.contains(where: containsVideo)
         }
         func visit(_ value: Any, inShelf: Bool = false) {
+            guard !failed else { return }
             if let rows = value as? [Any] {
                 if rows.isEmpty && !inShelf { page.primaryEmpty = true }
                 for row in rows { visit(row, inShelf: inShelf) }
                 return
             }
-            guard let object = value as? [String: Any] else { page.unrecognized = true; return }
+            guard let object = value as? [String: Any], !object.isEmpty else {
+                page.unrecognized = true
+                items.append([:])
+                return
+            }
+            if object["error"] != nil { failed = true; return }
             if let message = object["messageRenderer"] as? [String: Any],
                let label = rendererText(message["text"]),
                FirecrawlLocalScraper.PageResult.ResultKind.videos.matchesEmptyLabel(label.lowercased()) {
@@ -1308,17 +1342,16 @@ enum YouTubeLocalScraper {
                 return
             }
             if videoTypes.contains(where: { object[$0] != nil }) {
-                page.items.append(object)
+                items.append(object)
                 return
             }
-            if let continuation = object["continuationItemRenderer"] as? [String: Any] {
+            if let raw = object["continuationItemRenderer"] {
                 guard !inShelf else { return }
-                page.hasContinuation = true
-                if let endpoint = continuation["continuationEndpoint"] as? [String: Any],
-                   let command = endpoint["continuationCommand"] as? [String: Any],
-                   let token = command["token"] as? String, !token.isEmpty {
-                    page.nextToken = token
-                }
+                let continuation = raw as? [String: Any]
+                let endpoint = continuation?["continuationEndpoint"] as? [String: Any]
+                let command = endpoint?["continuationCommand"] as? [String: Any]
+                let token = command?["token"] as? String
+                page.successors.insert(nonblank(token))
                 return
             }
             if let columns = object["twoColumnSearchResultsRenderer"] as? [String: Any] {
@@ -1328,9 +1361,12 @@ enum YouTubeLocalScraper {
             for key in ["appendContinuationItemsAction", "reloadContinuationItemsCommand"] {
                 if let action = object[key] as? [String: Any] {
                     if let target = action["targetId"] as? String, !targets.contains(target) { return }
+                    if action["error"] != nil { failed = true; return }
                     if let rows = action["continuationItems"] as? [Any] {
                         page.receivedContinuation = true
                         visit(rows)
+                    } else {
+                        items.append([:])
                     }
                     return
                 }
@@ -1347,9 +1383,11 @@ enum YouTubeLocalScraper {
             }
             // An unfamiliar container with video results leaves their rank uncertain.
             page.unrecognized = true
-            if containsVideo(object) { page.items.append([:]) }
+            if containsVideo(object) { items.append([:]) }
         }
         visit(root)
+        guard !failed else { return nil }
+        page.videos = parseVideos(fromItems: items, now: now, stopAtMissingID: ranked)
         return page
     }
 
@@ -1373,8 +1411,7 @@ enum YouTubeLocalScraper {
                 return true
             }
             if url.path == "/watch" {
-                guard reel == nil,
-                      url.queryItems?.first(where: { $0.name == "v" })?.value == videoID else { return nil }
+                guard reel == nil, singleQueryValue("v", in: url) == videoID else { return nil }
                 return false
             }
             if parts.first == "embed" || parts.first == "v" || parts.first == "live" {
@@ -1387,26 +1424,25 @@ enum YouTubeLocalScraper {
     }
 
     private static func exceedsShortDuration(_ renderer: [String: Any]) -> Bool {
-        func durationText(_ value: Any?) -> String? {
-            ((value as? [String: Any])?["simpleText"] as? String) ?? runsText(value)
+        typealias Object = [String: Any]
+        func tooLong(_ value: Any?) -> Bool {
+            exceedsShortDuration((value as? Object)?["simpleText"] as? String) || exceedsShortDuration(runsText(value))
         }
-        if exceedsShortDuration(durationText(renderer["lengthText"])) { return true }
-        let overlays = renderer["thumbnailOverlays"] as? [[String: Any]] ?? []
-        if overlays.contains(where: { overlay in
-            let status = overlay["thumbnailOverlayTimeStatusRenderer"] as? [String: Any]
-            return exceedsShortDuration(durationText(status?["text"]))
-        }) { return true }
-        let image = renderer["contentImage"] as? [String: Any]
-        let thumbnail = image?["thumbnailViewModel"] as? [String: Any]
-        let badges = thumbnail?["overlays"] as? [[String: Any]] ?? []
-        return badges.contains { overlay in
-            let group = overlay["thumbnailOverlayBadgeViewModel"] as? [String: Any]
-            let items = group?["thumbnailBadges"] as? [[String: Any]] ?? []
-            return items.contains { item in
-                let badge = item["thumbnailBadgeViewModel"] as? [String: Any]
-                return exceedsShortDuration(badge?["text"] as? String)
+        if tooLong(renderer["lengthText"]) { return true }
+        for case let overlay as Object in renderer["thumbnailOverlays"] as? [Any] ?? [] {
+            let status = overlay["thumbnailOverlayTimeStatusRenderer"] as? Object
+            if tooLong(status?["text"]) { return true }
+        }
+        let image = renderer["contentImage"] as? Object
+        let thumbnail = image?["thumbnailViewModel"] as? Object
+        for case let overlay as Object in thumbnail?["overlays"] as? [Any] ?? [] {
+            let group = overlay["thumbnailOverlayBadgeViewModel"] as? Object
+            for case let item as Object in group?["thumbnailBadges"] as? [Any] ?? [] {
+                let badge = item["thumbnailBadgeViewModel"] as? Object
+                if exceedsShortDuration(badge?["text"] as? String) { return true }
             }
         }
+        return false
     }
 
     private static func exceedsShortDuration(_ text: String?) -> Bool {
@@ -1449,11 +1485,30 @@ enum YouTubeLocalScraper {
         }
     }
 
+    private static func videoOwners(_ value: Any?) -> Set<String> {
+        typealias Object = [String: Any]
+        let runs = (value as? Object)?["runs"] as? [Any] ?? []
+        var handles = Set<String>()
+        for case let run as Object in runs {
+            let navigation = run["navigationEndpoint"] as? Object
+            let browse = navigation?["browseEndpoint"] as? Object
+            let metadata = navigation?["commandMetadata"] as? Object
+            let web = metadata?["webCommandMetadata"] as? Object
+            for case let raw as String in [browse?["canonicalBaseUrl"], web?["url"]] {
+                if let handle = ChannelDestination(raw)?.handle { handles.insert(handle) }
+            }
+        }
+        return handles
+    }
+
+    private static func nonblank(_ text: String?) -> String? {
+        text.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+    }
+
     private static func parseVideos(
         fromItems items: [[String: Any]], now: Date, stopAtMissingID: Bool = false
-    ) -> (posts: [NichePost], identifiedAll: Bool) {
-        var identifiedAll = true
-        var posts: [NichePost] = []
+    ) -> DecodedVideos {
+        var result = DecodedVideos()
 
         func push(
             renderer: [String: Any],
@@ -1467,48 +1522,47 @@ enum YouTubeLocalScraper {
         ) {
             let tooLong = exceedsShortDuration(renderer)
             guard validVideoID(videoId), !(isShort && tooLong) else {
-                identifiedAll = false
+                result.reject(videoId)
                 return
             }
             let knownShort: Bool? = tooLong ? false : (isShort ? true : nil)
-            posts.append(searchPost(rank: posts.count + 1, videoId: videoId, handle: rawHandle, title: title,
-                                    knownShort: knownShort, views: views, publishedAt: publishedAt, thumbnailUrl: thumbnailUrl))
+            result.posts.append(searchPost(rank: result.posts.count + 1, videoId: videoId, handle: rawHandle, title: title,
+                                          knownShort: knownShort, views: views, publishedAt: publishedAt, thumbnailUrl: thumbnailUrl))
         }
 
         for item in items {
             // Later videos can still be discoveries, but their exact ranks are unknown.
-            if stopAtMissingID && !identifiedAll { break }
+            if stopAtMissingID && !result.identifiedAll { break }
             if let r = (item["videoRenderer"] ?? item["videoWithContextRenderer"]) as? [String: Any] {
                 let videoId = r["videoId"] as? String ?? ""
-                let title = runsText(r["title"]) ?? ((r["title"] as? [String: Any])?["simpleText"] as? String) ?? ""
-                let canonical = (((((r["ownerText"] as? [String: Any])?["runs"] as? [[String: Any]])?.first?["navigationEndpoint"] as? [String: Any])?["browseEndpoint"] as? [String: Any])?["canonicalBaseUrl"] as? String) ?? ""
-                let handle = canonical.hasPrefix("/@") ? String(canonical.dropFirst(2)) : ""
+                let title = runsText(r["title"]) ?? nonblank((r["title"] as? [String: Any])?["simpleText"] as? String) ?? ""
+                let owners = videoOwners(r["ownerText"])
                 let views = rendererViews(r["viewCountText"]) ?? rendererViews(r["shortViewCountText"])
-                let publishedText = ((r["publishedTimeText"] as? [String: Any])?["simpleText"] as? String)
-                    ?? runsText(r["publishedTimeText"])
-                    ?? ""
+                let time = r["publishedTimeText"] as? [String: Any]
+                let published = (time?["simpleText"] as? String).flatMap { parseRelativeDate($0, now: now) }
+                    ?? runsText(time).flatMap { parseRelativeDate($0, now: now) }
                 let thumb = (((r["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]])?.last?["url"] as? String)
-                guard let isReel = shortDestination(in: r["navigationEndpoint"] as? [String: Any], videoID: videoId) else {
-                    identifiedAll = false
+                guard owners.count <= 1, let isReel = shortDestination(in: r["navigationEndpoint"] as? [String: Any], videoID: videoId) else {
+                    result.reject(videoId)
                     continue
                 }
                 push(
                     renderer: r,
                     videoId: videoId,
-                    handle: handle,
+                    handle: owners.agreedValue ?? "",
                     title: title,
                     isShort: isReel,
                     views: views,
-                    publishedAt: parseRelativeDate(publishedText, now: now),
+                    publishedAt: published,
                     thumbnailUrl: thumb
                 )
             } else if let r = item["reelItemRenderer"] as? [String: Any] {
                 let videoId = r["videoId"] as? String ?? ""
                 guard shortDestination(in: r["navigationEndpoint"] as? [String: Any], videoID: videoId) != nil else {
-                    identifiedAll = false
+                    result.reject(videoId)
                     continue
                 }
-                let title = ((r["headline"] as? [String: Any])?["simpleText"] as? String) ?? runsText(r["headline"]) ?? ""
+                let title = nonblank((r["headline"] as? [String: Any])?["simpleText"] as? String) ?? runsText(r["headline"]) ?? ""
                 let thumb = (((r["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]])?.last?["url"] as? String)
                 push(renderer: r, videoId: videoId, handle: "youtube_shorts", title: title, isShort: true, views: rendererViews(r["viewCountText"]), publishedAt: nil, thumbnailUrl: thumb)
             } else if let lockup = item["lockupViewModel"] as? [String: Any] {
@@ -1520,18 +1574,18 @@ enum YouTubeLocalScraper {
                 let watch = command?["watchEndpoint"] as? [String: Any]
                 let type = lockup["contentType"] as? String
                 if reel == nil && watch == nil {
-                    if type == nil || type == "LOCKUP_CONTENT_TYPE_VIDEO" { identifiedAll = false }
+                    if type == nil || type == "LOCKUP_CONTENT_TYPE_VIDEO" { result.identifiedAll = false }
                     continue
                 }
                 let endpointID = (reel ?? watch)?["videoId"] as? String ?? ""
                 let cardID = lockup["contentId"] as? String ?? ""
                 if validVideoID(cardID), validVideoID(endpointID), cardID != endpointID {
-                    identifiedAll = false
+                    result.reject(cardID)
                     continue
                 }
                 let id = validVideoID(endpointID) ? endpointID : cardID
                 guard let isShort = shortDestination(in: command, videoID: id) else {
-                    identifiedAll = false
+                    result.reject(id)
                     continue
                 }
                 let metadata = (lockup["metadata"] as? [String: Any])?["lockupMetadataViewModel"] as? [String: Any]
@@ -1547,29 +1601,27 @@ enum YouTubeLocalScraper {
                 let endpoint = command?["reelWatchEndpoint"] as? [String: Any] ?? command?["watchEndpoint"] as? [String: Any]
                 let navigationVideo = endpoint?["videoId"] as? String ?? ""
                 if validVideoID(entityVideo), validVideoID(navigationVideo), entityVideo != navigationVideo {
-                    identifiedAll = false
+                    result.reject(entityVideo)
                     continue
                 }
                 let videoId = validVideoID(navigationVideo) ? navigationVideo : entityVideo
                 guard shortDestination(in: command, videoID: videoId) != nil else {
-                    identifiedAll = false
+                    result.reject(videoId)
                     continue
                 }
                 let overlay = r["overlayMetadata"] as? [String: Any]
-                let title = (overlay?["primaryText"] as? [String: Any])?["content"] as? String
-                let label = r["accessibilityText"] as? String ?? ""
+                let title = nonblank((overlay?["primaryText"] as? [String: Any])?["content"] as? String)
+                let label = (r["accessibilityText"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let secondary = (overlay?["secondaryText"] as? [String: Any])?["content"] as? String
-                let views = secondary.flatMap { viewCount($0, bare: true) } ?? accessibleShortViews(label, title: title)
-                push(renderer: r, videoId: videoId, handle: "youtube_shorts", title: title ?? label, isShort: true, views: views, publishedAt: nil, thumbnailUrl: nil)
+                let accessible = accessibleShortViews(label, title: title)
+                let views = secondary.flatMap { viewCount($0, bare: true) } ?? accessible
+                let caption = title ?? (accessible == nil ? label : "")
+                push(renderer: r, videoId: videoId, handle: "youtube_shorts", title: caption, isShort: true, views: views, publishedAt: nil, thumbnailUrl: nil)
             } else {
-                identifiedAll = false
+                result.identifiedAll = false
             }
         }
-        return (posts, identifiedAll)
-    }
-
-    private static func extractYTInitialData(from html: String) -> Any? {
-        scriptObjects(from: html, assignment: "ytInitialData", firstOnly: true).first
+        return result
     }
 
     private static func videoDestination(_ raw: String) -> (id: String, short: Bool)? {
@@ -1579,7 +1631,7 @@ enum YouTubeLocalScraper {
         else { return nil }
         let parts = url.path.split(separator: "/")
         if parts.count == 2, parts[0] == "shorts" { return (String(parts[1]), true) }
-        guard url.path == "/watch", let id = url.queryItems?.first(where: { $0.name == "v" })?.value else { return nil }
+        guard url.path == "/watch", let id = singleQueryValue("v", in: url) else { return nil }
         return (id, false)
     }
 
@@ -1620,7 +1672,7 @@ enum YouTubeLocalScraper {
         return (ids.isEmpty ? !needsDocumentID : ids == [expectedID]) ? title : nil
     }
 
-    static func scriptObjects(from html: String, assignment name: String, firstOnly: Bool = false, includeMalformed: Bool = false) -> [Any] {
+    static func scriptObjects(from html: String, assignment name: String, includeMalformed: Bool = false) -> [Any] {
         // Tokenize only inline JavaScript. The first alternative consumes strings and comments
         // so assignment-like examples inside them never enter the JSON decoder.
         let assignment = #"(?<![\w.$])(?:(?:window\s*\.\s*)?\#(name)|window\s*\[\s*["']\#(name)["']\s*\])\s*=(?!=|>)\s*"# + (includeMalformed ? "" : #"(?=[{\[])"#)
@@ -1634,19 +1686,16 @@ enum YouTubeLocalScraper {
             guard fields["src"] == nil, ["", "module", "text/javascript", "application/javascript",
                 "text/ecmascript", "application/ecmascript"].contains(type) else { return false }
             let source = String(script)
-            tokens.enumerateMatches(in: source, range: NSRange(source.startIndex..., in: source)) { match, _, stop in
+            tokens.enumerateMatches(in: source, range: NSRange(source.startIndex..., in: source)) { match, _, _ in
                 guard let match, let range = Range(match.range(at: 1), in: source) else { return }
                 if let first = source[range.upperBound...].first, first == "{" || first == "[",
                    let object = jsonObject(at: range.upperBound, in: source) {
                     objects.append(object)
                 } else if includeMalformed {
                     objects.append(NSNull())
-                } else {
-                    return
                 }
-                if firstOnly { stop.pointee = true }
             }
-            return firstOnly && !objects.isEmpty
+            return false
         }
         return objects
     }
@@ -1716,8 +1765,9 @@ enum YouTubeLocalScraper {
     private static func runsText(_ value: Any?) -> String? {
         guard let dict = value as? [String: Any],
               let runs = dict["runs"] as? [[String: Any]] else { return nil }
-        let joined = runs.compactMap { $0["text"] as? String }.joined()
-        return joined.isEmpty ? nil : joined
+        let parts = runs.compactMap { $0["text"] as? String }
+        guard parts.count == runs.count else { return nil }
+        return nonblank(parts.joined())
     }
 
     private static func dedupe(_ items: [String], excluding: String, limit: Int) -> [String] {

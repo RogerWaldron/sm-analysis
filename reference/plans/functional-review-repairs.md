@@ -1334,3 +1334,26 @@ Run regression fixtures against the original readers and repaired code. Check th
 FP-822 and FP-828 follow-up. Preserve a numeric sign after the title separator. Admit the complete zero label in dedicated fields and distinguish unavailable prose. Check signed counts and fallback to a measured alternate, then repeat the affected native checks.
 
 Completed on the working tree over 1cee12d. FP-819 through FP-828 are verified. The linked review records the ten original failures, SQLite replay, independent decimal comparisons, boundary follow-up, passing native checks and the limits of fixture evidence.
+
+## YouTube search review at 9b603f4
+
+The [audit](../audits/functional-programming/review.md#3-december-2026--functional-review-from-9b603f4) records the counterexamples and verification for all twelve completed repairs.
+
+| Finding | Change and verification |
+| --- | --- |
+| FP-829 | Require one watch ID in both link readers. Reverse duplicate keys and check document titles, discovery and ranking against a valid control. |
+| FP-830 | Group each fallback source by ID before committing its first position. Reverse HTML, Markdown and link evidence, including owner conflict, and replay equivalent observations in SQLite. |
+| FP-831 | Preserve rejected card IDs separately from usable cards. Test contradictory duration, tap and watch identities with a duplicate, weaker links and an unrelated discovery. |
+| FP-832 | Inspect individual overlay and badge objects and both text forms. Check mixed arrays, the three-minute cutoff and rejected reels. |
+| FP-833 | Preserve malformed primary positions as barriers. Check both sides of rank 100, unranked recovery and incumbent retention through real sync. |
+| FP-834 | Resolve a primary continuation only when all supplied successors agree. Count requests for conflicting, missing, repeated and shelf tokens. |
+| FP-835 | Reject explicit search errors before reading initial or continuation rows. Verify independent direct recovery, no fallback from the rejected document and retained earlier ranks. |
+| FP-836 | Require every text fragment, try usable alternatives for titles and dates, and keep zero. Test split counts, disclosures, durations and fixed-time publication. |
+| FP-837 | Separate standalone accessible counts from captions. Check player title recovery, true captions and disclosure preservation through both write observations. |
+| FP-838 | Collect profile destinations from owner runs. Accept one normalized handle and reject disputes. Reverse the runs and check both paths. |
+| FP-839 | Check cancellation around transport and enrichment. Cancel deterministically before direct work and during responses. Assert cancellation, request counts and ordinary fallback. |
+| FP-840 | Select agreeing primary search evidence across assignments. Exercise irrelevant configuration, duplicate evidence, disagreement, malformed neighbors and an independent clean response. |
+
+Run each counterexample against the baseline and repaired reader. Run make check, Rust unit tests, make app, bundle verification and diff checks. Record actual evidence, any deviations and remaining limits in the audit.
+
+Verification also covered repeated anchors (FP-830), empty object gaps (FP-833), malformed continuation renderers (FP-834), nested primary errors (FP-835) and configuration-only discovery (FP-840). The first repaired run exposed a nested error that still reached batch writes. After correcting that path, the complete suite, app build, signature, packaged helper comparisons and diff checks passed. FP-829 through FP-840 are verified on the working tree over 9b603f4.
