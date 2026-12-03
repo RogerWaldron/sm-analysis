@@ -1232,3 +1232,17 @@ For FP-778 verify dashboard report summary and per-post values as well. Reuse th
 | FP-786 | Keep count cohorts integral when testing Tukey's strict upper fence and the inclusive nine-fifths lift. Keep the floating rate calculation and presentation values. Verify adjacent counts at both boundaries, fractional quartiles, permutations, and widened creator totals. Compare against a simple leave-one-out oracle for small cohorts. |
 
 Run the catalog suite and repository checks. Build the macOS app to cover the SwiftUI consumers and inspect its signature.
+
+## Creator ranking and breakout presentation at f853fe5
+
+| Finding | Repair | Verification |
+| --- | --- | --- |
+| FP-787 | Retain lookup by account across the full creator cohort and take ten rows for the visible leaderboard. | Include eleven known owners, a case-variant search hit outside the top ten, a different platform, and a truly absent handle. Exercise the resulting video filter. |
+| FP-788 | Bind both the displayed tab and its rows to the same effective selection. Keep the stored preference for later availability changes. | Check both preferences with neither, either, and both sources available and switch the preference while both have results. |
+| FP-789 | Move the dashboard creator ranking to its selection value. Select the cohort once with an explicit instant, then derive post and creator signals from it. | Exercise the inclusive recency cutoff and one second later. Check the creator total, post signal, peer count and ranking. |
+| FP-790 | Keep latest independent counts and paired rate evidence separate when projecting Explorer posts into both detectors. | Compare Explorer and dashboard results for split observations across all four counts and a paired rate. Exercise an absent pair and an ordinary single-observation result. |
+| FP-791 | Include saved metadata sessions in Explorer source choices and preferred-source resolution. | Check named and anonymous metadata-only sources, unrelated terms/platforms, scoped readback, assigned precedence and unchanged video counts. |
+
+Run the repository checks and build the macOS app, including strict signature verification for the UI changes.
+
+FP-791 also covers the dashboard's source picker and default. Share the visible-suggestion predicate with source discovery, and exercise a dashboard whose only evidence is a saved suggestion.

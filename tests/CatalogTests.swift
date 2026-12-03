@@ -138,6 +138,11 @@ actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Platform search matches creators beyond the first ten", testExplorerCreatorLookupBeyondLeaderboard),
+            ("Creator tabs and rows use the same available selection", testCreatorTabAvailability),
+            ("Creator counts and breakout peers share the recency cutoff", testDashboardCreatorRecencySnapshot),
+            ("Explorer count signals and rates use their own measurements", testExplorerBreakoutMeasurementSources),
+            ("Saved creator and suggestion sources remain selectable without videos", testMetadataOnlyNicheSources),
             ("Unattributed views stay in the scorecard without inventing a creator", testUnattributedScorecardViews),
             ("Concentration bands use exact shares and documented boundaries", testScorecardConcentrationBoundaries),
             ("Creator totals and paired signals exclude invalid measurements", testCreatorMeasuredCounts),

@@ -42,6 +42,8 @@ Automatic and manual batch collection check the selected profile before dispatch
 
 A scorecard row retains the source used to project its measurements. Opening the dashboard carries that source into the visit. The CSV appends the source kind and the account label in separate columns, so an account called “Anonymous” remains distinguishable from logged-out data. [Dashboard and export regressions](../../tests/unit/ScorecardDecisionTests.swift)
 
+Saved creator and suggestion rows retain their observation scope even when that source has zero videos. Explorer offers sources for matching creator or visible suggestion rows on the selected platform. The dashboard includes visible suggestions for the topic across both platforms. The picker count continues to count videos. [Source discovery regression](../../tests/unit/CreatorRankingTests.swift#L102)
+
 ## VO-CATALOG-002 · AutoRefreshSchedule
 
 The batch scheduler offers Off, Daily, Every 3d and Weekly. The stored integer is the number of elapsed 24-hour intervals between successful refreshes. Equality is by the selected case. The next run is due at the deadline, regardless of locale or time zone. Off, an invalid interval or a nonfinite evaluation time prevents scheduled work. With an enabled schedule, a missing last-success date makes the next run due.

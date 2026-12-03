@@ -125,6 +125,33 @@ struct DashboardVideoSelection {
         return Array(sorted.prefix(RankingWindow.visibleLimit))
     }
 
+    func topCreators(in split: WindowPartition, platform: Platform, library: Library, scope: SessionDataScope, now: Date) -> [DerivedTopicCreator] {
+        let scopedVideos = videos(in: split, now: now)
+        let derived = AnalyticsCore.deriveTopicCreators(
+            from: scopedVideos.map(CreatorAggregationInput.init(video:)),
+            postOutliers: Self.outliers(in: scopedVideos),
+            fallbackPlatform: platform
+        )
+
+        let sorted: [DerivedTopicCreator] = switch sort {
+        case .punchAboveWeight:
+            derived.sorted { lhs, rhs in
+                let lRatio = library.punchAboveWeight(views: lhs.bestViews, platform: lhs.platform, handle: lhs.handle, in: scope)?.ratio ?? -1
+                let rRatio = library.punchAboveWeight(views: rhs.bestViews, platform: rhs.platform, handle: rhs.handle, in: scope)?.ratio ?? -1
+                if lRatio != rRatio { return lRatio > rRatio }
+                return (lhs.totalViews ?? -1) > (rhs.totalViews ?? -1)
+            }
+        case .totalViews:
+            derived.sorted { lhs, rhs in
+                if lhs.totalViews != rhs.totalViews { return (lhs.totalViews ?? -1) > (rhs.totalViews ?? -1) }
+                return lhs.videoCount > rhs.videoCount
+            }
+        default:
+            derived
+        }
+        return Array(sorted.prefix(10))
+    }
+
     static func statsTargets(ranked: [Video], scopedVideos: [Video], library: Library, scope: SessionDataScope) -> (videos: [Video], incompleteCount: Int) {
         let limit = 24
         let candidates = (ranked + scopedVideos).uniqued(by: \.postKey).filter { !$0.isDroppedFavorite() }
@@ -255,23 +282,23 @@ struct DashboardBriefCandidates {
 }
 
 extension Library {
-    private func visibleSuggestions(for term: String, platform: Platform, scope: SessionDataScope) -> some Collection<String> {
+    func visibleSuggestionRows(for term: String, platform: Platform? = nil, scope: SessionDataScope? = nil) -> some Collection<SavedNicheSuggestion> {
         let key = AnalyticsCore.normalizedTerm(term)
         return nicheSuggestions.lazy.filter {
-            $0.platform == platform && scope.matches($0.session) && AnalyticsCore.normalizedTerm($0.query) == key
+            (platform == nil || $0.platform == platform) && (scope?.matches($0.session) ?? true) && AnalyticsCore.normalizedTerm($0.query) == key
                 && SwissLanguageFilter.isEnglishSuggestion($0.suggestion)
-        }.map(\.suggestion)
+        }
     }
 
     func dashboardSuggestions(for term: String, platform: Platform, scope: SessionDataScope) -> [String] {
-        visibleSuggestions(for: term, platform: platform, scope: scope).uniqued()
+        visibleSuggestionRows(for: term, platform: platform, scope: scope).map(\.suggestion).uniqued()
     }
 
     func dashboardPlatform(for term: String, scope: SessionDataScope, retaining selected: Platform) -> Platform {
         func hasEvidence(_ platform: Platform) -> Bool {
             videos.contains {
                 $0.platform == platform && $0.projected(in: scope)?.matchesTerm(term, in: scope) == true
-            } || !visibleSuggestions(for: term, platform: platform, scope: scope).isEmpty
+            } || !visibleSuggestionRows(for: term, platform: platform, scope: scope).isEmpty
         }
         if hasEvidence(selected) { return selected }
         return Platform.allCases.first { $0 != selected && hasEvidence($0) } ?? selected
@@ -476,32 +503,6 @@ struct SearchTermDashboardView: View {
         return selection.topVideos(in: videos, outliers: DashboardVideoSelection.outliers(in: videos), library: library, scope: dataScope, now: now)
     }
 
-    private var topWinningCreators: [DerivedTopicCreator] {
-        let derived = AnalyticsCore.deriveTopicCreators(
-            from: scopedVideos.map(CreatorAggregationInput.init(video:)),
-            postOutliers: outliers,
-            fallbackPlatform: platformFilter
-        )
-
-        let sorted: [DerivedTopicCreator] = switch videoSort {
-        case .punchAboveWeight:
-            derived.sorted { lhs, rhs in
-                let lRatio = library.punchAboveWeight(views: lhs.bestViews, platform: lhs.platform, handle: lhs.handle, in: dataScope)?.ratio ?? -1
-                let rRatio = library.punchAboveWeight(views: rhs.bestViews, platform: rhs.platform, handle: rhs.handle, in: dataScope)?.ratio ?? -1
-                if lRatio != rRatio { return lRatio > rRatio }
-                return (lhs.totalViews ?? -1) > (rhs.totalViews ?? -1)
-            }
-        case .totalViews:
-            derived.sorted { lhs, rhs in
-                if lhs.totalViews != rhs.totalViews { return (lhs.totalViews ?? -1) > (rhs.totalViews ?? -1) }
-                return lhs.videoCount > rhs.videoCount
-            }
-        default:
-            derived
-        }
-        return Array(sorted.prefix(10))
-    }
-
     private var organicHashtags: [(tag: String, count: Int)] {
         videoSelection.organicHashtags(in: scopedVideos)
     }
@@ -531,6 +532,7 @@ struct SearchTermDashboardView: View {
                 scope: $dataScope,
                 videos: library.videos,
                 assignedAccountNames: assignedNames,
+                metadataSessions: library.visibleSuggestionRows(for: term).map(\.session),
                 includeAllAccountsOption: true, requestedScope: scorecardSelection?.scope, matching: matchesTopic
             )
             SwissHairline()
@@ -580,8 +582,9 @@ struct SearchTermDashboardView: View {
                                 videos: scopedVideos
                             )
                         }
-                        if !topWinningCreators.isEmpty {
-                            topCreatorsSection
+                        let creators = videoSelection.topCreators(in: windowSplit, platform: platformFilter, library: library, scope: dataScope, now: Date())
+                        if !creators.isEmpty {
+                            topCreatorsSection(creators)
                         }
                         if !adVideos.isEmpty {
                             adsHighlightSection
@@ -1291,7 +1294,7 @@ struct SearchTermDashboardView: View {
         .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: deconstructionRunner.state)
     }
 
-    private var topCreatorsSection: some View {
+    private func topCreatorsSection(_ creators: [DerivedTopicCreator]) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             SwissSectionHeader(
                 index: "04",
@@ -1317,7 +1320,7 @@ struct SearchTermDashboardView: View {
                     Text("").frame(width: 118, alignment: .trailing)
                 }
 
-                ForEach(Array(topWinningCreators.enumerated()), id: \.element.id) { idx, creator in
+                ForEach(Array(creators.enumerated()), id: \.element.id) { idx, creator in
                     let tracking = library.trackingState(platform: creator.platform, handle: creator.handle)
                     let followers = library.followerCount(platform: creator.platform, handle: creator.handle, in: dataScope)
                     let paw = library.punchAboveWeight(views: creator.bestViews, platform: creator.platform, handle: creator.handle, in: dataScope)
@@ -1725,7 +1728,8 @@ struct SearchTermDashboardView: View {
             youtubeFormatTab = tabs.youtube
             return
         }
-        let scope = SessionDataScope.preferredScope(term: term, videos: library.videos, allowAllAccounts: true, matching: matchesTopic)
+        let scope = SessionDataScope.preferredScope(term: term, videos: library.videos, metadataSessions: library.visibleSuggestionRows(for: term).map(\.session),
+                                                    allowAllAccounts: true, matching: matchesTopic)
         dataScope = scope
         platformFilter = library.dashboardPlatform(for: term, scope: scope, retaining: platformFilter)
     }

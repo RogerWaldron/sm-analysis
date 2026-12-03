@@ -81,7 +81,8 @@ struct NichePost: Identifiable, Equatable, Sendable {
     var accountKey: AccountKey { AccountKey(platform: platform, handle: handle) }
     var id: PostKey { postKey }
     var platformLabel: String { platform.displayName }
-    var metrics: EngagementMetrics { observedMetrics ?? EngagementMetrics(views: views, likes: likes, comments: comments, shares: shares) }
+    var latestCounts: EngagementMetrics { EngagementMetrics(views: views, likes: likes, comments: comments, shares: shares) }
+    var metrics: EngagementMetrics { observedMetrics ?? latestCounts }
 
     var isYouTubeShort: Bool {
         knownYouTubeShort ?? ContentClassifier.isYouTubeShort(
@@ -842,7 +843,7 @@ struct NicheResultList {
         case .organic: response.organicPosts
         case .sponsored: response.sponsoredPosts
         }
-        let signals = detect(cohort.map { OutlierMetricItem(id: $0.id, metrics: $0.metrics) })
+        let signals = detect(cohort.map { OutlierMetricItem(id: $0.id, counts: $0.latestCounts, likeRate: $0.likeRate) })
         outliers = signals
         let selectedTag = tag.flatMap(ContentClassifier.normalizedHashtag)
         let filtered = cohort.filter { post in
@@ -850,6 +851,14 @@ struct NicheResultList {
                 && (!outliersOnly || signals[post.id] != nil)
         }
         visible = Self.sorted(filtered, by: sort, outliers: signals, library: library, now: now)
+    }
+
+    func creatorRanking(for platform: Platform) -> NicheCreatorRanking {
+        let creators = AnalyticsCore.deriveTopicCreators(from: cohort.map {
+            CreatorAggregationInput(platform: $0.platform, handle: $0.handle, postKey: $0.postKey,
+                                    metrics: $0.metrics, isLikelyAd: $0.isLikelyAd, latestCounts: $0.latestCounts)
+        }, postOutliers: outliers, fallbackPlatform: platform)
+        return NicheCreatorRanking(ranked: creators)
     }
 
     func selected(_ ids: Set<PostKey>) -> [NichePost] {
@@ -939,6 +948,18 @@ enum NicheSourceMode: String, CaseIterable, Identifiable {
 }
 
 extension Library {
+    func nicheCreatorRows(for term: String, platform: Platform, scope: SessionDataScope? = nil) -> [SavedNicheCreator] {
+        let key = AnalyticsCore.normalizedTerm(term)
+        return nicheCreators.filter {
+            $0.platform == platform && AnalyticsCore.normalizedTerm($0.query) == key && (scope?.matches($0.session) ?? true)
+        }
+    }
+
+    func nicheMetadataSessions(for term: String, platform: Platform) -> [SessionContext] {
+        let creators = nicheCreatorRows(for: term, platform: platform)
+        return (creators.map(\.session) + visibleSuggestionRows(for: term, platform: platform).map(\.session)).uniqued()
+    }
+
     func preferredNicheWindow(term: String, current: RankingWindow, favoritesOnly: Bool,
                               scopeForPlatform: (Platform) -> SessionDataScope) -> RankingWindow {
         let windows: [RankingWindow] = [current, .youtubeLong, .youtubeShorts, .tiktok].uniqued()
@@ -970,11 +991,29 @@ struct ScrapedNicheUser: Equatable, Identifiable, Sendable {
     var id: String { handle }
 }
 
+struct NicheCreatorRanking {
+    let leaders: ArraySlice<DerivedTopicCreator>
+    let byAccount: [AccountKey: DerivedTopicCreator]
+
+    fileprivate init(ranked: [DerivedTopicCreator]) {
+        leaders = ranked.prefix(10)
+        byAccount = Dictionary(uniqueKeysWithValues: ranked.map { ($0.id, $0) })
+    }
+}
+
 enum TopCreatorsMode: String, CaseIterable, Identifiable {
     case fromWinningVideos = "From winning videos"
     case platformSearch = "Platform search"
 
     var id: String { rawValue }
+
+    static func selection(preference: Binding<Self>, hasVideos: Bool, hasPlatformUsers: Bool) -> Binding<Self> {
+        switch (hasVideos, hasPlatformUsers) {
+        case (true, false): .constant(.fromWinningVideos)
+        case (false, true): .constant(.platformSearch)
+        default: preference
+        }
+    }
 }
 
 enum ExplorerStatus: Equatable, Sendable {
@@ -1284,18 +1323,16 @@ struct NicheExplorerView: View {
     private var ownDBUsers: [SavedNicheCreator] {
         let q = normalizedQuery
         guard !q.isEmpty else { return [] }
-        return library.nicheCreators.filter {
-            $0.platform == platformFilter && dataScope.matches($0.session) && $0.query == q
-        }
+        return library.nicheCreatorRows(for: q, platform: platformFilter, scope: dataScope)
     }
 
     private var sourceCandidates: [Video] {
         sourceLibrary.videos.filter { $0.platform == platformFilter }
     }
 
-    private func preferredCatalogScope(for term: String) -> SessionDataScope {
-        SessionDataScope.preferredScope(forPlatform: catalogPlatform, term: term,
-                                        videos: sourceLibrary.videos, matching: matchesQuery)
+    private func preferredCatalogScope(for term: String, platform: Platform) -> SessionDataScope {
+        SessionDataScope.preferredScope(forPlatform: platform, term: term, videos: sourceLibrary.videos,
+            metadataSessions: sourceLibrary.nicheMetadataSessions(for: term, platform: platform), matching: matchesQuery)
     }
 
     private func matchesQuery(_ video: Video, in scope: SessionDataScope) -> Bool {
@@ -1337,25 +1374,6 @@ struct NicheExplorerView: View {
         return base.forPlatform(platformFilter, source: sourceMode, indexed: indexed)
     }
 
-    private func derivedTopCreators(in list: NicheResultList) -> [DerivedTopicCreator] {
-        Array(
-            AnalyticsCore.deriveTopicCreators(
-                from: list.cohort.map {
-                    CreatorAggregationInput(
-                        platform: $0.platform,
-                        handle: $0.handle,
-                        postKey: $0.postKey,
-                        metrics: $0.metrics,
-                        isLikelyAd: $0.isLikelyAd
-                    )
-                },
-                postOutliers: list.outliers,
-                fallbackPlatform: platformFilter
-            )
-            .prefix(10)
-        )
-    }
-
     var body: some View {
         let list = activeResponse.map {
             NicheResultList(response: $0, scope: contentFilter, creator: coordinator.activeCreatorFilter,
@@ -1370,7 +1388,8 @@ struct NicheExplorerView: View {
                 DataSourceBanner(
                     scope: $dataScope,
                     videos: sourceCandidates,
-                    assignedAccountNames: assignedNames, matching: matchesQuery
+                    assignedAccountNames: assignedNames, metadataSessions: sourceLibrary.nicheMetadataSessions(for: query, platform: platformFilter),
+                    matching: matchesQuery
                 )
                 SwissHairline()
             }
@@ -1379,13 +1398,13 @@ struct NicheExplorerView: View {
             contentArea(list, analysisState: analysis)
         }
         .onAppear {
-            dataScope = preferredCatalogScope(for: query)
+            dataScope = preferredCatalogScope(for: query, platform: catalogPlatform)
         }
         .onChange(of: query) { _, newQuery in
-            dataScope = preferredCatalogScope(for: newQuery)
+            dataScope = preferredCatalogScope(for: newQuery, platform: catalogPlatform)
         }
         .onChange(of: catalogPlatform) { _, _ in
-            dataScope = preferredCatalogScope(for: query)
+            dataScope = preferredCatalogScope(for: query, platform: catalogPlatform)
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         .background(SwissColor.canvas)
@@ -1408,7 +1427,7 @@ struct NicheExplorerView: View {
         .onReceive(NotificationCenter.default.publisher(for: ResearchSessionStore.didChangeNotification)) { _ in
             sessionProfiles = ResearchSessionStore.loadProfiles()
             activeSessionID = ResearchSessionStore.activeProfileID(for: platformFilter)
-            dataScope = preferredCatalogScope(for: query)
+            dataScope = preferredCatalogScope(for: query, platform: catalogPlatform)
         }
         .sheet(item: $generatedBrief) { brief in
             CreativeBriefSheet(brief: brief)
@@ -1462,7 +1481,7 @@ struct NicheExplorerView: View {
                 response = nil
                 if sourceMode == .ownDB, !normalizedQuery.isEmpty {
                     selectedWindow = sourceLibrary.preferredNicheWindow(term: normalizedQuery, current: selectedWindow, favoritesOnly: favoritesOnly) { platform in
-                        SessionDataScope.preferredScope(forPlatform: platform, term: newQuery, videos: sourceLibrary.videos, matching: matchesQuery)
+                        preferredCatalogScope(for: newQuery, platform: platform)
                     }
                 }
             } start: { startRelatedSearch() }
@@ -1823,9 +1842,9 @@ struct NicheExplorerView: View {
                         if sourceMode == .ownDB && !ownDBSuggestions.isEmpty {
                             suggestedSearchesPanel(ownDBSuggestions)
                         }
-                        let creators = derivedTopCreators(in: list)
-                        if !ownDBUsers.isEmpty || !creators.isEmpty {
-                            topCreatorsPanel(platformUsers: ownDBUsers, derivedCreators: creators)
+                        let creators = list.creatorRanking(for: platformFilter)
+                        if !ownDBUsers.isEmpty || !creators.leaders.isEmpty {
+                            topCreatorsPanel(platformUsers: ownDBUsers, ranking: creators)
                         }
                         if !current.posts.isEmpty {
                             insightsPanel(current, outlierCount: list.outliers.count, analysisState: analysisState)
@@ -1906,18 +1925,10 @@ struct NicheExplorerView: View {
 
     private func topCreatorsPanel(
         platformUsers: [SavedNicheCreator],
-        derivedCreators: [DerivedTopicCreator]
+        ranking: NicheCreatorRanking
     ) -> some View {
-        let effectiveMode: TopCreatorsMode = {
-            if topCreatorsMode == .platformSearch && platformUsers.isEmpty && !derivedCreators.isEmpty {
-                return .fromWinningVideos
-            }
-            if topCreatorsMode == .fromWinningVideos && derivedCreators.isEmpty && !platformUsers.isEmpty {
-                return .platformSearch
-            }
-            return topCreatorsMode
-        }()
-        let derivedByHandle = Dictionary(derivedCreators.map { ($0.handle, $0) }, uniquingKeysWith: { first, _ in first })
+        let mode = TopCreatorsMode.selection(preference: $topCreatorsMode, hasVideos: !ranking.leaders.isEmpty,
+                                             hasPlatformUsers: !platformUsers.isEmpty)
 
         return VStack(alignment: .leading, spacing: 10) {
             SwissSectionHeader(
@@ -1926,17 +1937,17 @@ struct NicheExplorerView: View {
             ) {
                 SwissUnderlineTabs(
                     items: [
-                        SwissUnderlineTabItem(TopCreatorsMode.fromWinningVideos, label: "From Videos", count: derivedCreators.count),
+                        SwissUnderlineTabItem(TopCreatorsMode.fromWinningVideos, label: "From Videos", count: ranking.leaders.count),
                         SwissUnderlineTabItem(TopCreatorsMode.platformSearch, label: "Platform Search", count: platformUsers.count),
                     ],
-                    selection: $topCreatorsMode,
+                    selection: mode,
                     compact: true
                 )
             }
 
-            if effectiveMode == .fromWinningVideos {
+            if mode.wrappedValue == .fromWinningVideos {
                 VStack(spacing: 0) {
-                    ForEach(Array(derivedCreators.enumerated()), id: \.element.id) { idx, creator in
+                    ForEach(Array(ranking.leaders.enumerated()), id: \.element.id) { idx, creator in
                         let tracking = library.trackingState(platform: creator.platform, handle: creator.handle)
                         let isSelected = coordinator.activeCreatorFilter == creator.handle
                         HStack(spacing: 12) {
@@ -2009,7 +2020,7 @@ struct NicheExplorerView: View {
                 VStack(spacing: 0) {
                     ForEach(Array(platformUsers.prefix(10).enumerated()), id: \.element.id) { idx, user in
                         let tracking = library.trackingState(platform: user.platform, handle: user.handle)
-                        let matched = derivedByHandle[user.handle]
+                        let matched = ranking.byAccount[user.accountKey]
                         let isSelected = coordinator.activeCreatorFilter == user.handle
                         HStack(spacing: 12) {
                             Text(String(format: "%02d", idx + 1))
@@ -2041,7 +2052,7 @@ struct NicheExplorerView: View {
                                         if let best = matched.bestOutlierSignal {
                                             SwissTag(best.badgeText, tone: .accent)
                                         }
-                                    } else if !derivedCreators.isEmpty {
+                                    } else if !ranking.leaders.isEmpty {
                                         SwissTag("0 IN TOP", tone: .caution)
                                     }
                                 }

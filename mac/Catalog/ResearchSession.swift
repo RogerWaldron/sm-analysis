@@ -72,6 +72,7 @@ enum SessionDataScope: Hashable, Sendable {
     static func availableScopes(
         in videos: [Video],
         assignedAccountNames: [String] = [],
+        metadataSessions: [SessionContext] = [],
         includeAllAccountsOption: Bool = false,
         including requestedScope: SessionDataScope? = nil,
         matching: ((Video, SessionDataScope) -> Bool)? = nil
@@ -99,6 +100,9 @@ enum SessionDataScope: Hashable, Sendable {
             }
         }
         var accountNames = assignedAccountNames
+        for session in metadataSessions where session.isAuthenticated {
+            accountNames.append(session.label ?? "Logged in")
+        }
         if case .account(let name) = requestedScope { accountNames.append(name) }
         for rawName in accountNames {
             let trimmed = rawName.trimmingUnicodeWhitespace
@@ -119,7 +123,7 @@ enum SessionDataScope: Hashable, Sendable {
         for entry in sortedAccounts {
             result.append((.account(entry.display), entry.count))
         }
-        if anonCount > 0 || result.isEmpty || requestedScope == .anonymous {
+        if anonCount > 0 || metadataSessions.contains(.anonymous) || result.isEmpty || requestedScope == .anonymous {
             result.append((.anonymous, anonCount))
         }
         return result
@@ -129,6 +133,7 @@ enum SessionDataScope: Hashable, Sendable {
     static func preferredScope(
         assignedAccountNames: [String],
         videos: [Video],
+        metadataSessions: [SessionContext] = [],
         allowAllAccounts: Bool = false,
         matching: ((Video, SessionDataScope) -> Bool)? = nil
     ) -> SessionDataScope {
@@ -142,7 +147,7 @@ enum SessionDataScope: Hashable, Sendable {
         if let firstAssigned = cleanAssigned.first {
             return .account(firstAssigned)
         }
-        let available = availableScopes(in: videos, includeAllAccountsOption: allowAllAccounts, matching: matching)
+        let available = availableScopes(in: videos, metadataSessions: metadataSessions, includeAllAccountsOption: allowAllAccounts, matching: matching)
         return preferredAvailableScope(available.map(\.scope))
     }
 
@@ -158,6 +163,7 @@ enum SessionDataScope: Hashable, Sendable {
         forPlatform platform: Platform? = nil,
         term: String? = nil,
         videos: [Video] = [],
+        metadataSessions: [SessionContext] = [],
         allowAllAccounts: Bool = false,
         matching: ((Video, SessionDataScope) -> Bool)? = nil,
         defaults: UserDefaults = .standard
@@ -173,7 +179,7 @@ enum SessionDataScope: Hashable, Sendable {
             return match.profile?.name
         }
         let candidates = platform.map { p in videos.filter { $0.platform == p } } ?? videos
-        return preferredScope(assignedAccountNames: assignedNames, videos: candidates, allowAllAccounts: allowAllAccounts, matching: matching)
+        return preferredScope(assignedAccountNames: assignedNames, videos: candidates, metadataSessions: metadataSessions, allowAllAccounts: allowAllAccounts, matching: matching)
     }
 }
 
@@ -182,6 +188,7 @@ struct DataSourceBanner: View {
     @Binding var scope: SessionDataScope
     let videos: [Video]
     var assignedAccountNames: [String] = []
+    var metadataSessions: [SessionContext] = []
     var includeAllAccountsOption: Bool = false
     var requestedScope: SessionDataScope? = nil
 
@@ -190,7 +197,7 @@ struct DataSourceBanner: View {
     private var options: [(scope: SessionDataScope, count: Int)] {
         SessionDataScope.availableScopes(
             in: videos,
-            assignedAccountNames: assignedAccountNames,
+            assignedAccountNames: assignedAccountNames, metadataSessions: metadataSessions,
             includeAllAccountsOption: includeAllAccountsOption, including: requestedScope, matching: matching
         )
     }

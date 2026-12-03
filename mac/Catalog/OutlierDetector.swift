@@ -47,21 +47,24 @@ struct OutlierMetricItem<ID: Hashable & Sendable>: Sendable {
     let comments: Int128?
     let shares: Int128?
 
-    private(set) var likeRate: Double?
+    let likeRate: Double?
 
     init(id: ID, video: Video) {
-        self.init(id: id, views: video.views, likes: video.likes, comments: video.comments, shares: video.shares)
-        likeRate = video.likeRate
+        self.init(id: id, counts: EngagementMetrics(views: video.views, likes: video.likes, comments: video.comments, shares: video.shares),
+                  likeRate: video.likeRate)
+    }
+
+    init(id: ID, counts: EngagementMetrics, likeRate: Double?) {
+        self.init(id: id, totalViews: counts.views.map(Int128.init(_:)), likes: counts.likes.map(Int128.init(_:)),
+                  comments: counts.comments.map(Int128.init(_:)), shares: counts.shares.map(Int128.init(_:)), likeRate: likeRate)
     }
 
     init(id: ID, metrics: EngagementMetrics) {
-        self.init(id: id, views: metrics.views, likes: metrics.likes, comments: metrics.comments, shares: metrics.shares)
+        self.init(id: id, counts: metrics, likeRate: metrics.likeRate)
     }
 
     init(id: ID, views: Int?, likes: Int?, comments: Int?, shares: Int?) {
-        self.init(id: id, totalViews: views.map(Int128.init(_:)), likes: likes.map(Int128.init(_:)),
-                  comments: comments.map(Int128.init(_:)), shares: shares.map(Int128.init(_:)),
-                  likeRate: EngagementMetrics(views: views, likes: likes).likeRate)
+        self.init(id: id, metrics: EngagementMetrics(views: views, likes: likes, comments: comments, shares: shares))
     }
 
     init(id: ID, totalViews: Int128?, likes: Int128?, comments: Int128?, shares: Int128?, likeRate: Double?) {
