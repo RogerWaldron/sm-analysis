@@ -1462,3 +1462,24 @@ The [audit](../audits/functional-programming/review.md#hook-pattern-analysis-at-
 Run the native app build, signature verification, playlist and catalog suites, and check the final diff and report links.
 
 FP-880 through FP-888 are verified on b6477f9 plus the working changes. The native app build, strict signature, playlist probe, 135 Rust integration tests, nine Rust unit tests and 582 Swift groups passed. The audit records the decision checks and limits of the injected effects.
+
+## Creator outreach at 305e26c
+
+The [review](../audits/functional-programming/review.md#creator-outreach-at-305e26c) records the initial evidence. Repair and verify each item in Swift 6.
+
+| ID | Change and check |
+| --- | --- |
+| FP-889 | Compare exact edited bytes and normalized settings. Exercise composed and decomposed replacements through cancellation, prompt and copy. |
+| FP-890 | Let the editor own confirmation and condition expiry on the captured operation. Check repeated copy, replacement, refusal and stale expiry. |
+| FP-891 | Separate a name from a catalog handle label. Exercise linked accounts, placeholder labels, real names and neutral fallback through JSON and all greetings. |
+| FP-892 | Reject placeholder posts before ranking. Test all reserved owners, a lower measured real post, absent evidence and an untitled attributed video. |
+| FP-893 | Validate generated subjects before publication and allow complete template inspection. Check 59 and 60 characters, combining marks, newlines and retained edits. |
+| FP-894 | Use the shared ten-second continuous deadline. Hold work across expiry and cancellation, retry and reject obsolete results. |
+| FP-895 | Return distinct copy, contact and partial outcomes. Assert effect order, feedback, dismissal and real post-commit refresh failure. |
+| FP-896 | Derive the model indicator from exact current wording. Exercise manual edits, restoration and pending settings. |
+| FP-897 | Pass a single evidence value from both launch actions through editing and contact. Replace the library and check the retained recipient, facts and ID. |
+| FP-898 | Use measured references without viewing claims. Check each tone with sparse and complete evidence. |
+
+Build the app, check its signature, run the playlist, Rust and Swift suites, inspect the diff and verify the record links. Record actual results and limits in both records.
+
+FP-889 through FP-898 are **Verified** on 305e26c plus working changes. The final check passed all 589 Swift groups, 135 Rust integration tests and the playlist probe. Nine separate Rust unit tests passed. The native build, strict deep signature, helper comparisons, record links and whitespace checks passed. The audit records the delayed-timer boundary, the selected account and CRM identity rule, and the limits of verification with injected model and pasteboard effects. No scoped repair remains open.

@@ -15,7 +15,7 @@ struct CatalogView: View {
         case importPlaylist
         case trackCreator
         case linkAccount(Creator)
-        case draftDM(Creator)
+        case draftDM(OutreachEvidence)
         case observation(Video?)
         case commandPalette
         case batchRefresh
@@ -313,9 +313,9 @@ struct CatalogView: View {
         case .linkAccount(let creator):
             CreatorAccountForm(creator: creator) { try await store.saveCreatorAccount($0, onReloaded: pruneStaleFilters) }
 
-        case .draftDM(let targetCreator):
-            CreatorOutreachSheet(creator: targetCreator, library: library) { subject in
-                try await store.markCreatorContacted(targetCreator.id, subject: subject)
+        case .draftDM(let evidence):
+            CreatorOutreachSheet(evidence: evidence) { subject in
+                try await store.markCreatorContacted(evidence.creatorID, subject: subject)
             }
 
         case .observation(let video):
@@ -629,8 +629,8 @@ struct CatalogView: View {
                         onSetTracking: { edit in
                             run(CreatorAccountCommand.setCreatorTracking(id: creator.id, edit: edit).arguments)
                         },
-                        onDraftDM: {
-                            activeSheet = .draftDM(creator)
+                        onDraftDM: { [library] in
+                            activeSheet = .draftDM(OutreachEvidence(creator: creator, library: library))
                         }
                     )
                     .id(creator.id)

@@ -2063,23 +2063,19 @@ extension CatalogTests {
     @MainActor static func testOutreachCopyPrerequisites() async throws {
         for (text, succeeds, writes, marks) in [(" \n", true, 0, 0), (" Edited ", false, 1, 0), (" Edited ", true, 1, 1)] {
             var events: [String] = []
-            do {
-                try await OutreachClipboard.copy(text, write: { value in
-                    events.append(value)
-                    return succeeds
-                }) { events.append("marked") }
-                try expectEqual(marks, 1)
-            } catch let error as OutreachClipboard.CopyError {
-                try expectEqual(error, writes == 0 ? .emptyMessage : .writeFailed)
-            }
+            let outcome = await OutreachClipboard.copy(text, subject: "marked", write: { value in
+                events.append(value)
+                return succeeds
+            }) { events.append($0) }
+            try expectEqual(outcome, writes == 0 ? .emptyMessage : (marks == 0 ? .writeFailed : .contacted))
+            try expectEqual(outcome.didCopy, marks == 1)
             try expectEqual(events, Array(repeating: text, count: writes) + Array(repeating: "marked", count: marks))
         }
-        do {
-            try await OutreachClipboard.copy("Ready", write: { _ in true }) { throw CocoaError(.fileWriteNoPermission) }
-            throw TestFailure(description: "A failed CRM save must reach the sheet")
-        } catch let error as CocoaError {
-            try expectEqual(error.code, .fileWriteNoPermission)
-        }
+        let error = CocoaError(.fileWriteNoPermission)
+        let partial = await OutreachClipboard.copy("Ready", subject: "Summer", write: { _ in true }) { _ in throw error }
+        try expectEqual(partial, .contactFailed(error.localizedDescription))
+        try expect(partial.didCopy && partial.note?.contains("Message copied") == true, "Lost partial success")
+        try expect(partial.note?.contains(error.localizedDescription) == true, "Lost contact error")
     }
 }
 
@@ -2136,18 +2132,19 @@ extension CatalogTests {
 
     static func testOutreachMissingFacts() throws {
         let owner = try decodeCreator(id: "owner", displayName: "Studio Name", accounts: [])
-        let untitled = try metricVideo("internal-key", ["creatorId": "owner", "platform": "youtube", "handle": "youtube_creator",
+        let untitled = try metricVideo("internal-key", ["creatorId": "owner", "platform": "youtube", "handle": "studio",
                                                         "views": 11, "title": " ", "topic": "catalog topic"])
         for videos in [[], [untitled]] {
             let evidence = OutreachEvidence(creator: owner, library: Library(creators: [owner], videos: videos))
-            try expectEqual(evidence.handle, nil)
+            try expectEqual(evidence.handle?.display, videos.isEmpty ? nil : "@studio")
             try expectEqual(evidence.platform, videos.isEmpty ? nil : .youtube)
             try expectEqual(evidence.post?.title, nil)
             for tone in OutreachPitchTone.allCases {
                 let draft = CreatorOutreachDrafter.instantDraft(evidence: evidence, settings: OutreachSettings(tone: tone))
                 let text = draft.subject + " " + draft.message
-                try expect(text.contains("Studio Name"), "Missing creator greeting")
-                for unsupported in ["@", "TikTok", "internal-key", "catalog topic", "youtube_creator"] {
+                try expect(text.contains(videos.isEmpty || tone == .paidUGC ? "Studio Name" : "@studio"), "Missing creator greeting")
+                if videos.isEmpty { try expect(!text.contains("@"), "Invented a handle") }
+                for unsupported in ["TikTok", "internal-key", "catalog topic", "youtube_creator"] {
                     try expect(!text.contains(unsupported), "Unsupported pitch text: \(unsupported)")
                 }
                 if videos.isEmpty {
@@ -7201,9 +7198,10 @@ extension CatalogTests {
                 return try await runner(args)
             }, defaults: defaults)
             var copies: [String] = []
-            try await OutreachClipboard.copy("My message", write: { copies.append($0); return true }) {
-                try await failing.markCreatorContacted("alice", subject: "Summer")
+            let outcome = await OutreachClipboard.copy("My message", subject: "Summer", write: { copies.append($0); return true }) {
+                try await failing.markCreatorContacted("alice", subject: $0)
             }
+            try expectEqual(outcome, .contacted)
             try expectEqual(copies, ["My message"])
             try expect(failing.error?.contains("marked as contacted") == true, "Committed contact lost its refresh warning")
             try await store.reload()
@@ -7289,7 +7287,7 @@ extension CatalogTests {
                 let prompt = try CreatorOutreachDrafter.RefinementInput(id: UUID(), draft: draft, message: draft.message).prompt()
                 let fields = try require(JSONSerialization.jsonObject(with: Data(prompt.utf8)) as? [String: Any])
                 try expectEqual(fields["topHookStyle"] as? String, expected)
-                try expectEqual(draft.message.contains("opening hook stood out"), expected != nil)
+                try expectEqual(draft.message.contains("opening could work well"), expected != nil)
                 if let expected { try expect(draft.message.contains(expected.lowercased()), "Specific hook missing") }
             }
         }
@@ -7297,32 +7295,58 @@ extension CatalogTests {
 
     @MainActor static func testOutreachDeadline() async throws {
         let creator = try decodeCreator(id: "alice", displayName: "Alice", accounts: [])
-        var editor = OutreachEditor(evidence: OutreachEvidence(creator: creator, library: Library(creators: [creator], videos: [])))
-        editor.editMessage("Keep this pitch")
-        editor.startRefinement()
-        let first = try require(editor.refinement)
-        let gate = AsyncGate()
-        var publications = 0
-        let model = Task {
-            await CreatorOutreachDrafter.refine(first, current: { editor.refinement }, enhance: { request in
-                try? await gate.signalStartedAndWait()
-                return (request.draft, nil)
-            }, publish: { result, _ in publications += 1; editor.finishRefinement(result) })
+        for cancel in [false, true] {
+            var editor = OutreachEditor(evidence: OutreachEvidence(creator: creator, library: Library()))
+            editor.editMessage("Keep this pitch")
+            editor.startRefinement()
+            let first = try require(editor.refinement)
+            let timer = AsyncGate(), provider = AsyncGate()
+            let trace = RecordingBox<String>()
+            let (events, signal) = AsyncStream<Void>.makeStream()
+            var iterator = events.makeAsyncIterator()
+            let held = Task { try await provider.signalStartedAndWait() }
+            let watchdog = Task {
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                await trace.append("waited for provider")
+                await provider.releaseAll()
+            }
+            var notes: [String?] = []
+            let job = Task {
+                await CreatorOutreachDrafter.refine(first, current: { editor.refinement }, enhance: { input in
+                    await CreatorOutreachDrafter.enhanceWithAI(input, generate: { _ in
+                        signal.yield(())
+                        try await held.value
+                        await trace.append(Task.isCancelled ? "cancelled" : "live")
+                        signal.finish()
+                        return ("Late", "Stale pitch")
+                    }, waitUntil: { _ in try await timer.signalStartedAndWait() })
+                }, publish: { result, note in
+                    notes.append(note)
+                    editor.finishRefinement(result)
+                })
+            }
+            await provider.waitUntilStarted()
+            _ = await iterator.next()
+            await timer.waitUntilStarted()
+            if cancel { editor.cancelRefinement(); job.cancel() } else { await timer.releaseAll() }
+            await job.value
+            watchdog.cancel()
+            await trace.append("settled")
+            try expectEqual(notes, cancel ? [] : ["Apple Intelligence timed out. Your draft was kept."])
+            try expectEqual(editor.refinement, nil)
+            try expectEqual(editor.editableMessage, "Keep this pitch")
+            editor.startRefinement()
+            let retry = try require(editor.refinement)
+            await provider.releaseAll()
+            _ = await iterator.next()
+            try expectEqual(await trace.snapshot(), ["settled", "cancelled"])
+            try expectEqual(editor.refinement, retry)
+            await CreatorOutreachDrafter.refine(retry, current: { editor.refinement }, enhance: { input in
+                await CreatorOutreachDrafter.enhanceWithAI(input, generate: { _ in ("Fresh", "New pitch") })
+            }, publish: { result, _ in editor.finishRefinement(result) })
+            try expectEqual(editor.editableMessage, "New pitch")
+            try expectEqual(editor.refinement, nil)
         }
-        await gate.waitUntilStarted()
-        try expect(editor.expireRefinement(first.id), "Current deadline did not settle")
-        try expectEqual(editor.editableMessage, "Keep this pitch")
-        editor.startRefinement()
-        let second = try require(editor.refinement)
-        try expect(!editor.expireRefinement(first.id), "Old deadline retired the retry")
-        await gate.releaseAll()
-        await model.value
-        try expectEqual(publications, 0)
-        try expectEqual(editor.refinement, second)
-        await CreatorOutreachDrafter.refine(second, current: { editor.refinement }, enhance: { _ in (second.draft, nil) },
-                                            publish: { result, _ in publications += 1; editor.finishRefinement(result) })
-        try expectEqual(publications, 1)
-        try expect(!editor.expireRefinement(second.id), "Completed request timed out")
     }
 }
 

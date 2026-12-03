@@ -62,7 +62,7 @@ struct CreatorPipelineView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var statusFilter: CreatorOutreachStatus? = nil
     @State private var searchText = ""
-    @State private var draftingCreator: Creator? = nil
+    @State private var draftingCreator: OutreachEvidence?
 
     var body: some View {
         let pipeline = CreatorPipelineSnapshot(library: library, search: searchText, stage: statusFilter)
@@ -226,7 +226,7 @@ struct CreatorPipelineView: View {
 
                                     HStack(spacing: 6) {
                                         Button("Draft DM") {
-                                            draftingCreator = creator
+                                            draftingCreator = OutreachEvidence(creator: creator, library: library)
                                         }
                                         .buttonStyle(SwissOutlineButtonStyle(compact: true))
                                         Button("Open") {
@@ -251,9 +251,9 @@ struct CreatorPipelineView: View {
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         .background(SwissColor.canvas)
         .navigationTitle("Creator Pipeline")
-        .sheet(item: $draftingCreator) { target in
-            CreatorOutreachSheet(creator: target, library: library) { subject in
-                try await onMarkContacted(target.id, subject)
+        .sheet(item: $draftingCreator) { evidence in
+            CreatorOutreachSheet(evidence: evidence) { subject in
+                try await onMarkContacted(evidence.creatorID, subject)
             }
         }
     }

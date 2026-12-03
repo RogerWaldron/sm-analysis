@@ -60,11 +60,12 @@ enum ModelDeadline<Value: Sendable>: Sendable {
 
     static func run(
         for duration: Duration,
+        now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
         waitUntil: @escaping @Sendable (ContinuousClock.Instant) async throws -> Void,
         operation: @escaping @Sendable () async -> Value
     ) async -> Self {
         guard !Task.isCancelled else { return .cancelled }
-        let deadline = ContinuousClock.now.advanced(by: duration)
+        let deadline = now().advanced(by: duration)
         // A task group would wait for a provider that ignores cancellation.
         let (results, output) = AsyncStream<Self>.makeStream(bufferingPolicy: .bufferingOldest(1))
         let timer = Task {
@@ -77,12 +78,12 @@ enum ModelDeadline<Value: Sendable>: Sendable {
         }
         let model = Task {
             guard !Task.isCancelled else { return }
-            guard ContinuousClock.now < deadline else {
+            guard now() < deadline else {
                 output.yield(.expired)
                 return
             }
             let value = await operation()
-            output.yield(ContinuousClock.now < deadline ? .completed(value) : .expired)
+            output.yield(now() < deadline ? .completed(value) : .expired)
         }
         defer {
             output.finish()

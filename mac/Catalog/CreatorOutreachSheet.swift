@@ -7,6 +7,7 @@ struct OutreachEditor {
     private(set) var tone: OutreachPitchTone
     private(set) var productContext: String
     private(set) var refinement: CreatorOutreachDrafter.RefinementInput?
+    private(set) var copyConfirmation: UUID?
 
     init(evidence: OutreachEvidence) {
         let initial = CreatorOutreachDrafter.instantDraft(evidence: evidence)
@@ -18,10 +19,13 @@ struct OutreachEditor {
 
     private var selectedSettings: OutreachSettings { OutreachSettings(tone: tone, productContext: productContext) }
     var hasPendingSettings: Bool { selectedSettings != draft.settings }
+    private var matchesDraft: Bool { editableMessage.utf8.elementsEqual(draft.message.utf8) }
+    var showsRefined: Bool { draft.generatedByModel && matchesDraft }
 
     mutating func editMessage(_ text: String) {
-        guard editableMessage != text else { return }
+        guard !editableMessage.utf8.elementsEqual(text.utf8) else { return }
         cancelRefinement()
+        copyConfirmation = nil
         editableMessage = text
     }
 
@@ -31,14 +35,14 @@ struct OutreachEditor {
         self.productContext = productContext
         guard selectedSettings != previous else { return }
         cancelRefinement()
-        if editableMessage == draft.message && !draft.generatedByModel { applySettings() }
+        if !draft.generatedByModel && matchesDraft { applySettings() }
     }
 
     mutating func applySettings() {
         guard hasPendingSettings else { return }
         cancelRefinement()
         draft = CreatorOutreachDrafter.instantDraft(evidence: draft.evidence, settings: selectedSettings)
-        editableMessage = draft.message
+        editMessage(draft.message)
     }
 
     mutating func keepCurrentDraft() {
@@ -53,16 +57,10 @@ struct OutreachEditor {
 
     mutating func cancelRefinement() { refinement = nil }
 
-    mutating func expireRefinement(_ id: UUID) -> Bool {
-        guard refinement?.id == id else { return false }
-        cancelRefinement()
-        return true
-    }
-
     mutating func finishRefinement(_ result: CreatorOutreachDraft?) {
         if let result {
             draft = result
-            editableMessage = result.message
+            editMessage(result.message)
         }
         refinement = nil
     }
@@ -70,12 +68,21 @@ struct OutreachEditor {
     mutating func messageForCopy() -> String? {
         guard !hasPendingSettings else { return nil }
         cancelRefinement()
+        copyConfirmation = nil
         return editableMessage
+    }
+
+    mutating func recordCopy(_ outcome: OutreachClipboard.Outcome, message: String, id: UUID = UUID()) {
+        copyConfirmation = outcome.didCopy && editableMessage.utf8.elementsEqual(message.utf8) ? id : nil
+    }
+
+    mutating func expireCopy(_ id: UUID) {
+        if copyConfirmation == id { copyConfirmation = nil }
     }
 }
 
 struct CreatorOutreachSheet: View {
-    let onMarkContacted: ((String) async throws -> Void)?
+    let onMarkContacted: (@MainActor (String) async throws -> Void)?
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -83,15 +90,15 @@ struct CreatorOutreachSheet: View {
     @State private var messageHovered = false
     @State private var editor: OutreachEditor
     @State private var statusNote: String?
-    @State private var copyConfirmation: UUID?
     @State private var copying = false
 
-    init(creator: Creator, library: Library, onMarkContacted: ((String) async throws -> Void)? = nil) {
+    init(evidence: OutreachEvidence, onMarkContacted: (@MainActor (String) async throws -> Void)? = nil) {
         self.onMarkContacted = onMarkContacted
-        _editor = State(initialValue: OutreachEditor(evidence: OutreachEvidence(creator: creator, library: library)))
+        _editor = State(initialValue: OutreachEditor(evidence: evidence))
     }
 
     var body: some View {
+        let copyConfirmation = editor.copyConfirmation
         let copied = copyConfirmation != nil
         let draft = editor.draft
         let evidence = draft.evidence
@@ -100,9 +107,14 @@ struct CreatorOutreachSheet: View {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 4) {
                     SwissKicker(evidence.platform.map { "CREATOR OUTREACH · \($0.displayName)" } ?? "CREATOR OUTREACH")
-                    Text("Draft DM for \(evidence.displayName)")
+                    Text(evidence.handle.map { "Draft DM for \($0.display)" } ?? "Draft DM")
                         .font(.system(size: 18, weight: .bold))
                         .foregroundStyle(SwissColor.ink)
+                    if evidence.profileLabel != evidence.handle?.display {
+                        Text("CRM profile · \(evidence.profileLabel)")
+                            .font(SwissFont.micro)
+                            .foregroundStyle(SwissColor.inkSecondary)
+                    }
                 }
                 Spacer()
                 Button("Done") { dismiss() }
@@ -144,10 +156,10 @@ struct CreatorOutreachSheet: View {
                             Text("Refining…")
                         }
                     } else {
-                        Text(draft.generatedByModel ? "AI Refined" : "Refine with AI")
+                        Text(editor.showsRefined ? "AI Refined" : "Refine with AI")
                     }
                 }
-                .buttonStyle(SwissOutlineButtonStyle(active: draft.generatedByModel, compact: true))
+                .buttonStyle(SwissOutlineButtonStyle(active: editor.showsRefined, compact: true))
                 .disabled(refinement != nil || editor.hasPendingSettings)
             }
 
@@ -170,13 +182,19 @@ struct CreatorOutreachSheet: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     SwissKicker("Subject")
-                    Text(draft.subject)
-                        .font(SwissFont.microStrong)
-                        .foregroundStyle(SwissColor.ink)
-                        .textSelection(.enabled)
-                        .lineLimit(1)
+                    ScrollView(.horizontal) {
+                        Text(draft.subject)
+                            .font(SwissFont.microStrong)
+                            .foregroundStyle(SwissColor.ink)
+                            .textSelection(.enabled)
+                            .fixedSize()
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
                 }
-                TextEditor(text: Binding(get: { editor.editableMessage }, set: { editor.editMessage($0) }))
+                TextEditor(text: Binding(get: { editor.editableMessage }, set: {
+                    editor.editMessage($0)
+                    statusNote = nil
+                }))
                     .font(SwissFont.body)
                     .scrollContentBackground(.hidden)
                     .focused($messageFocused)
@@ -226,26 +244,18 @@ struct CreatorOutreachSheet: View {
         }
         .disabled(copying)
         .interactiveDismissDisabled(copying)
-        .onChange(of: editor.editableMessage) { _, _ in copyConfirmation = nil }
         .task(id: refinement) {
             guard let refinement else { return }
             await CreatorOutreachDrafter.refine(refinement, current: { editor.refinement },
-                                                enhance: CreatorOutreachDrafter.enhanceWithAI) { result, note in
+                                                enhance: { await CreatorOutreachDrafter.enhanceWithAI($0) }) { result, note in
                 editor.finishRefinement(result)
                 statusNote = note
             }
         }
-        .task(id: refinement?.id) {
-            guard let refinement else { return }
-            do { try await Task.sleep(for: .seconds(10)) } catch { return }
-            if editor.expireRefinement(refinement.id) {
-                statusNote = "Apple Intelligence timed out. Your draft was kept."
-            }
-        }
         .task(id: copyConfirmation) {
-            guard copyConfirmation != nil else { return }
+            guard let copyConfirmation else { return }
             do { try await Task.sleep(for: .milliseconds(1600)) } catch { return }
-            copyConfirmation = nil
+            editor.expireCopy(copyConfirmation)
         }
         .padding(22)
         .frame(minWidth: 520, idealWidth: 600, minHeight: 430, idealHeight: 480)
@@ -254,28 +264,20 @@ struct CreatorOutreachSheet: View {
         .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: copied)
     }
 
-    private func copyMessage(markContacted: ((String) async throws -> Void)? = nil) {
+    private func copyMessage(markContacted: (@MainActor (String) async throws -> Void)? = nil) {
         guard !copying, let message = editor.messageForCopy() else { return }
         copying = true
-        copyConfirmation = nil
+        statusNote = nil
         let subject = editor.draft.subject
         Task { @MainActor in
             defer { copying = false }
-            do {
-                try await OutreachClipboard.copy(message, write: { value in
-                    NSPasteboard.general.clearContents()
-                    return NSPasteboard.general.setString(value, forType: .string)
-                }) {
-                    copyConfirmation = UUID()
-                    if let markContacted {
-                        try await markContacted(subject)
-                        dismiss()
-                    }
-                }
-                statusNote = nil
-            } catch {
-                statusNote = error.localizedDescription
-            }
+            let outcome = await OutreachClipboard.copy(message, subject: subject, write: { value in
+                NSPasteboard.general.clearContents()
+                return NSPasteboard.general.setString(value, forType: .string)
+            }, markContacted: markContacted)
+            editor.recordCopy(outcome, message: message)
+            statusNote = outcome.note
+            if outcome == .contacted { dismiss() }
         }
     }
 }
