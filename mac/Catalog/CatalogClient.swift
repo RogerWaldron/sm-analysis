@@ -144,7 +144,7 @@ enum MediaDownloadBucket: Equatable, Sendable {
     case content
 }
 
-enum CreatorTrackingEdit: Sendable {
+enum CreatorTrackingEdit: Equatable, Sendable {
     struct UnresolvedHandle: LocalizedError {
         var errorDescription: String? { "Resolve the creator handle before changing tracking." }
     }

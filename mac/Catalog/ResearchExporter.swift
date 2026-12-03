@@ -13,16 +13,20 @@ enum ResearchExporter {
     ) -> String? {
         guard let url = chooseDestination(defaultFilename, fileType) else { return nil }
         do {
-            try content().write(to: url, atomically: true, encoding: .utf8)
-            return url.lastPathComponent
+            return try writeText(content(), to: url)
         } catch {
             reportError(error)
             return nil
         }
     }
 
+    static func writeText(_ content: String, to url: URL) throws -> String {
+        try content.write(to: url, atomically: true, encoding: .utf8)
+        return url.lastPathComponent
+    }
+
     @MainActor
-    private static func saveDestination(filename: String, fileType: UTType) -> URL? {
+    static func saveDestination(filename: String, fileType: UTType) -> URL? {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [fileType]
         panel.nameFieldStringValue = filename

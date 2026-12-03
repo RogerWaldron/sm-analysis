@@ -185,6 +185,7 @@ struct DashboardBriefCandidates {
     private let library: Library
     private let scope: SessionDataScope
     private let now: Date
+    var context: DashboardScope { DashboardScope(selection: selection, scope: scope) }
     let videos: [RankingWindow: [Video]]
 
     init(topic: DashboardTopic) {
@@ -326,9 +327,9 @@ struct SearchTermDashboardView: View {
     let onDelete: (String) -> Void
     let onOpenNicheExplorer: (String, Platform) -> Void
     let onOpenAdExplorer: (String, Platform) -> Void
-    let onSetTracking: (CreatorHandle, Platform, CreatorTrackingEdit) async throws -> Void
-    let onResolveYouTubeCreators: ([Video], String) async throws -> Int
-    let onFetchFollowers: (Platform, [CreatorHandle]) async throws -> Int
+    let onSetTracking: @MainActor (CreatorHandle, Platform, CreatorTrackingEdit) async throws -> String?
+    let onResolveYouTubeCreators: @MainActor ([Video], String) async throws -> Int
+    let onFetchFollowers: @MainActor (Platform, [CreatorHandle]) async throws -> Int
     let batchDeconstruction: @MainActor (SessionDataScope) -> BatchDeconstructionDependencies
     let onDownloadVideo: (Video) async throws -> MediaDownloadReceipt
     let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> CreativeTagReceipt
@@ -337,7 +338,7 @@ struct SearchTermDashboardView: View {
     var commentSource: @MainActor (Platform, String) -> DashboardCommentSource = DashboardCommentSource.current
     var onAddOpportunityKeyword: OpportunityKeywordWrite? = nil
     var onRemoveOpportunityKeyword: OpportunityKeywordWrite? = nil
-    var onSyncStats: (([Video], String, SessionDataScope) async throws -> (videosUpdated: Int, followersUpdated: Int))? = nil
+    var onSyncStats: (@MainActor ([Video], String, SessionDataScope) async throws -> (videosUpdated: Int, followersUpdated: Int))? = nil
     let favoriteStore: CatalogStore
 
     @State private var platformFilter: Platform = .tiktok
@@ -346,10 +347,7 @@ struct SearchTermDashboardView: View {
     @State private var videoSort: DashboardVideoSort = .outlier
     @State private var favoritesOnly = false
     @State private var generatedBrief: CreativeBrief?
-    @State private var generatingBrief = false
-    @State private var resolvingCreators = false
-    @State private var fetchingFollowers = false
-    @State private var syncingStats = false
+    @State private var feedback = DashboardFeedback()
     @State private var batches = DashboardBatches()
     @State private var selectedOpportunityTab: OpportunityCategory = .frustration
     @State private var selectedMentionEntity: String? = nil
@@ -357,8 +355,6 @@ struct SearchTermDashboardView: View {
     @State private var overflowHovered = false
     @State private var pendingDeletion: TopicDeletionRequest?
     @State private var inspectingPost: PostKey?
-    @State private var statusMessage: String?
-    @State private var errorMessage: String?
     @State private var dataScope: SessionDataScope = .anonymous
 
     private func matchesTopic(_ video: Video, in scope: SessionDataScope) -> Bool {
@@ -380,6 +376,8 @@ struct SearchTermDashboardView: View {
     private var videoSelection: DashboardVideoSelection {
         DashboardVideoSelection(term: term, window: activeRankingWindow, sort: videoSort, recency: recencyFilter, favoritesOnly: favoritesOnly)
     }
+
+    private var context: DashboardScope { DashboardScope(selection: videoSelection, scope: dataScope) }
 
     private var savedSuggestions: [String] {
         library.dashboardSuggestions(for: term, platform: platformFilter, scope: dataScope)
@@ -414,9 +412,7 @@ struct SearchTermDashboardView: View {
             if let analysis = batches.analysis {
                 analysisFeedback(analysis)
             }
-            if let result = batches.comments {
-                commentFeedback(result)
-            }
+            feedbackPanel
             SwissHairline()
             ScrollView {
                 VStack(alignment: .leading, spacing: 28) {
@@ -483,11 +479,6 @@ struct SearchTermDashboardView: View {
         .onReceive(NotificationCenter.default.publisher(for: ResearchSessionStore.didChangeNotification)) { _ in
             if dashboardEntry == nil { selectTopicDefaults() }
         }
-        .onChange(of: term) { _, _ in
-            statusMessage = nil
-            errorMessage = nil
-            selectTopicDefaults()
-        }
         .sheet(item: $generatedBrief) { brief in
             CreativeBriefSheet(brief: brief)
         }
@@ -516,7 +507,7 @@ struct SearchTermDashboardView: View {
                             .foregroundStyle(SwissColor.ink)
                     }
                     Spacer()
-                    FavoriteButton(store: favoriteStore, key: video.postKey, style: .labeled)
+                    FavoriteButton(store: favoriteStore, key: video.postKey, style: .labeled, context: context)
                     Button("Close") { inspectingPost = nil }
                         .buttonStyle(SwissOutlineButtonStyle(compact: true))
                 }
@@ -635,13 +626,13 @@ struct SearchTermDashboardView: View {
                             onOpenAdExplorer(term, platformFilter)
                         }
                         Button("Export Report (.md)…") {
-                            let report = { [videoSelection, library, dataScope, now = Date()] in
-                                DashboardCohort(selection: videoSelection, library: library, scope: dataScope, now: now).researchReport()
-                            }
+                            let submitted = context
+                            let now = Date()
                             let slug = term.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }.joined(separator: "-")
-                            if let name = ResearchExporter.saveText(report, defaultFilename: "\(slug.isEmpty ? "niche" : slug)-report.md", fileType: .plainText) {
-                                statusMessage = "Exported \(name)."
-                            }
+                            let filename = "\(slug.isEmpty ? "niche" : slug)-report.md"
+                            guard let url = ResearchExporter.saveDestination(filename: filename, fileType: .plainText) else { return }
+                            let cohort = DashboardCohort(selection: submitted.selection, library: library, scope: submitted.scope, now: now)
+                            feedback.export(cohort, to: url)
                         }
                         if !isArchived {
                             Button("Archive Dashboard") { onArchive() }
@@ -680,25 +671,6 @@ struct SearchTermDashboardView: View {
                 )
 
                 Spacer()
-
-                Group {
-                    if let statusMessage {
-                        Text(statusMessage)
-                            .font(SwissFont.micro)
-                            .foregroundStyle(SwissColor.positive)
-                            .padding(.bottom, 5)
-                            .transition(SwissMotion.transition(reduceMotion: reduceMotion))
-                    }
-                    if let errorMessage {
-                        Text(errorMessage)
-                            .font(SwissFont.micro)
-                            .foregroundStyle(SwissColor.accent)
-                            .padding(.bottom, 5)
-                            .transition(SwissMotion.transition(reduceMotion: reduceMotion))
-                    }
-                }
-                .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: statusMessage)
-                .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: errorMessage)
             }
         }
         .padding(.horizontal, 28)
@@ -713,16 +685,16 @@ struct SearchTermDashboardView: View {
             let shortCount = candidates.videos[.youtubeShorts]?.count ?? 0
             Menu {
                 Button("YouTube Long-Form Brief (\(longCount))") {
-                    generateBrief(candidates, format: .longForm)
+                    generatedBrief = feedback.brief(candidates, format: .longForm)
                 }
                 .disabled(longCount == 0)
                 Button("YouTube Shorts Brief (\(shortCount))") {
-                    generateBrief(candidates, format: .shortForm)
+                    generatedBrief = feedback.brief(candidates, format: .shortForm)
                 }
                 .disabled(shortCount == 0)
                 Divider()
                 Button("Combined YouTube Brief") {
-                    generateBrief(candidates, format: .mixed)
+                    generatedBrief = feedback.brief(candidates, format: .mixed)
                 }
                 .disabled(longCount == 0 && shortCount == 0)
             } label: {
@@ -738,7 +710,7 @@ struct SearchTermDashboardView: View {
             .disabled(longCount == 0 && shortCount == 0)
         } else {
             Button("Brief") {
-                generateBrief(candidates, format: .shortForm)
+                generatedBrief = feedback.brief(candidates, format: .shortForm)
             }
             .buttonStyle(SwissOutlineButtonStyle())
             .disabled(candidates.videos[.tiktok]?.isEmpty != false)
@@ -746,6 +718,7 @@ struct SearchTermDashboardView: View {
     }
 
     private func dashboardFilterBar(topic: DashboardTopic, missingFollowers: [CreatorHandle]) -> some View {
+        let submitted = context
         let unresolved = platformFilter == .youtube ? topic.platformVideos.filter { $0.handle.isPlaceholder } : []
         let split = topic.cohort.split
         let shorts = topic.windows[.youtubeShorts] ?? .empty
@@ -793,9 +766,9 @@ struct SearchTermDashboardView: View {
 
                 if !missingFollowers.isEmpty {
                     Button {
-                        fetchFollowers(missingFollowers)
+                        feedback.fetch(missingFollowers, in: submitted, run: onFetchFollowers)
                     } label: {
-                        if fetchingFollowers {
+                        if feedback.fetching {
                             HStack(spacing: 5) {
                                 ProgressView().controlSize(.mini)
                                 Text("Fetching…")
@@ -805,15 +778,15 @@ struct SearchTermDashboardView: View {
                         }
                     }
                     .buttonStyle(SwissOutlineButtonStyle(compact: true))
-                    .disabled(fetchingFollowers || resolvingCreators)
+                    .disabled(!feedback.canFetch)
                     .help("Fetch subscriber/follower counts to score Views ÷ Followers")
                 }
 
                 if !unresolved.isEmpty {
                     Button {
-                        resolveCreators(unresolved)
+                        feedback.resolve(unresolved, in: submitted, run: onResolveYouTubeCreators)
                     } label: {
-                        if resolvingCreators {
+                        if feedback.resolving {
                             HStack(spacing: 5) {
                                 ProgressView().controlSize(.mini)
                                 Text("Resolving…")
@@ -823,7 +796,7 @@ struct SearchTermDashboardView: View {
                         }
                     }
                     .buttonStyle(SwissPrimaryButtonStyle(useAccent: true, compact: true))
-                    .disabled(resolvingCreators)
+                    .disabled(feedback.resolving)
                 }
             }
         }
@@ -878,12 +851,13 @@ struct SearchTermDashboardView: View {
                 subtitle: windowSubtitle
             ) {
                 HStack(spacing: 8) {
-                    if onSyncStats != nil {
+                    if let onSyncStats {
                         let batch = DashboardVideoSelection.statsTargets(ranked: ranked, scopedVideos: slice, library: library, scope: dataScope)
                         Button {
-                            syncBreakoutStats(batch.videos)
+                            let submitted = DashboardScope(selection: cohort.selection, scope: cohort.scope)
+                            feedback.sync(batch.videos, in: submitted, analysisID: batches.analysisID, run: onSyncStats)
                         } label: {
-                            if syncingStats {
+                            if feedback.syncing {
                                 HStack(spacing: 5) {
                                     ProgressView().controlSize(.mini)
                                     Text("Syncing stats…")
@@ -893,7 +867,7 @@ struct SearchTermDashboardView: View {
                             }
                         }
                         .buttonStyle(SwissOutlineButtonStyle(compact: true))
-                        .disabled(batch.videos.isEmpty || syncingStats || batches.analysisID != nil)
+                        .disabled(batch.videos.isEmpty || !feedback.canSync(analysisID: batches.analysisID))
                         .help("Fetch exact views, likes, publish dates, velocity, and missing follower counts for Breakout & Top Videos")
                     }
 
@@ -1052,10 +1026,8 @@ struct SearchTermDashboardView: View {
                             .frame(width: 34, alignment: .trailing)
 
                         HStack(spacing: 8) {
-                            FavoriteButton(store: favoriteStore, key: video.postKey, style: .row)
-                            CreatorTrackingMenu(tracksContent: tracking.content, tracksAds: tracking.ads, observedHandle: video.handle) { edit in
-                                updateTracking(handle: video.handle, platform: video.platform, edit: edit)
-                            }
+                            FavoriteButton(store: favoriteStore, key: video.postKey, style: .row, context: context)
+                            trackingMenu(AccountKey(platform: video.platform, handle: video.handle), tracking: tracking)
                             if let url = AnalyticsCore.postURL(for: video) {
                                 Link("↗", destination: url)
                                     .font(.system(size: 12, weight: .semibold))
@@ -1156,9 +1128,7 @@ struct SearchTermDashboardView: View {
                         .frame(width: 110, alignment: .trailing)
 
                         HStack(spacing: 8) {
-                            CreatorTrackingMenu(tracksContent: tracking.content, tracksAds: tracking.ads, observedHandle: creator.handle) { edit in
-                                updateTracking(handle: creator.handle, platform: creator.platform, edit: edit)
-                            }
+                            trackingMenu(AccountKey(platform: creator.platform, handle: creator.handle), tracking: tracking)
                             if let url = creator.platform.profileURL(handle: creator.handle) {
                                 Link("↗", destination: url)
                                     .font(.system(size: 12, weight: .semibold))
@@ -1464,22 +1434,57 @@ struct SearchTermDashboardView: View {
         }
     }
 
-    private func commentFeedback(_ result: DashboardCommentResult) -> some View {
-        let messages = VStack(alignment: .leading, spacing: 3) {
-            Text("\(result.selection.term) · \(result.selection.sliceLabel) · \(result.scope.displayName)")
-                .foregroundStyle(SwissColor.inkSecondary)
-            Text(result.summary)
-                .foregroundStyle(result.report.savedComments > 0 ? SwissColor.positive : SwissColor.caution)
-            if !result.report.failures.isEmpty {
-                Text(result.report.failures.joined(separator: "\n"))
-                    .foregroundStyle(SwissColor.accent)
+    @ViewBuilder private var feedbackPanel: some View {
+        if batches.collectingScope != nil || batches.comments != nil || !feedback.entries.isEmpty {
+            let rows = VStack(alignment: .leading, spacing: 0) {
+                if let scope = batches.collectingScope {
+                    feedbackRow("Comments for \(scope.label)", outcome: nil)
+                } else if let result = batches.comments {
+                    let scope = DashboardScope(selection: result.selection, scope: result.scope)
+                    feedbackRow("Comments for \(scope.label)", outcome: result.outcome) {
+                        batches.dismissComments(result.id)
+                    }
+                }
+                ForEach(feedback.entries) { entry in
+                    switch entry.phase {
+                    case .pending:
+                        feedbackRow(entry.submission.title, outcome: nil)
+                    case .reported(let outcome):
+                        feedbackRow(entry.submission.title, outcome: outcome) { feedback.dismiss(entry.id) }
+                    }
+                }
             }
+            .padding(.horizontal, 28)
+            ViewThatFits(in: .vertical) {
+                rows
+                ScrollView { rows }.frame(height: 160)
+            }
+            .frame(maxHeight: 160)
+            .fixedSize(horizontal: false, vertical: true)
+            .background(SwissColor.surface)
         }
-        .font(SwissFont.micro)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        return batchFeedback(messages) {
-            Button("Dismiss") { batches.dismissComments(result.id) }
+    }
+
+    private func feedbackRow(_ title: String, outcome: DashboardFeedback.Outcome?, dismiss: (() -> Void)? = nil) -> some View {
+        HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).foregroundStyle(SwissColor.inkSecondary)
+                if let outcome {
+                    Text(outcome.summary)
+                        .foregroundStyle(outcome.hasSavedWork ? SwissColor.positive : SwissColor.caution)
+                    if !outcome.issues.isEmpty {
+                        Text(outcome.issues.joined(separator: "\n")).foregroundStyle(SwissColor.accent)
+                    }
+                }
+            }
+            .font(SwissFont.micro)
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if let dismiss { Button("Dismiss", action: dismiss) }
+            else { ProgressView().controlSize(.small) }
         }
+        .padding(.vertical, 6)
     }
 
     private func batchFeedback(_ messages: some View, @ViewBuilder action: () -> some View) -> some View {
@@ -1537,97 +1542,12 @@ struct SearchTermDashboardView: View {
         platformFilter = library.dashboardPlatform(for: term, scope: scope, retaining: platformFilter)
     }
 
-    private func fetchFollowers(_ handles: [CreatorHandle]) {
-        guard !handles.isEmpty, !fetchingFollowers else { return }
-        fetchingFollowers = true
-        statusMessage = nil
-        errorMessage = nil
-        let targetPlatform = platformFilter
-        Task {
-            defer { fetchingFollowers = false }
-            do {
-                let saved = try await onFetchFollowers(targetPlatform, handles)
-                if saved > 0 {
-                    statusMessage = "Saved follower counts for \(saved) creator(s)."
-                } else {
-                    errorMessage = "Could not fetch follower counts right now."
-                }
-            } catch {
-                errorMessage = error.localizedDescription
-            }
+    private func trackingMenu(_ key: AccountKey, tracking: (content: Bool, ads: Bool)) -> some View {
+        let submitted = context
+        return CreatorTrackingMenu(tracksContent: tracking.content, tracksAds: tracking.ads, observedHandle: key.handle) { edit in
+            feedback.track(key, edit: edit, in: submitted, run: onSetTracking)
         }
-    }
-
-    private func resolveCreators(_ videos: [Video]) {
-        guard !videos.isEmpty, !resolvingCreators else { return }
-        resolvingCreators = true
-        statusMessage = nil
-        errorMessage = nil
-        Task {
-            defer { resolvingCreators = false }
-            do {
-                let updated = try await onResolveYouTubeCreators(videos, term)
-                if updated > 0 {
-                    statusMessage = "Resolved YouTube creator handles for \(updated) video(s)."
-                } else {
-                    errorMessage = "Could not resolve creator handles right now."
-                }
-            } catch {
-                errorMessage = error.localizedDescription
-            }
-        }
-    }
-
-    private func updateTracking(handle: CreatorHandle, platform: Platform, edit: CreatorTrackingEdit) {
-        statusMessage = nil
-        errorMessage = nil
-        Task {
-            do {
-                try await onSetTracking(handle, platform, edit)
-                statusMessage = edit.confirmation(for: handle)
-            } catch {
-                errorMessage = error.localizedDescription
-            }
-        }
-    }
-
-    private func syncBreakoutStats(_ targets: [Video]) {
-        guard let onSyncStats, !syncingStats else { return }
-        guard !targets.isEmpty else { return }
-        syncingStats = true
-        statusMessage = nil
-        errorMessage = nil
-        let currentTerm = term
-        let scope = dataScope
-        Task {
-            defer { syncingStats = false }
-            do {
-                let result = try await onSyncStats(targets, currentTerm, scope)
-                if result.videosUpdated > 0 || result.followersUpdated > 0 {
-                    var parts: [String] = []
-                    if result.videosUpdated > 0 {
-                        parts.append("\(result.videosUpdated) video(s) updated with views/likes/dates")
-                    }
-                    if result.followersUpdated > 0 {
-                        parts.append("\(result.followersUpdated) creator follower count(s) saved")
-                    }
-                    statusMessage = "Synced stats: \(parts.joined(separator: ", "))."
-                } else {
-                    errorMessage = "No additional stats could be extracted right now."
-                }
-            } catch {
-                errorMessage = error.localizedDescription
-            }
-        }
-    }
-
-    private func generateBrief(_ candidates: DashboardBriefCandidates, format: BriefFormat) {
-        guard let brief = candidates.brief(format: format) else {
-            errorMessage = "No matching \(format.rawValue) videos saved for \"\(term)\" yet."
-            return
-        }
-        errorMessage = nil
-        generatedBrief = brief
+        .disabled(!feedback.canTrack(key))
     }
 }
 

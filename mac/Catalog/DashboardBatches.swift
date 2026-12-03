@@ -15,11 +15,7 @@ struct DashboardAnalysisContext: Equatable {
 
     var normalizedTopic: String { AnalyticsCore.normalizedTerm(selection.term) }
 
-    var label: String {
-        let dates = selection.recency == .allTime ? "All dates" : "Last \(selection.recency.rawValue)"
-        let rows = selection.favoritesOnly ? "Favorites" : "All videos"
-        return "\(selection.term) on \(selection.sliceLabel) · \(scope.displayName) · \(dates) · \(rows) · \(selection.sort.rawValue)"
-    }
+    var label: String { DashboardScope(selection: selection, scope: scope).label }
 }
 
 struct DashboardAnalysis: Equatable {
@@ -35,6 +31,11 @@ struct DashboardCommentResult {
     let report: CommentMiner.BatchSaveReport
 
     var summary: String { report.summary(targetCount: targets.count) }
+
+    var outcome: DashboardFeedback.Outcome {
+        report.savedComments > 0 ? .saved(summary, issues: report.failures)
+                                 : .issue(([summary] + report.failures).joined(separator: "\n"))
+    }
 }
 
 /// One dashboard visit owns admission. Work already handed to the catalog can
@@ -66,6 +67,11 @@ final class DashboardBatches {
     var collectionID: UUID? {
         guard case .collecting(let id, _) = phase else { return nil }
         return id
+    }
+
+    var collectingScope: DashboardScope? {
+        guard case .collecting(_, let request) = phase else { return nil }
+        return DashboardScope(selection: request.selection, scope: request.scope)
     }
 
     var analysisID: UUID? {

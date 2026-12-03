@@ -5,8 +5,10 @@ import Vision
 @MainActor private final class DashboardHost {
     let window: NSWindow
     let host: NSView
+    let headerOnly: Bool
 
-    init(_ dashboard: SearchTermDashboardView) {
+    init(_ dashboard: SearchTermDashboardView, headerOnly: Bool = false) {
+        self.headerOnly = headerOnly
         _ = NSApplication.shared
         window = NSWindow(contentRect: NSRect(x: -4000, y: 0, width: 1400, height: 2200),
                           styleMask: .borderless, backing: .buffered, defer: false)
@@ -30,14 +32,13 @@ import Vision
         return bitmap
     }
 
-    func buttons() throws -> [String: NSPoint] {
-        let bitmap = try snapshot()
-        // Read smaller tiles so Vision preserves the dashboard's compact button labels.
-        let image = try require(bitmap.cgImage)
-        let scale = CGFloat(image.width) / host.bounds.width
+    // Only capture the window on the main actor. Reading a bitmap can take
+    // longer than the UI transition whose completion we are waiting for.
+    @concurrent private static func buttons(in image: CGImage, size: CGSize, headerOnly: Bool) async throws -> [String: NSPoint] {
+        let scale = CGFloat(image.width) / size.width
         var positions: [String: NSPoint] = [:]
         let tiles = [0, 700].flatMap { x in
-            stride(from: 0, to: x == 0 ? 1440 : Int(host.bounds.height), by: 360).map {
+            stride(from: 0, to: headerOnly ? 1080 : (x == 0 ? 1440 : Int(size.height)), by: 360).map {
                 CGRect(x: x, y: $0, width: 700, height: 400)
             }
         }
@@ -47,8 +48,11 @@ import Vision
             let titles = tile.minX == 0
                 ? ["YouTube", "TikTok", "Favorites (0)", "30d", "No saved YouTube", "Turn off Favorites",
                    "Show all dates", "Tea on TikTok", "Analyzing video", "Stopped early",
-                   "Deconstruction complete", "Lesson unavailable"]
-                : ["Scrape Top Comments", "Analyze or Sync", "Stop Deconstruct", "Scraping", "Stopping"]
+                   "Deconstruction complete", "Lesson unavailable", "Stats for Tea on YouTube", "Comments for Tea on TikTok",
+                   "Stats warning", "Comment warning", "Updated 1 video", "Saved 1 processable", "Stats unavailable",
+                   "No saved TikTok", "YouTube Long-Form", "Anonymous"]
+                : ["Scrape Top Comments", "Analyze or Sync", "Stop Deconstruct", "Scraping", "Stopping",
+                   "Sync Stats", "Syncing stats", "Studio (1)", "Anonymous (2)", "Dismiss", "Stats warning", "Stats unavailable", "Updated 1 video"]
             let crop = try require(image.cropping(to: tile.applying(.init(scaleX: scale, y: scale))))
             let request = VNRecognizeTextRequest()
             request.customWords = titles
@@ -60,7 +64,7 @@ import Vision
                     guard let range = line.string.range(of: title, options: .caseInsensitive),
                           let box = try line.boundingBox(for: range)?.boundingBox else { continue }
                     let point = NSPoint(x: tile.minX + box.midX * tile.width,
-                        y: host.bounds.height - tile.minY - (1 - box.midY) * CGFloat(crop.height) / scale)
+                        y: size.height - tile.minY - (1 - box.midY) * CGFloat(crop.height) / scale)
                     if positions.contains(where: { $0.key.hasPrefix(title) && abs($0.value.y - point.y) < 5 }) { continue }
                     positions["\(title) at \(point.y)"] = point
                 }
@@ -95,10 +99,14 @@ import Vision
     func showing(_ text: String, without absent: String? = nil) async throws -> [String: NSPoint] {
         let deadline = ContinuousClock.now + .seconds(10)
         while true {
-            let positions = try buttons()
+            // Judge freshness at capture. A slow read of an earlier frame must
+            // still allow a final snapshot after the dashboard has settled.
+            let captured = ContinuousClock.now
+            let image = try require(snapshot().cgImage)
+            let positions = try await Self.buttons(in: image, size: host.bounds.size, headerOnly: headerOnly)
             let oldContentVisible = absent.map { prefix in positions.keys.contains { $0.hasPrefix(prefix) } } ?? false
             if !oldContentVisible, positions.keys.contains(where: { $0.hasPrefix(text) }) { return positions }
-            try expect(ContinuousClock.now < deadline, "Missing \(text) in \(positions.keys.sorted())")
+            try expect(captured < deadline, "Missing \(text) in \(positions.keys.sorted())")
             try await Task.sleep(for: .milliseconds(20))
         }
     }
@@ -126,6 +134,88 @@ import Vision
 }
 
 extension CatalogTests {
+    @MainActor static func testDashboardFeedbackControls() async throws {
+        let youtube = try metricVideo("abcdefghijk", ["platform": "youtube", "topic": "Tea", "views": 100, "handle": "alice"])
+        let tiktok = try metricVideo("42", ["topic": "Tea", "views": 90, "handle": "bob"])
+        let other = try metricVideo("other123456", ["platform": "youtube", "topic": "Tea", "sessionMode": "authenticated", "sessionLabel": "Studio"])
+        let loader = try fixtureLoader(search: "<p data-e2e='comment-level-1'>Please add offline mode</p>")
+        enum StatsReply { case partial, failed, saved }
+        for (reply, statsFirst) in [(StatsReply.partial, true), (.failed, false), (.saved, false)] {
+            let stats = AsyncStream<Void>.makeStream()
+            let comments = AsyncStream<Void>.makeStream()
+            defer { stats.continuation.finish(); comments.continuation.finish() }
+            var syncs: [[PostKey]] = []
+            var scopes: [SessionDataScope] = []
+            var writes: [PostKey] = []
+            let dashboard = SearchTermDashboardView(term: "Tea",
+                dashboardEntry: DashboardEntry(scope: .anonymous, platform: .youtube, youtube: .longForm),
+                isSavedNiche: true, isArchived: false, library: Library(videos: [youtube, tiktok, other]),
+                onToggleSavedNiche: {}, onArchive: {}, onRestore: {}, onDelete: { _ in },
+                onOpenNicheExplorer: { _, _ in }, onOpenAdExplorer: { _, _ in }, onSetTracking: { _, _, _ in nil },
+                onResolveYouTubeCreators: { _, _ in 0 }, onFetchFollowers: { _, _ in 0 },
+                batchDeconstruction: { _ in analysisDependencies(latest: { _ in nil }) },
+                onDownloadVideo: { _ in throw CancellationError() }, onTagVideo: { _, _, _, _, _, _ in throw CancellationError() },
+                onReconcileLesson: { _ in }, onSaveComments: { video, items in
+                    writes.append(video.postKey)
+                    for await _ in comments.stream {}
+                    return .init(saved: items.count, refresh: .unavailable("Comment warning"))
+                }, commentSource: { _, _ in .init(baseURL: "http://fixture.invalid", authHeader: nil, httpLoader: loader) },
+                onSyncStats: { videos, _, scope in
+                    syncs.append(videos.map(\.postKey))
+                    scopes.append(scope)
+                    for await _ in stats.stream {}
+                    switch reply {
+                    case .partial: throw StatSyncIssues(videos: 1, followers: 0, issues: ["Stats warning"])
+                    case .failed: throw NSError(domain: "test", code: 1, userInfo: [NSLocalizedDescriptionKey: "Stats unavailable"])
+                    case .saved: return (1, 0)
+                    }
+                }, favoriteStore: CatalogStore())
+            let host = DashboardHost(dashboard, headerOnly: true)
+            defer { host.window.orderOut(nil) }
+            try host.press("Sync Stats", in: await host.showing("Sync Stats"))
+            try await waitForBatch { !syncs.isEmpty }
+            try host.press("TikTok", in: await host.showing("Syncing stats"))
+            try host.press("Scrape Top Comments", in: await host.showing("Scrape Top Comments"))
+            try await waitForBatch { !writes.isEmpty }
+            try host.press("Studio (1)", in: await host.showing("Studio (1)"))
+            let pending = try await host.showing("No saved TikTok", without: "Scraping")
+            for title in ["Stats for Tea on YouTube", "Comments for Tea on TikTok"] {
+                try expect(pending.keys.contains { $0.hasPrefix(title) }, "Missing submitted scope while viewing Studio")
+            }
+            try host.press("Anonymous (2)", in: pending)
+            try host.press("YouTube", in: await host.showing("Scraping"))
+            if statsFirst {
+                stats.continuation.finish()
+                let active = try await host.showing("Sync Stats", without: "Syncing stats")
+                try expect(active.keys.contains { $0.hasPrefix("Scraping") }, "Stats released comments")
+                comments.continuation.finish()
+            } else {
+                comments.continuation.finish()
+                let active = try await host.showing("Comment warning")
+                try expect(active.keys.contains { $0.hasPrefix("Syncing stats") }, "Comments released stats")
+                stats.continuation.finish()
+            }
+            let statsText = reply == .failed ? "Stats unavailable" : "Updated 1 video"
+            let labels = try await host.showing(statsFirst ? "Comment warning" : statsText)
+            try expectEqual(syncs, [[youtube.postKey]])
+            try expectEqual(scopes, [.anonymous])
+            try expectEqual(writes, [tiktok.postKey])
+            func height(_ title: String) throws -> CGFloat {
+                let matches = labels.filter { $0.key.hasPrefix(title) }
+                try expectEqual(matches.count, 1, "Expected one \(title) in \(labels.keys.sorted())")
+                return try require(matches.values.first).y
+            }
+            let rows = try ["Comments for Tea on TikTok", "Saved 1 processable", "Comment warning",
+                            "Stats for Tea on YouTube", statsText].map(height)
+            try expectEqual(rows, rows.sorted(by: >), "Count or warning appeared under the wrong action")
+            if reply == .partial {
+                try expect(try height("Stats warning") < height(statsText), "Lost partial stats warning")
+            }
+            try host.press("Dismiss", in: labels)
+            _ = try await host.showing("Stats for Tea on YouTube", without: "Comment warning")
+        }
+    }
+
     @MainActor static func testDashboardAnalysisFilters() async throws {
         for (filter, empty, restore, stop) in [
             ("YouTube", "No saved YouTube", "TikTok", true),
@@ -145,7 +235,7 @@ extension CatalogTests {
             let dashboard = SearchTermDashboardView(term: "Tea", isSavedNiche: true, isArchived: false,
                 library: Library(videos: videos), onToggleSavedNiche: {}, onArchive: {}, onRestore: {},
                 onDelete: { _ in }, onOpenNicheExplorer: { _, _ in }, onOpenAdExplorer: { _, _ in },
-                onSetTracking: { _, _, _ in }, onResolveYouTubeCreators: { _, _ in 0 }, onFetchFollowers: { _, _ in 0 },
+                onSetTracking: { _, _, _ in nil }, onResolveYouTubeCreators: { _, _ in 0 }, onFetchFollowers: { _, _ in 0 },
                 batchDeconstruction: { _ in
                     analysisDependencies(latest: { key in videos.first { $0.postKey == key } }, tag: { video in
                         writes.append(video.postKey)
@@ -209,7 +299,7 @@ extension CatalogTests {
         var collections: [String] = []
         let dashboard = SearchTermDashboardView(term: "Tea", isSavedNiche: true, isArchived: false,
             library: library, onToggleSavedNiche: {}, onArchive: {}, onRestore: {}, onDelete: { _ in },
-            onOpenNicheExplorer: { _, _ in }, onOpenAdExplorer: { _, _ in }, onSetTracking: { _, _, _ in },
+            onOpenNicheExplorer: { _, _ in }, onOpenAdExplorer: { _, _ in }, onSetTracking: { _, _, _ in nil },
             onResolveYouTubeCreators: { _, _ in 0 }, onFetchFollowers: { _, _ in 0 },
             batchDeconstruction: { _ in
                 starts += 1

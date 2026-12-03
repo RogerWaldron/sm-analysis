@@ -138,6 +138,11 @@ actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Dashboard feedback follows submitted work", testDashboardFeedbackControls),
+            ("Dashboard tracking receipts reject stale delivery", testDashboardTrackingReceipts),
+            ("Dashboard actions retain independent results", testDashboardIndependentFeedback),
+            ("Dashboard departure preserves tracking and isolates reload warnings", testDashboardFeedbackDeparture),
+            ("Dashboard favorite controls preserve submitted scope", testDashboardFavoriteScope),
             ("Dashboard analysis survives empty filters", testDashboardAnalysisFilters),
             ("Dashboard final save survives Stop", testDashboardFinalSave),
             ("Dashboard freezes eligible analysis targets and retires delivery", testDashboardAnalysisLifetime),

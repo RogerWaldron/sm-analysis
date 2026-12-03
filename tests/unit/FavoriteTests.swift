@@ -75,6 +75,43 @@ import Vision
 }
 
 extension CatalogTests {
+    @MainActor static func testDashboardFavoriteScope() async throws {
+        try await withCatalog { seed, runner in
+            let key = try await seedFavorites(seed)[0]
+            let store = favoriteStore(seed.library, runner: runner)
+            let host = FavoriteHost()
+            defer { host.window.orderOut(nil) }
+            let selection = DashboardVideoSelection(term: "Tea", window: .youtubeLong, sort: .newest,
+                                                    recency: .allTime, favoritesOnly: false)
+            let context = DashboardScope(selection: selection, scope: .anonymous)
+            let owner = DashboardFeedback()
+            let release = AsyncStream<Void>.makeStream()
+            defer { release.continuation.finish() }
+            let stats = try require(owner.sync(seed.library.videos, in: context, analysisID: nil) { _, _, _ in
+                for await _ in release.stream {}
+                return (0, 0)
+            })
+            for style in [FavoriteButton.Style.row, .labeled] {
+                let previous = store.favoriteChanges[key]?.id
+                host.show(FavoriteButton(store: store, key: key, style: style, context: context))
+                try host.pressStar()
+                try await waitForFavorite {
+                    store.favoriteChanges[key]?.id != previous && store.favoriteChanges[key]?.phase == .finished(.saved)
+                }
+                let change = try require(store.favoriteChanges[key])
+                try expectEqual(change.context, context)
+                host.show(FavoriteFeedback(store: store))
+                let text = try host.text()
+                try expect(text.contains("Tea on YouTube") && text.contains("Saved favorite"), text)
+                try expect(owner.syncing, "Favorite settlement released stats")
+            }
+            release.continuation.finish()
+            await stats.value
+            try expectEqual(owner.entries.first?.phase, .reported(.stats(videos: 0, followers: 0, issues: [])))
+            try expectEqual(try await CatalogClient.fetchLibrary(runner: runner).videos.first { $0.postKey == key }?.favorite, false)
+        }
+    }
+
     @MainActor static func testFavoriteRecovery() async throws {
         try await withCatalog { seed, runner in
             let keys = try await seedFavorites(seed), key = keys[0]

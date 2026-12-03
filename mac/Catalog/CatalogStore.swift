@@ -197,7 +197,8 @@ final class CatalogStore {
                 try await store.reload()
                 onReloaded?()
             } else {
-                try await store.performCatalogChange(command) { onReloaded?() }
+                let warning = try await store.performCatalogChange(command) { onReloaded?() }
+                store.reportCatalogWarning(warning)
             }
         }
     }
@@ -230,13 +231,13 @@ final class CatalogStore {
         return task
     }
 
-    private func performCatalogChange(_ command: [String], onReloaded: @MainActor () -> Void = {}) async throws {
+    private func performCatalogChange(_ command: [String], onReloaded: @MainActor () -> Void = {}) async throws -> String? {
         let data = try await cliRunner(command)
         var warning: String?
         if let name = command.first, ["delete-topic", "link-account", "media-folder"].contains(name) {
             warning = publicationWarning(data)
         }
-        await reloadAfterCatalogWrite(warning: warning, onReloaded: onReloaded)
+        return await catalogWriteWarning(warning: warning, onReloaded: onReloaded)
     }
 
     private func publicationWarning(_ receipt: Data) -> String? {
@@ -267,7 +268,16 @@ final class CatalogStore {
         }
     }
 
+    private func reportCatalogWarning(_ warning: String?) {
+        if let warning { error = "Catalog change saved. " + warning }
+    }
+
     private func reloadAfterCatalogWrite(warning: String? = nil, onReloaded: @MainActor () -> Void) async {
+        let detail = await catalogWriteWarning(warning: warning, onReloaded: onReloaded)
+        reportCatalogWarning(detail)
+    }
+
+    private func catalogWriteWarning(warning: String?, onReloaded: @MainActor () -> Void) async -> String? {
         var issues = [warning].compactMap { $0 }
         do {
             try await Task { try await reload() }.value
@@ -275,7 +285,7 @@ final class CatalogStore {
         } catch {
             issues.append("Could not reload the catalog. " + error.localizedDescription)
         }
-        if !issues.isEmpty { error = "Catalog change saved. " + issues.joined(separator: "\n") }
+        return issues.isEmpty ? nil : issues.joined(separator: "\n")
     }
 
     private func enqueueTopicWrite(_ term: String, write: @escaping @MainActor (CatalogStore, String) async throws -> Void) -> Task<Void, Never>? {
@@ -717,10 +727,10 @@ final class CatalogStore {
     }
 
     @discardableResult
-    func toggleFavorite(_ star: FavoriteStar) -> Task<Void, Never>? {
+    func toggleFavorite(_ star: FavoriteStar, context: DashboardScope? = nil) -> Task<Void, Never>? {
         let key = star.key
         guard star == favoriteStar(key), star.canToggle, let value = star.value else { return nil }
-        let change = FavoriteChange(id: UUID(), key: key, target: !value)
+        let change = FavoriteChange(id: UUID(), key: key, target: !value, context: context)
         favoriteChanges[key] = change
         return Task {
             guard favoriteChanges[key] == change else { return }
@@ -1001,10 +1011,16 @@ final class CatalogStore {
     }
 
     func saveCreatorAccount(_ command: CreatorAccountCommand, onReloaded: @MainActor () -> Void = {}) async throws {
+        let warning = try await saveCreatorAccountReportingWarning(command, onReloaded: onReloaded)
+        reportCatalogWarning(warning)
+    }
+
+    // A dashboard owns its receipt, including any warning from the post-write read.
+    func saveCreatorAccountReportingWarning(_ command: CreatorAccountCommand, onReloaded: @MainActor () -> Void = {}) async throws -> String? {
         if case .setTracking(let handle, _, _) = command, handle.isPlaceholder {
             throw CreatorTrackingEdit.UnresolvedHandle()
         }
-        try await performCatalogChange(command.arguments, onReloaded: onReloaded)
+        return try await performCatalogChange(command.arguments, onReloaded: onReloaded)
     }
 
     func batchDeconstruction(in scope: SessionDataScope,

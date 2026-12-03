@@ -141,7 +141,7 @@ extension CatalogTests {
         store.library = library
         let dashboard = SearchTermDashboardView(term: term, dashboardEntry: selection, isSavedNiche: true, isArchived: false,
             library: library, onToggleSavedNiche: {}, onArchive: {}, onRestore: {}, onDelete: { _ in },
-            onOpenNicheExplorer: { _, _ in }, onOpenAdExplorer: { _, _ in }, onSetTracking: { _, _, _ in },
+            onOpenNicheExplorer: { _, _ in }, onOpenAdExplorer: { _, _ in }, onSetTracking: { _, _, _ in nil },
             onResolveYouTubeCreators: { _, _ in 0 }, onFetchFollowers: { _, _ in 0 },
             batchDeconstruction: { _ in fatalError("Unexpected deconstruction") },
             onDownloadVideo: { _ in throw CancellationError() }, onTagVideo: { _, _, _, _, _, _ in throw CancellationError() },

@@ -36,7 +36,7 @@ struct WorkspaceNavigation {
     }
     var nicheQuery = ""
     var adTopic: String?
-    private var visitID = UUID()
+    private(set) var visitID = UUID()
     private var pending: UUID?
 
     mutating func visit(_ destination: WorkspaceRoute, explorerTopic: String? = nil, dashboard: DashboardEntry? = nil,

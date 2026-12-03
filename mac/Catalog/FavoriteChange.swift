@@ -5,6 +5,7 @@ struct FavoriteChange: Equatable, Identifiable {
     let id: UUID
     let key: PostKey
     let target: Bool
+    let context: DashboardScope?
     private(set) var phase: Phase = .writing
 
     enum Outcome: Equatable {
@@ -96,7 +97,8 @@ struct FavoriteChange: Equatable, Identifiable {
             let status = current.map { "Library shows favorite \($0 ? "on" : "off")." } ?? "Post absent from the library."
             detail = "\(summary(outcome)) \(status)"
         }
-        return "\(key) · \(detail)"
+        let source = context.map { "\($0.label) · " } ?? ""
+        return "\(source)\(key) · \(detail)"
     }
 }
 
@@ -113,6 +115,7 @@ struct FavoriteButton: View {
     let store: CatalogStore
     let key: PostKey
     let style: Style
+    var context: DashboardScope? = nil
 
     var body: some View {
         let star = store.favoriteStar(key)
@@ -120,10 +123,10 @@ struct FavoriteButton: View {
         let symbol = star.value.map { $0 ? "star.fill" : "star" } ?? "questionmark.circle"
         Group {
             if style == .labeled {
-                Button(title, systemImage: symbol) { store.toggleFavorite(star) }
+                Button(title, systemImage: symbol) { store.toggleFavorite(star, context: context) }
                     .buttonStyle(SwissOutlineButtonStyle(active: star.value == true, compact: true))
             } else {
-                Button { store.toggleFavorite(star) } label: {
+                Button { store.toggleFavorite(star, context: context) } label: {
                     Image(systemName: symbol)
                         .font(.system(size: style == .inspector ? 13 : 11.5))
                         .foregroundStyle(star.value == true ? SwissColor.accent : SwissColor.inkTertiary)

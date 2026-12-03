@@ -459,7 +459,9 @@ struct CatalogView: View {
                     adPlatform = platform
                     navigate(to: .adExplorer, explorerTopic: queryTerm)
                 },
-                onSetTracking: setTracking,
+                onSetTracking: { handle, platform, edit in
+                    try await store.saveCreatorAccountReportingWarning(.setTracking(handle, platform, edit))
+                },
                 onResolveYouTubeCreators: { videos, topic in
                     try await resolveYouTubeCreators(videos, topic: topic)
                 },
@@ -488,8 +490,7 @@ struct CatalogView: View {
                 },
                 favoriteStore: store
             )
-            .id(navigation.dashboardEntry)
-            .id(normalized)
+            .id(navigation.visitID)
         case .nicheExplorer:
             NicheExplorerWorkspace(library: library) { results, mode, scope in
                 NicheExplorerView(

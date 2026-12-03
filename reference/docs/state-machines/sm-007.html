@@ -2,34 +2,40 @@
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SM-007 · Dashboard operation feedback</title><link rel="stylesheet" href="style.css"></head>
 <body><main>
 <h1>SM-007 · Dashboard operation feedback</h1>
-<nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a> · <a href="../../plans/state-machine-repairs.html#phase-5">Implementation phase 5</a></nav>
+<nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html#sm-f04">SM-F04</a> · <a href="evidence/2026-12-03-phase-5.html">Phase 5 evidence</a> · <a href="../../plans/state-machine-repairs.html#phase-5">Plan</a></nav>
 <section id="sm-007">
-<h2>SM-007 · Dashboard operation feedback</h2>
-<p><strong>Open <a href="../../audits/state-machines/index.html#sm-f04">SM-F04</a></strong> · Shared feedback after phase 3</p>
-<p>One dashboard holds independent activity flags and two shared text fields. Stats captures targets, term and scope. Follower lookup, creator resolution and tracking also write the same header. Since phase 3, <a href="sm-008.html#sm-008">comment collection</a> has its own result and no longer writes these fields. The diagram covers the remaining shared feedback.</p>
-<figure><img src="diagrams/sm-007.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<h2>One result per submitted action and target</h2>
+<p>The <a href="../../../mac/Catalog/CatalogApp.swift">window</a> keys the dashboard by the <a href="../../../mac/Catalog/AnalyticsCore.swift">navigation visit ID</a>. Each visit owns a fresh <a href="../../../mac/Catalog/DashboardFeedback.swift">DashboardFeedback</a>. Its entries hold an attempt ID, the submitted selection and data source, the action, its domain keys and either Pending or Reported. Ready means there is no matching entry. The diagram follows one entry. Other actions can occupy different states.</p>
+<p>The <a href="../../../mac/Catalog/SearchTermDashboardView.swift">dashboard</a> shows the original labels above the rows, even on an empty tab. Long lists scroll independently of Stop. The data source identifies the selected evidence. It does not identify credentials used for a provider request. No credentials are stored in a receipt.</p>
+<figure><img src="diagrams/sm-007.svg" alt="One dashboard action from admission to reporting, dismissal and visit retirement." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Implemented transitions · Mermaid 11.12.0 · Offline SVG</figcaption></figure>
 <details><summary>Mermaid source</summary><pre>stateDiagram-v2
-    [*] --&gt; Viewing
-    Viewing --&gt; Working : start action
-    Working --&gt; Working : another action or tab
-    Working --&gt; Viewing : completion
-    Viewing --&gt; Viewing : change platform</pre></details>
-<h2>Transitions</h2>
-<p>Independent tasks can remain active when another operation settles. See the <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L685">shared header</a>, <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L1540">follower and tracking actions</a>, <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L1594">stats</a> and <a href="../../../mac/Catalog/CatalogApp.swift#L492">dashboard identity</a>.</p>
-<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
-<tr><td>Viewing</td><td>start action</td><td>Working</td><td>Check that action’s inputs and busy flag where present. Clear both messages. Start work on captured targets.</td></tr>
-<tr><td>Working</td><td>another action or tab</td><td>Working</td><td>Other kinds can overlap. Changing the normalized topic creates a fresh dashboard. Platform and scope changes permit the original task to continue.</td></tr>
-<tr><td>Working</td><td>completion</td><td>Viewing</td><td>Clear that kind’s flag. Write success, failure or both without checking the displayed slice or request. Other work can still be active.</td></tr>
-<tr><td>Viewing</td><td>change platform</td><td>Viewing</td><td>The previous unqualified message can remain beside a different cohort. There is no durable receipt history.</td></tr>
+    [*] --&gt; Visit
+    state Visit {
+        [*] --&gt; Ready
+        Ready --&gt; Pending : start
+        Pending --&gt; Reported : matching reply
+        Reported --&gt; Pending : submit again
+        Ready --&gt; Reported : export or brief error
+        Reported --&gt; Ready : dismiss or open brief
+        Reported --&gt; Reported : replace result
+    }
+    Visit --&gt; Retired : navigate
+    Retired --&gt; [*]</pre></details>
+<h2>Transitions and effects</h2>
+<div class="scroll"><table><thead><tr><th>Event</th><th>Guard and destination</th><th>Permitted effect</th><th>Evidence</th></tr></thead><tbody>
+<tr><td>Sync Stats</td><td>Require targets, a writer, no pending sync and no active analysis. Install Pending before yielding.</td><td>Send the submitted posts, topic and scope once. Comments can overlap. An earlier sync still permits starting analysis.</td><td><a href="evidence/2026-12-03-phase-5.html#controls">Hosted overlap</a></td></tr>
+<tr><td>Followers or creator resolution</td><td>Require nonempty targets and no pending action of that kind. Resolution also blocks starting a follower fetch. The reverse order remains legal.</td><td>Send the exact platform and handles, or the unresolved YouTube posts and topic. Resolution spans all formats in the selected source.</td><td><a href="evidence/2026-12-03-phase-5.html#owners">Independent actions</a></td></tr>
+<tr><td>Either tracking menu</td><td>Require a resolved account with no pending edit for its platform and canonical handle. Another account can start.</td><td>Send the captured edit once. The <a href="../../../mac/Catalog/CatalogStore.swift">store</a> returns any post-save reload warning to this attempt. Other catalog surfaces retain their window error handling.</td><td><a href="evidence/2026-12-03-phase-5.html#store">Tracking and SQLite</a></td></tr>
+<tr><td>Change filters, platform or source</td><td>Keep all pending and reported entries. No identity changes.</td><td>Redraw current rows. Continue to display the submitted labels.</td><td><a href="evidence/2026-12-03-phase-5.html#controls">Empty scope and return</a></td></tr>
+<tr><td>Async reply</td><td>Only the original owner can settle its matching pending submission. Move to Reported. Ignore foreign, duplicate and late replies.</td><td>Show the acknowledged counts and issues together. Zero extracted stats and zero saved followers or handles have distinct messages. An error or cancellation without acknowledgement proves no rollback.</td><td><a href="evidence/2026-12-03-phase-5.html#owners">Delivery and rejection</a></td></tr>
+<tr><td>Export or brief</td><td>These settle inline. Cancelling the destination picker leaves prior results alone. A successful brief opens its sheet and clears its matching failure.</td><td>Generate the report from the selection and time captured before the picker. Show the filename or write error. A missing brief reports its requested format.</td><td><a href="evidence/2026-12-03-phase-5.html#owners">File and brief checks</a></td></tr>
+<tr><td>Dismiss or submit again</td><td>Only the displayed reported ID can be dismissed. An admitted replacement supersedes its matching result.</td><td>Remove presentation data only. Dismissal never retries a write or releases pending work.</td><td><a href="evidence/2026-12-03-phase-5.html#controls">Rendered dismissal</a> and <a href="evidence/2026-12-03-phase-5.html#owners">stale dismissal</a></td></tr>
+<tr><td>Navigate or reopen</td><td>Retire local presentation. Even a return to the same topic with no entry gets a new owner.</td><td>Submitted work and catalog reads may finish. Weak delivery can reach only the original owner. No automatic replay, durable receipt history or cross-window exclusion.</td><td><a href="evidence/2026-12-03-phase-5.html#departure">Window navigation</a></td></tr>
 </tbody></table></div>
-<h2>Evidence and limits</h2>
-<p>SM-F04 is open. Existing checks concern counts and targets. They do not exercise changing tabs while a completion is pending.</p>
-<p><a href="../../../tests/CatalogMutationTests.swift#L3012">testStatSyncCommittedCounts</a> · <a href="../../../tests/unit/DashboardCohortTests.swift#L126">testDashboardFollowerTargets</a></p>
-<p><a href="evidence/2026-12-03.html#sm-007">Execution record</a> distinguishes executed checks from source-only edges.</p>
-<h3><a href="../../audits/state-machines/index.html#sm-f04">SM-F04</a> · Dashboard feedback follows the visible tab instead of the submitted work</h3>
-<p>Start Sync Stats on one platform and switch tabs before completion. The task saves against captured targets, then sets an unqualified count or error in the shared header of the newly visible platform. The same fields serve followers, resolution and tracking. Overlapping completions can replace another result or combine unrelated success and error text. The demonstrated issue is attribution in presentation.</p>
-<p><strong>Proposed change</strong> Keep each receipt with the submitted topic, platform, scope and action identity. Display it with that context or restrict it to the matching slice. Preserve a legitimate partial success and its warning together. Keep durable reconciliation independent of presentation.</p>
-<p><strong>Distinguishing check</strong> Hold a stats job and a comment job. Switch platform and scope, release in both orders and inspect the header. Repeat after returning to the same slice. Assert exact targets, separate outcomes and no loss of a partial warning.</p>
-<p>Related contracts · <a href="sm-008.html#sm-008">SM-008 · Dashboard analysis and comment admission</a> · <a href="sm-013.html#sm-013">SM-013 · Opportunity keywords</a></p>
+<h2>Other owners on this dashboard</h2>
+<p><a href="sm-008.html#sm-008">SM-008</a> supplies pending comments, their count and issues, and the independent analysis progress, Stop and summary. The panel projects those values directly. <a href="sm-004.html#sm-004">SM-004</a> owns favorite changes across visits. Both dashboard stars supply the submitted context. The window and inspector render the same post receipt, including any required reload. <a href="sm-013.html#sm-013">Opportunity keywords</a> retain their own editor.</p>
+<h2>Finding and evidence</h2>
+<p><strong>SM-F04 is verified for the documented cases.</strong></p>
+<p>The <a href="evidence/2026-12-03.html#sm-007">baseline trace</a> found shared strings that could mix unrelated results. The <a href="evidence/2026-12-03-phase-5.html">phase 5 record</a> gives the reproduction, executed checks and limits. Earlier checks for <a href="../../../tests/CatalogMutationTests.swift">stat counts</a> and <a href="../../../tests/unit/DashboardCohortTests.swift">follower targets</a> still apply.</p>
 </section>
 </main></body></html>
