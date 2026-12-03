@@ -1,6 +1,6 @@
 # Value object registry
 
-This registry records validated values examined in the functional programming audit. The entries cover playlist links, YouTube channel destinations, catalog observation scopes, refresh intervals, creator concentration, engagement measurements, view changes and breakout rates. A covered entry has passing construction and reconstruction checks through its consumer. The TikTok listing response and database playlist row carry fields derived from the playlist link.
+This registry records validated values examined in the functional programming audit. The entries cover playlist links, YouTube channel destinations, catalog observation scopes, refresh intervals, creator concentration, engagement measurements, view changes, breakout rates and views per follower. A covered entry has passing construction and reconstruction checks through its consumer. The TikTok listing response and database playlist row carry fields derived from the playlist link.
 
 | ID | Value | Status |
 | --- | --- | --- |
@@ -9,9 +9,10 @@ This registry records validated values examined in the functional programming au
 | VO-CATALOG-001 | [SessionDataScope](../../mac/Catalog/ResearchSession.swift#L8) | Covered |
 | VO-CATALOG-002 | [AutoRefreshSchedule](../../mac/Catalog/BatchRefreshView.swift#L34) | Covered |
 | VO-CATALOG-003 | [CreatorConcentration](../../mac/Catalog/AnalyticsCore.swift#L127) | Covered |
-| VO-CATALOG-004 | [EngagementMetrics](../../mac/Catalog/DomainTypes.swift#L285) | Covered |
-| VO-CATALOG-005 | [ViewMomentum](../../mac/Catalog/DomainTypes.swift#L361) | Covered |
+| VO-CATALOG-004 | [EngagementMetrics](../../mac/Catalog/DomainTypes.swift#L307) | Covered |
+| VO-CATALOG-005 | [ViewMomentum](../../mac/Catalog/DomainTypes.swift#L383) | Covered |
 | VO-CATALOG-006 | [BreakoutRate](../../mac/Catalog/BreakoutRate.swift) | Covered |
+| VO-CATALOG-007 | [ViewsPerFollower](../../mac/Catalog/DomainTypes.swift#L284) | Covered |
 
 ## VO-PLAYLIST-001 · PlaylistLink
 
@@ -76,3 +77,11 @@ If an older payload omits the current total, its delta can establish a change on
 ## VO-CATALOG-006 · BreakoutRate
 
 The detector constructs this ratio from nonnegative likes and positive views measured together. For a creator it sums each side over the same eligible posts. Equality and order compare cross products, so 5/100 and 10/200 compare equal. The detector tests inclusive median lift and the strict upper fence with exact weighted sums before converting accepted values for presentation. The ratio has no stored representation. [Boundary, generated and consumer checks](../../tests/unit/CreatorEvidenceTests.swift)
+
+The same paired ratio now orders like rates in the two Explorers. An organic hit requires at least 30 likes per thousand views. The low engagement check requires strictly fewer than five per thousand and retains its existing view count and ad conditions. Missing pairs sort after measured zero. [Threshold and ordering checks](../../tests/unit/CatalogDecisionTests.swift#L202)
+
+## VO-CATALOG-007 · ViewsPerFollower
+
+The library combines nonnegative post views with a positive audience count for the same platform and handle. A missing count, placeholder owner or zero denominator supplies no ratio. Measured zero views give a real ratio of zero. The dashboard uses the selected source for estimates. Tracked account counts still take precedence.
+
+Equality and ordering compare fractions, so 10 views per two followers ties five views per one follower. The original follower count remains available for the label. Both cross products and the inclusive fivefold threshold fit in Int128 for every pair of nonnegative native counts. Dashboard, Explorer and pipeline ordering retain their own tie rules. Badges and the deterministic outreach draft use the exact threshold. Display and the optional model prompt receive rounded numeric values. The ratio is rebuilt from catalog evidence on each read and has no stored representation. [Ranking and outreach checks](../../tests/unit/CatalogDecisionTests.swift#L156)

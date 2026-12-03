@@ -1,9 +1,17 @@
 import Foundation
 
-/// Keep the observed ratio exact until both breakout thresholds have been decided.
+/// Compare paired likes and views exactly for ranking and threshold decisions.
 struct BreakoutRate: Comparable, Sendable {
     let likes: UInt128
     private let views: UInt128
+
+    static let organicHitThreshold = Self(perThousand: 30)
+    static let lowEngagementThreshold = Self(perThousand: 5)
+
+    private init(perThousand: UInt8) {
+        likes = UInt128(perThousand)
+        views = 1000
+    }
 
     init?(likes: Int128, views: Int128) {
         guard likes >= 0, views > 0 else { return nil }

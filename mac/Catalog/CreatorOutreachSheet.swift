@@ -116,8 +116,8 @@ struct CreatorOutreachSheet: View {
                 if let best = evidence.post?.title {
                     SwissTag("Top: \(String(best.prefix(34)))")
                 }
-                if let ratio = evidence.post?.ratio, ratio >= Library.punchAboveWeightThreshold {
-                    SwissTag("\(ratio.formatted(.number.precision(.fractionLength(1))))× V÷Fol", tone: .accent)
+                if let reach = evidence.post?.reach, reach.qualifies {
+                    SwissTag("\(reach.ratio.formatted(.number.precision(.fractionLength(1))))× V÷Fol", tone: .accent)
                 }
                 if let hook = evidence.post?.hook {
                     SwissTag(hook, tone: .ink)

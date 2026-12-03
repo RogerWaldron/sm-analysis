@@ -174,19 +174,14 @@ struct Library: Decodable, Sendable {
         trackingByAccount[AccountKey(platform: platform, handle: handle)] ?? (false, false)
     }
 
-    static let punchAboveWeightThreshold: Double = 5.0
-
     func followerCount(platform: Platform, handle: CreatorHandle, in scope: SessionDataScope? = nil) -> Int? {
         guard !handle.isPlaceholder else { return nil }
         let account = AccountKey(platform: platform, handle: handle)
         return followersByAccount[account] ?? estimates[EstimateKey(account: account, scope: scope)]
     }
 
-    func punchAboveWeight(views: Int?, platform: Platform, handle: CreatorHandle, in scope: SessionDataScope? = nil) -> (ratio: Double, followers: Int)? {
-        guard let views, views >= 0,
-              let followers = followerCount(platform: platform, handle: handle, in: scope),
-              followers > 0 else { return nil }
-        return (Double(views) / Double(followers), followers)
+    func punchAboveWeight(views: Int?, platform: Platform, handle: CreatorHandle, in scope: SessionDataScope? = nil) -> ViewsPerFollower? {
+        ViewsPerFollower(views: views, followers: followerCount(platform: platform, handle: handle, in: scope))
     }
 
     func needsStats(_ video: Video, in scope: SessionDataScope? = nil) -> Bool {
@@ -807,6 +802,14 @@ struct Video: Decodable, Identifiable, Sendable {
     var sessionBadgeLabel: String { session.badgeLabel }
 
     var views: Int? { latestTotals?.views?.value ?? metrics.views }
+    // Visit the current measurement last so it wins a same-time correction in either chart.
+    func forEachViewMeasurement(_ observe: (Int, Double) -> Void) {
+        for snapshot in snapshots ?? [] {
+            if let views = snapshot.views, views >= 0 { observe(views, snapshot.checkedAt) }
+        }
+        if let views { observe(views, viewMeasurementTime) }
+    }
+
     var viewMeasurementTime: Double { latestTotals?.views?.checkedAt ?? checkedAt }
     var likes: Int? { latestTotals?.likes?.value ?? metrics.likes }
     var comments: Int? { latestTotals?.comments?.value ?? metrics.comments }

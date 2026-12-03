@@ -18,7 +18,8 @@ struct OutreachEvidence: Equatable, Sendable {
     struct FeaturedPost: Equatable, Sendable {
         let title: String?
         let views: Int
-        let ratio: Double?
+        let reach: ViewsPerFollower?
+        var ratio: Double? { reach?.ratio }
         let hook: String?
     }
 
@@ -46,7 +47,7 @@ struct OutreachEvidence: Equatable, Sendable {
             platform = video.platform
             let hook = video.resolvedHookType
             post = FeaturedPost(title: video.postKey.observedCaption(video.title), views: views,
-                                ratio: library.punchAboveWeight(views: views, platform: video.platform, handle: video.handle)?.ratio,
+                                reach: library.punchAboveWeight(views: views, platform: video.platform, handle: video.handle),
                                 hook: hook?.lowercased() == "other" ? nil : hook)
         } else {
             let account = creator.accounts.first { !$0.handle.isPlaceholder } ?? creator.primaryAccount
@@ -102,8 +103,8 @@ enum CreatorOutreachDrafter {
             return "\(title) (\(SwissNumber.compact(post.views)) views)"
         }
         let hookNote = evidence.post?.hook.map { " Your \($0.lowercased()) opening hook stood out right away." } ?? ""
-        let ratioNote = evidence.post?.ratio.flatMap {
-            $0 >= Library.punchAboveWeightThreshold ? " Getting \($0.formatted(.number.precision(.fractionLength(1))))× your audience size on that post is seriously impressive." : nil
+        let ratioNote = evidence.post?.reach.flatMap {
+            $0.qualifies ? " Getting \($0.ratio.formatted(.number.precision(.fractionLength(1))))× your audience size on that post is seriously impressive." : nil
         } ?? ""
         let subject: String
         let message: String

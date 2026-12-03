@@ -1,5 +1,44 @@
 import Foundation
 
+/// One render shares the scoped topic and ranking windows. Export takes its own snapshot on demand.
+struct DashboardTopic {
+    let videos: [Video]
+    let platformVideos: [Video]
+    let windows: [RankingWindow: WindowPartition]
+    let combined: WindowPartition
+    let cohort: DashboardCohort
+
+    init(selection: DashboardVideoSelection, library: Library, scope: SessionDataScope, now: Date) {
+        videos = selection.topicVideos(in: library, scope: scope)
+        let posts = videos.filter { $0.platform == selection.platform }
+        platformVideos = posts
+        let partitions = Dictionary(uniqueKeysWithValues: RankingWindow.allCases.filter {
+            $0.platform == selection.platform
+        }.map { window in
+            (window, library.windowPartition(forTerm: selection.term, window: window, videos: posts, scope: scope))
+        })
+        windows = partitions
+        combined = (partitions[.youtubeShorts] ?? .empty).combined(with: partitions[.youtubeLong] ?? .empty)
+        let split = selection.window.map { partitions[$0] ?? .empty } ?? combined
+        cohort = DashboardCohort(selection: selection, split: split, library: library, scope: scope, now: now)
+    }
+
+    enum EmptyReason: Equatable {
+        case noPlatformVideos, noListedVideos, noFavorites
+        case recency(dated: Int, total: Int)
+    }
+
+    var emptyReason: EmptyReason? {
+        guard cohort.videos.isEmpty else { return nil }
+        guard !platformVideos.isEmpty else { return .noPlatformVideos }
+        let listed = cohort.split.listedVideos(favoritesOnly: cohort.selection.favoritesOnly)
+        guard !listed.isEmpty else {
+            return cohort.selection.favoritesOnly ? .noFavorites : .noListedVideos
+        }
+        return .recency(dated: listed.count { $0.publishedAt != nil }, total: listed.count)
+    }
+}
+
 struct DashboardCohort {
     let selection: DashboardVideoSelection
     let library: Library
@@ -40,10 +79,9 @@ struct DashboardCohort {
         let sorted: [DerivedTopicCreator] = switch selection.sort {
         case .punchAboveWeight:
             derived.sorted { lhs, rhs in
-                let lRatio = library.punchAboveWeight(views: lhs.bestViews, platform: lhs.platform, handle: lhs.handle, in: scope)?.ratio ?? -1
-                let rRatio = library.punchAboveWeight(views: rhs.bestViews, platform: rhs.platform, handle: rhs.handle, in: scope)?.ratio ?? -1
-                if lRatio != rRatio { return lRatio > rRatio }
-                return (lhs.totalViews ?? -1) > (rhs.totalViews ?? -1)
+                let lRatio = library.punchAboveWeight(views: lhs.bestViews, platform: lhs.platform, handle: lhs.handle, in: scope)
+                let rRatio = library.punchAboveWeight(views: rhs.bestViews, platform: rhs.platform, handle: rhs.handle, in: scope)
+                return AnalyticsCore.descending(lRatio, rRatio, tie: (lhs.totalViews ?? -1) > (rhs.totalViews ?? -1))
             }
         case .totalViews:
             derived.sorted { lhs, rhs in

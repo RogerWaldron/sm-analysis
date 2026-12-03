@@ -281,6 +281,28 @@ enum SessionContext: Hashable, Sendable {
     }
 }
 
+struct ViewsPerFollower: Comparable, Sendable {
+    private let views: Int
+    let followers: Int
+
+    init?(views: Int?, followers: Int?) {
+        guard let views, views >= 0, let followers, followers > 0 else { return nil }
+        self.views = views
+        self.followers = followers
+    }
+
+    var ratio: Double { Double(views) / Double(followers) }
+    var qualifies: Bool { Int128(views) >= 5 * Int128(followers) }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        Int128(lhs.views) * Int128(rhs.followers) == Int128(rhs.views) * Int128(lhs.followers)
+    }
+
+    static func < (lhs: Self, rhs: Self) -> Bool {
+        Int128(lhs.views) * Int128(rhs.followers) < Int128(rhs.views) * Int128(lhs.followers)
+    }
+}
+
 /// Shared engagement counts and derived ratio math across Video, NichePost, and outlier analysis.
 struct EngagementMetrics: Hashable, Sendable {
     let views: Int?
@@ -449,10 +471,8 @@ enum ContentClassifier {
         adOverride: AdOverrideState
     ) -> Bool {
         guard !isConfirmedAd, adOverride == .auto else { return false }
-        if let views = metrics.views, views >= 100_000, let rate = metrics.likeRate, rate < 0.005 {
-            return true
-        }
-        return false
+        guard let views = metrics.views, views >= 100_000, let rate = BreakoutRate(metrics) else { return false }
+        return rate < .lowEngagementThreshold
     }
 
     static func isLikelyAd(adOverride: AdOverrideState, isConfirmedAd: Bool) -> Bool {

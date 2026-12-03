@@ -73,9 +73,16 @@ private enum TrafficSeries: String, CaseIterable {
     case shorts = "YouTube Shorts"
     case longForm = "YouTube Long-Form"
 
-    init(video: Video) {
-        if video.platform == .tiktok { self = .tiktok }
-        else { self = video.isYouTubeShort ? .shorts : .longForm }
+    init(video: Video, normalizedTerm: String?) {
+        guard video.platform == .youtube else { self = .tiktok; return }
+        // A post may be ranked in both windows. Count it once, using metadata to break ambiguity.
+        let memberships = video.windowMemberships.filter {
+            $0.window.platform == .youtube && AnalyticsCore.normalizedTerm($0.term) == normalizedTerm
+        }
+        let active = memberships.filter { $0.status != .dropped }
+        let windows = Set((active.isEmpty ? memberships : active).map(\.window))
+        let window = windows.count == 1 ? windows.first : video.rankingWindow
+        self = window == .youtubeShorts ? .shorts : .longForm
     }
 
     var platform: Platform { self == .tiktok ? .tiktok : .youtube }
@@ -93,8 +100,9 @@ struct TrafficChartSample {
     let matchedLimit: Int?
     let availablePlatforms: Set<Platform>
 
-    init(videos: [Video], shortFormOnly: Bool, matchTopN: Bool) {
-        let grouped = Dictionary(grouping: videos, by: TrafficSeries.init(video:))
+    init(videos: [Video], term: String? = nil, shortFormOnly: Bool, matchTopN: Bool) {
+        let key = term.map(AnalyticsCore.normalizedTerm)
+        let grouped = Dictionary(grouping: videos) { TrafficSeries(video: $0, normalizedTerm: key) }
         availablePlatforms = Set(grouped.keys.map(\.platform))
         let series = TrafficSeries.allCases.filter { !shortFormOnly || $0 != .longForm }
         let measuredCounts = series.map { key in
@@ -117,11 +125,20 @@ struct TrafficChartSample {
 
     func summaries(now: Date) -> [TrafficSeriesSummary] {
         buckets.map { bucket in
-            let measured = bucket.videos.filter { $0.views != nil }
-            let views = measured.compactMap(\.views)
-            let organic = measured.filter { !$0.isLikelyAd }
-            let organicViews = organic.compactMap(\.views).reduce(0.0) { $0 + Double($1) }
-            let sponsoredViews = measured.filter(\.isLikelyAd).compactMap(\.views).reduce(0.0) { $0 + Double($1) }
+            var views: [Int] = []
+            var organicCount = 0
+            var organicViews: Int128 = 0
+            var sponsoredViews: Int128 = 0
+            for video in bucket.videos {
+                guard let count = video.views else { continue }
+                views.append(count)
+                if video.isLikelyAd {
+                    sponsoredViews += Int128(count)
+                } else {
+                    organicViews += Int128(count)
+                    organicCount += 1
+                }
+            }
             let velocities = bucket.videos.compactMap { AnalyticsCore.effectiveViewsPerDay(for: $0, now: now) }
             return TrafficSeriesSummary(
                 id: bucket.series.rawValue,
@@ -131,13 +148,13 @@ struct TrafficChartSample {
                 totalCount: bucket.totalCount,
                 sampledCount: views.count,
                 medianViews: AnalyticsCore.median(views) ?? 0,
-                totalViews: organicViews + sponsoredViews,
-                organicViews: organicViews,
-                sponsoredViews: sponsoredViews,
+                totalViews: Double(organicViews + sponsoredViews),
+                organicViews: Double(organicViews),
+                sponsoredViews: Double(sponsoredViews),
                 velocityCount: velocities.count,
                 medianVelocity: AnalyticsCore.median(velocities, includingZero: true) ?? 0,
                 maxViews: Double(views.max() ?? 0),
-                organicCount: organic.count
+                organicCount: organicCount
             )
         }
     }
@@ -188,9 +205,9 @@ struct TrafficChartSample {
                 return (bucket.series, month, views)
             }
         }
-        var totals: [TrafficSeries: [Date: (views: Double, count: Int)]] = [:]
+        var totals: [TrafficSeries: [Date: (views: Int128, count: Int)]] = [:]
         func add(_ views: Int, series: TrafficSeries, date: Date) {
-            totals[series, default: [:]][date, default: (0, 0)].views += Double(views)
+            totals[series, default: [:]][date, default: (0, 0)].views += Int128(views)
             totals[series, default: [:]][date, default: (0, 0)].count += 1
         }
         let usePublish = published.count >= 3
@@ -200,16 +217,10 @@ struct TrafficChartSample {
             for bucket in buckets {
                 for video in bucket.videos {
                     var latestByDay: [Date: (time: Double, views: Int)] = [:]
-                    func observe(_ views: Int?, at time: Double) {
-                        guard let views, views >= 0, let day = bucketStart(time, unit: .day) else { return }
+                    video.forEachViewMeasurement { views, time in
+                        guard let day = bucketStart(time, unit: .day) else { return }
                         if let previous = latestByDay[day], previous.time > time { return }
                         latestByDay[day] = (time, views)
-                    }
-                    for snapshot in video.snapshots ?? [] { observe(snapshot.views, at: snapshot.checkedAt) }
-                    if let latest = video.latestTotals?.views {
-                        observe(latest.value, at: latest.checkedAt)
-                    } else {
-                        observe(video.metrics.views, at: video.checkedAt)
                     }
                     for (day, last) in latestByDay { add(last.views, series: bucket.series, date: day) }
                 }
@@ -218,7 +229,7 @@ struct TrafficChartSample {
         let points = totals.flatMap { series, dates in
             dates.map { date, total in
                 TrendPoint(id: "\(series.rawValue):\(date.timeIntervalSince1970)", series: series.rawValue,
-                           date: date, totalViews: total.views, videoCount: total.count)
+                           date: date, totalViews: Double(total.views), videoCount: total.count)
             }
         }.sorted { ($0.date, $0.series) < ($1.date, $1.series) }
         return (points, usePublish)
@@ -242,7 +253,7 @@ struct PlatformTrafficChartCard: View {
     @State private var matchTopN = true
 
     var sample: TrafficChartSample {
-        TrafficChartSample(videos: allTermVideos, shortFormOnly: formatScope == .shortFormOnly, matchTopN: matchTopN)
+        TrafficChartSample(videos: allTermVideos, term: term, shortFormOnly: formatScope == .shortFormOnly, matchTopN: matchTopN)
     }
 
     static func compareBars(_ summaries: [TrafficSeriesSummary], metric: TrafficCompareMetric) -> [PlatformMetricBar] {

@@ -121,21 +121,14 @@ struct DashboardVideoSelection {
             sorted = AnalyticsCore.rankedByVelocity(videos, now: now)
         case .punchAboveWeight:
             sorted = videos.sorted { lhs, rhs in
-                let lRatio = library.punchAboveWeight(views: lhs.views, platform: lhs.platform, handle: lhs.handle, in: scope)?.ratio ?? -1
-                let rRatio = library.punchAboveWeight(views: rhs.views, platform: rhs.platform, handle: rhs.handle, in: scope)?.ratio ?? -1
-                if lRatio != rRatio { return lRatio > rRatio }
-                return Video.byViewsThenKey(lhs, rhs)
+                let lRatio = library.punchAboveWeight(views: lhs.views, platform: lhs.platform, handle: lhs.handle, in: scope)
+                let rRatio = library.punchAboveWeight(views: rhs.views, platform: rhs.platform, handle: rhs.handle, in: scope)
+                return AnalyticsCore.descending(lRatio, rRatio, tie: Video.byViewsThenKey(lhs, rhs))
             }
         case .newest:
             sorted = videos.sorted { lhs, rhs in
-                switch (lhs.publishedAt, rhs.publishedAt) {
-                case let (left?, right?) where left != right: return left > right
-                case (.some, .none): return true
-                case (.none, .some): return false
-                default: break
-                }
-                if lhs.checkedAt != rhs.checkedAt { return lhs.checkedAt > rhs.checkedAt }
-                return Video.byViewsThenKey(lhs, rhs)
+                AnalyticsCore.descending(lhs.publishedAt, rhs.publishedAt,
+                    tie: lhs.checkedAt == rhs.checkedAt ? Video.byViewsThenKey(lhs, rhs) : lhs.checkedAt > rhs.checkedAt)
             }
         case .totalViews:
             sorted = videos.sorted(by: Video.byViewsThenKey)
@@ -185,18 +178,14 @@ struct DashboardBriefCandidates {
     private let now: Date
     let videos: [RankingWindow: [Video]]
 
-    init(platform: Platform, selection: DashboardVideoSelection, library: Library, topicVideos: [Video], scope: SessionDataScope, now: Date) {
-        self.platform = platform
-        self.selection = selection
-        self.library = library
-        self.scope = scope
-        self.now = now
-        var byWindow: [RankingWindow: [Video]] = [:]
-        for window in RankingWindow.allCases where window.platform == platform {
-            let split = library.windowPartition(forTerm: selection.term, window: window, videos: topicVideos, scope: scope)
-            byWindow[window] = selection.videos(in: split, now: now)
-        }
-        videos = byWindow
+    init(topic: DashboardTopic) {
+        let cohort = topic.cohort
+        platform = cohort.selection.platform
+        selection = cohort.selection
+        library = cohort.library
+        scope = cohort.scope
+        now = cohort.now
+        videos = topic.windows.mapValues { cohort.selection.videos(in: $0, now: cohort.now) }
     }
 
     private struct RankedPost {
@@ -367,14 +356,6 @@ struct SearchTermDashboardView: View {
         video.matchesTerm(term, in: scope)
     }
 
-    private var allTermVideos: [Video] {
-        videoSelection.topicVideos(in: library, scope: dataScope)
-    }
-
-    private var platformVideos: [Video] {
-        allTermVideos.filter { $0.platform == platformFilter }
-    }
-
     private var activeRankingWindow: RankingWindow? {
         switch platformFilter {
         case .tiktok: .tiktok
@@ -385,10 +366,6 @@ struct SearchTermDashboardView: View {
             case .all: nil
             }
         }
-    }
-
-    private func partition(_ window: RankingWindow, videos: [Video]) -> WindowPartition {
-        library.windowPartition(forTerm: term, window: window, videos: videos, scope: dataScope)
     }
 
     private var videoSelection: DashboardVideoSelection {
@@ -405,7 +382,9 @@ struct SearchTermDashboardView: View {
 
     var body: some View {
         let now = Date()
-        let cohort = DashboardCohort(selection: videoSelection, library: library, scope: dataScope, now: now)
+        let topic = DashboardTopic(selection: videoSelection, library: library, scope: dataScope, now: now)
+        let cohort = topic.cohort
+        let suggestions = savedSuggestions
         let split = cohort.split
         let coverage = DashboardCreatorCoverage(videos: cohort.videos, platform: platformFilter, library: library, scope: dataScope)
         let ads = cohort.videos.filter(\.isLikelyAd)
@@ -422,13 +401,13 @@ struct SearchTermDashboardView: View {
                 includeAllAccountsOption: true, requestedScope: dashboardEntry?.scope, matching: matchesTopic
             )
             SwissHairline()
-            headerBar(adCount: ads.count, now: now)
+            headerBar(topic: topic, adCount: ads.count)
             SwissHairline()
             ScrollView {
                 VStack(alignment: .leading, spacing: 28) {
                     PlatformTrafficChartCard(
                         term: term,
-                        allTermVideos: allTermVideos,
+                        allTermVideos: topic.videos,
                         now: now,
                         selectedPlatform: $platformFilter,
                         selectedYouTubeTab: $youtubeFormatTab,
@@ -437,28 +416,14 @@ struct SearchTermDashboardView: View {
                         }
                     )
 
-                    if !platformVideos.isEmpty {
-                        dashboardFilterBar(split: split, cohort: cohort, missingFollowers: coverage.missingFollowers)
+                    if !topic.platformVideos.isEmpty {
+                        dashboardFilterBar(topic: topic, missingFollowers: coverage.missingFollowers)
                     }
 
                     kpiRow(cohort: cohort, coverage: coverage, adCount: ads.count)
 
-                    if cohort.videos.isEmpty && savedSuggestions.isEmpty {
-                        VStack(alignment: .leading, spacing: 10) {
-                            SwissKicker("NO DATA")
-                            Text("No saved \(platformFilter.rawValue) research for \"\(term)\"")
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(SwissColor.ink)
-                            Text("Scrape \(platformFilter.rawValue) in Niche Explorer or switch platforms above.")
-                                .font(SwissFont.body)
-                                .foregroundStyle(SwissColor.inkSecondary)
-                            Button("Open in Niche Explorer") {
-                                onOpenNicheExplorer(term, platformFilter)
-                            }
-                            .buttonStyle(SwissPrimaryButtonStyle())
-                            .padding(.top, 4)
-                        }
-                        .padding(.vertical, 28)
+                    if let reason = topic.emptyReason {
+                        emptyVideos(reason)
                     } else {
                         if !cohort.ranked.isEmpty {
                             topVideosSection(cohort: cohort, split: split)
@@ -476,9 +441,9 @@ struct SearchTermDashboardView: View {
                         if !ads.isEmpty {
                             adsHighlightSection(adVideos: ads, now: now)
                         }
-                        if !hashtags.isEmpty || !savedSuggestions.isEmpty {
-                            tagsAndSuggestionsSection(organicHashtags: hashtags)
-                        }
+                    }
+                    if !hashtags.isEmpty || !suggestions.isEmpty {
+                        tagsAndSuggestionsSection(organicHashtags: hashtags, savedSuggestions: suggestions)
                     }
                     if let add = onAddOpportunityKeyword {
                         OpportunityTriggerEditor(term: term, keywords: customKeywordsForTerm, add: add, remove: onRemoveOpportunityKeyword)
@@ -593,9 +558,33 @@ struct SearchTermDashboardView: View {
         .background(SwissColor.surface)
     }
 
-    private func headerBar(adCount: Int, now: Date) -> some View {
-        let ttCount = allTermVideos.filter { $0.platform == .tiktok }.count
-        let ytCount = allTermVideos.filter { $0.platform == .youtube }.count
+    private func emptyVideos(_ reason: DashboardTopic.EmptyReason) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            SwissKicker("No matching videos")
+            switch reason {
+            case .noPlatformVideos:
+                Text("No saved \(platformFilter.displayName) videos for this topic and data source.")
+                Button("Open in Niche Explorer") { onOpenNicheExplorer(term, platformFilter) }
+                    .buttonStyle(SwissPrimaryButtonStyle())
+            case .noListedVideos:
+                Text("No videos in the \(videoSelection.sliceLabel) Top 50. Check Favorites for dropped posts or switch the selection above.")
+            case .noFavorites:
+                Text("No favorites are listed for \(videoSelection.sliceLabel).")
+                Button("Turn off Favorites") { favoritesOnly = false }
+                    .buttonStyle(SwissOutlineButtonStyle())
+            case let .recency(dated, total):
+                Text("No videos published within \(recencyFilter.rawValue). \(dated) of \(total) listed videos have publish dates.")
+                Button("Show all dates") { recencyFilter = .allTime }
+                    .buttonStyle(SwissOutlineButtonStyle())
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 28)
+    }
+
+    private func headerBar(topic: DashboardTopic, adCount: Int) -> some View {
+        let ttCount = topic.videos.count { $0.platform == .tiktok }
+        let ytCount = topic.videos.count { $0.platform == .youtube }
         let kickerText = isArchived ? "Archived Dashboard" : (isSavedNiche ? "Niche Dashboard" : "Research Dashboard")
 
         return VStack(alignment: .leading, spacing: 14) {
@@ -631,7 +620,7 @@ struct SearchTermDashboardView: View {
                             .buttonStyle(SwissPrimaryButtonStyle())
                     }
 
-                    briefActionControl(now: now)
+                    briefActionControl(DashboardBriefCandidates(topic: topic))
 
                     Button("Explore") {
                         onOpenNicheExplorer(term, platformFilter)
@@ -716,9 +705,7 @@ struct SearchTermDashboardView: View {
     }
 
     @ViewBuilder
-    private func briefActionControl(now: Date) -> some View {
-        let candidates = DashboardBriefCandidates(platform: platformFilter, selection: videoSelection, library: library,
-                                                  topicVideos: platformVideos, scope: dataScope, now: now)
+    private func briefActionControl(_ candidates: DashboardBriefCandidates) -> some View {
         if platformFilter == .youtube {
             let longCount = candidates.videos[.youtubeLong]?.count ?? 0
             let shortCount = candidates.videos[.youtubeShorts]?.count ?? 0
@@ -756,18 +743,12 @@ struct SearchTermDashboardView: View {
         }
     }
 
-    private var unresolvedYouTubeVideos: [Video] {
-        platformVideos.filter { $0.handle.isPlaceholder }
-    }
-
-    private func dashboardFilterBar(split: WindowPartition, cohort: DashboardCohort, missingFollowers: [CreatorHandle]) -> some View {
-        let unresolved = platformFilter == .youtube ? unresolvedYouTubeVideos : []
-        let videos = platformVideos
-        let shorts = platformFilter == .youtube ? partition(.youtubeShorts, videos: videos) : .empty
-        let long = platformFilter == .youtube ? partition(.youtubeLong, videos: videos) : .empty
-        let combined = shorts.combined(with: long)
-        let candidates = split.listedVideos(favoritesOnly: favoritesOnly)
-        let datedCount = candidates.filter { $0.publishedAt != nil }.count
+    private func dashboardFilterBar(topic: DashboardTopic, missingFollowers: [CreatorHandle]) -> some View {
+        let unresolved = platformFilter == .youtube ? topic.platformVideos.filter { $0.handle.isPlaceholder } : []
+        let split = topic.cohort.split
+        let shorts = topic.windows[.youtubeShorts] ?? .empty
+        let long = topic.windows[.youtubeLong] ?? .empty
+        let combined = topic.combined
 
         return VStack(alignment: .leading, spacing: 8) {
             SwissFlowLayout(horizontalSpacing: 14, verticalSpacing: 8) {
@@ -842,12 +823,6 @@ struct SearchTermDashboardView: View {
                     .buttonStyle(SwissPrimaryButtonStyle(useAccent: true, compact: true))
                     .disabled(resolvingCreators)
                 }
-            }
-
-            if recencyFilter != .allTime && cohort.videos.isEmpty {
-                Text("No videos published within \(recencyFilter.rawValue) (\(datedCount)/\(candidates.count) have publish dates). Switch to All or re-scrape.")
-                    .font(SwissFont.micro)
-                    .foregroundStyle(SwissColor.caution)
             }
         }
     }
@@ -1056,7 +1031,7 @@ struct SearchTermDashboardView: View {
                                     let pct = video.viewsDeltaPercent.map { " +\(($0 * 100).formatted(.number.precision(.fractionLength(0))))%" } ?? ""
                                     SwissTag("+\(SwissNumber.compact(delta))\(pct)", tone: .positive)
                                 }
-                                if let paw, paw.ratio < Library.punchAboveWeightThreshold {
+                                if let paw, !paw.qualifies {
                                     Text("\(SwissNumber.compact(paw.followers)) \(video.platform.followerUnitShort)")
                                         .font(SwissFont.microTabular)
                                         .foregroundStyle(SwissColor.inkTertiary)
@@ -1096,7 +1071,7 @@ struct SearchTermDashboardView: View {
                         .frame(width: 68, alignment: .trailing)
 
                         Group {
-                            if let paw, paw.ratio >= Library.punchAboveWeightThreshold {
+                            if let paw, paw.qualifies {
                                 Text("\(paw.ratio.formatted(.number.precision(.fractionLength(1))))×")
                                     .font(SwissFont.tabularStrong)
                                     .foregroundStyle(SwissColor.caution)
@@ -1229,7 +1204,7 @@ struct SearchTermDashboardView: View {
                                     .font(SwissFont.tabularStrong)
                                     .foregroundStyle(SwissColor.accent)
                                     .help(creator.outlierDetailTooltip ?? best.detailText)
-                            } else if let paw, paw.ratio >= Library.punchAboveWeightThreshold {
+                            } else if let paw, paw.qualifies {
                                 Text("\(paw.ratio.formatted(.number.precision(.fractionLength(1))))× fol")
                                     .font(SwissFont.tabularStrong)
                                     .foregroundStyle(SwissColor.caution)
@@ -1336,7 +1311,7 @@ struct SearchTermDashboardView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func tagsAndSuggestionsSection(organicHashtags: [(tag: String, count: Int)]) -> some View {
+    private func tagsAndSuggestionsSection(organicHashtags: [(tag: String, count: Int)], savedSuggestions: [String]) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             SwissSectionHeader(
                 index: "06",

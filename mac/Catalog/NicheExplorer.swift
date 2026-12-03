@@ -114,7 +114,7 @@ struct NichePost: Identifiable, Equatable, Sendable {
     }
 
     var isOrganicHit: Bool {
-        !isLikelyAd && (likeRate ?? 0) >= 0.03
+        !isLikelyAd && BreakoutRate(metrics).map { $0 >= .organicHitThreshold } == true
     }
 
     var hasObservedCaption: Bool {
@@ -776,7 +776,7 @@ enum NicheAnalyzer {
         case .organic: organic
         case .sponsored: ads
         }
-        let rates = active.compactMap(\.likeRate).sorted()
+        let rates = active.compactMap(\.likeRate)
         let medianRate = AnalyticsCore.median(rates, includingZero: true)
 
         let organicTags = response.organicRelatedHashtags
@@ -893,10 +893,9 @@ struct NicheResultList {
             }
         case .punchAboveWeight:
             return filtered.sorted {
-                let lRatio = library.punchAboveWeight(views: $0.views, platform: $0.platform, handle: $0.handle)?.ratio ?? -1
-                let rRatio = library.punchAboveWeight(views: $1.views, platform: $1.platform, handle: $1.handle)?.ratio ?? -1
-                if lRatio != rRatio { return lRatio > rRatio }
-                return ($0.views ?? -1) > ($1.views ?? -1)
+                let lRatio = library.punchAboveWeight(views: $0.views, platform: $0.platform, handle: $0.handle)
+                let rRatio = library.punchAboveWeight(views: $1.views, platform: $1.platform, handle: $1.handle)
+                return AnalyticsCore.descending(lRatio, rRatio, tie: ($0.views ?? -1) > ($1.views ?? -1))
             }
         case .viewsPerDay:
             func vpd(_ post: NichePost) -> Double {
@@ -912,13 +911,11 @@ struct NicheResultList {
             }
         case .newest:
             return filtered.sorted {
-                let l = $0.publishedAt?.timeIntervalSince1970 ?? 0
-                let r = $1.publishedAt?.timeIntervalSince1970 ?? 0
-                if l != r { return l > r }
-                return ($0.views ?? -1) > ($1.views ?? -1)
+                AnalyticsCore.descending($0.publishedAt, $1.publishedAt, tie: ($0.views ?? -1) > ($1.views ?? -1))
             }
         case .views: return filtered.sorted { ($0.views ?? -1) > ($1.views ?? -1) }
-        case .likeRate: return filtered.sorted { ($0.likeRate ?? -1) > ($1.likeRate ?? -1) }
+        case .likeRate:
+            return filtered.sorted { AnalyticsCore.descending(BreakoutRate($0.metrics), BreakoutRate($1.metrics), tie: false) }
         case .likes: return filtered.sorted { ($0.likes ?? -1) > ($1.likes ?? -1) }
         case .shares: return filtered.sorted { ($0.shares ?? -1) > ($1.shares ?? -1) }
         }
@@ -2091,7 +2088,7 @@ struct NicheExplorerView: View {
     private func insightsPanel(_ response: NicheSearchResponse, outlierCount: Int, analysisState: AnalysisState) -> some View {
         let organicCount = response.organicPosts.count
         let adCount = response.sponsoredPosts.count
-        let organicRates = response.organicPosts.compactMap(\.likeRate).sorted()
+        let organicRates = response.organicPosts.compactMap(\.likeRate)
         let medianRate = AnalyticsCore.median(organicRates, includingZero: true)
 
         return VStack(alignment: .leading, spacing: 14) {
@@ -2375,7 +2372,7 @@ struct NicheExplorerView: View {
                                 .font(SwissFont.tabularStrong)
                                 .foregroundStyle(SwissColor.accent)
                                 .help(outlier?.signals.map(\.detailText).joined(separator: "\n") ?? best.detailText)
-                        } else if let paw, paw.ratio >= Library.punchAboveWeightThreshold {
+                        } else if let paw, paw.qualifies {
                             Text("\(paw.ratio.formatted(.number.precision(.fractionLength(1))))× fol")
                                 .font(SwissFont.tabularStrong)
                                 .foregroundStyle(SwissColor.caution)

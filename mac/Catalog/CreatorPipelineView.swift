@@ -5,7 +5,7 @@ struct CreatorPipelineSnapshot {
         let creator: Creator
         let videoCount: Int
         let audience: Int?
-        let bestRatio: Double?
+        let bestReach: ViewsPerFollower?
         var id: String { creator.id }
     }
 
@@ -37,16 +37,18 @@ struct CreatorPipelineSnapshot {
         rows = visible.map { creator in
             let videos = posts[creator.id] ?? []
             let best = videos.lazy.compactMap {
-                library.punchAboveWeight(views: $0.views, platform: $0.platform, handle: $0.handle)?.ratio
+                library.punchAboveWeight(views: $0.views, platform: $0.platform, handle: $0.handle)
             }.max()
             let audience = creator.accounts.compactMap {
                 library.followerCount(platform: $0.platform, handle: $0.handle)
             }.max()
-            return Row(creator: creator, videoCount: videos.count, audience: audience, bestRatio: best)
+            return Row(creator: creator, videoCount: videos.count, audience: audience, bestReach: best)
         }.sorted { lhs, rhs in
-            if lhs.bestRatio != rhs.bestRatio { return (lhs.bestRatio ?? -1) > (rhs.bestRatio ?? -1) }
-            let order = lhs.creator.displayName.localizedCaseInsensitiveCompare(rhs.creator.displayName)
-            return order == .orderedSame ? lhs.id < rhs.id : order == .orderedAscending
+            func byName() -> Bool {
+                let order = lhs.creator.displayName.localizedCaseInsensitiveCompare(rhs.creator.displayName)
+                return order == .orderedSame ? lhs.id < rhs.id : order == .orderedAscending
+            }
+            return AnalyticsCore.descending(lhs.bestReach, rhs.bestReach, tie: byName())
         }
     }
 }
@@ -189,10 +191,10 @@ struct CreatorPipelineView: View {
                                         .frame(width: 56, alignment: .trailing)
 
                                     Group {
-                                        if let ratio = row.bestRatio {
-                                            Text("\(ratio.formatted(.number.precision(.fractionLength(1))))×")
+                                        if let reach = row.bestReach {
+                                            Text("\(reach.ratio.formatted(.number.precision(.fractionLength(1))))×")
                                                 .font(SwissFont.tabularStrong)
-                                                .foregroundStyle(ratio >= Library.punchAboveWeightThreshold ? SwissColor.accent : SwissColor.ink)
+                                                .foregroundStyle(reach.qualifies ? SwissColor.accent : SwissColor.ink)
                                         } else {
                                             Text("—")
                                                 .font(SwissFont.tabular)

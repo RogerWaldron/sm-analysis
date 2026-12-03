@@ -551,6 +551,16 @@ enum AnalyticsCore {
         return video.viewsPerDay.flatMap { $0 >= 0 ? $0 : nil }
     }
 
+    /// Known values rank highest first, followed by missing values. Each list owns its tie rule.
+    static func descending<T: Comparable>(_ lhs: T?, _ rhs: T?, tie: @autoclosure () -> Bool) -> Bool {
+        switch (lhs, rhs) {
+        case let (l?, r?) where l != r: l > r
+        case (.some, .none): true
+        case (.none, .some): false
+        default: tie()
+        }
+    }
+
     static func rankedByVelocity(_ videos: [Video], now: Date) -> [Video] {
         videos.sorted { lhs, rhs in
             let left = effectiveViewsPerDay(for: lhs, now: now) ?? -1

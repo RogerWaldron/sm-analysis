@@ -62,7 +62,10 @@ enum AdSort: String, CaseIterable, Identifiable {
         case .velocity: return AnalyticsCore.rankedByVelocity(ads, now: now)
         case .daysActive: return descending { $0.daysActive ?? -1 }
         case .outlierScore: return descending { outliers[$0.id]?.maxMultiplier ?? 0 }
-        case .likeRate: return descending { $0.likeRate ?? -1 }
+        case .likeRate:
+            return ads.sorted {
+                AnalyticsCore.descending(BreakoutRate($0.metrics), BreakoutRate($1.metrics), tie: Video.byViewsThenKey($0, $1))
+            }
         case .likes: return descending { $0.likes ?? -1 }
         case .shares: return descending { $0.shares ?? -1 }
         case .newest: return descending { $0.publishedAt ?? $0.checkedAt }

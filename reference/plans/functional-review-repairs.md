@@ -1275,3 +1275,22 @@ Run the catalog and Rust suites, the playlist probe, and build and verify the si
 Update the value registry and [audit](../audits/functional-programming/review.md#rising-evidence-and-downstream-decisions-at-9c9dde6). Run make check, Rust unit tests, the app build and signature and packaged tool comparisons.
 
 Completed on the working tree over 9c9dde6. All six findings and the packaging checks passed. The linked audit records results and verification limits.
+
+## Catalog decisions at 35eefe0
+
+The [review](../audits/functional-programming/review.md#catalog-decisions-at-35eefe0) records the eight counterexamples before implementation.
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-805 | Feed both charts from the same measured snapshots plus the dated current total or legacy observation. Verify timestamp collisions, missing and scoped histories, and daily reduction. |
+| FP-806 | Sum in Int128 before conversion. Compare summary, split, daily and monthly totals under reorderings and beyond native integer range. |
+| FP-807 | Share topic results and selected platform partitions within one dashboard render. Verify counts, ranking and brief inputs across sources, trace or instrument evaluation, and keep deferred export separate. |
+| FP-808 | Derive the empty explanation and action from platform availability, ranking and active filters. Check favorites, recency, empty formats, suggestions, absent data and populated results. Render representative states. |
+| FP-809 | Carry validated views and followers through sorting and the fivefold decision. Test equivalent fractions, neighboring values, wide products, absent evidence, both rankings, pipeline and outreach. Register the value. |
+| FP-810 | Resolve each chart series from scoped memberships for this term before sampling. Prefer active evidence, fall back to inferred format on ambiguity or absence, and verify one contribution in either input order across scopes and formats. |
+| FP-811 | Put missing publication dates last in Explorer. Verify before, at and after epoch, missing dates and secondary ordering. |
+| FP-812 | Use exact paired like rates for the two thresholds and both sorts. Keep display rounding. Verify adjacent fractions, zero, missing, ads, stable ties and existing median summaries. |
+
+Run the native catalog suite, playlist probe, Rust integration and unit tests and app build. Check the signature, bundled helpers, final diff and records.
+
+Completed on the working tree over 35eefe0. All eight repairs, regression cases and build checks passed. The linked audit records original behavior, the hosted evaluation counts, the independent fraction comparisons and verification limits.

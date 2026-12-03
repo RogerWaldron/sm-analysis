@@ -214,14 +214,7 @@ struct SnapshotViewHistory {
 
     init(video: Video) {
         var viewsByTime: [Double: Int] = [:]
-        for snapshot in video.snapshots ?? [] {
-            guard let views = snapshot.views, views >= 0 else { continue }
-            viewsByTime[snapshot.checkedAt] = views
-        }
-        // Older catalog payloads may only include the current observation.
-        if (video.snapshots ?? []).isEmpty, let views = video.metrics.views, views >= 0 {
-            viewsByTime[video.checkedAt] = views
-        }
+        video.forEachViewMeasurement { views, time in viewsByTime[time] = views }
         points = viewsByTime.map { DatedCount(value: $0.value, checkedAt: $0.key) }
             .sorted { $0.checkedAt < $1.checkedAt }
     }

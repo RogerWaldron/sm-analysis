@@ -1976,7 +1976,7 @@ extension CatalogTests {
             let pipeline = CreatorPipelineSnapshot(library: library, search: "studio", stage: nil)
             try expectEqual(pipeline.rows.map(\.id), ["a", "b", "c", "d"])
             try expectEqual(pipeline.rows.map(\.videoCount), [2, 1, 1, 0])
-            try expectEqual(pipeline.rows.map(\.bestRatio), [5, 5, 0, nil])
+            try expectEqual(pipeline.rows.map { $0.bestReach?.ratio }, [5, 5, 0, nil])
             try expectEqual(pipeline.rows.first?.audience, 20)
             for query in [" @ChannelB ", "channelb", "SUMMER"] {
                 let match = CreatorPipelineSnapshot(library: library, search: query, stage: .contacted)
@@ -2010,7 +2010,7 @@ extension CatalogTests {
                 let library = Library(creators: [creator], videos: [post], nicheCreators: ordered)
                 let row = try require(CreatorPipelineSnapshot(library: library, search: "", stage: nil).rows.first)
                 try expectEqual(row.audience, count)
-                try expectEqual(row.bestRatio, ratio)
+                try expectEqual(row.bestReach?.ratio, ratio)
             }
         }
     }
@@ -2709,10 +2709,11 @@ extension CatalogTests {
                         catalogListing("hidden", window: .youtubeLong, status: "top100", rank: 90, favorite: true, published: 3_999_999),
                         catalogListing("old", window: .youtubeLong, status: "top50", rank: 3, favorite: true),
                         catalogListing("other", window: .youtubeShorts, status: "top50", rank: 2, published: 3_999_999)]
-        let selection = DashboardVideoSelection(term: "coffee", window: .youtubeLong, sort: .windowRank, recency: .last30Days, favoritesOnly: true)
         let library = Library(videos: rows)
         for platform in Platform.allCases {
-            let choices = DashboardBriefCandidates(platform: platform, selection: selection, library: library, topicVideos: rows, scope: .anonymous, now: now)
+            let selection = DashboardVideoSelection(term: "coffee", window: platform == .youtube ? .youtubeLong : .tiktok,
+                                                    sort: .windowRank, recency: .last30Days, favoritesOnly: true)
+            let choices = DashboardBriefCandidates(topic: DashboardTopic(selection: selection, library: library, scope: .anonymous, now: now))
             let refs = choices.brief(format: .mixed)?.references ?? []
             if platform == .tiktok {
                 try expectEqual(refs.count, 0)
@@ -3777,9 +3778,9 @@ extension CatalogTests {
                                                keywords: [CustomOpportunityKeyword] = []) -> DashboardBriefCandidates {
         let selection = DashboardVideoSelection(term: "coffee", window: tab, sort: .windowRank,
                                                recency: .allTime, favoritesOnly: true)
-        return DashboardBriefCandidates(platform: .youtube, selection: selection,
-            library: Library(videos: rows, opportunityKeywords: keywords), topicVideos: rows,
-            scope: .anonymous, now: Date(timeIntervalSince1970: 2000))
+        let topic = DashboardTopic(selection: selection, library: Library(videos: rows, opportunityKeywords: keywords),
+                                   scope: .anonymous, now: Date(timeIntervalSince1970: 2000))
+        return DashboardBriefCandidates(topic: topic)
     }
 
     static func testOverlappingBriefReferences() throws {
