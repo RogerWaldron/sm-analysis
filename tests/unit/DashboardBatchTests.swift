@@ -1,16 +1,22 @@
 import SwiftUI
+import Synchronization
 import Vision
 
 @MainActor private final class DashboardHost {
     let window: NSWindow
-    let host: NSHostingView<SearchTermDashboardView>
+    let host: NSView
 
     init(_ dashboard: SearchTermDashboardView) {
         _ = NSApplication.shared
         window = NSWindow(contentRect: NSRect(x: -4000, y: 0, width: 1400, height: 2200),
                           styleMask: .borderless, backing: .buffered, defer: false)
-        host = NSHostingView(rootView: dashboard)
-        host.sizingOptions = []
+        // Offscreen windows can keep a fading section in the cached bitmap.
+        let content = NSHostingView(rootView: dashboard.transaction {
+            $0.animation = nil
+            $0.disablesAnimations = true
+        })
+        content.sizingOptions = []
+        host = content
         window.appearance = NSAppearance(named: .aqua)
         window.contentView = host
         window.orderFront(nil)
@@ -30,11 +36,21 @@ import Vision
         let image = try require(bitmap.cgImage)
         let scale = CGFloat(image.width) / host.bounds.width
         var positions: [String: NSPoint] = [:]
-        for y in stride(from: 0, to: Int(host.bounds.height), by: 360) {
-            let tile = CGRect(x: 700, y: CGFloat(y), width: 700, height: 400)
+        let tiles = [0, 700].flatMap { x in
+            stride(from: 0, to: x == 0 ? 1440 : Int(host.bounds.height), by: 360).map {
+                CGRect(x: x, y: $0, width: 700, height: 400)
+            }
+        }
+        for tile in tiles {
+            // The platform tabs are on the left. The right also mentions platforms
+            // in a menu and the left includes instructions naming the comment button.
+            let titles = tile.minX == 0
+                ? ["YouTube", "TikTok", "Favorites (0)", "30d", "No saved YouTube", "Turn off Favorites",
+                   "Show all dates", "Tea on TikTok", "Analyzing video", "Stopped early",
+                   "Deconstruction complete", "Lesson unavailable"]
+                : ["Scrape Top Comments", "Analyze or Sync", "Stop Deconstruct", "Scraping", "Stopping"]
             let crop = try require(image.cropping(to: tile.applying(.init(scaleX: scale, y: scale))))
             let request = VNRecognizeTextRequest()
-            let titles = ["Scrape Top Comments", "Analyze or Sync", "Stop Deconstruct", "Scraping"]
             request.customWords = titles
             try VNImageRequestHandler(cgImage: crop).perform([request])
             for label in request.results ?? [] {
@@ -76,18 +92,19 @@ import Vision
         return buttons
     }
 
-    func showing(_ text: String) async throws -> [String: NSPoint] {
+    func showing(_ text: String, without absent: String? = nil) async throws -> [String: NSPoint] {
         let deadline = ContinuousClock.now + .seconds(10)
         while true {
             let positions = try buttons()
-            if positions.keys.contains(where: { $0.contains(text) }) { return positions }
+            let oldContentVisible = absent.map { prefix in positions.keys.contains { $0.hasPrefix(prefix) } } ?? false
+            if !oldContentVisible, positions.keys.contains(where: { $0.hasPrefix(text) }) { return positions }
             try expect(ContinuousClock.now < deadline, "Missing \(text) in \(positions.keys.sorted())")
             try await Task.sleep(for: .milliseconds(20))
         }
     }
 
     func press(_ prefix: String, in positions: [String: NSPoint]) throws {
-        try press(require(positions.first { $0.key.hasPrefix(prefix) }?.value))
+        try press(require(positions.filter { $0.key.hasPrefix(prefix) }.values.max(by: { $0.y < $1.y })))
     }
 
     func press(_ point: NSPoint) throws {
@@ -109,6 +126,75 @@ import Vision
 }
 
 extension CatalogTests {
+    @MainActor static func testDashboardAnalysisFilters() async throws {
+        for (filter, empty, restore, stop) in [
+            ("YouTube", "No saved YouTube", "TikTok", true),
+            ("Favorites (0)", "Turn off Favorites", "Turn off Favorites", true),
+            ("30d", "Show all dates", "Show all dates", true),
+            ("YouTube", "No saved YouTube", "TikTok", false)
+        ] {
+            let videos = try ["41", "42"].map { id in
+                try metricVideo(id, ["topic": "Tea", "views": id == "41" ? 100 : 50, "handle": "alice",
+                                     "downloaded": true, "moviePath": "/fixture/\(id).mov"])
+            }
+            let release = AsyncStream<Void>.makeStream()
+            let wait = Task { for await _ in release.stream {} }
+            let cancellations = Mutex(0)
+            var writes: [PostKey] = []
+            var collections = 0
+            let dashboard = SearchTermDashboardView(term: "Tea", isSavedNiche: true, isArchived: false,
+                library: Library(videos: videos), onToggleSavedNiche: {}, onArchive: {}, onRestore: {},
+                onDelete: { _ in }, onOpenNicheExplorer: { _, _ in }, onOpenAdExplorer: { _, _ in },
+                onSetTracking: { _, _, _ in }, onResolveYouTubeCreators: { _, _ in 0 }, onFetchFollowers: { _, _ in 0 },
+                batchDeconstruction: { _ in
+                    analysisDependencies(latest: { key in videos.first { $0.postKey == key } }, tag: { video in
+                        writes.append(video.postKey)
+                        await withTaskCancellationHandler { await wait.value } onCancel: {
+                            cancellations.withLock { $0 += 1 }
+                        }
+                        return .init(warning: "Lesson unavailable")
+                    })
+                }, onDownloadVideo: { _ in throw CancellationError() }, onTagVideo: { _, _, _, _, _, _ in throw CancellationError() },
+                onReconcileLesson: { _ in }, onSaveComments: { _, _ in throw CancellationError() },
+                commentSource: { _, _ in
+                    collections += 1
+                    return .init(baseURL: "http://fixture.invalid", authHeader: nil, httpLoader: { _ in throw CancellationError() })
+                }, favoriteStore: CatalogStore())
+            let host = DashboardHost(dashboard)
+            defer { release.continuation.finish(); host.window.orderOut(nil) }
+            try host.press("Analyze or Sync", in: await host.showing("Analyze or Sync"))
+            try await waitForBatch { writes.count == 1 }
+            try host.press(filter, in: await host.showing("Stop Deconstruct"))
+            // Wait for the old ranked section to leave the animated platform transition.
+            let active = try await host.showing(empty, without: "Scrape Top Comments")
+            func count(_ label: String, in positions: [String: NSPoint]) -> Int {
+                positions.keys.filter { $0.hasPrefix(label) }.count
+            }
+            try expectEqual(count("Stop Deconstruct", in: active), 1, "Stop disappeared after \(filter)")
+            try expectEqual(count("Tea on TikTok", in: active), 1)
+            try expectEqual(count("Analyzing video", in: active), 1)
+            if stop {
+                try host.press("Stop Deconstruct", in: active)
+                let stopping = try await host.showing("Stopping")
+                try expectEqual(count("Stop Deconstruct", in: stopping), 0)
+                try expectEqual(count("Tea on TikTok", in: stopping), 1)
+            }
+            try expectEqual(cancellations.withLock { $0 }, stop ? 1 : 0)
+            release.continuation.finish()
+            let outcome = stop ? "Stopped early" : "Deconstruction complete"
+            let settled = try await host.showing(outcome)
+            try expectEqual(writes, videos.prefix(stop ? 1 : 2).map(\.postKey))
+            try expectEqual(count("Tea on TikTok", in: settled), 1)
+            try expect(count("Lesson unavailable", in: settled) > 0, "Lost save warning")
+            try host.press(restore, in: settled)
+            let restored = try await host.showing("Analyze or Sync", without: empty)
+            try expectEqual(count(outcome, in: restored), 1)
+            try host.press("Scrape Top Comments", in: restored)
+            try expectEqual(collections, 1)
+            try expectEqual(count(outcome, in: await host.showing("Analyze or Sync")), 1)
+        }
+    }
+
     @MainActor static func testDashboardBatchControls() async throws {
         let video = try metricVideo("1234567890123456789", ["topic": "Tea", "views": 100, "handle": "alice"])
         let library = Library(videos: [video])
@@ -184,6 +270,91 @@ extension CatalogTests {
 }
 
 extension CatalogTests {
+    @MainActor static func testDashboardFinalSave() async throws {
+        try await withCatalog { store, runner in
+            let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let movie = root.appending(path: "source.mp4")
+            try Data([42]).write(to: movie)
+            let check: [String: Any] = ["platform": "tiktok", "creator": "alice", "source": "fixture", "checkedAt": 100,
+                "status": "complete", "videos": [["postId": "42", "topic": "Tea", "moviePath": movie.path]]]
+            try await store.recordRawCheck(JSONSerialization.data(withJSONObject: check))
+            let video = try require(store.library.videos.first)
+            let expected = CreativeDeconstructor.deterministicFallback(video: video, ocrLines: ["Intro"], speech: .init())
+            let owner = DashboardBatches()
+            let request = DashboardBatchRequest(selection: reportSelection("Tea"), scope: .anonymous, ranked: [video])
+            let release = AsyncStream<Void>.makeStream()
+            defer { release.continuation.finish() }
+            let wait = Task { for await _ in release.stream {} }
+            var saves = 0
+            let start = owner.analyze(request) { scope in
+                var deps = store.batchDeconstruction(in: scope) { _ in throw TestFailure(description: "Unexpected download") }
+                deps.deconstruct = { _ in expected }
+                let save = deps.tagVideo
+                deps.tagVideo = { post, analysis in
+                    let receipt = try await save(post, analysis)
+                    saves += 1
+                    await wait.value
+                    return receipt
+                }
+                return deps
+            }
+            guard case .started(let task) = start else { throw TestFailure(description: "Missing analysis task") }
+            try await waitForBatch { saves == 1 }
+            let id = try require(owner.analysisID)
+            owner.stop(id)
+            try expectEqual(owner.analysis?.state, .stopping(.init(total: 1, completed: 0, failed: 0)))
+            try expectEqual(try await CatalogClient.fetchLibrary(runner: runner).videos.first?.deconstruction, expected)
+            release.continuation.finish()
+            await task.value
+            guard case .finished(1, 0, 0, let summary) = owner.analysis?.state else {
+                throw TestFailure(description: "Final save was reported as interrupted")
+            }
+            try expect(summary.hasPrefix("Deconstruction complete"), summary)
+            try expectEqual(owner.analysis?.context.id, id)
+            try expectEqual(saves, 1)
+            try expect(owner.canStart([video]), "Final save stranded admission")
+        }
+    }
+
+    @MainActor static func testDashboardAnalysisLifetime() async throws {
+        let videos = try (1...6).reversed().map {
+            try metricVideo("short00000\($0)", ["platform": "youtube", "topic": "Tea", "favorite": true,
+                "sessionMode": "authenticated", "sessionLabel": "Studio", "downloaded": true, "moviePath": "/fixture/\($0).mov"])
+        }
+        let saved = CreativeDeconstructor.deterministicFallback(video: videos[0], ocrLines: [], speech: .init())
+        let current = try metricVideo("short000000", ["platform": "youtube", "downloaded": true, "moviePath": "/fixture/current.mov",
+            "deconstructionJson": String(decoding: try JSONEncoder().encode(saved), as: UTF8.self)])
+        let selection = DashboardVideoSelection(term: " Tea ", window: .youtubeShorts, sort: .newest,
+                                                recency: .last30Days, favoritesOnly: true)
+        let request = DashboardBatchRequest(selection: selection, scope: .allAccounts, ranked: [current] + videos)
+        var owner: DashboardBatches? = DashboardBatches()
+        weak let departed = owner
+        var reads: [PostKey] = []
+        let start = owner?.analyze(request) { _ in
+            analysisDependencies(latest: { key in
+                reads.append(key)
+                return videos.first { $0.postKey == key }
+            })
+        }
+        guard case .started(let task) = start else { throw TestFailure(description: "Missing analysis task") }
+        let context = try require(owner?.analysis?.context)
+        try expectEqual(context.targets, videos.prefix(5).map(\.postKey))
+        try expectEqual(context.normalizedTopic, "tea")
+        try expectEqual(context.selection, selection)
+        try expectEqual(context.scope, .allAccounts)
+        for detail in ["Tea", "YouTube Shorts", "All Accounts", "30d", "Favorites", "Newest"] {
+            try expect(context.label.contains(detail), context.label)
+        }
+        owner = nil
+        try expect(departed == nil, "Analysis retained its dashboard")
+        let replacement = DashboardBatches()
+        await task.value
+        try expectEqual(reads, context.targets)
+        try expectEqual(replacement.analysis, nil)
+    }
+
     @MainActor static func testDashboardAnalysisAdmission() async throws {
         let owner = DashboardBatches()
         let selection = reportSelection("Tea")
@@ -220,7 +391,8 @@ extension CatalogTests {
         guard case .noWork = owner.analyze(request([saved]), dependencies: dependencies) else {
             throw TestFailure(description: "Expected synchronous no-work receipt")
         }
-        try expectEqual(owner.analysis, .finished(completed: 0, failed: 0, cancelled: false,
+        try expectEqual(owner.analysis?.context.targets, [])
+        try expectEqual(owner.analysis?.state, .finished(completed: 0, failed: 0, skipped: 0,
             summary: "All top breakout videos are already deconstructed."))
         try expectEqual(owner.analysisID, nil)
         try expectEqual(reads, [])
@@ -240,20 +412,30 @@ extension CatalogTests {
         }
         try tryComments()
         try await waitForBatch { !writes.isEmpty }
-        let progress = owner.analysis
+        let context = try require(owner.analysis?.context)
+        try expectEqual(context, DashboardAnalysisContext(id: id, selection: selection, scope: .account("A"),
+                                                          targets: [first.postKey, second.postKey]))
+        try expectEqual(context.normalizedTopic, "tea")
+        let progress = BatchDeconstructionProgress(total: 2, completed: 0, failed: 0)
+        try expectEqual(owner.analysis?.state, .running(progress))
         owner.stop(id)
+        try expectEqual(owner.analysis?.state, .stopping(progress))
         owner.stop(id)
         owner.finishAnalysis(id)
         try tryComments()
         try expectEqual(owner.analysisID, id)
-        try expectEqual(owner.analysis, progress)
+        try expectEqual(owner.analysis, DashboardAnalysis(context: context, state: .stopping(progress)))
+        guard case .refused = owner.analyze(both, dependencies: dependencies) else {
+            throw TestFailure(description: "Stopping reopened analysis")
+        }
         try expectEqual(sources, 0)
         release.continuation.finish()
         await task.value
         try expect(cancelled, "Stop did not reach the pending save")
         try expectEqual(reads, [first.postKey])
         try expectEqual(writes, [first.postKey])
-        guard case .finished(1, 0, true, let summary) = owner.analysis else {
+        try expectEqual(owner.analysis?.context, context)
+        guard case .finished(1, 0, 1, let summary) = owner.analysis?.state else {
             throw TestFailure(description: "Lost acknowledged save on Stop")
         }
         try expect(summary.contains("Lesson unavailable"), summary)
@@ -266,7 +448,7 @@ extension CatalogTests {
         owner.finishAnalysis(id)
         try expectEqual(owner.analysisID, nextID)
         await next.value
-        guard case .finished(0, 1, false, let failure) = owner.analysis else {
+        guard case .finished(0, 1, 0, let failure) = owner.analysis?.state else {
             throw TestFailure(description: "Stale Stop or missing failed receipt")
         }
         try expect(failure.contains(second.postKey.description), failure)
@@ -277,8 +459,8 @@ extension CatalogTests {
             throw TestFailure(description: "Could not restart after failure")
         }
         await success.value
-        let receipt = owner.analysis
-        guard case .finished(1, 0, false, _) = receipt else { throw TestFailure(description: "\(receipt)") }
+        let receipt = try require(owner.analysis)
+        guard case .finished(1, 0, 0, _) = receipt.state else { throw TestFailure(description: "\(receipt)") }
         let collection = try require(owner.collect(request([first]), source: { _, _ in
             .init(baseURL: "http://fixture.invalid", authHeader: nil, httpLoader: { _ in throw CancellationError() })
         }, save: { _, _ in throw CancellationError() }))

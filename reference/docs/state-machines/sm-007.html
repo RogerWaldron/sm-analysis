@@ -15,7 +15,7 @@
     Working --&gt; Viewing : completion
     Viewing --&gt; Viewing : change platform</pre></details>
 <h2>Transitions</h2>
-<p>Independent tasks can remain active when another operation settles. See the <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L682">shared header</a>, <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L1534">follower and tracking actions</a>, <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L1588">stats</a> and <a href="../../../mac/Catalog/CatalogApp.swift#L492">dashboard identity</a>.</p>
+<p>Independent tasks can remain active when another operation settles. See the <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L685">shared header</a>, <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L1540">follower and tracking actions</a>, <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L1594">stats</a> and <a href="../../../mac/Catalog/CatalogApp.swift#L492">dashboard identity</a>.</p>
 <div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
 <tr><td>Viewing</td><td>start action</td><td>Working</td><td>Check that action’s inputs and busy flag where present. Clear both messages. Start work on captured targets.</td></tr>
 <tr><td>Working</td><td>another action or tab</td><td>Working</td><td>Other kinds can overlap. Changing the normalized topic creates a fresh dashboard. Platform and scope changes permit the original task to continue.</td></tr>

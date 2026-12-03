@@ -519,7 +519,7 @@ extension CatalogTests {
             try original.write(to: sidecar)
             _ = try await runner(["delete-topic","coffee"])
             await batch.start(videos:[saved], dependencies:deps)?.value
-            guard case .finished(0, 1, false, _) = batch.state else {
+            guard case .finished(0, 1, 0, _) = batch.state else {
                 throw TestFailure(description: "Missing post counted as a published lesson")
             }
             try expectEqual(try Data(contentsOf: sidecar), original)
@@ -594,7 +594,7 @@ extension CatalogTests {
                     appRevealTiming:"start", cta:"Try", onScreenHookText:[], transcriptExcerpt:"sample", generatedByModel:false)
             }
             await batch.start(videos: [selected], dependencies: dependencies)?.value
-            guard case .finished(1, 0, false, _) = batch.state else { throw TestFailure(description: "Failed first analysis after download") }
+            guard case .finished(1, 0, 0, _) = batch.state else { throw TestFailure(description: "Failed first analysis after download") }
             try expectEqual(store.library.video(key, in: .anonymous)?.deconstruction?.creativeFormat, "Tutorial")
             await store.deleteTopic("coffee")?.value
             try expect(store.library.video(key, in: .anonymous) == nil, "Inspector retained deleted selection")
@@ -6634,7 +6634,7 @@ extension CatalogTests {
             deconstruct: { _ in throw TestFailure(description: "Unexpected analysis") },
             reconcileLesson: { _ in }, tagVideo: { _, _ in CreativeTagReceipt() })
         await batch.start(videos: [post], dependencies: deps)?.value
-        guard case .finished(0, 0, true, _) = batch.state else { throw TestFailure(description: "Picker dismissal counted as failure") }
+        guard case .finished(0, 0, 1, _) = batch.state else { throw TestFailure(description: "Picker dismissal counted as failure") }
         try expectEqual(selections, 2)
         try expectEqual(transfers, 0)
     }
@@ -6662,7 +6662,7 @@ extension CatalogTests {
         let analyzed = await attempts.snapshot()
         try expectEqual(analyzed, [posts[0].id])
         try expectEqual(saved, analyzed)
-        guard case .finished(1, 2, false, let summary) = runner.state else { throw TestFailure(description: "Wrong batch totals") }
+        guard case .finished(1, 2, 0, let summary) = runner.state else { throw TestFailure(description: "Wrong batch totals") }
         for detail in ["tiktok:101", "export unavailable", "/102/source.mp4", "reload unavailable", "no attachment",
                        "tiktok:103", URLError(.resourceUnavailable).localizedDescription] {
             try expect(summary.contains(detail), summary)
@@ -6877,7 +6877,7 @@ extension CatalogTests {
         tagVideo: { _, _ in throw TestFailure(description: "Rewrote saved analysis") })
         let runner = BatchDeconstructionRunner()
         await runner.start(videos: [waiting, downloading], dependencies: deps)?.value
-        guard case .finished(2, 0, false, _) = runner.state else { throw TestFailure(description: "\(runner.state)") }
+        guard case .finished(2, 0, 0, _) = runner.state else { throw TestFailure(description: "\(runner.state)") }
         try expectEqual(downloads, [downloading.id])
     }
 
@@ -6897,7 +6897,7 @@ extension CatalogTests {
         batch.cancel()
         await task.value
         try expectEqual(writes, 0)
-        guard case .finished(0, 0, true, _) = batch.state else { throw TestFailure(description: "\(batch.state)") }
+        guard case .finished(0, 0, 1, _) = batch.state else { throw TestFailure(description: "\(batch.state)") }
     }
 
     @MainActor static func testCreativeBatchRankingAndLimit() async throws {
@@ -6929,7 +6929,7 @@ extension CatalogTests {
         try expect(runner.start(videos: displayed, limit: 0, dependencies: deps) == nil, "Zero-limit batch started")
         let task = runner.start(videos: displayed, limit: 5, dependencies: deps)
         await task?.value
-        guard case .finished(5, 0, false, _) = runner.state else { throw TestFailure(description: "\(runner.state)") }
+        guard case .finished(5, 0, 0, _) = runner.state else { throw TestFailure(description: "\(runner.state)") }
         try expectEqual(effects, displayed.prefix(5).map(\.id))
     }
 
@@ -6964,7 +6964,7 @@ extension CatalogTests {
             deps.deconstruct = { _ in analysis }
             let batch = BatchDeconstructionRunner()
             await batch.start(videos: [video], dependencies: deps)?.value
-            guard case .finished(1, 0, false, let summary) = batch.state else { throw TestFailure(description: "\(batch.state)") }
+            guard case .finished(1, 0, 0, let summary) = batch.state else { throw TestFailure(description: "\(batch.state)") }
             try expect(summary.contains("tiktok:42 analysis saved") && summary.contains("lesson.json"), summary)
             try expectEqual(try Data(contentsOf: lesson), Data("{".utf8))
         }

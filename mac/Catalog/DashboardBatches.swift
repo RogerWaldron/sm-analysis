@@ -7,6 +7,26 @@ struct DashboardBatchRequest {
     let ranked: [Video]
 }
 
+struct DashboardAnalysisContext: Equatable {
+    let id: UUID
+    let selection: DashboardVideoSelection
+    let scope: SessionDataScope
+    let targets: [PostKey]
+
+    var normalizedTopic: String { AnalyticsCore.normalizedTerm(selection.term) }
+
+    var label: String {
+        let dates = selection.recency == .allTime ? "All dates" : "Last \(selection.recency.rawValue)"
+        let rows = selection.favoritesOnly ? "Favorites" : "All videos"
+        return "\(selection.term) on \(selection.sliceLabel) · \(scope.displayName) · \(dates) · \(rows) · \(selection.sort.rawValue)"
+    }
+}
+
+struct DashboardAnalysis: Equatable {
+    let context: DashboardAnalysisContext
+    let state: BatchDeconstructionState
+}
+
 struct DashboardCommentResult {
     let id: UUID
     let selection: DashboardVideoSelection
@@ -30,12 +50,12 @@ final class DashboardBatches {
     private enum Phase {
         case idle
         case collecting(UUID, DashboardBatchRequest)
-        case analyzing(UUID, BatchDeconstructionRunner)
+        case analyzing(DashboardAnalysisContext, BatchDeconstructionRunner)
     }
 
     private var phase: Phase = .idle
     @ObservationIgnored private var commentTask: Task<Void, Never>?
-    private var lastAnalysis: BatchDeconstructionState = .idle
+    private var lastAnalysis: DashboardAnalysis?
     private(set) var comments: DashboardCommentResult?
 
     func canStart(_ ranked: [Video]) -> Bool {
@@ -49,13 +69,13 @@ final class DashboardBatches {
     }
 
     var analysisID: UUID? {
-        guard case .analyzing(let id, _) = phase else { return nil }
-        return id
+        guard case .analyzing(let context, _) = phase else { return nil }
+        return context.id
     }
 
-    var analysis: BatchDeconstructionState {
-        guard case .analyzing(_, let runner) = phase else { return lastAnalysis }
-        return runner.state
+    var analysis: DashboardAnalysis? {
+        guard case .analyzing(let context, let runner) = phase else { return lastAnalysis }
+        return DashboardAnalysis(context: context, state: runner.state)
     }
 
     @discardableResult
@@ -63,9 +83,13 @@ final class DashboardBatches {
                  dependencies: (SessionDataScope) -> BatchDeconstructionDependencies) -> AnalysisStart {
         guard canStart(request.ranked) else { return .refused }
         let id = UUID()
+        let plan = BatchDeconstructionPlan(videos: request.ranked)
+        let context = DashboardAnalysisContext(id: id, selection: request.selection, scope: request.scope,
+                                               targets: plan.targets.map(\.postKey))
         let runner = BatchDeconstructionRunner()
-        phase = .analyzing(id, runner)
-        let task = runner.start(videos: request.ranked, dependencies: dependencies(request.scope)) { [weak self] in
+        phase = .analyzing(context, runner)
+        lastAnalysis = nil
+        let task = runner.start(plan: plan, dependencies: dependencies(context.scope)) { [weak self] in
             self?.finishAnalysis(id)
         }
         // A fresh runner cannot refuse a start. An empty work list settles inline.
@@ -73,13 +97,14 @@ final class DashboardBatches {
     }
 
     func stop(_ id: UUID) {
-        guard case .analyzing(id, let runner) = phase else { return }
+        guard case .analyzing(let context, let runner) = phase, context.id == id else { return }
         runner.cancel()
     }
 
     func finishAnalysis(_ id: UUID) {
-        guard case .analyzing(id, let runner) = phase, case .finished = runner.state else { return }
-        lastAnalysis = runner.state
+        guard case .analyzing(let context, let runner) = phase, context.id == id,
+              case .finished = runner.state else { return }
+        lastAnalysis = DashboardAnalysis(context: context, state: runner.state)
         phase = .idle
     }
 

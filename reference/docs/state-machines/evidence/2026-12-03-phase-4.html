@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Dashboard analysis verification</title><link rel="stylesheet" href="../style.css"></head>
+<body><main>
+<h1>Phase 4 · Dashboard analysis through filter changes</h1>
+<nav><a href="../../State%20Machine%20Contracts.html">Contracts</a> · <a href="../sm-008.html#sm-008">SM-008</a> · <a href="../../../audits/state-machines/index.html#sm-f03">SM-F03</a> · <a href="../../../plans/state-machine-repairs.html#phase-4">Plan</a> · <a href="2026-12-03-phase-3.html">Phase 3</a></nav>
+<p>3 December 2026 · Working tree based on main at 2c4e4b7 · Apple Silicon, macOS 27.2.1, Swift 6.4 in Swift 6 mode.</p>
+<section id="controls">
+<h2>Filtering during a pending save</h2>
+<p>On the starting revision, the hosted dashboard started analysis of two Tea videos on TikTok. The first save waited while the test selected the empty YouTube tab. Once the empty message appeared and the old ranked controls disappeared, the assertion failed with “Stop disappeared after YouTube: expected 1, got 0”.</p>
+<p><a href="../../../../tests/unit/DashboardBatchTests.swift#L129">testDashboardAnalysisFilters</a> uses Vision to locate rendered labels and window mouse events to press controls. It repeats the interruption with an empty platform, Favorites and the 30-day filter. Each case checks a single Stop, progress and the submitted TikTok label while empty. Pressing Stop delivers one cancellation and displays Stopping while the first save waits. Its acknowledgement and warning survive. The second post receives no save.</p>
+<p>A fourth run finishes both posts on the empty YouTube tab without cancellation. In all four cases the result stays attached to Tea on TikTok. Restoring the original rows and starting a comment collection leaves one analysis result. The direct owner check also waits for the comment report.</p>
+</section>
+<section id="owners">
+<h2>Admission, identity and counts</h2>
+<p><a href="../../../../tests/unit/DashboardBatchTests.swift#L358">testDashboardAnalysisAdmission</a> covers refusal, inline no work, duplicate starts, matching Stop, repeated Stop, early finish and blocked starts while stopping. One acknowledged save and one skipped target retain the original context. An obsolete Stop and finish cannot change the replacement. A missing post counts as failed. The next success survives comment collection.</p>
+<p><a href="../../../../tests/unit/DashboardBatchTests.swift#L321">testDashboardAnalysisLifetime</a> checks topic normalization, submitted format, account scope, dates, favorites and ordering. An already current row drops out before the five-target limit. Releasing the owner before execution leaves the captured reads in order and the replacement empty.</p>
+<p>Existing cases check <a href="../../../../tests/CatalogMutationTests.swift#L6884">Stop before save</a> and <a href="../../../../tests/CatalogMutationTests.swift#L6642">download warnings and failures</a>.</p>
+</section>
+<section id="save">
+<h2>Stop after the final commit</h2>
+<p><a href="../../../../tests/unit/DashboardBatchTests.swift#L273">testDashboardFinalSave</a> holds the final reply after the production store saves analysis to a temporary catalog. Stop moves the dashboard to Stopping. A separate CLI read observes the expected analysis in SQLite before the reply is released. Settlement reports completion with one available, zero failed and zero skipped. Admission reopens.</p>
+</section>
+<section id="departure">
+<h2>Window navigation</h2>
+<p>A temporary native host mounted the app’s <a href="../../../../mac/Catalog/CatalogApp.swift#L444">CatalogView</a> with a fixture library, held downloads and a hook into the existing navigation handler. On Tea it waited for post 100 to dispatch, selected the empty YouTube tab and pressed Stop. While Stopping was visible it navigated to Coffee, which admitted post 101. Reopening Tea before releasing either download showed a fresh dashboard. Neither earlier result appeared there after release. The probe exercised window composition separately from the signed bundle and did not drive sidebar gestures.</p>
+</section>
+<h2>Project checks and limits</h2>
+<p id="checks"><code>make test-swift</code> passed all 619 Swift groups. <code>make check</code> passed the playlist probe, 135 Rust integration tests and all 619 Swift groups. <code>make app</code> built and signed the macOS bundle. <code>git diff --check</code> passed.</p>
+<p>The SM-008 diagram was rendered locally with Mermaid 11.12.0. The documentation check resolved 282 local references. Headless Chrome loaded ten diagrams across eight pages without page overflow at widths of 390 and 1080 pixels.</p>
+<p>Early fixture runs selected a menu with the same platform name, captured fading rows or cropped text beside the sidebar. The hosted test scopes recognition by column and disables animations in its offscreen window. The navigation probe also had to wait for dispatch before pressing Stop. An isolated test executable lacked the adjacent catalog CLI, and one build overlapped an edit to its test source. The project targets supply the CLI.</p>
+<p>The hosted checks use controlled dependencies. They do not cover live providers, every window size, or task restoration after restart. <a href="../../../plans/state-machine-repairs.html#phase-5">Phase 5</a> covers the remaining shared dashboard feedback.</p>
+</main></body></html>

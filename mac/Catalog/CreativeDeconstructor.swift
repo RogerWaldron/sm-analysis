@@ -439,13 +439,43 @@ enum CreativeDeconstructor {
     }
 }
 
+struct BatchDeconstructionProgress: Equatable, Sendable {
+    let total: Int
+    let completed: Int
+    let failed: Int
+
+    var processed: Int { completed + failed }
+}
+
 enum BatchDeconstructionState: Equatable, Sendable {
     case idle
-    case running(step: Int, total: Int, label: String, completed: Int, failed: Int)
-    case finished(completed: Int, failed: Int, cancelled: Bool, summary: String)
+    case running(BatchDeconstructionProgress)
+    case stopping(BatchDeconstructionProgress)
+    case finished(completed: Int, failed: Int, skipped: Int, summary: String)
 
-    var isRunning: Bool {
-        if case .running = self { true } else { false }
+    var isBusy: Bool {
+        switch self {
+        case .running, .stopping: true
+        case .idle, .finished: false
+        }
+    }
+}
+
+/// Resolve eligibility once so the displayed keys and the execution order agree.
+struct BatchDeconstructionPlan {
+    let targets: [Video]
+    let emptySummary: String
+
+    init(videos: [Video], limit: Int = 5) {
+        var selected: [Video] = []
+        for video in videos {
+            guard selected.count < limit else { break }
+            if video.analysisForCurrentMovie == nil || CreativeDeconstructor.needsLessonPublication(video) {
+                selected.append(video)
+            }
+        }
+        targets = selected
+        emptySummary = limit <= 0 ? "No videos requested." : "All top breakout videos are already deconstructed."
     }
 }
 
@@ -482,21 +512,21 @@ final class BatchDeconstructionRunner {
         dependencies: BatchDeconstructionDependencies,
         onFinish: @escaping @MainActor () -> Void = {}
     ) -> Task<Void, Never>? {
-        guard !state.isRunning else { return nil }
-        var targets: [Video] = []
-        for video in videos {
-            guard targets.count < limit else { break }
-            if video.analysisForCurrentMovie == nil || CreativeDeconstructor.needsLessonPublication(video) {
-                targets.append(video)
-            }
-        }
+        guard !state.isBusy else { return nil }
+        return start(plan: .init(videos: videos, limit: limit), dependencies: dependencies, onFinish: onFinish)
+    }
+
+    func start(plan: BatchDeconstructionPlan, dependencies: BatchDeconstructionDependencies,
+               onFinish: @escaping @MainActor () -> Void) -> Task<Void, Never>? {
+        guard !state.isBusy else { return nil }
+        let targets = plan.targets
         guard !targets.isEmpty else {
-            state = .finished(completed: 0, failed: 0, cancelled: false, summary: limit <= 0 ? "No videos requested." : "All top breakout videos are already deconstructed.")
+            state = .finished(completed: 0, failed: 0, skipped: 0, summary: plan.emptySummary)
             onFinish()
             return nil
         }
 
-        state = .running(step: 0, total: targets.count, label: "Starting batch deconstruction…", completed: 0, failed: 0)
+        state = .running(.init(total: targets.count, completed: 0, failed: 0))
 
         let task = Task {
             defer {
@@ -506,21 +536,11 @@ final class BatchDeconstructionRunner {
 
             var completed = 0
             var failed = 0
-            var wasCancelled = false
             var issues: [String] = []
 
-            for (idx, initialVideo) in targets.enumerated() {
-                if Task.isCancelled {
-                    wasCancelled = true
-                    break
-                }
-                self.state = .running(
-                    step: idx + 1,
-                    total: targets.count,
-                    label: "@\(initialVideo.handle) · \(initialVideo.name)",
-                    completed: completed,
-                    failed: failed
-                )
+            for initialVideo in targets {
+                guard !Task.isCancelled else { break }
+                self.state = .running(.init(total: targets.count, completed: completed, failed: failed))
                 do {
                     guard var currentVideo = dependencies.latestVideo(initialVideo.postKey) else {
                         throw CocoaError(.fileNoSuchFile)
@@ -556,10 +576,8 @@ final class BatchDeconstructionRunner {
                     }
                     completed += 1
                 } catch is DownloadPickerDismissed {
-                    wasCancelled = true
                     break
                 } catch is CancellationError where Task.isCancelled {
-                    wasCancelled = true
                     break
                 } catch {
                     failed += 1
@@ -567,13 +585,15 @@ final class BatchDeconstructionRunner {
                 }
             }
 
-            let prefix = wasCancelled ? "Stopped early" : "Deconstruction complete"
-            let failNote = failed > 0 ? " (\(failed) skipped/failed)" : ""
+            // A final save can acknowledge after Stop. Only unfinished targets were interrupted.
+            let skipped = targets.count - completed - failed
+            let prefix = skipped > 0 ? "Stopped early" : "Deconstruction complete"
+            let counts = "\(prefix). Analysis available for \(completed) of \(targets.count). \(failed) failed, \(skipped) skipped."
             self.state = .finished(
                 completed: completed,
                 failed: failed,
-                cancelled: wasCancelled,
-                summary: (["\(prefix): analysis available for \(completed)/\(targets.count) video(s)\(failNote)."] + issues).joined(separator: "\n")
+                skipped: skipped,
+                summary: ([counts] + issues).joined(separator: "\n")
             )
         }
         activeTask = task
@@ -581,7 +601,8 @@ final class BatchDeconstructionRunner {
     }
 
     func cancel() {
-        guard let activeTask, !activeTask.isCancelled else { return }
+        guard case .running(let progress) = state, let activeTask else { return }
+        state = .stopping(progress)
         activeTask.cancel()
     }
 }

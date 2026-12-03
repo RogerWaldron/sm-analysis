@@ -411,6 +411,9 @@ struct SearchTermDashboardView: View {
             )
             SwissHairline()
             headerBar(topic: topic, adCount: ads.count)
+            if let analysis = batches.analysis {
+                analysisFeedback(analysis)
+            }
             if let result = batches.comments {
                 commentFeedback(result)
             }
@@ -894,12 +897,7 @@ struct SearchTermDashboardView: View {
                         .help("Fetch exact views, likes, publish dates, velocity, and missing follower counts for Breakout & Top Videos")
                     }
 
-                    if let id = batches.analysisID {
-                        Button("Stop Deconstruct") {
-                            batches.stop(id)
-                        }
-                        .buttonStyle(SwissOutlineButtonStyle(destructive: true, compact: true))
-                    } else {
+                    if batches.analysisID == nil {
                         Button("Analyze or Sync up to 5") {
                             guard let request = currentBatch(for: cohort) else { return }
                             batches.analyze(request, dependencies: batchDeconstruction)
@@ -919,34 +917,6 @@ struct SearchTermDashboardView: View {
                     .font(SwissFont.microStrong)
                     .foregroundStyle(SwissColor.ink)
                 }
-            }
-
-            switch batches.analysis {
-            case .idle:
-                EmptyView()
-            case .running(let step, let total, let label, let completed, _):
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.mini)
-                        Text("Deconstructing \(step)/\(total): \(label)")
-                            .font(SwissFont.micro)
-                            .foregroundStyle(SwissColor.ink)
-                            .lineLimit(1)
-                        Spacer()
-                        Text("\(completed) done")
-                            .font(SwissFont.microTabular)
-                            .foregroundStyle(SwissColor.positive)
-                    }
-                    ProgressView(value: Double(step), total: Double(max(1, total)))
-                        .tint(SwissColor.ink)
-                }
-                .padding(.vertical, 4)
-                .transition(SwissMotion.transition(reduceMotion: reduceMotion))
-            case .finished(_, _, _, let summary):
-                Text(summary)
-                    .font(SwissFont.micro)
-                    .foregroundStyle(SwissColor.ink)
-                    .transition(SwissMotion.transition(reduceMotion: reduceMotion))
             }
 
             if let note = cohort.sortAvailabilityNote {
@@ -1102,7 +1072,6 @@ struct SearchTermDashboardView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: batches.analysis)
     }
 
     private func topCreatorsSection(_ creators: [DerivedTopicCreator]) -> some View {
@@ -1464,6 +1433,37 @@ struct SearchTermDashboardView: View {
         .onChange(of: results.entity, initial: true) { _, entity in selectedMentionEntity = entity }
     }
 
+    private func analysisFeedback(_ analysis: DashboardAnalysis) -> some View {
+        let messages = VStack(alignment: .leading, spacing: 4) {
+            Text(analysis.context.label)
+                .foregroundStyle(SwissColor.inkSecondary)
+            switch analysis.state {
+            case .idle:
+                EmptyView()
+            case .running(let progress), .stopping(let progress):
+                Text("Analyzing video \(progress.processed + 1) of \(progress.total) · \(progress.completed) done · \(progress.failed) failed")
+                ProgressView(value: Double(progress.processed), total: Double(progress.total))
+                    .tint(SwissColor.ink)
+            case .finished(_, _, _, let summary):
+                Text(summary).textSelection(.enabled)
+            }
+        }
+        .font(SwissFont.micro)
+        .foregroundStyle(SwissColor.ink)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        return batchFeedback(messages) {
+            switch analysis.state {
+            case .running:
+                Button("Stop Deconstruct") { batches.stop(analysis.context.id) }
+                    .buttonStyle(SwissOutlineButtonStyle(destructive: true, compact: true))
+            case .stopping:
+                Text("Stopping…").font(SwissFont.microStrong)
+            case .idle, .finished:
+                EmptyView()
+            }
+        }
+    }
+
     private func commentFeedback(_ result: DashboardCommentResult) -> some View {
         let messages = VStack(alignment: .leading, spacing: 3) {
             Text("\(result.selection.term) · \(result.selection.sliceLabel) · \(result.scope.displayName)")
@@ -1477,14 +1477,20 @@ struct SearchTermDashboardView: View {
         }
         .font(SwissFont.micro)
         .frame(maxWidth: .infinity, alignment: .leading)
-        return HStack(alignment: .top) {
+        return batchFeedback(messages) {
+            Button("Dismiss") { batches.dismissComments(result.id) }
+        }
+    }
+
+    private func batchFeedback(_ messages: some View, @ViewBuilder action: () -> some View) -> some View {
+        HStack(alignment: .top) {
             ViewThatFits(in: .vertical) {
                 messages
                 ScrollView { messages }.frame(height: 120)
             }
             .frame(maxHeight: 120)
             .fixedSize(horizontal: false, vertical: true)
-            Button("Dismiss") { batches.dismissComments(result.id) }
+            action().fixedSize()
         }
         .padding(.horizontal, 28)
         .padding(.vertical, 8)

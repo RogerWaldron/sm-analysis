@@ -138,6 +138,9 @@ actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Dashboard analysis survives empty filters", testDashboardAnalysisFilters),
+            ("Dashboard final save survives Stop", testDashboardFinalSave),
+            ("Dashboard freezes eligible analysis targets and retires delivery", testDashboardAnalysisLifetime),
             ("Dashboard batch controls exclude competing work", testDashboardBatchControls),
             ("Dashboard analysis admission, stop and restart", testDashboardAnalysisAdmission),
             ("Dashboard comment receipts and stale delivery", testDashboardCommentAdmission),
@@ -2528,12 +2531,12 @@ struct CatalogTests {
             )
         )
         await task?.value
-        guard case .finished(let completed, let failed, let cancelled, _) = runner.state else {
+        guard case .finished(let completed, let failed, let skipped, _) = runner.state else {
             throw TestFailure(description: "Expected .finished state, got \(runner.state)")
         }
         try expectEqual(completed, 1)
         try expectEqual(failed, 0)
-        try expect(!cancelled, "Should not be cancelled")
+        try expectEqual(skipped, 0)
         try expectEqual(await downloadedBox.snapshot(), [risingVideo.postKey])
         try expectEqual(await taggedBox.snapshot(), [risingVideo.postKey])
 

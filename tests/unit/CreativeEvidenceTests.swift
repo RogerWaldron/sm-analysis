@@ -270,7 +270,7 @@ extension CatalogTests {
             }, reconcileLesson: { _ in throw TestFailure(description: "Unexpected lesson") },
                tagVideo: { _, _ in CreativeTagReceipt() })
             await runner.start(videos: [listed], dependencies: dependencies)?.value
-            guard case .finished(1, 0, false, _) = runner.state else { throw TestFailure(description: "\(runner.state)") }
+            guard case .finished(1, 0, 0, _) = runner.state else { throw TestFailure(description: "\(runner.state)") }
         }
     }
 

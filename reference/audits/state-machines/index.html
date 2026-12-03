@@ -5,12 +5,12 @@
 <nav><a href="../../docs/State%20Machine%20Contracts.html">Contracts</a> · <a href="../../docs/state-machines/evidence/2026-12-03.html">Evidence</a></nav>
 <p>3 December 2026 · Initial audit of first-party Swift on main at aa1ab04.</p>
 <p>The <a href="../../plans/state-machine-repairs.html">implementation plan</a> assigns each finding a separate phase with proposed transitions, regression cases and completion criteria.</p>
-<p><strong>Two findings remain open.</strong> Phases 4 and 5 cover analysis visibility and dashboard feedback.</p>
+<p><strong>One finding remains open.</strong> Phase 5 covers shared dashboard feedback.</p>
 <div class="scroll"><table><thead><tr><th scope="col">Finding</th><th scope="col">Priority</th><th scope="col">Contract</th><th scope="col">Evidence</th></tr></thead><tbody>
 <tr><td><a href="index.html#sm-f05">SM-F05</a> · Tracking hides a committed import</td><td>P1</td><td><a href="../../docs/state-machines/sm-009.html#sm-009">SM-009 · Explorer commands and import receipts</a></td><td><a href="../../docs/state-machines/evidence/2026-12-03-phase-1.html">Verified in phase 1</a></td></tr>
 <tr><td><a href="index.html#sm-f01">SM-F01</a> · The gallery silently loses favorite outcomes</td><td>P2</td><td><a href="../../docs/state-machines/sm-004.html#sm-004">SM-004 · Favorite changes</a></td><td><a href="../../docs/state-machines/evidence/2026-12-03-phase-2.html">Verified in phase 2</a></td></tr>
 <tr><td><a href="index.html#sm-f02">SM-F02</a> · Two comment buttons enforce different admission rules</td><td>P2</td><td><a href="../../docs/state-machines/sm-008.html#sm-008">SM-008 · Dashboard analysis and comment admission</a></td><td><a href="../../docs/state-machines/evidence/2026-12-03-phase-3.html">Verified in phase 3</a></td></tr>
-<tr><td><a href="index.html#sm-f03">SM-F03</a> · Filtering can hide Stop and the analysis result</td><td>P2</td><td><a href="../../docs/state-machines/sm-008.html#sm-008">SM-008 · Dashboard analysis and comment admission</a></td><td>Source trace</td></tr>
+<tr><td><a href="index.html#sm-f03">SM-F03</a> · Filtering can hide Stop and the analysis result</td><td>P2</td><td><a href="../../docs/state-machines/sm-008.html#sm-008">SM-008 · Dashboard analysis and comment admission</a></td><td><a href="../../docs/state-machines/evidence/2026-12-03-phase-4.html">Verified in phase 4</a></td></tr>
 <tr><td><a href="index.html#sm-f04">SM-F04</a> · Dashboard feedback follows the visible tab instead of the submitted work</td><td>P2</td><td><a href="../../docs/state-machines/sm-007.html#sm-007">SM-007 · Dashboard operation feedback</a></td><td>Source trace</td></tr>
 </tbody></table></div>
 <section id="sm-f05">
@@ -31,19 +31,14 @@
 <h2>SM-F02 · Two comment buttons enforce different admission rules</h2>
 <p><a href="../../plans/state-machine-repairs.html#phase-3">Implementation phase 3</a></p>
 <p>P2 · Verified for the <a href="../../docs/state-machines/evidence/2026-12-03-phase-3.html">documented cases</a>.</p>
-<p>Originally, Opportunity Signals could collect comments while analysis disabled the upper button. A hosted dashboard reproduced that difference. The <a href="../../docs/state-machines/sm-008.html#sm-008">dashboard batch owner</a> now checks both actions before dispatch. Stop keeps admission closed until the matching analysis finishes. Filtering can still hide Stop, as tracked below.</p>
+<p>Originally, Opportunity Signals could collect comments while analysis disabled the upper button. A hosted dashboard reproduced that difference. The <a href="../../docs/state-machines/sm-008.html#sm-008">dashboard batch owner</a> now checks both actions before dispatch. Stop keeps admission closed until the matching analysis finishes.</p>
 </section>
 <section id="sm-f03">
 <h2>SM-F03 · Filtering can hide Stop and the analysis result</h2>
 <p><a href="../../plans/state-machine-repairs.html#phase-4">Implementation phase 4</a></p>
-<p>P2 · Open · Source trace</p>
-<p>Start analysis on a populated platform. Switch the same dashboard to a platform without ranked rows. The runner remains in view state and keeps its original scope, but the conditional top section contains the only Stop action, progress and summary. Switching back can restore them. If the original rows disappear, recovery depends on finding another populated selection.</p>
-<p><a href="../../../mac/Catalog/SearchTermDashboardView.swift#L440">Ranked section</a> · <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L897">Stop</a> · <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L924">Analysis progress and summary</a></p>
-<h3>Proposed change</h3>
-<p>Render progress, Stop and the terminal receipt at the dashboard level while work or its receipt exists. Retain the submitted topic, platform and scope there. Keep only new work admission dependent on eligible rows.</p>
-<h3>Acceptance check</h3>
-<p>Hold the first analysis, switch to an empty slice, stop and release. Assert the action remains reachable, no second target starts, and the original slice owns the settled counts. Repeat with normal completion while empty.</p>
-<p><a href="../../docs/state-machines/sm-008.html#sm-008">SM-008 · Dashboard analysis and comment admission</a> · <a href="../../docs/state-machines/evidence/2026-12-03.html#sm-008">Execution record</a></p>
+<p>P2 · Verified for the documented cases · <a href="../../docs/state-machines/evidence/2026-12-03-phase-4.html">Execution record</a></p>
+<p>Originally, switching to an empty ranking removed the only Stop button, progress and result while analysis continued. A hosted dashboard reproduced the missing control.</p>
+<p>The <a href="../../docs/state-machines/sm-008.html#sm-008">dashboard batch owner</a> now pairs progress and the result with the submitted selection above the ranked rows. Stop enters Stopping once. Both starts remain blocked until settlement. A final acknowledged save still counts, and the result survives filtering and comment collection.</p>
 </section>
 <section id="sm-f04">
 <h2>SM-F04 · Dashboard feedback follows the visible tab instead of the submitted work</h2>
@@ -62,5 +57,5 @@
 <h2>Unconfirmed candidates</h2><ul><li><a href="../../docs/state-machines/sm-012.html#sm-012">SM-012 · Creator account sheet</a> · Candidate only. The view launches Task before submit freezes the command. Cancel has no model close event. Test immediate Return then Cancel or edit before task entry in a mounted sheet. Delivery in that order is unproven.</li><li><a href="../../docs/state-machines/sm-027.html#sm-027">SM-027 · Preview preparation</a> · Candidate only. Direct task cancellation without replacement or finishEditing can skip clearing preparation. No production caller was found doing this. Source changes between edits are not watched.</li><li><a href="../../docs/state-machines/sm-031.html#sm-031">SM-031 · Command palette handoff</a> · Candidate only. The palette requests dismissal before calling onSelect. The parent relies on onDismiss arriving later. Exercise Return twice, Escape and immediate reopen in a hosted window before concluding that delivery can be missed or duplicated.</li><li><a href="../../docs/state-machines/sm-032.html#sm-032">SM-032 · Inline movie preview</a> · Source only. Candidate for a mounted check if a movie is replaced at the same path. No file revision is observed here. Actual AVPlayer reuse of old bytes is unverified.</li><li><a href="../../docs/state-machines/sm-033.html#sm-033">SM-033 · Gallery cover loading</a> · Source only. Test a delayed old load across row reuse and an in-place replacement with unchanged key. The task has no explicit file watcher.</li></ul>
 <p>Additional limits are recorded per contract. In particular, raw task-handle cancellation in the ad explorer has no identified production caller bypassing coordinator cleanup. The intended concurrency policy for stats sync versus analysis is unclear. Neither is counted as a defect.</p>
 <h2>Scope and checkpoint</h2>
-<p>Inventory and selected traces complete. The <a href="../../docs/state-machines/evidence/2026-12-03.html">dated record</a> maps the 55 Swift files tracked at baseline under mac, including the icon utility, to reviewed paths or exclusions. The <a href="../../docs/State%20Machine%20Contracts.html">contract index</a> includes 33 new entries and the existing sign-in contract. Tests are evidence. Rust was followed only where needed to establish the effect boundary. Phases 1–3 are complete. Resume with analysis visibility in phase 4.</p>
+<p>Inventory and selected traces complete. The <a href="../../docs/state-machines/evidence/2026-12-03.html">dated record</a> maps the 55 Swift files tracked at baseline under mac, including the icon utility, to reviewed paths or exclusions. The <a href="../../docs/State%20Machine%20Contracts.html">contract index</a> includes 33 new entries and the existing sign-in contract. Tests are evidence. Rust was followed only where needed to establish the effect boundary. Phases 1–4 are complete. Resume with dashboard feedback in phase 5.</p>
 </main></body></html>
