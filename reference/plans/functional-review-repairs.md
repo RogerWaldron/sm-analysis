@@ -1246,3 +1246,17 @@ Run the catalog suite and repository checks. Build the macOS app to cover the Sw
 Run the repository checks and build the macOS app, including strict signature verification for the UI changes.
 
 FP-791 also covers the dashboard's source picker and default. Share the visible-suggestion predicate with source discovery, and exercise a dashboard whose only evidence is a saved suggestion.
+
+## Dashboard evidence and report export at 376a554
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-792 | Pass typed source, recency, favorites, ordering and as-of time to the Markdown formatter. Compare anonymous, all accounts, and named or Markdown-sensitive account labels with distinct choices and instants. Preserve deferred formatting and existing report sections. |
+| FP-793 | Derive the displayed cohort, signals and ranked rows once at the render instant and reuse them for panels and actions. Pass that instant to age, velocity and brief selection. Check just before, at and after the 30-day cutoff, including the note, creator evidence and ranked rows. |
+| FP-794 | Count known handles once across the cohort, deduplicating case variants. Verify a tracked account, unresolved owners and a second known account against both the tracked and total counts. |
+| FP-795 | Admit only nonnegative evidence at metric construction and when reading independently dated totals. Exercise invalid, absent, measured zero and positive counts, partial pairs, source precedence, ordering, aggregate rates, stats eligibility and the exported row. |
+| FP-796 | Share current-report entity resolution, filtered matches and category counts with Hook Bank. Test a missing entity after a cohort switch, a selected entity outside the displayed limit and filtered tab counts. |
+| FP-797 | Restrict follower-fetch targets to supported handles without a known count in the selected source. Test malformed, placeholder, known-zero, valid and duplicate handles. |
+| FP-798 | Use optional-date ordering in Newest. Verify epoch, pre-epoch, missing, equal dates, tie order and reversed inputs at the ranking entry point. |
+
+Run the catalog and Rust suites, the playlist probe, and build and verify the signed macOS app.

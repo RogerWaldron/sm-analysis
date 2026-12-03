@@ -59,7 +59,8 @@ extension CatalogTests {
         let split = WindowPartition(visibleTop50: videos, hiddenTop100Count: 0, droppedFavorites: [])
         let selection = DashboardVideoSelection(term: "tea", window: .tiktok, sort: .outlier, recency: .last30Days, favoritesOnly: false)
         func creators(at time: Date) -> [DerivedTopicCreator] {
-            selection.topCreators(in: split, platform: .tiktok, library: Library(videos: videos), scope: .anonymous, now: time)
+            DashboardCohort(selection: selection, split: split, library: Library(videos: videos), scope: .anonymous, now: time)
+                .topCreators(platform: .tiktok)
         }
         let leader = try require(creators(at: cutoff).first)
         try expectEqual(leader.handle.canonical, "alice")

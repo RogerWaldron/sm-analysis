@@ -269,7 +269,7 @@ extension CatalogTests {
         let measured = try decodeVideo(platform: "tiktok", postId: "2", handle: "alice", views: 100)
         let unknown = try decodeVideo(platform: "tiktok", postId: "3", handle: "alice")
         try expectEqual(AnalyticsCore.computeFormatSlice(videos: [zero, measured, unknown], outlierCount: 0).medianViews, 50)
-        let md = ResearchExporter.nicheReportMarkdown(term: "coffee", platform: .tiktok, sliceLabel: "All", scopedVideos: [zero, measured], topVideos: [], outliers: [:], hashtags: [], comments: [("viewer", "Please add offline mode", 10), (nil, "Thanks again", nil)])
+        let md = ResearchExporter.nicheReportMarkdown(selection: reportSelection("coffee"), scope: .anonymous, now: Date(timeIntervalSince1970: 0), platform: .tiktok, sliceLabel: "All", scopedVideos: [zero, measured], topVideos: [], outliers: [:], hashtags: [], comments: [("viewer", "Please add offline mode", 10), (nil, "Thanks again", nil)])
         try expect(md.contains("100 / 50") && md.contains("— *viewer*") && !md.contains("alice"), "Lost count or quote provenance")
         for separator in ["\r","\n","\r\n"] {
             let field = "Reviews" + separator + "More"
@@ -1242,7 +1242,7 @@ extension CatalogTests {
             let caption = punctuation + separator + "## Encore"
             let video = try decodeVideo(platform: "tiktok", postId: "one", handle: "a|b", title: caption)
             let niche = ResearchExporter.nicheReportMarkdown(
-                term: "Tea" + separator + "Times", platform: .tiktok, sliceLabel: "All", scopedVideos: [video],
+                selection: reportSelection("Tea" + separator + "Times"), scope: .anonymous, now: Date(timeIntervalSince1970: 0), platform: .tiktok, sliceLabel: "All", scopedVideos: [video],
                 topVideos: [video], outliers: [:], hashtags: [("tea`cup", 1)], comments: [("A*B", caption, nil)]
             )
             let lines = niche.components(separatedBy: "\n")
@@ -1276,7 +1276,7 @@ extension CatalogTests {
             try expectEqual(code.map { String(parsed[$0.range].characters) }, [expected])
         }
         let tag = "tea``\u{301}cup"
-        let niche = ResearchExporter.nicheReportMarkdown(term: "Tea", platform: .tiktok, sliceLabel: "All",
+        let niche = ResearchExporter.nicheReportMarkdown(selection: reportSelection("Tea"), scope: .anonymous, now: Date(timeIntervalSince1970: 0), platform: .tiktok, sliceLabel: "All",
             scopedVideos: [], topVideos: [], outliers: [:], hashtags: [(tag, 1)], comments: [])
         try checkSpan(niche.components(separatedBy: "\n").first { $0.contains("(1)") } ?? "", "#" + tag)
 
@@ -1324,8 +1324,9 @@ extension CatalogTests {
         let split = WindowPartition(visibleTop50: [video], hiddenTop100Count: 0, droppedFavorites: [])
         let selection = DashboardVideoSelection(term: "Coffee", window: .tiktok, sort: .viewsPerDay, recency: .last30Days, favoritesOnly: false)
         func report(at offset: Double) -> String {
-            selection.researchReport(in: split, library: Library(videos: [video]), platform: .tiktok, sliceLabel: "TikTok",
-                                     now: Date(timeIntervalSince1970: published + 30 * 86_400 + offset))
+            DashboardCohort(selection: selection, split: split, library: Library(videos: [video]), scope: .anonymous,
+                            now: Date(timeIntervalSince1970: published + 30 * 86_400 + offset))
+                .researchReport()
         }
         let included = report(at: 0)
         let expired = report(at: 1)
@@ -5685,16 +5686,16 @@ extension CatalogTests {
                 selectedEntity: entity, category: .request, search: "")
         }
         let first = selection(topic: "Coffee", entity: nil)
-        try expectEqual(first.entityChoices.count, 16)
+        try expectEqual(first.results.entityChoices.count, 16)
         let last = try require(first.report.mentionRollup.last)
         let retained = selection(topic: "Coffee", entity: last.id)
-        try expectEqual(retained.entity, last.id)
-        try expectEqual(retained.entityChoices.last?.id, last.id)
-        try expectEqual(retained.matches.map(\.mentionedEntities), [[last.displayName]])
+        try expectEqual(retained.results.entity, last.id)
+        try expectEqual(retained.results.entityChoices.last?.id, last.id)
+        try expectEqual(retained.results.matches.map(\.mentionedEntities), [[last.displayName]])
         let changed = selection(topic: "Tea", entity: last.id)
-        try expectEqual(changed.entity, nil)
-        try expectEqual(changed.entityChoices, [])
-        try expectEqual(changed.matches.map(\.commentText), ["Please add mint tea"])
+        try expectEqual(changed.results.entity, nil)
+        try expectEqual(changed.results.entityChoices, [])
+        try expectEqual(changed.results.matches.map(\.commentText), ["Please add mint tea"])
     }
 
     @MainActor static func testHookBankQuoteAttribution() throws {
@@ -5739,12 +5740,12 @@ extension CatalogTests {
         }
         let renamed = selection(" maße ")
         try expectEqual(renamed.topic, "Maße")
-        try expectEqual(renamed.matches.map(\.videoTopic), ["Maße"])
-        try expectEqual(renamed.matches.map(\.videoPostKey), [shared.postKey])
-        try expectEqual(selection("MASSE").matches.map(\.videoPostKey), [other.postKey])
+        try expectEqual(renamed.results.matches.map(\.videoTopic), ["Maße"])
+        try expectEqual(renamed.results.matches.map(\.videoPostKey), [shared.postKey])
+        try expectEqual(selection("MASSE").results.matches.map(\.videoPostKey), [other.postKey])
         let removed = selection("Deleted")
         try expectEqual(removed.topic, nil)
-        try expectEqual(Set(removed.matches.map(\.videoPostKey)), [shared.postKey, other.postKey])
+        try expectEqual(Set(removed.results.matches.map(\.videoPostKey)), [shared.postKey, other.postKey])
     }
 
     static func testHookBankFeedbackExpiry() throws {
@@ -5794,13 +5795,13 @@ extension CatalogTests {
         }
         let all = selection(nil)
         try expectEqual(all.report.totalSignals, 6)
-        try expectEqual(all.allCount, 2)
-        try expectEqual(all.categoryCounts, [.request: 1, .mention: 1])
+        try expectEqual(all.results.allCount, 2)
+        try expectEqual(all.results.categoryCounts, [.request: 1, .mention: 1])
         for category in OpportunityCategory.allCases {
             let subset = selection(category)
-            try expectEqual(subset.categoryCounts, all.categoryCounts)
-            try expectEqual(subset.matches, all.matches.filter { $0.category == category })
-            try expectEqual(subset.matches.count, all.categoryCounts[category, default: 0])
+            try expectEqual(subset.results.categoryCounts, all.results.categoryCounts)
+            try expectEqual(subset.results.matches, all.results.matches.filter { $0.category == category })
+            try expectEqual(subset.results.matches.count, all.results.categoryCounts[category, default: 0])
         }
         try expect(ResearchExporter.opportunityReportCSV(all.report).contains("Please add subtitles @other"),
                    "Topic export dropped a quote hidden by the search and entity filters")

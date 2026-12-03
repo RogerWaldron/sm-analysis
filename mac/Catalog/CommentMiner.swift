@@ -106,6 +106,26 @@ struct OpportunityAnalysisReport: Equatable, Sendable {
     }
 }
 
+struct OpportunityResults {
+    let entity: String?
+    let entityChoices: [MentionEntityRollup]
+    let categoryCounts: [OpportunityCategory: Int]
+    let allCount: Int
+    let matches: [OpportunityCommentMatch]
+
+    init(report: OpportunityAnalysisReport, selectedEntity: String?, choiceLimit: Int, category: OpportunityCategory?, search: String = "") {
+        let selected = report.mentionRollup.first { $0.id == selectedEntity }
+        entity = selected?.id
+        var leaders = Array(report.mentionRollup.prefix(max(0, choiceLimit)))
+        if let selected, !leaders.contains(where: { $0.id == selected.id }) { leaders.append(selected) }
+        entityChoices = leaders
+        let filtered = report.filteredMatches(category: nil, entity: entity, search: search)
+        allCount = filtered.count
+        categoryCounts = filtered.reduce(into: [:]) { $0[$1.category, default: 0] += 1 }
+        matches = category.map { selected in filtered.filter { $0.category == selected } } ?? filtered
+    }
+}
+
 /// Pure, deterministic comment filter and 3-source opportunity extractor.
 enum CommentOpportunityAnalyzer {
     enum FilterDecision: Equatable, Sendable {

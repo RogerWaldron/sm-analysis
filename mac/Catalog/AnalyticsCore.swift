@@ -126,7 +126,7 @@ struct CreatorConcentration: Equatable, Sendable {
         var byCreator: [String: (handle: String, views: Int128)] = [:]
         var total: Int128 = 0
         for post in videos {
-            guard let views = post.measuredViews, views > 0 else { continue }
+            guard let views = post.views, views > 0 else { continue }
             guard !post.handle.isPlaceholder else { return nil }
             var creator = byCreator[post.creatorId] ?? (post.handle.rawValue, 0)
             creator.handle = min(creator.handle, post.handle.rawValue)
@@ -349,7 +349,7 @@ enum AnalyticsCore {
         let adPercent = videos.isEmpty ? nil : Double(adCount) / Double(videos.count)
 
         let concentration = CreatorConcentration.measured(in: videos)
-        let measuredViews = videos.compactMap(\.measuredViews)
+        let measuredViews = videos.compactMap(\.views)
         let med = medianOverride ?? median(measuredViews)
         let bestMed = med ?? 0
         let reachScore = bestMed > 0 ? min(45.0, max(0.0, (log10(bestMed) - 2.0) * 11.25)) : 0.0

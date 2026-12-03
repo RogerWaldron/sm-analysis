@@ -69,7 +69,9 @@ enum ResearchExporter {
     }
 
     static func nicheReportMarkdown(
-        term: String,
+        selection: DashboardVideoSelection,
+        scope: SessionDataScope,
+        now: Date,
         platform: Platform,
         sliceLabel: String,
         scopedVideos: [Video],
@@ -78,16 +80,21 @@ enum ResearchExporter {
         hashtags: [(tag: String, count: Int)],
         comments: [(author: String?, text: String, likes: Int?)]
     ) -> String {
-        let views = scopedVideos.compactMap(\.measuredViews)
+        let views = scopedVideos.compactMap(\.views)
         let medViews = AnalyticsCore.median(views).map(SwissNumber.compact) ?? "—"
         let topViews = views.max().map { SwissNumber.compact($0) } ?? "—"
         let adCount = scopedVideos.filter(\.isLikelyAd).count
         let orgCount = scopedVideos.count - adCount
 
         var lines: [String] = []
-        lines.append("# \(inlineText(term)) — \(inlineText(sliceLabel)) Research Report")
+        lines.append("# \(inlineText(selection.term)) — \(inlineText(sliceLabel)) Research Report")
         lines.append("")
         lines.append("- **Platform**: \(platform.displayName)")
+        lines.append("- **Data Source**: \(inlineText(scope.sourceDescription))")
+        lines.append("- **Publication Window**: \(selection.recency.rawValue)")
+        lines.append("- **Favorites Only**: \(selection.favoritesOnly ? "Yes" : "No")")
+        lines.append("- **Sort**: \(inlineText(selection.sort.rawValue))")
+        lines.append("- **As Of**: \(now.ISO8601Format(.init(includingFractionalSeconds: true)))")
         lines.append("- **Videos Analyzed**: \(scopedVideos.count) (\(orgCount) organic, \(adCount) ads)")
         lines.append("- **Breakout Outliers**: \(outliers.count)")
         lines.append("- **Top / Median Views**: \(topViews) / \(medViews)")
@@ -99,7 +106,7 @@ enum ResearchExporter {
             lines.append("| # | Creator | Title | Views | Outlier | Like % |")
             lines.append("|---:|---|---|---:|---|---:|")
             for (idx, v) in topVideos.enumerated() {
-                let vStr = v.measuredViews.map { SwissNumber.compact($0) } ?? "—"
+                let vStr = v.views.map { SwissNumber.compact($0) } ?? "—"
                 let outStr = outliers[v.id]?.best?.badgeText ?? "—"
                 let likeStr = v.likeRate.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))%" } ?? "—"
                 lines.append("| \(idx + 1) | @\(inlineText(v.handle.rawValue)) | \(inlineText(v.name)) | \(vStr) | \(outStr) | \(likeStr) |")

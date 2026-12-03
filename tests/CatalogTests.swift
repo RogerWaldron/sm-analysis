@@ -261,6 +261,13 @@ struct CatalogTests {
             ("Research Markdown preserves rows and literal text", testResearchMarkdownStructure),
             ("Research comment accounting", testIgnoredResearchComments),
             ("Topic membership and custom opportunity rules", testResearchTopicSignals),
+            ("Dashboard report identifies the evidence selection", testDashboardReportContext),
+            ("Dashboard sections share their recency boundary", testDashboardCohortBoundary),
+            ("Dashboard creator coverage excludes unresolved owners", testDashboardKnownCreators),
+            ("Dashboard metrics preserve independently valid measurements", testDashboardMeasurementAdmission),
+            ("Dashboard opportunity filters follow available entities", testDashboardOpportunitySelection),
+            ("Dashboard follower targets admit only fetchable handles", testDashboardFollowerTargets),
+            ("Dashboard newest order distinguishes absent dates from the epoch", testDashboardDatedOrdering),
             ("Dashboard export uses one recency cutoff", testDashboardExportCohort),
             ("Publication ages and lookback endpoints", testDashboardRecency),
             ("Daily rate and signed momentum rankings", testDashboardRanks),
@@ -1217,7 +1224,7 @@ struct CatalogTests {
         let rows = AnalyticsCore.scorecardRows(for: ["coffee"], videos: [peer,shared], savedNiches: [], scope: .anonymous)
         let csv = ResearchExporter.scorecardCSV(rows: rows, format: .all)
         try expectEqual(csv.components(separatedBy: "\n").last?.components(separatedBy: ",").suffix(4).map { $0 }, ["0.0","75.0","anonymous",""])
-        let md = ResearchExporter.nicheReportMarkdown(term: "coffee", platform: .youtube, sliceLabel: "All", scopedVideos: [shared,peer], topVideos: [], outliers: [:], hashtags: [], comments: [])
+        let md = ResearchExporter.nicheReportMarkdown(selection: reportSelection("coffee"), scope: .anonymous, now: Date(timeIntervalSince1970: 0), platform: .youtube, sliceLabel: "All", scopedVideos: [shared,peer], topVideos: [], outliers: [:], hashtags: [], comments: [])
         try expect(md.contains("300 / 200"), "Even cohort export")
         let shorts = try (0..<50).map { try decodeVideo(platform: "youtube", postId: "short\($0)", handle: "youtube_shorts") }
         let all = WindowPartition(visibleTop50: shorts, hiddenTop100Count: 2, droppedFavorites: [])

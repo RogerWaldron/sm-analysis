@@ -61,6 +61,14 @@ enum SessionDataScope: Hashable, Sendable {
         }
     }
 
+    var sourceDescription: String {
+        switch self {
+        case .anonymous: "Anonymous (Logged-Out)"
+        case .allAccounts: "All Logged-In Accounts (Excludes Anonymous)"
+        case .account(let name): "\(name) (Account)"
+        }
+    }
+
     var isAccount: Bool {
         switch self {
         case .anonymous: false
@@ -202,14 +210,6 @@ struct DataSourceBanner: View {
         )
     }
 
-    private var sourceDescription: String {
-        switch scope {
-        case .anonymous: "Anonymous (Logged-Out)"
-        case .allAccounts: "All Logged-In Accounts (Excludes Anonymous)"
-        case .account(let name): "\(name) (Account)"
-        }
-    }
-
     var body: some View {
         let options = self.options
         let choices = options.map(\.scope)
@@ -224,7 +224,7 @@ struct DataSourceBanner: View {
                 Text("DATA SOURCE:")
                     .font(SwissFont.kicker)
                     .foregroundStyle(SwissColor.inkTertiary)
-                Text(sourceDescription)
+                Text(scope.sourceDescription)
                     .font(SwissFont.microStrong)
                     .foregroundStyle(isAccount ? SwissColor.positive : SwissColor.ink)
                 Text("· \(activeCount) video\(activeCount == 1 ? "" : "s")")

@@ -1,6 +1,6 @@
 # Value object registry
 
-This registry records validated values examined in the functional programming audit. The entries cover playlist links, YouTube channel destinations, catalog observation scopes, refresh intervals and creator concentration. A covered entry has passing construction and reconstruction checks through its consumer. The TikTok listing response and database playlist row carry fields derived from the playlist link.
+This registry records validated values examined in the functional programming audit. The entries cover playlist links, YouTube channel destinations, catalog observation scopes, refresh intervals, creator concentration and engagement measurements. A covered entry has passing construction and reconstruction checks through its consumer. The TikTok listing response and database playlist row carry fields derived from the playlist link.
 
 | ID | Value | Status |
 | --- | --- | --- |
@@ -9,6 +9,7 @@ This registry records validated values examined in the functional programming au
 | VO-CATALOG-001 | [SessionDataScope](../../mac/Catalog/ResearchSession.swift#L8) | Covered |
 | VO-CATALOG-002 | [AutoRefreshSchedule](../../mac/Catalog/BatchRefreshView.swift#L34) | Covered |
 | VO-CATALOG-003 | [CreatorConcentration](../../mac/Catalog/AnalyticsCore.swift#L118) | Covered |
+| VO-CATALOG-004 | [EngagementMetrics](../../mac/Catalog/DomainTypes.swift#L285) | Covered |
 
 ## VO-PLAYLIST-001 · PlaylistLink
 
@@ -55,3 +56,9 @@ The settings buttons store the enum's raw integer. The preference reader also ac
 The scorecard derives the leading creator's handle, measured views and total measured views from posts in the selected topic, source and format. Posts linked to one catalog creator ID contribute to the same total. Each input with positive views must have a known owner. An unresolved owner with positive views, or a slice with no positive views, yields no concentration. Zero and missing counts add no views to the denominator.
 
 The value is constructed only from the scoped posts. Reordering them preserves its value. Equality includes the displayed handle and both exact counts. Ordering by share compares the ratios, so equal shares can describe different measurements. The two concentration boundaries use exact integer comparisons. Both 35% and 65% are Moderate. The scorecard renders a rounded percentage and the CSV writes a blank when the measurement is unavailable. The value is derived on each read and has no stored representation. [Ownership and equality checks](../../tests/unit/CreatorEvidenceTests.swift#L4) · [Boundary and ranking checks](../../tests/unit/CreatorEvidenceTests.swift#L46)
+
+## VO-CATALOG-004 · EngagementMetrics
+
+Catalog analytics represents each of views, likes, comments and shares as an optional nonnegative integer. A measured zero participates in totals and rates. A negative legacy count becomes missing for that field. Equality and hashing use the four resulting counts. Rates require positive views and the relevant engagement evidence from the same observation. The standard and weighted rates use the available engagement components and return no rate when all are missing.
+
+The catalog decoder and account projection construct this value from an observation. The independently dated totals provide the displayed counts. An invalid dated total can fall back to a valid count in the observation. Rates continue to use the observation pair. This read-time normalization leaves the wire format and stored history intact. The regression checks invalid and zero measurements, equality, fallback and the resulting report. [Regression](../../tests/unit/DashboardCohortTests.swift#L68)

@@ -17,7 +17,7 @@ extension CatalogTests {
                     try expectEqual(slice.medianViews, median)
                 }
             }
-            let report = ResearchExporter.nicheReportMarkdown(term: "tea", platform: invalid.platform, sliceLabel: format.rawValue,
+            let report = ResearchExporter.nicheReportMarkdown(selection: reportSelection("tea"), scope: .anonymous, now: Date(timeIntervalSince1970: 0), platform: invalid.platform, sliceLabel: format.rawValue,
                 scopedVideos: [invalid], topVideos: [invalid], outliers: [:], hashtags: [], comments: [])
             try expect(report.contains("**Top / Median Views**: — / —") && report.contains("| tea | — |"), report)
         }

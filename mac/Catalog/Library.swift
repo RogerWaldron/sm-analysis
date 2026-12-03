@@ -591,6 +591,10 @@ struct DatedCount: Decodable, Sendable {
 
 struct LatestTotals: Decodable, Sendable {
     let views, likes, comments, shares: DatedCount?
+    var measured: Self {
+        func valid(_ count: DatedCount?) -> DatedCount? { count.flatMap { $0.value >= 0 ? $0 : nil } }
+        return Self(views: valid(views), likes: valid(likes), comments: valid(comments), shares: valid(shares))
+    }
 }
 
 struct Video: Decodable, Identifiable, Sendable {
@@ -762,13 +766,20 @@ struct Video: Decodable, Identifiable, Sendable {
         favorite = try c.decodeIfPresent(Bool.self, forKey: .favorite) ?? false
         publishedAt = try c.decodeIfPresent(Double.self, forKey: .publishedAt)
         hashtags = try c.decodeIfPresent([String].self, forKey: .hashtags) ?? []
-        latestTotals = try c.decodeIfPresent(LatestTotals.self, forKey: .latestTotals)
+        let totals = try c.decodeIfPresent(LatestTotals.self, forKey: .latestTotals)
+        let observedViews = try c.decodeIfPresent(Int.self, forKey: .views)
+        latestTotals = totals?.measured
         metrics = EngagementMetrics(
-            views: try c.decodeIfPresent(Int.self, forKey: .views),
+            views: observedViews,
             likes: try c.decodeIfPresent(Int.self, forKey: .likes),
             comments: try c.decodeIfPresent(Int.self, forKey: .comments),
             shares: try c.decodeIfPresent(Int.self, forKey: .shares)
         )
+        if Self.onlyInvalidViews(observedViews, total: totals?.views) {
+            // Older exports may omit the total and still carry a valid delta or daily rate.
+            momentum = nil
+            viewsPerDay = nil
+        }
         savedComments = try c.decodeIfPresent([SavedComment].self, forKey: .savedComments)
         snapshots = try c.decodeIfPresent([VideoSnapshot].self, forKey: .snapshots)
         scopedMetrics = try c.decodeIfPresent([ScopedMetrics].self, forKey: .scopedMetrics) ?? []
@@ -782,13 +793,17 @@ struct Video: Decodable, Identifiable, Sendable {
     }
 
     var postKey: PostKey { PostKey(platform: platform, postId: postId) }
+    private static func onlyInvalidViews(_ observed: Int?, total: DatedCount?) -> Bool {
+        let counts = [observed, total?.value].compactMap { $0 }
+        return !counts.isEmpty && counts.allSatisfy { $0 < 0 }
+    }
+
     var accountKey: AccountKey { AccountKey(platform: platform, handle: handle) }
     var id: PostKey { postKey }
     var name: String { title ?? topic ?? "Post \(postId)" }
     var sessionBadgeLabel: String { session.badgeLabel }
 
     var views: Int? { latestTotals?.views?.value ?? metrics.views }
-    var measuredViews: Int? { views.flatMap { $0 >= 0 ? $0 : nil } }
     var likes: Int? { latestTotals?.likes?.value ?? metrics.likes }
     var comments: Int? { latestTotals?.comments?.value ?? metrics.comments }
     var shares: Int? { latestTotals?.shares?.value ?? metrics.shares }
@@ -894,8 +909,8 @@ struct Video: Decodable, Identifiable, Sendable {
             let elapsed = result.lastObservedAt - series.firstObservedAt
             result.daysActive = elapsed >= 0 ? Int(exactly: (elapsed / 86_400).rounded(.down)) : nil
             result.observationCount = series.observationCount
-            result.viewsPerDay = series.viewsPerDay
-            result.latestTotals = series.latestTotals
+            result.viewsPerDay = Self.onlyInvalidViews(latest.views, total: series.latestTotals?.views) ? nil : series.viewsPerDay
+            result.latestTotals = series.latestTotals?.measured
             result.metrics = EngagementMetrics(views: latest.views, likes: latest.likes, comments: latest.comments, shares: latest.shares)
             let change = ViewCountChange(from: series.previousViews, to: result.views)
             result.momentum = ViewMomentum(previousViews: series.previousViews, previousViewsAt: series.previousViewsAt,

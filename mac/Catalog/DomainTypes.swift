@@ -289,10 +289,11 @@ struct EngagementMetrics: Hashable, Sendable {
     let shares: Int?
 
     init(views: Int? = nil, likes: Int? = nil, comments: Int? = nil, shares: Int? = nil) {
-        self.views = views
-        self.likes = likes
-        self.comments = comments
-        self.shares = shares
+        func measured(_ count: Int?) -> Int? { count.flatMap { $0 >= 0 ? $0 : nil } }
+        self.views = measured(views)
+        self.likes = measured(likes)
+        self.comments = measured(comments)
+        self.shares = measured(shares)
     }
 
     var likeRate: Double? {

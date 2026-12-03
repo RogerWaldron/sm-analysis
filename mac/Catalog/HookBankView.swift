@@ -14,11 +14,7 @@ struct HookBankOpportunities {
     let topics: [String]
     let topic: String?
     let report: OpportunityAnalysisReport
-    let entity: String?
-    let entityChoices: [MentionEntityRollup]
-    let categoryCounts: [OpportunityCategory: Int]
-    let allCount: Int
-    let matches: [OpportunityCommentMatch]
+    let results: OpportunityResults
 
     init(library: Library, selectedTopic: String?, selectedEntity: String?, category: OpportunityCategory?, search: String) {
         let choices = library.videos.searchTermChoices
@@ -29,15 +25,7 @@ struct HookBankOpportunities {
         }
         report = CommentOpportunityAnalyzer.analyze(videos: library.researchVideos(for: topic),
             customKeywords: library.opportunityKeywords, selectedTopic: topic)
-        let selected = report.mentionRollup.first { $0.id == selectedEntity }
-        entity = selected?.id
-        var leaders = Array(report.mentionRollup.prefix(16))
-        if let selected, !leaders.contains(where: { $0.id == selected.id }) { leaders.append(selected) }
-        entityChoices = leaders
-        let filtered = report.filteredMatches(category: nil, entity: entity, search: search)
-        allCount = filtered.count
-        categoryCounts = filtered.reduce(into: [:]) { $0[$1.category, default: 0] += 1 }
-        matches = category.map { selected in filtered.filter { $0.category == selected } } ?? filtered
+        results = OpportunityResults(report: report, selectedEntity: selectedEntity, choiceLimit: 16, category: category, search: search)
     }
 }
 
@@ -140,7 +128,7 @@ struct HookBankView: View {
                     SwissUnderlineTabs(
                         items: [
                             SwissUnderlineTabItem(HookBankTab.hooks, label: "Deconstructed Hooks", count: rows.hooks.count),
-                            SwissUnderlineTabItem(HookBankTab.opportunities, label: "Opportunities", count: opportunities.matches.count),
+                            SwissUnderlineTabItem(HookBankTab.opportunities, label: "Opportunities", count: opportunities.results.matches.count),
                             SwissUnderlineTabItem(HookBankTab.voc, label: "Voice of Customer", count: rows.quotes.count),
                         ],
                         selection: $activeTab
@@ -349,7 +337,7 @@ struct HookBankView: View {
         .navigationTitle("Hook & Opportunity Bank")
         .onChange(of: opportunities.topic, initial: true) { _, topic in selectedTopic = topic }
         .onChange(of: rows.hookType, initial: true) { _, type in selectedHookType = type }
-        .onChange(of: opportunities.entity, initial: true) { _, entity in selectedEntityFilter = entity }
+        .onChange(of: opportunities.results.entity, initial: true) { _, entity in selectedEntityFilter = entity }
         .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: exportFeedback.id)
         .task(id: exportFeedback.id) { [receipt = exportFeedback.id] in
             guard let receipt else { return }
@@ -386,7 +374,7 @@ struct HookBankView: View {
 
     private func opportunitiesTabBody(_ opportunities: HookBankOpportunities) -> some View {
         let report = opportunities.report
-        let matches = opportunities.matches
+        let matches = opportunities.results.matches
         return Group {
             if report.totalSignals == 0 {
                 emptyState(
@@ -398,14 +386,14 @@ struct HookBankView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
                         SwissFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-                            Button("All (\(opportunities.allCount))") {
+                            Button("All (\(opportunities.results.allCount))") {
                                 withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
                                     selectedOpportunityCategory = nil
                                 }
                             }
                             .buttonStyle(SwissOutlineButtonStyle(active: selectedOpportunityCategory == nil, compact: true))
                             ForEach(OpportunityCategory.allCases) { category in
-                                Button("\(category.rawValue) (\(opportunities.categoryCounts[category, default: 0]))") {
+                                Button("\(category.rawValue) (\(opportunities.results.categoryCounts[category, default: 0]))") {
                                     withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
                                         selectedOpportunityCategory = (selectedOpportunityCategory == category) ? nil : category
                                     }
@@ -418,7 +406,7 @@ struct HookBankView: View {
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack(spacing: 8) {
                                     SwissKicker("Competitor & Product Mentions Leaderboard")
-                                    if opportunities.entity != nil {
+                                    if opportunities.results.entity != nil {
                                         Button("Clear filter") {
                                             withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
                                                 selectedEntityFilter = nil
@@ -433,8 +421,8 @@ struct HookBankView: View {
                                 .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: selectedEntityFilter)
 
                                 SwissFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-                                    ForEach(opportunities.entityChoices) { entity in
-                                        let isSelected = opportunities.entity == entity.id
+                                    ForEach(opportunities.results.entityChoices) { entity in
+                                        let isSelected = opportunities.results.entity == entity.id
                                         let painTag = entity.frustrationCount > 0 ? " · \(entity.frustrationCount) pain" : ""
                                         let reqTag = entity.requestCount > 0 ? " · \(entity.requestCount) req" : ""
                                         Button("\(entity.displayName) · \(entity.mentionCount)\(painTag)\(reqTag)") {

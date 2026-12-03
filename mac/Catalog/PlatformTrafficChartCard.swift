@@ -98,7 +98,7 @@ struct TrafficChartSample {
         availablePlatforms = Set(grouped.keys.map(\.platform))
         let series = TrafficSeries.allCases.filter { !shortFormOnly || $0 != .longForm }
         let measuredCounts = series.map { key in
-            grouped[key, default: []].count { $0.measuredViews != nil }
+            grouped[key, default: []].count { $0.views != nil }
         }.filter { $0 > 0 }
         let limit = matchTopN && measuredCounts.count >= 2 ? measuredCounts.min().map { min($0, 15) } : nil
         matchedLimit = limit
@@ -106,7 +106,7 @@ struct TrafficChartSample {
             let all = grouped[key, default: []]
             guard let limit else { return (key, all.count, all) }
             let ranked = all.compactMap { video -> (video: Video, views: Int)? in
-                guard let views = video.measuredViews else { return nil }
+                guard let views = video.views else { return nil }
                 return (video, views)
             }.sorted { lhs, rhs in
                 lhs.views == rhs.views ? lhs.video.postId < rhs.video.postId : lhs.views > rhs.views
@@ -117,7 +117,7 @@ struct TrafficChartSample {
 
     func summaries(now: Date) -> [TrafficSeriesSummary] {
         buckets.map { bucket in
-            let measured = bucket.videos.filter { $0.measuredViews != nil }
+            let measured = bucket.videos.filter { $0.views != nil }
             let views = measured.compactMap(\.views)
             let organic = measured.filter { !$0.isLikelyAd }
             let organicViews = organic.compactMap(\.views).reduce(0.0) { $0 + Double($1) }
@@ -150,7 +150,7 @@ struct TrafficChartSample {
                 OutlierMetricItem(id: $0.id, video: $0)
             })
             for video in slice {
-                guard let views = video.measuredViews else { continue }
+                guard let views = video.views else { continue }
                 let kind: String
                 if outliers[video.id] != nil {
                     kind = "Outlier"
@@ -183,7 +183,7 @@ struct TrafficChartSample {
 
         let published = buckets.flatMap { bucket in
             bucket.videos.compactMap { video -> (TrafficSeries, Date, Int)? in
-                guard let views = video.measuredViews, let timestamp = video.publishedAt,
+                guard let views = video.views, let timestamp = video.publishedAt,
                       let month = bucketStart(timestamp, unit: .month) else { return nil }
                 return (bucket.series, month, views)
             }
@@ -231,6 +231,7 @@ struct PlatformTrafficChartCard: View {
     @Environment(\.timeZone) private var timeZone
     let term: String
     let allTermVideos: [Video]
+    var now = Date()
     @Binding var selectedPlatform: Platform
     @Binding var selectedYouTubeTab: YouTubeFormatTab
     let onScrapePlatform: (Platform) -> Void
@@ -271,7 +272,7 @@ struct PlatformTrafficChartCard: View {
 
     var body: some View {
         let sample = self.sample
-        let summaries = sample.summaries(now: Date())
+        let summaries = sample.summaries(now: now)
         let matchedN = sample.matchedLimit
 
         VStack(alignment: .leading, spacing: 14) {

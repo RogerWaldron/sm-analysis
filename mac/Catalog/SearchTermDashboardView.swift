@@ -70,6 +70,21 @@ struct DashboardVideoSelection {
     let recency: DashboardRecencyFilter
     let favoritesOnly: Bool
 
+    var platform: Platform { window?.platform ?? .youtube }
+
+    var sliceLabel: String {
+        switch window {
+        case .tiktok: "TikTok"
+        case .youtubeShorts: "YouTube Shorts"
+        case .youtubeLong: "YouTube Long-Form"
+        case nil: "All YouTube"
+        }
+    }
+
+    func topicVideos(in library: Library, scope: SessionDataScope) -> [Video] {
+        library.videos.compactMap { $0.projected(in: scope) }.filter { $0.matchesTerm(term, in: scope) }
+    }
+
     func videos(in split: WindowPartition, now: Date) -> [Video] {
         split.listedVideos(favoritesOnly: favoritesOnly).filter {
             AnalyticsCore.isWithinRecency($0.publishedAt, maxAgeSeconds: recency.maxAgeSeconds, now: now)
@@ -113,9 +128,12 @@ struct DashboardVideoSelection {
             }
         case .newest:
             sorted = videos.sorted { lhs, rhs in
-                let lDate = lhs.publishedAt ?? 0
-                let rDate = rhs.publishedAt ?? 0
-                if lDate != rDate { return lDate > rDate }
+                switch (lhs.publishedAt, rhs.publishedAt) {
+                case let (left?, right?) where left != right: return left > right
+                case (.some, .none): return true
+                case (.none, .some): return false
+                default: break
+                }
                 if lhs.checkedAt != rhs.checkedAt { return lhs.checkedAt > rhs.checkedAt }
                 return Video.byViewsThenKey(lhs, rhs)
             }
@@ -123,33 +141,6 @@ struct DashboardVideoSelection {
             sorted = videos.sorted(by: Video.byViewsThenKey)
         }
         return Array(sorted.prefix(RankingWindow.visibleLimit))
-    }
-
-    func topCreators(in split: WindowPartition, platform: Platform, library: Library, scope: SessionDataScope, now: Date) -> [DerivedTopicCreator] {
-        let scopedVideos = videos(in: split, now: now)
-        let derived = AnalyticsCore.deriveTopicCreators(
-            from: scopedVideos.map(CreatorAggregationInput.init(video:)),
-            postOutliers: Self.outliers(in: scopedVideos),
-            fallbackPlatform: platform
-        )
-
-        let sorted: [DerivedTopicCreator] = switch sort {
-        case .punchAboveWeight:
-            derived.sorted { lhs, rhs in
-                let lRatio = library.punchAboveWeight(views: lhs.bestViews, platform: lhs.platform, handle: lhs.handle, in: scope)?.ratio ?? -1
-                let rRatio = library.punchAboveWeight(views: rhs.bestViews, platform: rhs.platform, handle: rhs.handle, in: scope)?.ratio ?? -1
-                if lRatio != rRatio { return lRatio > rRatio }
-                return (lhs.totalViews ?? -1) > (rhs.totalViews ?? -1)
-            }
-        case .totalViews:
-            derived.sorted { lhs, rhs in
-                if lhs.totalViews != rhs.totalViews { return (lhs.totalViews ?? -1) > (rhs.totalViews ?? -1) }
-                return lhs.videoCount > rhs.videoCount
-            }
-        default:
-            derived
-        }
-        return Array(sorted.prefix(10))
     }
 
     static func statsTargets(ranked: [Video], scopedVideos: [Video], library: Library, scope: SessionDataScope) -> (videos: [Video], incompleteCount: Int) {
@@ -169,17 +160,6 @@ struct DashboardVideoSelection {
 
     func organicHashtags(in videos: [Video]) -> [(tag: String, count: Int)] {
         ContentClassifier.organicTagCounts(in: videos.lazy.filter { !$0.isLikelyAd }.map(\.hashtags), query: term)
-    }
-
-    func researchReport(in split: WindowPartition, library: Library, platform: Platform, sliceLabel: String, scope: SessionDataScope? = nil, now: Date) -> String {
-        let videos = videos(in: split, now: now)
-        let outliers = Self.outliers(in: videos)
-        let ranked = topVideos(in: videos, outliers: outliers, library: library, scope: scope, now: now)
-        return ResearchExporter.nicheReportMarkdown(
-            term: term, platform: platform, sliceLabel: sliceLabel, scopedVideos: videos,
-            topVideos: ranked, outliers: outliers, hashtags: organicHashtags(in: videos),
-            comments: ResearchExporter.customerQuotes(from: ranked)
-        )
     }
 }
 
@@ -388,12 +368,7 @@ struct SearchTermDashboardView: View {
     }
 
     private var allTermVideos: [Video] {
-        termVideos(in: dataScope)
-    }
-
-    private func termVideos(in scope: SessionDataScope) -> [Video] {
-        library.videos.compactMap { $0.projected(in: scope) }
-            .filter { $0.matchesTerm(term, in: scope) }
+        videoSelection.topicVideos(in: library, scope: dataScope)
     }
 
     private var platformVideos: [Video] {
@@ -416,95 +391,8 @@ struct SearchTermDashboardView: View {
         library.windowPartition(forTerm: term, window: window, videos: videos, scope: dataScope)
     }
 
-    private var windowSplit: WindowPartition {
-        windowSplit(for: platformFilter, window: activeRankingWindow, scope: dataScope)
-    }
-
-    private func windowSplit(for platform: Platform, window: RankingWindow?, scope: SessionDataScope) -> WindowPartition {
-        let videos = termVideos(in: scope).filter { $0.platform == platform }
-        func split(_ window: RankingWindow) -> WindowPartition {
-            library.windowPartition(forTerm: term, window: window, videos: videos, scope: scope)
-        }
-        if let window { return split(window) }
-        return split(.youtubeShorts).combined(with: split(.youtubeLong))
-    }
-
     private var videoSelection: DashboardVideoSelection {
         DashboardVideoSelection(term: term, window: activeRankingWindow, sort: videoSort, recency: recencyFilter, favoritesOnly: favoritesOnly)
-    }
-
-    private var scopedVideos: [Video] {
-        videoSelection.videos(in: windowSplit, now: Date())
-    }
-
-    private var activeSliceLabel: String {
-        guard platformFilter == .youtube else { return "TikTok" }
-        switch youtubeFormatTab {
-        case .shorts: return "YouTube Shorts"
-        case .longForm: return "YouTube Long-Form"
-        case .all: return "All YouTube"
-        }
-    }
-
-    private var organicVideos: [Video] {
-        scopedVideos.filter { !$0.isLikelyAd }
-    }
-
-    private var adVideos: [Video] {
-        scopedVideos.filter(\.isLikelyAd)
-    }
-
-    private var outliers: [PostKey: PostOutlierSummary] {
-        DashboardVideoSelection.outliers(in: scopedVideos)
-    }
-
-    private func effectiveViewsPerDay(for video: Video, now: Date = Date()) -> Double? {
-        AnalyticsCore.effectiveViewsPerDay(for: video, now: now)
-    }
-
-    private func compactAgeText(for video: Video, now: Date = Date()) -> String? {
-        AnalyticsCore.compactAgeText(for: video.publishedAt, now: now)
-    }
-
-    private var sortAvailabilityNote: String? {
-        switch videoSort {
-        case .windowRank:
-            return nil
-        case .outlier:
-            return outliers.isEmpty ? "No qualifying breakouts. Showing Total Views." : nil
-        case .rising:
-            let count = scopedVideos.filter { $0.viewsDelta != nil }.count
-            return count == 0
-                ? "No measured view changes yet — run Refresh All on another day to track +views momentum."
-                : "Momentum delta available for \(count)/\(scopedVideos.count) videos."
-        case .viewsPerDay:
-            let now = Date()
-            let count = scopedVideos.filter { effectiveViewsPerDay(for: $0, now: now) != nil }.count
-            return count == 0
-                ? "0/\(scopedVideos.count) videos have a daily rate — showing Total Views."
-                : "Velocity data available for \(count)/\(scopedVideos.count) videos."
-        case .punchAboveWeight:
-            let count = scopedVideos.filter { library.punchAboveWeight(views: $0.views, platform: $0.platform, handle: $0.handle, in: dataScope) != nil }.count
-            return count == 0
-                ? "Views and a positive follower count are required for Views ÷ Followers."
-                : "Follower ratio available for \(count)/\(scopedVideos.count) videos."
-        case .newest:
-            let count = scopedVideos.filter { $0.publishedAt != nil }.count
-            return count == 0 ? "No publish dates recorded — ordered by scrape date." : nil
-        case .totalViews:
-            return nil
-        }
-    }
-
-    private var topBreakoutVideos: [Video] {
-        let now = Date()
-        let selection = videoSelection
-        let videos = selection.videos(in: windowSplit, now: now)
-        return selection.topVideos(in: videos, outliers: DashboardVideoSelection.outliers(in: videos), library: library, scope: dataScope, now: now)
-    }
-
-    private var organicHashtags: [(tag: String, count: Int)] {
-        videoSelection.organicHashtags(in: scopedVideos)
     }
 
     private var savedSuggestions: [String] {
@@ -515,15 +403,13 @@ struct SearchTermDashboardView: View {
         library.customKeywords(forTerm: term)
     }
 
-    private var trackedCreatorCount: Int {
-        let handles = Set(scopedVideos.map(\.handle))
-        return handles.filter {
-            let state = library.trackingState(platform: platformFilter, handle: $0)
-            return state.content || state.ads
-        }.count
-    }
-
     var body: some View {
+        let now = Date()
+        let cohort = DashboardCohort(selection: videoSelection, library: library, scope: dataScope, now: now)
+        let split = cohort.split
+        let coverage = DashboardCreatorCoverage(videos: cohort.videos, platform: platformFilter, library: library, scope: dataScope)
+        let ads = cohort.videos.filter(\.isLikelyAd)
+        let hashtags = cohort.selection.organicHashtags(in: cohort.videos)
         let assignedNames = Platform.allCases.compactMap {
             ResearchSessionStore.resolveProfile(forPlatform: $0, term: term, fallbackToActive: true).profile?.name
         }
@@ -536,13 +422,14 @@ struct SearchTermDashboardView: View {
                 includeAllAccountsOption: true, requestedScope: scorecardSelection?.scope, matching: matchesTopic
             )
             SwissHairline()
-            headerBar
+            headerBar(adCount: ads.count, now: now)
             SwissHairline()
             ScrollView {
                 VStack(alignment: .leading, spacing: 28) {
                     PlatformTrafficChartCard(
                         term: term,
                         allTermVideos: allTermVideos,
+                        now: now,
                         selectedPlatform: $platformFilter,
                         selectedYouTubeTab: $youtubeFormatTab,
                         onScrapePlatform: { targetPlatform in
@@ -551,12 +438,12 @@ struct SearchTermDashboardView: View {
                     )
 
                     if !platformVideos.isEmpty {
-                        dashboardFilterBar
+                        dashboardFilterBar(split: split, cohort: cohort, missingFollowers: coverage.missingFollowers)
                     }
 
-                    kpiRow
+                    kpiRow(cohort: cohort, coverage: coverage, adCount: ads.count)
 
-                    if scopedVideos.isEmpty && savedSuggestions.isEmpty {
+                    if cohort.videos.isEmpty && savedSuggestions.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
                             SwissKicker("NO DATA")
                             Text("No saved \(platformFilter.rawValue) research for \"\(term)\"")
@@ -573,32 +460,32 @@ struct SearchTermDashboardView: View {
                         }
                         .padding(.vertical, 28)
                     } else {
-                        if !topBreakoutVideos.isEmpty {
-                            topVideosSection
+                        if !cohort.ranked.isEmpty {
+                            topVideosSection(cohort: cohort, split: split)
                         }
-                        if scopedVideos.count >= 2 {
+                        if cohort.videos.count >= 2 {
                             HookPatternBreakdownCard(
-                                sliceLabel: activeSliceLabel,
-                                videos: scopedVideos
+                                sliceLabel: videoSelection.sliceLabel,
+                                videos: cohort.videos
                             )
                         }
-                        let creators = videoSelection.topCreators(in: windowSplit, platform: platformFilter, library: library, scope: dataScope, now: Date())
+                        let creators = cohort.topCreators(platform: platformFilter)
                         if !creators.isEmpty {
                             topCreatorsSection(creators)
                         }
-                        if !adVideos.isEmpty {
-                            adsHighlightSection
+                        if !ads.isEmpty {
+                            adsHighlightSection(adVideos: ads, now: now)
                         }
-                        if !organicHashtags.isEmpty || !savedSuggestions.isEmpty {
-                            tagsAndSuggestionsSection
+                        if !hashtags.isEmpty || !savedSuggestions.isEmpty {
+                            tagsAndSuggestionsSection(organicHashtags: hashtags)
                         }
                     }
                     if let add = onAddOpportunityKeyword {
                         OpportunityTriggerEditor(term: term, keywords: customKeywordsForTerm, add: add, remove: onRemoveOpportunityKeyword)
                             .id(AnalyticsCore.normalizedTerm(term))
                     }
-                    if !topBreakoutVideos.isEmpty {
-                        vocSection
+                    if !cohort.ranked.isEmpty {
+                        vocSection(ranked: cohort.ranked)
                     }
                 }
                 .padding(.horizontal, 28)
@@ -628,8 +515,7 @@ struct SearchTermDashboardView: View {
             set: { if !$0 { inspectingPost = nil } }
         )) {
             if let inspectingPost, let video = library.video(inspectingPost, in: dataScope) {
-                let listed = windowSplit
-                let row = listed.visibleTop50.first { $0.postKey == inspectingPost } ?? listed.droppedFavorites.first { $0.postKey == inspectingPost }
+                let row = split.visibleTop50.first { $0.postKey == inspectingPost } ?? split.droppedFavorites.first { $0.postKey == inspectingPost }
                 dashboardInspector(row ?? video)
             } else {
                 Color.clear.onAppear { inspectingPost = nil }
@@ -673,7 +559,7 @@ struct SearchTermDashboardView: View {
                     InlineVideoPreview(moviePath: path)
                 }
                 SwissKPIStrip(items: [
-                    SwissKPIItem(label: "Views", value: video.measuredViews.map { SwissNumber.compact($0) } ?? "—", detail: video.viewsDelta.flatMap { $0 > 0 ? "+\(SwissNumber.compact($0)) delta" : nil } ?? "Total"),
+                    SwissKPIItem(label: "Views", value: video.views.map { SwissNumber.compact($0) } ?? "—", detail: video.viewsDelta.flatMap { $0 > 0 ? "+\(SwissNumber.compact($0)) delta" : nil } ?? "Total"),
                     SwissKPIItem(label: "Likes", value: video.likes.map { SwissNumber.compact($0) } ?? "—", detail: video.likeRate.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))% rate" } ?? "—"),
                     SwissKPIItem(label: "Comments", value: video.comments.map { SwissNumber.compact($0) } ?? "—", detail: "\(video.usableComments.count) mined"),
                     SwissKPIItem(label: "Shares", value: video.shares.map { SwissNumber.compact($0) } ?? "—", detail: video.isLikelyAd ? "Ad / Sponsored" : "Organic"),
@@ -707,7 +593,7 @@ struct SearchTermDashboardView: View {
         .background(SwissColor.surface)
     }
 
-    private var headerBar: some View {
+    private func headerBar(adCount: Int, now: Date) -> some View {
         let ttCount = allTermVideos.filter { $0.platform == .tiktok }.count
         let ytCount = allTermVideos.filter { $0.platform == .youtube }.count
         let kickerText = isArchived ? "Archived Dashboard" : (isSavedNiche ? "Niche Dashboard" : "Research Dashboard")
@@ -745,7 +631,7 @@ struct SearchTermDashboardView: View {
                             .buttonStyle(SwissPrimaryButtonStyle())
                     }
 
-                    briefActionControl
+                    briefActionControl(now: now)
 
                     Button("Explore") {
                         onOpenNicheExplorer(term, platformFilter)
@@ -754,14 +640,12 @@ struct SearchTermDashboardView: View {
                     .help("Open \"\(term)\" in Niche Explorer")
 
                     Menu {
-                        Button("Open in Ad Explorer (\(adVideos.count))") {
+                        Button("Open in Ad Explorer (\(adCount))") {
                             onOpenAdExplorer(term, platformFilter)
                         }
                         Button("Export Report (.md)…") {
-                            let report = { [videoSelection, platformFilter, dataScope, activeSliceLabel, now = Date()] in
-                                let split = windowSplit(for: platformFilter, window: videoSelection.window, scope: dataScope)
-                                return videoSelection.researchReport(in: split, library: library, platform: platformFilter,
-                                                                     sliceLabel: activeSliceLabel, scope: dataScope, now: now)
+                            let report = { [videoSelection, library, dataScope, now = Date()] in
+                                DashboardCohort(selection: videoSelection, library: library, scope: dataScope, now: now).researchReport()
                             }
                             let slug = term.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }.joined(separator: "-")
                             if let name = ResearchExporter.saveText(report, defaultFilename: "\(slug.isEmpty ? "niche" : slug)-report.md", fileType: .plainText) {
@@ -832,8 +716,7 @@ struct SearchTermDashboardView: View {
     }
 
     @ViewBuilder
-    private var briefActionControl: some View {
-        let now = Date()
+    private func briefActionControl(now: Date) -> some View {
         let candidates = DashboardBriefCandidates(platform: platformFilter, selection: videoSelection, library: library,
                                                   topicVideos: platformVideos, scope: dataScope, now: now)
         if platformFilter == .youtube {
@@ -877,26 +760,12 @@ struct SearchTermDashboardView: View {
         platformVideos.filter { $0.handle.isPlaceholder }
     }
 
-    private var handlesMissingFollowers: [CreatorHandle] {
-        let uniqueHandles = Set(scopedVideos.map(\.handle))
-        return uniqueHandles.filter {
-            !$0.isPlaceholder && library.followerCount(platform: platformFilter, handle: $0, in: dataScope) == nil
-        }.sorted()
-    }
-
-    private var dashboardFilterBar: some View {
+    private func dashboardFilterBar(split: WindowPartition, cohort: DashboardCohort, missingFollowers: [CreatorHandle]) -> some View {
         let unresolved = platformFilter == .youtube ? unresolvedYouTubeVideos : []
-        let missingFollowers = handlesMissingFollowers
         let videos = platformVideos
         let shorts = platformFilter == .youtube ? partition(.youtubeShorts, videos: videos) : .empty
         let long = platformFilter == .youtube ? partition(.youtubeLong, videos: videos) : .empty
         let combined = shorts.combined(with: long)
-        let split: WindowPartition = switch activeRankingWindow {
-        case .tiktok: partition(.tiktok, videos: videos)
-        case .youtubeShorts: shorts
-        case .youtubeLong: long
-        case nil: combined
-        }
         let candidates = split.listedVideos(favoritesOnly: favoritesOnly)
         let datedCount = candidates.filter { $0.publishedAt != nil }.count
 
@@ -975,7 +844,7 @@ struct SearchTermDashboardView: View {
                 }
             }
 
-            if recencyFilter != .allTime && scopedVideos.isEmpty {
+            if recencyFilter != .allTime && cohort.videos.isEmpty {
                 Text("No videos published within \(recencyFilter.rawValue) (\(datedCount)/\(candidates.count) have publish dates). Switch to All or re-scrape.")
                     .font(SwissFont.micro)
                     .foregroundStyle(SwissColor.caution)
@@ -983,18 +852,18 @@ struct SearchTermDashboardView: View {
         }
     }
 
-    private var kpiRow: some View {
-        let views = scopedVideos.compactMap(\.measuredViews)
+    private func kpiRow(cohort: DashboardCohort, coverage: DashboardCreatorCoverage, adCount: Int) -> some View {
+        let views = cohort.videos.compactMap(\.views)
         let medianViews = AnalyticsCore.median(views)
         let topViews = views.max()
-        let medianRate = AnalyticsCore.median(organicVideos.compactMap(\.likeRate), includingZero: true)
-        let creatorTotal = Set(scopedVideos.map(\.handle)).count
+        let medianRate = AnalyticsCore.median(cohort.videos.filter { !$0.isLikelyAd }.compactMap(\.likeRate), includingZero: true)
+        let outliers = cohort.outliers
 
         return SwissKPIStrip(items: [
             SwissKPIItem(
-                label: platformFilter == .youtube ? "\(activeSliceLabel)" : "Videos Saved",
-                value: "\(scopedVideos.count)",
-                detail: "\(organicVideos.count) organic · \(adVideos.count) ads"
+                label: platformFilter == .youtube ? "\(videoSelection.sliceLabel)" : "Videos Saved",
+                value: "\(cohort.videos.count)",
+                detail: "\(cohort.videos.count - adCount) organic · \(adCount) ads"
             ),
             SwissKPIItem(
                 label: "Breakout Outliers",
@@ -1011,22 +880,19 @@ struct SearchTermDashboardView: View {
             ),
             SwissKPIItem(
                 label: "Tracked Creators",
-                value: "\(trackedCreatorCount)",
-                detail: "of \(creatorTotal) in \(activeSliceLabel)"
+                value: "\(coverage.tracked)",
+                detail: "of \(coverage.total) in \(videoSelection.sliceLabel)"
             ),
         ])
     }
 
-    private var topVideosSection: some View {
-        let split = windowSplit
-        let now = Date()
-        let selection = videoSelection
-        let slice = selection.videos(in: split, now: now)
-        let signals = DashboardVideoSelection.outliers(in: slice)
-        let ranked = selection.topVideos(in: slice, outliers: signals, library: library, scope: dataScope, now: now)
+    private func topVideosSection(cohort: DashboardCohort, split: WindowPartition) -> some View {
+        let slice = cohort.videos
+        let signals = cohort.outliers
+        let ranked = cohort.ranked
         let windowSubtitle = split.hiddenTop100Count > 0
-            ? "\(activeSliceLabel) · Top \(min(RankingWindow.visibleLimit, ranked.count)) · \(split.hiddenTop100Count) tracked in #51–100"
-            : "\(activeSliceLabel) · Top \(min(RankingWindow.visibleLimit, ranked.count))"
+            ? "\(videoSelection.sliceLabel) · Top \(min(RankingWindow.visibleLimit, ranked.count)) · \(split.hiddenTop100Count) tracked in #51–100"
+            : "\(videoSelection.sliceLabel) · Top \(min(RankingWindow.visibleLimit, ranked.count))"
 
         return VStack(alignment: .leading, spacing: 10) {
             SwissSectionHeader(
@@ -1121,7 +987,7 @@ struct SearchTermDashboardView: View {
                     .transition(SwissMotion.transition(reduceMotion: reduceMotion))
             }
 
-            if let note = sortAvailabilityNote {
+            if let note = cohort.sortAvailabilityNote {
                 Text(note)
                     .font(SwissFont.micro)
                     .foregroundStyle(note.contains("0/") || note.contains("No ") ? SwissColor.caution : SwissColor.inkSecondary)
@@ -1145,7 +1011,7 @@ struct SearchTermDashboardView: View {
                     let outlier = signals[video.id]
                     let tracking = library.trackingState(platform: video.platform, handle: video.handle)
                     let paw = library.punchAboveWeight(views: video.views, platform: video.platform, handle: video.handle, in: dataScope)
-                    let vpd = effectiveViewsPerDay(for: video)
+                    let vpd = AnalyticsCore.effectiveViewsPerDay(for: video, now: cohort.now)
                     let win = activeRankingWindow ?? video.resultWindow
                     let membership = video.membership(forTerm: term, window: win)
                     let seenDays = video.daysSeen(forTerm: term, window: win)
@@ -1205,7 +1071,7 @@ struct SearchTermDashboardView: View {
                             .help("Seen for \(seenDays) day(s) — click title to view rank movement graph")
                             .frame(width: 44, alignment: .trailing)
 
-                        Text(video.measuredViews.map { SwissNumber.compact($0) } ?? "—")
+                        Text(video.views.map { SwissNumber.compact($0) } ?? "—")
                             .font(SwissFont.tabularStrong)
                             .foregroundStyle(SwissColor.ink)
                             .frame(width: 62, alignment: .trailing)
@@ -1248,7 +1114,7 @@ struct SearchTermDashboardView: View {
                             .foregroundStyle(SwissColor.inkSecondary)
                             .frame(width: 48, alignment: .trailing)
 
-                        Text(compactAgeText(for: video) ?? "—")
+                        Text(AnalyticsCore.compactAgeText(for: video.publishedAt, now: cohort.now) ?? "—")
                             .font(SwissFont.microTabular)
                             .foregroundStyle(SwissColor.inkSecondary)
                             .frame(width: 34, alignment: .trailing)
@@ -1299,7 +1165,7 @@ struct SearchTermDashboardView: View {
             SwissSectionHeader(
                 index: "04",
                 title: "Top Creators",
-                subtitle: activeSliceLabel
+                subtitle: videoSelection.sliceLabel
             ) {
                 Button("Compare platform search →") {
                     onOpenNicheExplorer(term, platformFilter)
@@ -1397,8 +1263,7 @@ struct SearchTermDashboardView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var adsHighlightSection: some View {
-        let now = Date()
+    private func adsHighlightSection(adVideos: [Video], now: Date) -> some View {
         let topAds = AnalyticsCore.rankedByVelocity(adVideos, now: now).prefix(4)
         return VStack(alignment: .leading, spacing: 10) {
             SwissSectionHeader(
@@ -1424,7 +1289,7 @@ struct SearchTermDashboardView: View {
                 }
 
                 ForEach(topAds) { ad in
-                    let velocity = effectiveViewsPerDay(for: ad, now: now)
+                    let velocity = AnalyticsCore.effectiveViewsPerDay(for: ad, now: now)
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(ad.name)
@@ -1471,7 +1336,7 @@ struct SearchTermDashboardView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var tagsAndSuggestionsSection: some View {
+    private func tagsAndSuggestionsSection(organicHashtags: [(tag: String, count: Int)]) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             SwissSectionHeader(
                 index: "06",
@@ -1513,15 +1378,9 @@ struct SearchTermDashboardView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var vocSection: some View {
-        let ranked = topBreakoutVideos
+    private func vocSection(ranked: [Video]) -> some View {
         let report = CommentOpportunityAnalyzer.analyze(videos: ranked, customKeywords: customKeywordsForTerm, selectedTopic: term)
-        let tabMatches = report.matches(for: selectedOpportunityTab)
-        let activeMatches: [OpportunityCommentMatch] = selectedMentionEntity.map { entityID in
-            tabMatches.filter { match in
-                match.mentionedEntities.contains { $0.lowercased() == entityID }
-            }
-        } ?? tabMatches
+        let results = OpportunityResults(report: report, selectedEntity: selectedMentionEntity, choiceLimit: 12, category: selectedOpportunityTab)
 
         return VStack(alignment: .leading, spacing: 12) {
             SwissSectionHeader(
@@ -1567,7 +1426,7 @@ struct SearchTermDashboardView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 8) {
                             SwissKicker("Competitor & Product Mentions")
-                            if selectedMentionEntity != nil {
+                            if results.entity != nil {
                                 Button("Clear entity filter") {
                                     withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
                                         selectedMentionEntity = nil
@@ -1581,8 +1440,8 @@ struct SearchTermDashboardView: View {
                         }
                         .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: selectedMentionEntity)
                         SwissFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-                            ForEach(report.mentionRollup.prefix(12)) { entity in
-                                let isSelected = selectedMentionEntity == entity.id
+                            ForEach(results.entityChoices) { entity in
+                                let isSelected = results.entity == entity.id
                                 let pain = entity.frustrationCount > 0 ? " · \(entity.frustrationCount) pain" : ""
                                 let req = entity.requestCount > 0 ? " · \(entity.requestCount) req" : ""
                                 Button("\(entity.displayName) · \(entity.mentionCount)\(pain)\(req)") {
@@ -1598,13 +1457,13 @@ struct SearchTermDashboardView: View {
 
                 SwissUnderlineTabs(
                     items: OpportunityCategory.allCases.map { category in
-                        SwissUnderlineTabItem(category, label: category.rawValue, count: report.matches(for: category).count)
+                        SwissUnderlineTabItem(category, label: category.rawValue, count: results.categoryCounts[category, default: 0])
                     },
                     selection: $selectedOpportunityTab,
                     compact: true
                 )
 
-                if activeMatches.isEmpty {
+                if results.matches.isEmpty {
                     let hint: String = switch selectedOpportunityTab {
                     case .frustration:
                         "No frustration phrases matched yet (e.g. \"doesn't work\", \"too expensive\", \"confusing\", \"struggling\")."
@@ -1613,13 +1472,13 @@ struct SearchTermDashboardView: View {
                     case .mention:
                         "No competitor/tool mentions matched yet (\"i use\", \"@\", \"website\", \"app\")."
                     }
-                    Text(hint)
+                    Text(results.entity.map { "No \(selectedOpportunityTab.rawValue.lowercased()) for \($0)." } ?? hint)
                         .font(SwissFont.micro)
                         .foregroundStyle(SwissColor.inkTertiary)
                         .padding(.vertical, 4)
                 } else {
                     VStack(alignment: .leading, spacing: 0) {
-                        ForEach(activeMatches.prefix(30)) { match in
+                        ForEach(results.matches.prefix(30)) { match in
                             let barColor: Color = switch match.category {
                             case .frustration: SwissColor.accent
                             case .request: SwissColor.caution
@@ -1694,6 +1553,7 @@ struct SearchTermDashboardView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .onChange(of: results.entity, initial: true) { _, entity in selectedMentionEntity = entity }
     }
 
     private func scrapeTopBreakoutComments(_ batch: DashboardCommentBatch) {
