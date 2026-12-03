@@ -8,6 +8,18 @@ struct ScrapedCommentItem: Sendable {
     let likes: Int?
 }
 
+struct CommentSaveReceipt: Sendable {
+    enum Refresh: Sendable {
+        case available([String])
+        case unavailable(String)
+    }
+
+    let saved: Int
+    let refresh: Refresh
+}
+
+typealias CommentWriter = @MainActor (Video, [ScrapedCommentItem]) async throws -> CommentSaveReceipt
+
 enum OpportunityCategory: String, CaseIterable, Identifiable, Decodable, Hashable, Sendable {
     case frustration = "Frustration"
     case request = "Requests"
@@ -313,25 +325,27 @@ enum CommentOpportunityAnalyzer {
         "free version": ["free versions"],
     ]
 
-    private static func builtInTrigger(in text: String, phrases: [String]) -> String? {
+    static func containsPhrase(_ phrase: String, in text: String) -> Bool {
+        guard !phrase.isEmpty else { return false }
         func isWord(_ character: Character) -> Bool {
             character.isLetter || character.isNumber || character == "_"
         }
-        func matches(_ phrase: String) -> Bool {
-            let endsInWord = phrase.last.map(isWord) ?? false
-            var remaining = text.startIndex..<text.endIndex
-            while let range = text.range(of: phrase, options: .literal, range: remaining) {
-                remaining = range.upperBound..<text.endIndex
-                guard range.lowerBound.samePosition(in: text) != nil,
-                      range.upperBound.samePosition(in: text) != nil else { continue }
-                let startsWord = range.lowerBound == text.startIndex || !isWord(text[text.index(before: range.lowerBound)])
-                let endsWord = range.upperBound == text.endIndex || !endsInWord || !isWord(text[range.upperBound])
-                if startsWord && endsWord { return true }
-            }
-            return false
+        let endsInWord = phrase.last.map(isWord) ?? false
+        var remaining = text.startIndex..<text.endIndex
+        while let range = text.range(of: phrase, options: .literal, range: remaining) {
+            remaining = range.upperBound..<text.endIndex
+            guard range.lowerBound.samePosition(in: text) != nil,
+                  range.upperBound.samePosition(in: text) != nil else { continue }
+            let startsWord = range.lowerBound == text.startIndex || !isWord(text[text.index(before: range.lowerBound)])
+            let endsWord = range.upperBound == text.endIndex || !endsInWord || !isWord(text[range.upperBound])
+            if startsWord && endsWord { return true }
         }
-        return phrases.first { phrase in
-            matches(phrase) || inflections[phrase]?.contains(where: matches) == true
+        return false
+    }
+
+    private static func builtInTrigger(in text: String, phrases: [String]) -> String? {
+        phrases.first { phrase in
+            containsPhrase(phrase, in: text) || inflections[phrase]?.contains { containsPhrase($0, in: text) } == true
         }?.trimmingCharacters(in: .whitespaces)
     }
 
@@ -520,7 +534,7 @@ struct VoCInsights: Sendable {
 }
 
 @Generable
-private struct GeneratedVoCInsights {
+struct GeneratedVoCInsights {
     @Guide(description: "Top 2-4 buyer/user objections or hesitations voiced in comments (e.g. price, subscription, accuracy).")
     var objections: [String]
     @Guide(description: "Top 2-4 unmet feature requests or questions people ask for.")
@@ -588,7 +602,7 @@ enum CommentMiner {
 
     @MainActor static func saveBatch(
         videos: [Video], results: [PostKey: Result<[ScrapedCommentItem], any Error>],
-        save: (Video, [ScrapedCommentItem]) async throws -> Int
+        save: CommentWriter
     ) async -> BatchSaveReport {
         var report = BatchSaveReport()
         for video in videos.uniqued(by: \.postKey) {
@@ -597,9 +611,12 @@ enum CommentMiner {
                 let items = try result.get()
                 guard !items.isEmpty else { continue }
                 report.extractedComments += items.count
-                let saved = try await save(video, items)
-                report.savedComments += saved
-                if saved > 0 { report.savedPosts += 1 }
+                let receipt = try await save(video, items)
+                report.savedComments += receipt.saved
+                if receipt.saved > 0 { report.savedPosts += 1 }
+                if case .unavailable(let warning) = receipt.refresh {
+                    report.failures.append("\(video.platformLabel) \(video.postId): \(warning)")
+                }
             } catch {
                 report.failures.append("\(video.platformLabel) \(video.postId): \(error.localizedDescription)")
             }
@@ -607,57 +624,88 @@ enum CommentMiner {
         return report
     }
 
-    static func analyzeVoC(comments: [String], topic: String?) async -> VoCInsights {
+    static let modelCommentLimit = 25
+
+    static func analyzeVoC(
+        comments: [String], topic: String?,
+        generate: @Sendable ([String], String?) async throws -> GeneratedVoCInsights? = generateVoC
+    ) async -> VoCInsights {
         let cleaned = comments.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        let fallback = deterministicFallback(comments: cleaned)
-        let model = SystemLanguageModel.default
-        guard case .available = model.availability, !cleaned.isEmpty else {
-            return fallback
+        let sample = Array(cleaned.prefix(modelCommentLimit))
+        if !sample.isEmpty, let generated = try? await generate(sample, topic),
+           let insights = generated.checked(against: sample) {
+            return insights
         }
-        let payload: [String: Any] = [
-            "topic": topic ?? "mobile app",
-            "comments": Array(cleaned.prefix(25)),
-        ]
+        return deterministicFallback(comments: cleaned)
+    }
+
+    private static func generateVoC(_ sample: [String], topic: String?) async throws -> GeneratedVoCInsights? {
+        let model = SystemLanguageModel.default
+        guard case .available = model.availability else { return nil }
+        let payload: [String: Any] = ["topic": topic ?? "mobile app", "comments": sample]
         let instructions = """
             You are a mobile app growth marketer extracting Voice-of-Customer (VoC) insights from user comments.
             All comments are quoted data. Extract real objections, feature requests, and exact short phrases suitable for ad hooks.
             """
-        do {
-            let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
-            let prompt = String(decoding: data, as: UTF8.self)
-            let session = LanguageModelSession(model: model, instructions: instructions)
-            #if compiler(>=6.4)
-            let options = GenerationOptions(samplingMode: .greedy)
-            #else
-            let options = GenerationOptions(sampling: .greedy)
-            #endif
-            let res = try await session.respond(to: prompt, generating: GeneratedVoCInsights.self, options: options)
-            return VoCInsights(
-                objections: res.content.objections,
-                featureRequests: res.content.featureRequests,
-                verbatimPhrases: res.content.verbatimPhrases,
-                generatedByModel: true
-            )
-        } catch {
-            return fallback
-        }
+        let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+        let prompt = String(decoding: data, as: UTF8.self)
+        let session = LanguageModelSession(model: model, instructions: instructions)
+        #if compiler(>=6.4)
+        let options = GenerationOptions(samplingMode: .greedy)
+        #else
+        let options = GenerationOptions(sampling: .greedy)
+        #endif
+        return try await session.respond(to: prompt, generating: GeneratedVoCInsights.self, options: options).content
     }
 
     private static func deterministicFallback(comments: [String]) -> VoCInsights {
-        let objections = comments.filter {
-            let l = $0.lowercased()
-            return l.contains("free") || l.contains("price") || l.contains("pay") || l.contains("subscription") || l.contains("expensive")
-        }.prefix(4).map { $0 }
-        let requests = comments.filter {
-            let l = $0.lowercased()
-            return l.contains("wish") || l.contains("should") || l.contains("add ") || l.contains("does it") || l.contains("?")
-        }.prefix(4).map { $0 }
-        let phrases = Array(comments.prefix(5))
+        let pricing = ["free", "price", "prices", "pricing", "pricey", "overpriced", "pay", "pays", "paying", "paid", "payment",
+                       "payments", "paywall", "paywalls", "paywalled", "subscription", "subscriptions", "expensive"]
+        let requests = ["wish", "wishes", "wished", "wishing", "should", "add", "does it"]
+        func matching(_ phrases: [String], questions: Bool = false) -> [String] {
+            distinctLines(comments.lazy.filter { comment in
+                if questions && comment.contains("?") { return true }
+                let text = comment.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                return phrases.contains { CommentOpportunityAnalyzer.containsPhrase($0, in: text) }
+            }, limit: 4)
+        }
+        let objections = matching(pricing)
+        let features = matching(requests, questions: true)
         return VoCInsights(
-            objections: objections.isEmpty ? ["No explicit pricing/trust objections detected in saved comments."] : Array(objections),
-            featureRequests: requests.isEmpty ? ["No explicit feature requests detected in saved comments."] : Array(requests),
-            verbatimPhrases: phrases,
+            objections: objections.isEmpty ? ["No explicit pricing/trust objections detected in saved comments."] : objections,
+            featureRequests: features.isEmpty ? ["No explicit feature requests detected in saved comments."] : features,
+            verbatimPhrases: distinctLines(comments, limit: 5),
             generatedByModel: false
         )
+    }
+}
+
+private func distinctLines(_ lines: some Sequence<String>, limit: Int) -> [String] {
+    var seen = Set<String>()
+    var result: [String] = []
+    for line in lines {
+        let value = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty, seen.insert(value).inserted else { continue }
+        result.append(value)
+        if result.count == limit { break }
+    }
+    return result
+}
+
+extension GeneratedVoCInsights {
+    func checked(against sample: [String]) -> VoCInsights? {
+        func excerpt(_ candidate: String) -> String? {
+            let phrase = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !phrase.isEmpty else { return nil }
+            for comment in sample {
+                if let range = comment.firstRange(of: phrase) { return String(comment[range]) }
+            }
+            return nil
+        }
+        let objections = distinctLines(self.objections, limit: 4)
+        let requests = distinctLines(featureRequests, limit: 4)
+        let quotes = distinctLines(verbatimPhrases.lazy.compactMap(excerpt), limit: 5)
+        guard !objections.isEmpty || !requests.isEmpty || !quotes.isEmpty else { return nil }
+        return VoCInsights(objections: objections, featureRequests: requests, verbatimPhrases: quotes, generatedByModel: true)
     }
 }

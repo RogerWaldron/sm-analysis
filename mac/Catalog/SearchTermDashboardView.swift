@@ -160,7 +160,7 @@ struct DashboardCommentBatch {
     @MainActor func collect(
         localBaseURL: String, authHeader: String?,
         httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader,
-        save: (Video, [ScrapedCommentItem]) async throws -> Int
+        save: CommentWriter
     ) async -> CommentMiner.BatchSaveReport {
         let results = await CommentMiner.scrapeCommentsForVideos(videos, localBaseURL: localBaseURL,
             authHeader: authHeader, httpLoader: httpLoader)
@@ -322,7 +322,7 @@ struct SearchTermDashboardView: View {
     let onDownloadVideo: (Video) async throws -> MediaDownloadReceipt
     let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> CreativeTagReceipt
     let onReconcileLesson: @MainActor (PostKey) async throws -> Void
-    let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
+    let onSaveComments: CommentWriter
     var onAddOpportunityKeyword: OpportunityKeywordWrite? = nil
     var onRemoveOpportunityKeyword: OpportunityKeywordWrite? = nil
     var onSyncStats: (([Video], String, SessionDataScope) async throws -> (videosUpdated: Int, followersUpdated: Int))? = nil

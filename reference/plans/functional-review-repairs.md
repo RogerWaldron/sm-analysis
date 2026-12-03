@@ -1400,3 +1400,22 @@ The [review](../audits/functional-programming/review.md#3-december-2026--functio
 Run the new cases against the original reader and after repair. Run make check, the separate Rust unit tests, make app, strict signature verification and Git whitespace checks. Record actual outcomes in the review.
 
 FP-853 through FP-861 are verified. All nine regression groups reproduced their original defects and passed after repair. The full checks, app build, signature and whitespace checks passed. The linked review records the tested source identities, individual results and limits.
+
+## Voice of Customer at 442c7fd
+
+The [review](../audits/functional-programming/review.md#3-december-2026--functional-review-from-442c7fd) records the original cases.
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-862 | Pass the exact submitted sample to a pure response check. Reject invented, altered, cross-comment and out-of-sample quotations. Check Unicode excerpts and fallback when nothing survives. |
+| FP-863 | Keep the first nonblank occurrence in each displayed list before applying limits. Check duplicates, blanks, overflow and later distinct wording on both routes. |
+| FP-864 | Share the mining workflow. Use refreshed ordered texts after a save with the selected topic. Compare first and repeated model input on a real catalog, including a skipped row. |
+| FP-865 | Break equal likes and scrape times by comment ID before truncation. Reverse insertions at fixed times, checking the full retained order and primary sort precedence. |
+| FP-866 | Bind the analysis and success message to their actual inputs at display time. Test replacement, reordering, changed topic, unrelated updates and late completion alongside the existing post switch test. |
+| FP-867 | Preserve the acknowledged count independently of refresh. Propagate warnings to batch and individual callers, skip inference without refreshed evidence and check committed rows in a fresh read. |
+| FP-868 | Share word matching, preserve common pricing and request forms and stop at the distinct limits. Test false positives, punctuation, positives and model failure. |
+| FP-869 | Defer scraper setup in both inspectors. Check zero requests and writes with saved input, one request with no input, and no write or inference on empty extraction. |
+
+Run the native checks, Rust unit tests, app build, signature and whitespace checks. Record verification and limits in the audit.
+
+FP-862 through FP-869 are verified on 442c7fd plus the working changes. Seven Swift groups and one Rust integration regression cover the eight findings. The full suite, separate Rust unit tests, app build, signature and whitespace checks passed. The review records the failed baseline ordering case, individual checks, tested sources and limits.

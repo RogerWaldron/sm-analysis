@@ -143,7 +143,7 @@ extension CatalogTests {
             onResolveYouTubeCreators: { _, _ in 0 }, onFetchFollowers: { _, _ in 0 },
             batchDeconstruction: { _ in fatalError("Unexpected deconstruction") },
             onDownloadVideo: { _ in throw CancellationError() }, onTagVideo: { _, _, _, _, _, _ in throw CancellationError() },
-            onReconcileLesson: { _ in }, onSaveComments: { _, _ in 0 },
+            onReconcileLesson: { _ in }, onSaveComments: { _, _ in .init(saved: 0, refresh: .available([])) },
             onAddOpportunityKeyword: addKeyword, onRemoveOpportunityKeyword: removeKeyword)
         let host = NSHostingView(rootView: dashboard)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 1500),

@@ -842,7 +842,7 @@ struct CatalogView: View {
         try await store.tagVideo(video, brand: brand, format: format, hook: hook, cta: cta, deconstruction: deconstruction)
     }
 
-    private func saveVideoComments(_ video: Video, comments: [ScrapedCommentItem]) async throws -> Int {
+    private func saveVideoComments(_ video: Video, comments: [ScrapedCommentItem]) async throws -> CommentSaveReceipt {
         try await store.saveVideoComments(video, comments: comments)
     }
 
@@ -889,7 +889,7 @@ private struct Inspector: View {
     let onDownloadVideo: (Video) async throws -> MediaDownloadReceipt
     let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> CreativeTagReceipt
     let onReconcileLesson: @MainActor (PostKey) async throws -> Void
-    let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
+    let onSaveComments: CommentWriter
     var onToggleFavorite: ((Video, Bool) async throws -> Void)? = nil
 
     var body: some View {

@@ -10,7 +10,7 @@ private let ytQuote = #"{"commentRenderer":{"contentText":{"simpleText":"Please 
 
 private func initial(_ json: String) -> String { "<script>var ytInitialData=" + json + ";</script>" }
 
-@MainActor private func seedCommentPost(_ platform: Platform, runner: @escaping CLICommandRunner) async throws -> Video {
+@MainActor func seedCommentPost(_ platform: Platform, runner: @escaping CLICommandRunner) async throws -> Video {
     let post = NichePost(rank: 1, platform: platform, postId: "123", handle: CreatorHandle("alice"),
         session: .anonymous, caption: "Coffee", postUrl: "", thumbnailUrl: nil, publishedAt: nil, hashtags: [],
         views: 1, likes: nil, comments: nil, shares: nil)

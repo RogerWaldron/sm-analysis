@@ -435,13 +435,14 @@ extension CatalogTests {
         let a = try require(activity.start("Mining A"))
         activity = CreativeToolActivity()
         let b = try require(activity.start("Mining B"))
+        let post = PostKey(platform: .tiktok, postId: "123")
         let old = VoCInsights(objections: ["A"], featureRequests: [], verbatimPhrases: [], generatedByModel: false)
-        activity.finish(a, with: .init(status: .succeeded("A"), insights: old))
+        activity.finish(a, with: .init(status: .succeeded("A"), report: VoCReport(post: post, topic: nil, texts: ["A"], saved: nil, insights: old)))
         try expectEqual(activity.status, .busy("Mining B"))
-        try expect(activity.insights == nil, "Old customer quotes appeared on B")
+        try expect(activity.report == nil, "Old customer quotes appeared on B")
         let own = VoCInsights(objections: ["B"], featureRequests: [], verbatimPhrases: [], generatedByModel: false)
-        activity.finish(b, with: .init(status: .succeeded("B"), insights: own))
-        try expectEqual(activity.insights?.objections, ["B"])
+        activity.finish(b, with: .init(status: .succeeded("B"), report: VoCReport(post: post, topic: nil, texts: ["B"], saved: nil, insights: own)))
+        try expectEqual(activity.report?.insights.objections, ["B"])
         try expectEqual(activity.status, .succeeded("B"))
     }
 
@@ -457,7 +458,7 @@ extension CatalogTests {
         })
         let saved = await CommentMiner.saveBatch(videos: targets, results: mixed) { video, items in
             if video.postId == "3" { throw CocoaError(.fileWriteUnknown) }
-            return items.count
+            return .init(saved: items.count, refresh: .available(items.map(\.text)))
         }
         try expectEqual(saved.savedComments, 1)
         try expectEqual(saved.savedPosts, 1)
@@ -5542,7 +5543,7 @@ extension CatalogTests {
             _ = try await CatalogClient.recordChecks(posts: [post], topic: "coffee", source: "test", session: .anonymous, runner: runner)
             try await store.reload()
             let video = try require(store.library.videos.first)
-            for _ in 0..<2 { try expectEqual(try await store.saveVideoComments(video, comments: items), 5) }
+            for _ in 0..<2 { try expectEqual(try await store.saveVideoComments(video, comments: items).saved, 5) }
             let saved = try require(store.library.videos.first).usableComments
             try expectEqual(saved.count, 5)
             try expectEqual(saved.filter { $0.text == "Same comment text" }.map(\.commentId).sorted(), ["18446744073709551615", "9007199254740993"])
@@ -5585,7 +5586,7 @@ extension CatalogTests {
         for counts in [[0, 1], [0, 0]] {
             let results = Dictionary(uniqueKeysWithValues: videos.map { ($0.postKey, Result<[ScrapedCommentItem], any Error>.success([item])) })
             let report = await CommentMiner.saveBatch(videos: videos, results: results) { video, _ in
-                video.postId == "101" ? counts[0] : counts[1]
+                .init(saved: video.postId == "101" ? counts[0] : counts[1], refresh: .available([]))
             }
             try expectEqual(report.savedPosts, counts[1])
             try expectEqual(report.extractedComments, 2)
@@ -5614,7 +5615,7 @@ extension CatalogTests {
         let report = await batch.collect(localBaseURL: "http://fixture.invalid", authHeader: nil,
             httpLoader: try fixtureLoader(search: #"{"comments":[{"text":"A comment from the page"}]}"#)) { video, items in
             saved.append(video.postId)
-            return items.count
+            return .init(saved: items.count, refresh: .available(items.map(\.text)))
         }
         try expectEqual(report.failures, [])
         try expectEqual(saved, ["101", "102"])

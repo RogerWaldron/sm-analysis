@@ -673,7 +673,8 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
     }
 
     let mut comment_stmt = db.prepare(
-        "SELECT platform,post,comment_id,author,text,likes,scraped_at FROM video_comment ORDER BY likes DESC, scraped_at DESC",
+        "SELECT platform,post,comment_id,author,text,likes,scraped_at FROM video_comment
+         ORDER BY platform, post, likes DESC, scraped_at DESC, comment_id",
     )?;
     let mut comments_by_video: BTreeMap<(Platform, String), Vec<SavedComment>> = BTreeMap::new();
     for row in comment_stmt.query_map([], |r| {

@@ -313,7 +313,77 @@ struct VideoSnapshotTimelineCard: View {
     }
 }
 
+struct VoCReport {
+    let post: PostKey
+    let topic: String?
+    let texts: [String]
+    let saved: Int?
+    let insights: VoCInsights
+
+    func current(for video: Video) -> Self? {
+        guard post == video.postKey, topic == video.topic, texts == video.usableComments.map(\.text) else { return nil }
+        return self
+    }
+
+    var message: String {
+        let prefix = saved.map { "Saved \($0) comment(s). " } ?? ""
+        let count = insights.generatedByModel ? min(texts.count, CommentMiner.modelCommentLimit) : texts.count
+        return prefix + "Extracted VoC from \(count) saved comment(s)."
+    }
+}
+
+struct VoCReportView: View {
+    let report: VoCReport
+
+    var body: some View {
+        Text(report.message).font(SwissFont.micro).foregroundStyle(SwissColor.positive)
+        lines("Objections", report.insights.objections)
+        lines("Feature requests", report.insights.featureRequests)
+        lines("Verbatim phrases", report.insights.verbatimPhrases, quoted: true)
+    }
+
+    @ViewBuilder private func lines(_ title: String, _ values: [String], quoted: Bool = false) -> some View {
+        if !values.isEmpty {
+            Text(title).font(SwissFont.microStrong)
+            ForEach(values, id: \.self) { value in
+                Text(quoted ? "“\(value)”" : "— \(value)").font(SwissFont.micro).foregroundStyle(SwissColor.inkSecondary)
+            }
+        }
+    }
+}
+
 struct CreativeToolResult {
+    @MainActor
+    static func mine(
+        video: Video,
+        scrape: @MainActor () async throws -> [ScrapedCommentItem],
+        save: CommentWriter,
+        analyze: @MainActor ([String], String?) async -> VoCInsights = { await CommentMiner.analyzeVoC(comments: $0, topic: $1) }
+    ) async throws -> Self {
+        var texts = video.usableComments.map(\.text)
+        var saved: Int?
+        if texts.isEmpty {
+            let items = try await scrape()
+            guard !items.isEmpty else { return .init(status: .failed("No processable comments found on the page.")) }
+            let receipt = try await save(video, items)
+            func unavailable(_ reason: String) -> Self {
+                .init(status: receipt.saved > 0
+                    ? .savedWithWarnings("Saved \(receipt.saved) comment(s). " + reason)
+                    : .failed("No comments were saved. " + reason))
+            }
+            switch receipt.refresh {
+            case .unavailable(let reason): return unavailable(reason)
+            case .available(let current):
+                guard !current.isEmpty else { return unavailable("No processable comments are available in the catalog.") }
+                texts = current
+                saved = receipt.saved
+            }
+        }
+        let insights = await analyze(texts, video.topic)
+        let report = VoCReport(post: video.postKey, topic: video.topic, texts: texts, saved: saved, insights: insights)
+        return .init(status: .idle, report: report)
+    }
+
     @MainActor
     static func download(_ work: () async throws -> MediaDownloadReceipt) async throws -> Self {
         do {
@@ -328,13 +398,13 @@ struct CreativeToolResult {
     }
 
     let status: CreativeToolStatus
-    var insights: VoCInsights? = nil
+    var report: VoCReport? = nil
 }
 
 struct CreativeToolActivity {
     private var operation: UUID?
     private(set) var status: CreativeToolStatus = .idle
-    private(set) var insights: VoCInsights?
+    private(set) var report: VoCReport?
 
     mutating func start(_ activity: String) -> UUID? {
         guard operation == nil else { return nil }
@@ -348,7 +418,7 @@ struct CreativeToolActivity {
         guard operation == id else { return }
         operation = nil
         status = result.status
-        if let value = result.insights { insights = value }
+        if let value = result.report { report = value }
     }
 }
 
@@ -359,11 +429,10 @@ struct VideoCreativeToolsSection: View {
     let onDownloadVideo: (Video) async throws -> MediaDownloadReceipt
     let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> CreativeTagReceipt
     let onReconcileLesson: @MainActor (PostKey) async throws -> Void
-    let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
+    let onSaveComments: CommentWriter
 
     @State private var activity = CreativeToolActivity()
     private var status: CreativeToolStatus { activity.status }
-    private var vocInsights: VoCInsights? { activity.insights }
 
     private var busy: Bool { status.isBusy }
 
@@ -448,27 +517,10 @@ struct VideoCreativeToolsSection: View {
                 .overlay { Rectangle().strokeBorder(SwissColor.hairline, lineWidth: 1) }
             }
 
-            if let voc = vocInsights {
+            if let report = activity.report?.current(for: video) {
                 VStack(alignment: .leading, spacing: 5) {
                     SwissKicker("Voice of Customer")
-                    if !voc.objections.isEmpty {
-                        Text("Objections").font(SwissFont.microStrong)
-                        ForEach(voc.objections, id: \.self) {
-                            Text("— \($0)").font(SwissFont.micro).foregroundStyle(SwissColor.inkSecondary)
-                        }
-                    }
-                    if !voc.featureRequests.isEmpty {
-                        Text("Feature requests").font(SwissFont.microStrong)
-                        ForEach(voc.featureRequests, id: \.self) {
-                            Text("— \($0)").font(SwissFont.micro).foregroundStyle(SwissColor.inkSecondary)
-                        }
-                    }
-                    if !voc.verbatimPhrases.isEmpty {
-                        Text("Verbatim phrases").font(SwissFont.microStrong)
-                        ForEach(voc.verbatimPhrases, id: \.self) {
-                            Text("“\($0)”").font(SwissFont.micro).foregroundStyle(SwissColor.inkSecondary)
-                        }
-                    }
+                    VoCReportView(report: report)
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -527,34 +579,15 @@ struct VideoCreativeToolsSection: View {
     }
 
     private func runMineVoC() {
-        let baseURL = FirecrawlKeyStore.loadLocalURL()
-        let authHeader = ResearchSessionStore.resolveSession(
-            forPlatform: video.platform,
-            term: video.topic,
-            creatorID: video.creatorId
-        ).authHeader
         runAction(activity: "Mining comments & VoC…") {
-            var texts = video.usableComments.map(\.text)
-            var savedCount: Int?
-            if texts.isEmpty {
-                let scraped = try await CommentMiner.scrapeComments(
-                    for: video,
-                    localBaseURL: baseURL,
-                    authHeader: authHeader
+            try await CreativeToolResult.mine(video: video, scrape: {
+                let session = ResearchSessionStore.resolveSession(
+                    forPlatform: video.platform, term: video.topic, creatorID: video.creatorId
                 )
-                if !scraped.isEmpty {
-                    savedCount = try await onSaveComments(video, scraped)
-                    texts = scraped.map(\.text)
-                }
-            }
-            if texts.isEmpty {
-                return .init(status: .failed("No comments extracted. Try a logged-in session or verify Firecrawl Local is running."))
-            }
-            let insights = await CommentMiner.analyzeVoC(comments: texts, topic: video.topic)
-            if let savedCount {
-                return .init(status: .succeeded("Saved \(savedCount) comment(s) and extracted VoC."), insights: insights)
-            }
-            return .init(status: .succeeded("Extracted VoC from \(texts.count) saved comment(s)."), insights: insights)
+                return try await CommentMiner.scrapeComments(
+                    for: video, localBaseURL: FirecrawlKeyStore.loadLocalURL(), authHeader: session.authHeader
+                )
+            }, save: onSaveComments)
         }
     }
 }

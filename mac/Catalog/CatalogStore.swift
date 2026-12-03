@@ -959,9 +959,16 @@ final class CatalogStore {
         }
     }
 
-    func saveVideoComments(_ video: Video, comments: [ScrapedCommentItem]) async throws -> Int {
-        try await mutateAndReload {
-            try await CatalogClient.saveComments(video: video, comments: comments, runner: cliRunner)
+    func saveVideoComments(_ video: Video, comments: [ScrapedCommentItem]) async throws -> CommentSaveReceipt {
+        let saved = try await CatalogClient.saveComments(video: video, comments: comments, runner: cliRunner)
+        do {
+            try await Task { try await reload() }.value
+            guard let current = library.videos.first(where: { $0.postKey == video.postKey }) else {
+                return .init(saved: saved, refresh: .unavailable("The post is no longer in the catalog."))
+            }
+            return .init(saved: saved, refresh: .available(current.usableComments.map(\.text)))
+        } catch {
+            return .init(saved: saved, refresh: .unavailable("Could not reload the catalog. " + error.localizedDescription))
         }
     }
 

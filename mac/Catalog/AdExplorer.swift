@@ -29,7 +29,7 @@ struct AdExplorerView: View {
     let onAttachMovie: (PostKey, URL) -> Void
     let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> CreativeTagReceipt
     let onReconcileLesson: @MainActor (PostKey) async throws -> Void
-    let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
+    let onSaveComments: CommentWriter
     let onSetTracking: (CreatorHandle, Platform, CreatorTrackingEdit) async throws -> Void
     let onSetAdOverride: (Video, AdOverrideState) async throws -> Void
 
@@ -106,7 +106,7 @@ struct AdExplorerView: View {
                     tracksContent: tracking.content,
                     tracksAds: tracking.ads,
                     busy: busy,
-                    authHeader: activeSessionProfile?.loadHeaderValue(),
+                    loadHeader: { activeSessionProfile?.loadHeaderValue() },
                     download: { downloadSelection([ad]) },
                     attach: { chooseMovie(for: ad) },
                     onTagVideo: onTagVideo,
@@ -578,12 +578,12 @@ private struct AdInspector: View {
     let tracksContent: Bool
     let tracksAds: Bool
     let busy: Bool
-    let authHeader: String?
+    let loadHeader: () -> String?
     let download: () -> Void
     let attach: () -> Void
     let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> CreativeTagReceipt
     let onReconcileLesson: @MainActor (PostKey) async throws -> Void
-    let onSaveComments: (Video, [ScrapedCommentItem]) async throws -> Int
+    let onSaveComments: CommentWriter
     let onSetTracking: (CreatorTrackingEdit) async throws -> Void
     let onSetAdOverride: (AdOverrideState) async throws -> Void
 
@@ -596,7 +596,7 @@ private struct AdInspector: View {
     @State private var localBusy = false
     @State private var inspectorMessage: String?
     @State private var inspectorError: String?
-    @State private var vocInsights: VoCInsights?
+    @State private var vocReport: VoCReport?
 
     var body: some View {
         ScrollView {
@@ -756,19 +756,8 @@ private struct AdInspector: View {
                             .buttonStyle(SwissOutlineButtonStyle(compact: true))
                             .disabled(localBusy || busy)
                     }
-                    if let voc = vocInsights {
-                        if !voc.objections.isEmpty {
-                            Text("Objections").font(SwissFont.microStrong)
-                            ForEach(voc.objections, id: \.self) { Text("— \($0)").font(SwissFont.micro).foregroundStyle(SwissColor.inkSecondary) }
-                        }
-                        if !voc.featureRequests.isEmpty {
-                            Text("Feature requests").font(SwissFont.microStrong)
-                            ForEach(voc.featureRequests, id: \.self) { Text("— \($0)").font(SwissFont.micro).foregroundStyle(SwissColor.inkSecondary) }
-                        }
-                        if !voc.verbatimPhrases.isEmpty {
-                            Text("Verbatim phrases").font(SwissFont.microStrong)
-                            ForEach(voc.verbatimPhrases, id: \.self) { Text("“\($0)”").font(SwissFont.micro).foregroundStyle(SwissColor.inkSecondary) }
-                        }
+                    if let report = vocReport?.current(for: video) {
+                        VoCReportView(report: report)
                     } else if !video.usableComments.isEmpty {
                         ForEach(video.usableComments.prefix(4)) { comment in
                             Text("— \(comment.text)").font(SwissFont.micro).foregroundStyle(SwissColor.inkSecondary)
@@ -868,7 +857,7 @@ private struct AdInspector: View {
         }
         .onChange(of: video.id) { _, _ in
             syncDrafts()
-            vocInsights = nil
+            vocReport = nil
             inspectorMessage = nil
             inspectorError = nil
         }
@@ -969,29 +958,17 @@ private struct AdInspector: View {
         localBusy = true
         inspectorMessage = nil
         inspectorError = nil
-        let baseURL = FirecrawlKeyStore.loadLocalURL()
         Task {
             defer { localBusy = false }
             do {
-                var texts = video.usableComments.map(\.text)
-                if texts.isEmpty {
-                    let scraped = try await CommentMiner.scrapeComments(
-                        for: video,
-                        localBaseURL: baseURL,
-                        authHeader: authHeader
+                let result = try await CreativeToolResult.mine(video: video, scrape: {
+                    try await CommentMiner.scrapeComments(
+                        for: video, localBaseURL: FirecrawlKeyStore.loadLocalURL(), authHeader: loadHeader()
                     )
-                    if !scraped.isEmpty {
-                        let saved = try await onSaveComments(video, scraped)
-                        texts = scraped.map(\.text)
-                        inspectorMessage = "Saved \(saved) comment(s) and extracted VoC."
-                    }
-                }
-                if texts.isEmpty {
-                    inspectorError = "No comments extracted from page. Try a logged-in session or verify Firecrawl Local is running."
-                } else {
-                    vocInsights = await CommentMiner.analyzeVoC(comments: texts, topic: video.topic)
-                    if inspectorMessage == nil { inspectorMessage = "Extracted VoC from \(texts.count) saved comment(s)." }
-                }
+                }, save: onSaveComments)
+                vocReport = result.report
+                if case .failed(let message) = result.status { inspectorError = message }
+                if case .savedWithWarnings(let message) = result.status { inspectorError = message }
             } catch {
                 inspectorError = error.localizedDescription
             }

@@ -138,6 +138,13 @@ actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("VoC quotation evidence", testVoCQuotes),
+            ("Distinct VoC rows", testVoCDistinctLines),
+            ("VoC fallback boundaries", testVoCFallback),
+            ("VoC saved sample replay", testVoCSavedSample),
+            ("VoC current evidence", testVoCCurrentEvidence),
+            ("Comment commit before failed refresh", testCommentRefreshFailure),
+            ("VoC effect demand", testVoCDemand),
             ("Comment endpoint agreement", testCommentEndpointAgreement),
             ("Comment document locations", testCommentDocumentLocations),
             ("Duplicate comment evidence", testDuplicateCommentEvidence),

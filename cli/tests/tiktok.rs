@@ -5058,6 +5058,30 @@ fn quiet_import_requires_the_original_saved_topic_revision() {
 }
 
 #[test]
+fn saved_comment_limits_break_ties_by_identity() {
+    for reversed in [false, true] {
+        let db = Catalog::new();
+        db.save(&check(1000, json!([{"postId":"42"}])));
+        let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+        for index in 0..32 {
+            let n = if reversed { 31 - index } else { index };
+            let likes = if n == 31 { 9 } else { 1 };
+            let time = if n == 30 { 2000 } else { 1000 };
+            conn.execute(
+                "INSERT INTO video_comment(platform,post,comment_id,text,likes,scraped_at)
+                 VALUES ('tiktok','42',?1,'A saved comment',?2,?3)",
+                rusqlite::params![format!("{n:02}"), likes, time],
+            ).unwrap();
+        }
+        let library = db.json(&["library"]);
+        let rows = library["videos"][0]["savedComments"].as_array().unwrap();
+        let ids: Vec<_> = rows.iter().map(|row| row["commentId"].as_str().unwrap()).collect();
+        let expected: Vec<_> = [31, 30].into_iter().chain(0..28).map(|n| format!("{n:02}")).collect();
+        assert_eq!(ids, expected);
+    }
+}
+
+#[test]
 fn anonymous_comment_replays_preserve_colons_and_legacy_ids() {
     use sha2::{Digest, Sha256};
 
