@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Explorer import repair evidence</title><link rel="stylesheet" href="../style.css"></head>
+<body><main>
+<h1>Phase 1 · Explorer import ownership</h1>
+<nav><a href="../sm-009.html#sm-009">SM-009 contract</a> · <a href="../../../audits/state-machines/index.html#sm-f05">SM-F05</a> · <a href="../../../plans/state-machine-repairs.html#phase-1">Plan</a> · <a href="2026-12-03.html#probe">Original probe</a></nav>
+<p>3 December 2026 · Working tree based on main at 6b2c335 · Apple Silicon, macOS 27.2.1, Swift 6.4 in Swift 6 mode. This pass covers the Explorer selection import. Two pre-existing functional review document edits were outside scope.</p>
+<h2>Reproduction</h2>
+<p>Before changing production code, the registered held-reply regression ran against an isolated SQLite catalog through the real CLI. A separate library command saw the submitted key while the import was still waiting. The baseline failed with “Tracking displaced a committed import”. The repaired test uses the new synchronous import entry point.</p>
+<h2>Executed assertions</h2>
+<ul>
+<li><a href="../../../../tests/unit/ExplorerImportTests.swift#L15">testExplorerCommittedImport</a> holds the same reply. Three hosted instances of the shared row menu disable their native popup buttons. Calling their change handlers and requesting tracking directly cannot displace the import. The command log contains one write and one read. The selected key clears. SwiftUI renders the same output as one expected receipt. The menus re-enable, a tracking edit reaches SQLite and the receipt survives.</li>
+<li><a href="../../../../tests/unit/ExplorerImportTests.swift#L85">testExplorerImportLifetime</a> covers empty and duplicate starts, cancellation before dispatch, a stale menu, a late reply across departure and reopening, ordered input, reselection, duplicate settlement, partial warnings and search replacement. <a href="../../../../tests/CatalogMutationTests.swift#L118">testExplorerRevision</a> checks displaced scrape progress.</li>
+<li><a href="../../../../tests/unit/ExplorerImportTests.swift#L152">testExplorerImportRecovery</a> holds real committed replies. It checks live cancellation with a failed read, an unconfirmed write with a failed read and a late pre-write snapshot, and departure followed by reconciliation. A failed reconciliation blocks replay until a new read succeeds. Independent reads and the command log distinguish database effects from presentation.</li>
+<li><a href="../../../../tests/CatalogMutationTests.swift#L2802">testExplorerVisibleSelections</a> covers hidden keys and reselection before the task starts. <a href="../../../../tests/CatalogMutationTests.swift#L2946">testExplorerImportAcknowledgements</a> covers zero, partial and full counts with and without warnings.</li>
+</ul>
+<h2>Checks and limits</h2>
+<p><code>make test-swift</code> passed all 608 catalog groups. <code>make app</code> built and signed the macOS bundle. <code>make check</code> passed the playlist probe, all 135 Rust integration cases and the Swift suite. <code>git diff --check</code> passed.</p>
+<p>Checked 262 local references. Headless Chrome loaded ten diagrams across eight pages at widths of 390 and 1080 pixels without page overflow.</p>
+<p>The creator, user and post call sites were traced to the shared control. Hosted tests inspect enabled state, call the production change closure and render feedback in isolation. They do not click through a live Alexandria session or exercise every row layout. Partial counts use controlled replies. A fresh snapshot permits review but cannot prove which historical observations a lost reply covered. There is no automatic replay or durable deduplication.</p>
+</main></body></html>

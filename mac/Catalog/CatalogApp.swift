@@ -497,9 +497,8 @@ struct CatalogView: View {
                     sourceMode: mode, dataScope: scope,
                     query: $navigation.nicheQuery,
                     catalogPlatform: $nichePlatform,
-                    onImport: { posts, topic, source, session in
-                        try await importNichePosts(posts, topic: topic, source: source, session: session)
-                    },
+                    importBlock: store.explorerImportBlock,
+                    onImport: store.importExplorerSelection,
                     onSyncWindow: { posts, topic, window, source, session in
                         try await store.syncWindowPosts(posts, topic: topic, window: window, source: source, session: session)
                     },
@@ -805,10 +804,6 @@ struct CatalogView: View {
     private func downloadCatalogVideo(_ video: Video) async throws -> MediaDownloadReceipt {
         let command = try CatalogMovieDownload.command(for: video)
         return try await store.downloadVideo(command)
-    }
-
-    private func importNichePosts(_ posts: [NichePost], topic: String, source: String, session: SessionContext) async throws -> Int {
-        try await store.importNichePosts(posts, topic: topic, source: source, session: session)
     }
 
     private func resolveYouTubeCreators(_ videos: [Video], topic: String) async throws -> Int {

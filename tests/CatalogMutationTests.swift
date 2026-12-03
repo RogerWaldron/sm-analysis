@@ -118,16 +118,16 @@ extension CatalogTests {
     @MainActor static func testExplorerRevision() async throws {
         let coordinator = NicheExplorerCoordinator(), gate = AsyncGate()
         var advanced = false
-        let old = try require(coordinator.runOperation(initialStatus: .searching) {
+        let old = try require(coordinator.runOperation(initialStatus: .scraping("First")) { advance in
             try? await gate.signalStartedAndWait()
-            advanced = coordinator.advance(to: .scraping("Next step"))
+            advanced = advance("Next step")
             return .idle
         })
         await gate.waitUntilStarted()
         let tracking = try require(coordinator.runOperation(initialStatus: .tracking) { .succeeded("Tracked") })
         await tracking.value
         await old.value
-        try expect(!advanced && coordinator.status == .succeeded("Tracked"), "Cancelled scrape replaced tracking")
+        try expect(!advanced && coordinator.commands.status == .succeeded("Tracked"), "Cancelled scrape replaced tracking")
         var publications = 0
         coordinator.publishSearch(query: "coffee", currentQuery: "coffee", source: .ownDB) { publications += 1 }
         coordinator.publishSearch(query: "coffee", currentQuery: "tea", source: .alexandria) { publications += 1 }
@@ -2811,12 +2811,10 @@ extension CatalogTests {
         let submitted = list.selected(coordinator.selectedIDs)
         try expectEqual(submitted.map(\.postId), ["a"])
         let gate = AsyncGate()
-        let save = Task {
-            await coordinator.importSelection(submitted) {
-                try await gate.signalStartedAndWait()
-                return submitted.count
-            }
-        }
+        let save = try require(coordinator.importSelection(submitted, query: "coffee") { posts, _ in
+            try await gate.signalStartedAndWait()
+            return posts.count
+        })
         await gate.waitUntilStarted()
         coordinator.selectedIDs.insert(posts[2].id)
         try expectEqual(list.selected(coordinator.selectedIDs).map(\.postId), ["a", "c"])
@@ -2824,11 +2822,10 @@ extension CatalogTests {
         _ = await save.value
         try expectEqual(coordinator.selectedIDs, [posts[1].id, posts[2].id])
         try expect(list.selected([posts[1].id]).isEmpty, "Hidden selection entered the brief or import")
-        _ = await coordinator.importSelection([posts[2]]) {
-            coordinator.selectedIDs.remove(posts[2].id)
-            coordinator.selectedIDs.insert(posts[2].id)
-            return 1
-        }
+        let next = try require(coordinator.importSelection([posts[2]], query: "coffee") { _, _ in 1 })
+        coordinator.selectedIDs.remove(posts[2].id)
+        coordinator.selectedIDs.insert(posts[2].id)
+        await next.value
         try expect(coordinator.selectedIDs.contains(posts[2].id), "Acknowledgement cleared a later selection of the same post")
     }
 
@@ -2916,11 +2913,11 @@ extension CatalogTests {
         })
         await gate.waitUntilStarted()
         coordinator.feedbackError = "Favorite could not be saved"
-        try expect(coordinator.status.isBusy, "Feedback interrupted tracking")
+        try expect(coordinator.commands.isBusy, "Feedback interrupted tracking")
         try expect(coordinator.runOperation(initialStatus: .searching) { .idle } == nil, "Search cancelled tracking")
         await gate.releaseAll()
         await task.value
-        try expectEqual(coordinator.status, .succeeded("tracked"))
+        try expectEqual(coordinator.commands.status, .succeeded("tracked"))
         let search = try require(coordinator.runOperation(initialStatus: .searching) { .idle })
         await search.value
     }
@@ -2938,7 +2935,7 @@ extension CatalogTests {
         coordinator.queryChanged(to: query, source: .alexandria, prepare: { events.append("prepared") }, start: start)
         await search?.value
         try expectEqual(events, ["prepared", "tea"])
-        try expectEqual(coordinator.status, .succeeded("tea"))
+        try expectEqual(coordinator.commands.status, .succeeded("tea"))
         coordinator.exploreRelated("tea", current: query, source: .alexandria, changeQuery: { query = $0 }, start: start)
         await search?.value
         coordinator.exploreRelated("chai", current: query, source: .ownDB, changeQuery: { query = $0 }, start: start)
@@ -2955,10 +2952,12 @@ extension CatalogTests {
         for count in [0, 1, 2] {
             for warning in [false, true] {
                 coordinator.selectedIDs = selected
-                let status = await coordinator.importSelection(posts) {
+                let task = try require(coordinator.importSelection(posts, query: "coffee") { _, _ in
                     if warning { throw CatalogSaveIssues(saved: count, errors: ["reload failed"]) }
                     return count
-                }
+                })
+                await task.value
+                let status = coordinator.commands.importReceipt
                 try expectEqual(coordinator.selectedIDs, count == 2 ? [] : selected)
                 switch (count, warning, status) {
                 case (0, _, .failed), (1, _, .partial), (2, true, .partial), (2, false, .succeeded): break
@@ -3637,7 +3636,7 @@ extension CatalogTests {
         var received = 0
         let failed = try require(coordinator.refreshSearch { throw URLError(.timedOut) } receive: { _ in received += 1 })
         await failed.value
-        guard case .failed = coordinator.status else { throw TestFailure(description: "Expected refresh failure") }
+        guard case .failed = coordinator.commands.status else { throw TestFailure(description: "Expected refresh failure") }
         try expectEqual(received, 0)
         try expect(coordinator.analysisState(for: input).insights != nil, "Failed refresh erased the visible overview")
         let success = try require(coordinator.refreshSearch { updated } receive: { result in

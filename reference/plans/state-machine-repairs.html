@@ -14,7 +14,7 @@ li+li{margin-top:.45rem}summary{font-weight:600}figure{margin-bottom:.5rem}
 <h1 id="top">Swift state machine implementation plan</h1>
 <nav aria-label="Implementation phases">
 <ol>
-<li><a href="#phase-1">Protect import completion when tracking starts</a> · SM-F05 · P1</li>
+<li><a href="#phase-1">Protect import completion when tracking starts</a> · SM-F05 · P1 · Verified</li>
 <li><a href="#phase-2">Preserve favorite write outcomes through reload</a> · SM-F01 · P2</li>
 <li><a href="#phase-3">Give comments and analysis one admission rule</a> · SM-F02 · P2</li>
 <li><a href="#phase-4">Keep analysis progress, Stop and results reachable</a> · SM-F03 · P2</li>
@@ -24,7 +24,7 @@ li+li{margin-top:.45rem}summary{font-weight:600}figure{margin-bottom:.5rem}
 <a href="../docs/State%20Machine%20Contracts.html">Current contracts</a> ·
 <a href="../docs/state-machines/evidence/2026-12-03.html">Baseline evidence</a>
 </nav>
-<p><strong>Proposed · 3 December 2026 · main at aa1ab04.</strong> All five findings are open. The diagrams and tables below describe intended behavior. The linked contracts describe the audited implementation.</p>
+<p><strong>3 December 2026 · Phase 1 verified.</strong> Phases 2–5 remain open. The original designs below are planning records. See the <a href="../docs/state-machines/evidence/2026-12-03-phase-1.html">phase 1 evidence</a> and linked contracts for current behavior.</p>
 <p>Implement and verify one finding per phase. Phases 1 and 2 are independent. Phase 4 extends the admission rule from phase 3. Phase 5 uses the favorite outcomes from phase 2 and the dashboard owners from phases 3 and 4.</p>
 <p>Keep decisions in small Swift value types. A transition takes the current state and an event and returns the next state and permitted effects. Install the state synchronously on the main actor before launching work. The owner supplies IDs, runs effects and delivers results. Derive controls from the same decisions used by handlers. Reject stale events before changing state, cancelling tasks or launching effects.</p>
 <p>These are in-memory lifecycles. SQLite remains authoritative for catalog changes. Reopening creates fresh presentation ownership and reads current data. Cancellation, dismissal and a lost reply cannot establish rollback. No phase adds a persistent queue, automatic write replay or a global lock.</p>
@@ -34,11 +34,12 @@ li+li{margin-top:.45rem}summary{font-weight:600}figure{margin-bottom:.5rem}
 <p><a href="../audits/state-machines/index.html#sm-f05">SM-F05</a> · <a href="../docs/state-machines/sm-009.html#sm-009">SM-009 Explorer commands</a> ·
 <a href="../docs/state-machines/evidence/2026-12-03.html#probe">SQLite reproduction</a></p>
 <p><strong>Decision.</strong> Refuse tracking while an import belongs to the current Explorer visit. Tracking can still replace a search or scrape. This preserves the existing single command slot and prevents a tracking action from discarding an import that already committed.</p>
+<p><strong>Verified.</strong> The <a href="../docs/state-machines/sm-009.html#sm-009">implemented transitions</a> include a window-owned read after a lost reply. See the <a href="../../tests/unit/ExplorerImportTests.swift">regressions</a> and <a href="../docs/state-machines/evidence/2026-12-03-phase-1.html">execution record</a>. The original design follows.</p>
 <h3>Implementation</h3>
 <ol>
-<li>In <a href="../../mac/Catalog/NicheExplorer.swift#L1070">NicheExplorerCoordinator</a>, make the active command carry its attempt ID and kind. Give the import case the submitted query, ordered posts and continuously selected keys. Derive busy status, progress and tracking eligibility from the phase. Keep analysis independent.</li>
+<li>In <a href="../../mac/Catalog/NicheExplorer.swift#L1142">NicheExplorerCoordinator</a>, make the active command carry its attempt ID and kind. Give the import case the submitted query, ordered posts and continuously selected keys. Derive busy status, progress and tracking eligibility from the phase. Keep analysis independent.</li>
 <li>Apply the admission decision in <code>runOperation</code> before cancelling or clearing anything. Use it for the creator, user and post tracking menus and the import action. Move selection capture to synchronous admission. Intersect the retained keys on each selection change.</li>
-<li>Match progress and terminal replies to the visit and attempt. Settle the live owner once, including cancellation before dispatch. Keep the receipt separate from the active slot. Preserve the existing <a href="../../mac/Catalog/CatalogStore.swift#L578">store import</a> counts and reload warnings.</li>
+<li>Match progress and terminal replies to the visit and attempt. Settle the live owner once, including cancellation before dispatch. Keep the receipt separate from the active slot. Preserve the existing <a href="../../mac/Catalog/CatalogStore.swift#L603">store import</a> counts and reload warnings.</li>
 </ol>
 <figure>
 <img src="state-machine-diagrams/phase-1.svg" alt="Proposed transitions for phase 1. The table below gives each guard and effect." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'">
@@ -64,7 +65,7 @@ li+li{margin-top:.45rem}summary{font-weight:600}figure{margin-bottom:.5rem}
 <tr><td>Leave or replace visit</td><td>Retire the old visit. Ignore its late UI events. A live cancelled attempt must release only its own slot.</td><td>Skip undispatched work. Let the store reconcile dispatched work independently, including a lost reply. Never clear a new visit’s selection.</td></tr>
 </tbody></table></div>
 <h3>Regression and exit</h3>
-<p>Convert the held <code>record-checks</code> probe into a regression beside <a href="../../tests/CatalogMutationTests.swift#L2949">testExplorerImportAcknowledgements</a>. Hold the reply after a real commit, attempt tracking through each menu and directly, then release it. Require one import, zero tracking writes, a matching independent SQLite read, one visible receipt and the correct selection. Tracking must work after settlement.</p>
+<p>Convert the held <code>record-checks</code> probe into a regression beside <a href="../../tests/CatalogMutationTests.swift#L2946">testExplorerImportAcknowledgements</a>. Hold the reply after a real commit, attempt tracking through each menu and directly, then release it. Require one import, zero tracking writes, a matching independent SQLite read, one visible receipt and the correct selection. Tracking must work after settlement.</p>
 <p>Repeat with a partial count, failed reload, deselect and reselect, duplicate reply, departure and reopen. Preserve tracking takeover of search and scrape. Close when no rejected tracking intent can revoke import ownership or cause another write.</p>
 <a href="#phase-2">Next phase</a>
 </section>
@@ -76,9 +77,9 @@ li+li{margin-top:.45rem}summary{font-weight:600}figure{margin-bottom:.5rem}
 <p><strong>Decision.</strong> Let the window store own one pending change per <code>PostKey</code>. A saved favorite with a stale display needs a read retry. A write with no reliable acknowledgement needs an explicit uncertainty message.</p>
 <h3>Implementation</h3>
 <ol>
-<li>Replace the combined write and reload path in <a href="../../mac/Catalog/CatalogStore.swift#L655">setFavorite</a> with a per-post transition. Capture the desired Boolean, attempt ID and post identity. Derive the star and action availability from the accepted library plus any pending or unresolved change. Reject another toggle for the same unresolved post. Allow distinct posts to proceed.</li>
+<li>Replace the combined write and reload path in <a href="../../mac/Catalog/CatalogStore.swift#L705">setFavorite</a> with a per-post transition. Capture the desired Boolean, attempt ID and post identity. Derive the star and action availability from the accepted library plus any pending or unresolved change. Reject another toggle for the same unresolved post. Allow distinct posts to proceed.</li>
 <li>Separate the <a href="../../mac/Catalog/CatalogClient.swift#L448">CLI acknowledgement</a> from reading the library. Only classify a rejection when evidence proves nonapplication. Bind the read to a fresh request and check the accepted snapshot. An older in-flight reload cannot settle a newer write. Preserve a confirmed write even if a later snapshot differs.</li>
-<li>Replace the <a href="../../mac/Catalog/CatalogApp.swift#L912">gallery error discard</a>. Wire the gallery, both <a href="../../mac/Catalog/SearchTermDashboardView.swift#L502">dashboard stars</a> and both <a href="../../mac/Catalog/NicheExplorer.swift#L1513">Explorer stars</a> to the same store outcome and eligibility. Surface failures with the post identity even after inspector selection changes. Keep recovery reachable after dismissing a message.</li>
+<li>Replace the <a href="../../mac/Catalog/CatalogApp.swift#L907">gallery error discard</a>. Wire the gallery, both <a href="../../mac/Catalog/SearchTermDashboardView.swift#L502">dashboard stars</a> and both <a href="../../mac/Catalog/NicheExplorer.swift#L1679">Explorer stars</a> to the same store outcome and eligibility. Surface failures with the post identity even after inspector selection changes. Keep recovery reachable after dismissing a message.</li>
 </ol>
 <figure>
 <img src="state-machine-diagrams/phase-2.svg" alt="Proposed transitions for phase 2. The table below gives each guard and effect." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'">
@@ -230,7 +231,7 @@ li+li{margin-top:.45rem}summary{font-weight:600}figure{margin-bottom:.5rem}
 <li><strong>Update the record.</strong> For the affected ID, revise the canonical contract’s actual transitions, rendered Mermaid diagram, source and evidence links. Add a dated execution record with revision, environment, selectors, observed results and limits. Check diagram rendering and relative navigation. Preserve earlier evidence and the other open finding on SM-008 after phase 3.</li>
 <li><strong>Mark progress independently.</strong> Keep the finding open until implemented. Mark it fixed while verification is pending. Mark it verified in the audit and this plan only after the phase-specific exit checks pass. The baseline suite and proposed diagrams do not verify a repair.</li>
 </ol>
-<p><strong>Starting checkpoint.</strong> All phases are planned. Begin with the held import reply in phase 1. The audit’s unconfirmed candidates remain outside these five repairs.</p>
+<p><strong>Current checkpoint.</strong> Phase 1 is complete. Continue with phase 2, preserving favorite outcomes through reload. The audit’s unconfirmed candidates remain outside these five repairs.</p>
 <a href="#top">Back to phases</a>
 </section>
 </main></body></html>

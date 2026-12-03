@@ -116,6 +116,18 @@ final class CatalogStore {
     @ObservationIgnored private var reloadRevision = 0
     private var publishedRevision = 0
 
+    private enum ExplorerImport {
+        case available, saving, needsReload(after: Int, reason: String)
+    }
+    private var explorerImport: ExplorerImport = .available
+    var explorerImportBlock: String? {
+        switch explorerImport {
+        case .available: nil
+        case .saving: "An earlier Explorer import is still finishing."
+        case .needsReload(_, let reason): "Use Reload before importing again. " + reason
+        }
+    }
+
     init(
         cliRunner: @escaping CLICommandRunner = DefaultAsyncDependencies.cliRunner,
         httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader,
@@ -161,6 +173,9 @@ final class CatalogStore {
         guard revision > publishedRevision else { return }
         publishedRevision = revision
         library = decoded
+        if case .needsReload(let previous, _) = explorerImport, revision > previous {
+            explorerImport = .available
+        }
     }
 
     @discardableResult
@@ -575,12 +590,47 @@ final class CatalogStore {
         return receipt
     }
 
-    func importNichePosts(_ posts: [NichePost], topic: String, source: String, session: SessionContext, observedAt: Date? = nil, skipDroppedFavorites: Bool = false, batch: BatchTopicRefresh? = nil) async throws -> Int {
+    private func attributingOwners(_ posts: [NichePost]) -> [NichePost] {
         let owners = Dictionary(library.videos.map { ($0.postKey, $0.handle) }, uniquingKeysWith: { _, latest in latest })
-        let attributedPosts = posts.map { post in
+        return posts.map { post in
             guard post.handle.isPlaceholder, let owner = owners[post.postKey], !owner.isPlaceholder else { return post }
             return post.updating(handle: owner)
         }
+    }
+
+    // The window outlives Explorer visits. A lost reply requires a fresh read even if the
+    // originating task was cancelled. An older in-flight read cannot discharge that obligation.
+    func importExplorerSelection(_ posts: [NichePost], topic: String, source: String, session: SessionContext) async throws -> Int {
+        struct Blocked: LocalizedError {
+            let reason: String
+            var errorDescription: String? { reason }
+        }
+        try Task.checkCancellation()
+        if let reason = explorerImportBlock { throw Blocked(reason: reason) }
+        explorerImport = .saving
+        let attributed = attributingOwners(posts)
+        let report: BatchRecordReport
+        do {
+            report = try await CatalogClient.recordChecks(posts: attributed, topic: topic, source: source,
+                                                        session: session, now: now(), runner: cliRunner)
+        } catch {
+            explorerImport = .needsReload(after: reloadRevision, reason: "The import for “\(topic)” could not be confirmed.")
+            do { try await Task { try await reload() }.value }
+            catch let readError {
+                throw Blocked(reason: error.localizedDescription + " Library reload: " + readError.localizedDescription)
+            }
+            throw error
+        }
+        defer { explorerImport = .available }
+        try await Task { try await reloadAfterSave(report.saved, unit: .videos, issues: report.issues, preserveZero: true) }.value
+        if report.saved > 0 && !Task.isCancelled {
+            await backfillMissingFollowers(for: attributed, session: session, baseURL: nil)
+        }
+        return report.saved
+    }
+
+    func importNichePosts(_ posts: [NichePost], topic: String, source: String, session: SessionContext, observedAt: Date? = nil, skipDroppedFavorites: Bool = false, batch: BatchTopicRefresh? = nil) async throws -> Int {
+        let attributedPosts = attributingOwners(posts)
         let report = try await CatalogClient.recordChecks(
             posts: attributedPosts,
             topic: topic,
@@ -600,11 +650,11 @@ final class CatalogStore {
         return report.saved
     }
 
-    private func reloadAfterSave(_ saved: Int, unit: CatalogSaveIssues.Unit, issues: [String] = []) async throws {
+    private func reloadAfterSave(_ saved: Int, unit: CatalogSaveIssues.Unit, issues: [String] = [], preserveZero: Bool = false) async throws {
         do {
             try await reload()
         } catch {
-            guard saved > 0 || !issues.isEmpty else { throw error }
+            guard preserveZero || saved > 0 || !issues.isEmpty else { throw error }
             let cancelled = error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled
             throw CatalogSaveIssues(saved: saved, errors: issues + ["Library reload: " + error.localizedDescription],
                                     unit: unit, reloadCancelled: cancelled)

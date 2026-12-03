@@ -5,39 +5,53 @@
 <nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a> · <a href="../../plans/state-machine-repairs.html#phase-1">Implementation phase 1</a></nav>
 <section id="sm-009">
 <h2>SM-009 · Explorer commands and import receipts</h2>
-<p><strong>Open <a href="../../audits/state-machines/index.html#sm-f05">SM-F05</a></strong> · Source trace at aa1ab04</p>
-<p>NicheExplorerCoordinator owns a replaceable operation task, status and selected post keys. The import remembers only continuously selected submitted keys. Tracking can replace any nontracking operation.</p>
-<figure><img src="diagrams/sm-009.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<p><strong>Phase 1 · <a href="../../audits/state-machines/index.html#sm-f05">SM-F05</a></strong> · <a href="evidence/2026-12-03-phase-1.html">Repair evidence and limits</a> · <a href="evidence/2026-12-03.html#sm-009">Original failure</a></p>
+<h2>Explorer visit</h2>
+<p>The <a href="../../../mac/Catalog/NicheExplorer.swift#L1036">command state</a> belongs to one main-actor coordinator. It holds at most one attempt. Analysis and favorite feedback remain independent. The <a href="../../../mac/Catalog/NicheExplorer.swift#L1362">header</a> displays the last import result with its submitted topic separately from current activity and ordinary results. A new import replaces that receipt. Resetting all commands clears it.</p>
+<figure><img src="diagrams/sm-009.svg" alt="Explorer admission and settlement. The transition table follows." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Explorer admission and settlement · Mermaid 11.12.0 · Offline SVG</figcaption></figure>
 <details><summary>Mermaid source</summary><pre>stateDiagram-v2
     [*] --&gt; Available
-    Available --&gt; Working : ordinary action
-    Working --&gt; Working : selection changes
-    Working --&gt; Available : current reply
-    Working --&gt; Tracking : track creator
-    Available --&gt; Tracking : track creator
+    Available --&gt; Importing : freeze selected posts and query
+    Importing --&gt; Importing : intersect selection or refuse tracking
+    Importing --&gt; Available : matching reply or prestart cancellation
+    Available --&gt; Replaceable : search or scrape
+    Replaceable --&gt; Replaceable : matching scrape progress
+    Replaceable --&gt; Tracking : replace with tracking
+    Available --&gt; Tracking : track
     Tracking --&gt; Available : settle
-    Working --&gt; Available : leave
-    Tracking --&gt; Available : leave or cancel all</pre></details>
-<h2>Transitions</h2>
-<p>Names describe observable phases. Independent tasks can remain active when the selected operation settles. Each row is traced in <a href="../../../mac/Catalog/NicheExplorer.swift#L1087">NicheExplorer.swift 1087</a> · <a href="../../../mac/Catalog/NicheExplorer.swift#L1192">NicheExplorer.swift 1192</a> · <a href="../../../mac/Catalog/NicheExplorer.swift#L1211">NicheExplorer.swift 1211</a> · <a href="../../../mac/Catalog/NicheExplorer.swift#L1497">NicheExplorer.swift 1497</a> · <a href="../../../mac/Catalog/NicheExplorer.swift#L1742">NicheExplorer.swift 1742</a> · <a href="../../../mac/Catalog/NicheExplorer.swift#L2412">NicheExplorer.swift 2412</a> · <a href="../../../mac/Catalog/NicheExplorer.swift#L2445">NicheExplorer.swift 2445</a> · <a href="../../../mac/Catalog/NicheExplorer.swift#L2833">NicheExplorer.swift 2833</a> · <a href="../../../mac/Catalog/CatalogStore.swift#L578">CatalogStore.swift 578</a> · <a href="../../../mac/Catalog/Library.swift#L1180">Library.swift 1180</a>.</p>
-<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
-<tr><td>Available</td><td>ordinary action</td><td>Working</td><td>Reject overlaps. Search checks the live query and source before publishing. Import snapshots posts and intersects selection.</td></tr>
-<tr><td>Working</td><td>selection changes</td><td>Working</td><td>Intersect pending keys again. Reselecting a removed key does not restore its pending acknowledgement.</td></tr>
-<tr><td>Working</td><td>current reply</td><td>Available</td><td>Full count removes continuously selected keys. Partial results retain the selection and warnings. Failures retain retry input. Search and scrape publish their own outcomes.</td></tr>
-<tr><td>Working</td><td>track creator</td><td>Tracking</td><td>Cancel the old task. A detached write can complete. Cancellation discards the old receipt and prevents selection cleanup.</td></tr>
-<tr><td>Available</td><td>track creator</td><td>Tracking</td><td>Start one tracking edit. Reject all competing operation starts during tracking.</td></tr>
-<tr><td>Tracking</td><td>settle</td><td>Available</td><td>Publish tracking status only. No import reconciliation runs here.</td></tr>
-<tr><td>Working</td><td>leave</td><td>Available</td><td>Cancel work and reset status and analysis. No rollback follows from leaving.</td></tr>
-<tr><td>Tracking</td><td>leave or cancel all</td><td>Available</td><td>Clear local ownership. A dispatched write may survive.</td></tr>
-</tbody></table></div>
-<h2>Evidence and limits</h2>
-<p>SM-F05 is open. The held CLI probe establishes the lost acknowledgement. Directly cancelling a returned task without cancelAll could also leave busy status, but no such production caller was identified.</p>
-<p><a href="../../../tests/CatalogMutationTests.swift#L2949">testExplorerImportAcknowledgements</a> · <a href="../../../tests/CatalogMutationTests.swift#L2911">testExplorerTrackingAdmission</a> · <a href="../../../tests/CatalogMutationTests.swift#L2878">testExplorerPrestartCancellation</a></p>
-<p><a href="evidence/2026-12-03.html#sm-009">Execution record</a> distinguishes executed checks from source-only edges.</p>
-<h3><a href="../../audits/state-machines/index.html#sm-f05">SM-F05</a> · Tracking hides a committed import</h3>
-<p>Select one Alexandria post with a resolved creator. Hold the successful record-checks reply and use the row tracking menu. Tracking replaces the import task even though the CLI has already written. The cancelled import drops the full count before clearing the submitted selection. Only tracking feedback remains. The same post is offered for import again. A later submission can create another observation.</p>
-<p><strong>Proposed change</strong> Keep import settlement independent of tracking, or reject tracking while importing in both the coordinator and every menu. Retain the existing rule that tracking can supersede searches. Keep partial counts and refresh warnings. Never infer rollback from cancellation.</p>
-<p><strong>Distinguishing check</strong> Hold a committed reply, attempt tracking and release. Assert one import write, the actual row, a visible import receipt and removal of only continuously selected confirmed keys. Repeat with partial success, a changed selection and failed refresh.</p>
+    Replaceable --&gt; Available : settle or cancel
+    Importing --&gt; Retired : leave
+    Replaceable --&gt; Retired : leave
+    Tracking --&gt; Retired : leave
+    Available --&gt; Retired : leave
+    Retired --&gt; Available : new visit</pre></details>
+<div class="scroll"><table><thead><tr><th>From</th><th>Event</th><th>Destination and effects</th></tr></thead><tbody>
+<tr><td>Available</td><td>Import selected posts</td><td>Require a live visit, an available store and nonempty submitted posts still selected. Freeze the ordered posts, query and keys before scheduling work. Install a fresh attempt ID.</td></tr>
+<tr><td>Importing</td><td>Track, search, scrape or import again</td><td>Refuse before cancelling anything or clearing feedback. All three menus disable tracking. The handler checks admission again.</td></tr>
+<tr><td>Importing</td><td>Selection changes</td><td>Intersect retained keys with current selection. Removing and reselecting a key preserves the newer selection. Changing source or topic can clear selection without revoking the submitted write.</td></tr>
+<tr><td>Importing</td><td>Matching reply</td><td>Release once. Keep the submitted count and warnings. Only a full count removes continuously selected keys, including when reload fails. Partial counts cannot identify individual successes. Zero, partial and unknown outcomes retain selection. An unknown result asks the user to check the catalog.</td></tr>
+<tr><td>Available or replaceable</td><td>Track</td><td>Enter Tracking. Cancel a superseded search or scrape. Tracking rejects competing starts until settlement.</td></tr>
+<tr><td>Available</td><td>Search or scrape</td><td>Enter Replaceable. Only the current scrape can publish progress. Search also checks cancellation, query and source before publishing. A current terminal result releases the slot.</td></tr>
+<tr><td>Any active attempt</td><td>Cancellation or stale event</td><td>Skip a cancelled attempt before dispatch and release its own slot. After dispatch a live import still consumes its reply. A duplicate or displaced ID cannot settle work, advance progress or remove keys.</td></tr>
+<tr><td>Any live phase</td><td>Leave</td><td>Retire the visit, clear selection and commands, and cancel local tasks. Reappearance creates a fresh visit. Captured menu and import actions check visit identity. Old attempts no longer match, even for the same keys.</td></tr></tbody></table></div>
+<p><a href="../../../mac/Catalog/NicheExplorer.swift#L1165">Import admission</a> · <a href="../../../mac/Catalog/NicheExplorer.swift#L1297">Task ownership</a> · <a href="../../../mac/Catalog/NicheExplorer.swift#L1336">Shared tracking handler</a> · <a href="../../../mac/Catalog/NicheExplorer.swift#L2146">Creator row</a> · <a href="../../../mac/Catalog/NicheExplorer.swift#L2208">User row</a> · <a href="../../../mac/Catalog/NicheExplorer.swift#L2539">Post row</a> · <a href="../../../mac/Catalog/NicheExplorer.swift#L1906">Import button</a></p>
+<h2>Window reconciliation</h2>
+<p><a href="../../../mac/Catalog/CatalogStore.swift#L603">CatalogStore</a> owns the dispatched selection until it has a count or needs a fresh read. The <a href="../../../mac/Catalog/CatalogApp.swift#L500">window</a> projects this restriction into the import control across Explorer visits. SQLite owns saved observations. Neither cancellation nor a later matching catalog row proves the disposition of a particular unacknowledged batch.</p>
+<figure><img src="diagrams/sm-009-store.svg" alt="Window import and recovery. The transition table follows." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Window import and recovery · Mermaid 11.12.0 · Offline SVG</figcaption></figure>
+<details><summary>Mermaid source</summary><pre>stateDiagram-v2
+    [*] --&gt; Ready
+    Ready --&gt; Saving : dispatch selection
+    Saving --&gt; Ready : count and reload outcome
+    Saving --&gt; NeedsRead : missing acknowledgement
+    NeedsRead --&gt; NeedsRead : failed or older read
+    NeedsRead --&gt; Ready : publish fresh read</pre></details>
+<div class="scroll"><table><thead><tr><th>From</th><th>Event</th><th>Destination and effects</th></tr></thead><tbody>
+<tr><td>Ready</td><td>Submit</td><td>Enter Saving before dispatch. Reject a second selection while saving or waiting for a fresh read. Other catalog commands keep their own admission rules.</td></tr>
+<tr><td>Saving</td><td>Receive a count</td><td>Refresh independently of visit cancellation. Preserve counts and all warnings on read failure. Skip optional follower work when cancelled. Return to Ready.</td></tr>
+<tr><td>Saving</td><td>Lose the reply</td><td>Enter NeedsRead with the current read revision. Request a fresh library snapshot independently of cancellation. Never replay the write.</td></tr>
+<tr><td>NeedsRead</td><td>Read fails or began before the lost reply</td><td>Stay blocked. Show the Reload instruction and retain the failure reason for the live visit.</td></tr>
+<tr><td>NeedsRead</td><td>Publish a newer read</td><td>Return to Ready. The toolbar Reload can supply this read. Review the catalog before another explicit submission.</td></tr></tbody></table></div>
+<p><a href="../../../mac/Catalog/CatalogStore.swift#L162">Read publication</a> · <a href="../../../mac/Catalog/CatalogStore.swift#L653">Acknowledged outcomes</a> · <a href="../../../mac/Catalog/CatalogApp.swift#L251">Toolbar Reload</a>. These guards last for the window lifetime. They provide no cross-window or restart deduplication.</p>
 <p>Related contracts · <a href="sm-010.html#sm-010">SM-010 · Explorer analysis</a> · <a href="sm-001.html#sm-001">SM-001 · Catalog loading and foreground commands</a></p>
 </section>
 </main></body></html>

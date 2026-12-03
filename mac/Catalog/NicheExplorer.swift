@@ -1022,27 +1022,99 @@ enum TopCreatorsMode: String, CaseIterable, Identifiable {
 
 enum ExplorerStatus: Equatable, Sendable {
     case idle
-    case searching
-    case tracking
-    case scraping(String)
-    case importing
     case succeeded(String)
     case partial(message: String, warning: String)
     case failed(message: String, termsURL: URL? = nil)
+}
 
-    var isSearching: Bool {
-        if case .searching = self { true } else { false }
+enum ExplorerActivity {
+    case searching
+    case tracking
+    case scraping(String)
+}
+
+struct ExplorerCommands {
+    struct Selection {
+        let query: String
+        let posts: [NichePost]
+        var retained: Set<PostKey>
     }
 
-    var isScraping: Bool {
-        if case .scraping = self { true } else { false }
+    enum Command {
+        case operation(ExplorerActivity)
+        case importing(Selection)
     }
 
-    var isImporting: Bool {
-        if case .importing = self { true } else { false }
+    private(set) var active: (id: UUID, command: Command)?
+    private(set) var status: ExplorerStatus = .idle
+    private(set) var importReceipt: ExplorerStatus = .idle
+
+    var isBusy: Bool { active != nil }
+    var isSearching: Bool { if case .operation(.searching) = active?.command { true } else { false } }
+    var isScraping: Bool { if case .operation(.scraping) = active?.command { true } else { false } }
+    var isImporting: Bool { if case .importing = active?.command { true } else { false } }
+    var canTrack: Bool { !isBusy || isSearching || isScraping }
+
+    mutating func begin(_ command: Command, id: UUID) -> Bool {
+        switch command {
+        case .operation(.tracking): guard canTrack else { return false }
+        case .operation: guard !isBusy else { return false }
+        case .importing(let selection):
+            guard !isBusy, !selection.posts.isEmpty else { return false }
+            importReceipt = .idle
+        }
+        active = (id, command)
+        status = .idle
+        return true
     }
 
-    var isBusy: Bool { isSearching || isScraping || isImporting || self == .tracking }
+    mutating func retain(_ selected: Set<PostKey>) {
+        guard let current = active, case .importing(var selection) = current.command else { return }
+        selection.retained.formIntersection(selected)
+        active = (current.id, .importing(selection))
+    }
+
+    mutating func advance(_ label: String, id: UUID) -> Bool {
+        guard active?.id == id, isScraping else { return false }
+        active = (id, .operation(.scraping(label)))
+        return true
+    }
+
+    mutating func finish(_ result: ExplorerStatus, id: UUID) {
+        guard active?.id == id, !isImporting else { return }
+        active = nil
+        status = result
+    }
+
+    mutating func cancelBeforeStart(id: UUID) {
+        if active?.id == id { active = nil }
+    }
+
+    // A batch count identifies individual posts only when the entire submission was saved.
+    mutating func finishImport(_ result: Result<Int, Error>, id: UUID) -> Set<PostKey> {
+        guard let current = active, current.id == id, case .importing(let selection) = current.command else { return [] }
+        active = nil
+        let count: Int
+        let warnings: [String]
+        switch result {
+        case .success(let saved):
+            count = saved
+            warnings = []
+        case .failure(let issues as CatalogSaveIssues):
+            count = issues.saved
+            warnings = issues.errors
+        case .failure(let error):
+            importReceipt = .failed(message: "Import for “\(selection.query)” is unconfirmed. Check the catalog before importing again. \(error.localizedDescription)")
+            return []
+        }
+        let total = selection.posts.count
+        let message = "Imported \(count) of \(total) selected post(s) for “\(selection.query)”."
+        let warning = warnings.isEmpty ? "The catalog did not confirm the whole selection." : warnings.joined(separator: " · ")
+        if count == 0 { importReceipt = .failed(message: message + " " + warning) }
+        else if count == total && warnings.isEmpty { importReceipt = .succeeded(message) }
+        else { importReceipt = .partial(message: message, warning: warning) }
+        return count == total ? selection.retained : []
+    }
 }
 
 enum AnalysisState: Sendable {
@@ -1068,7 +1140,9 @@ enum AnalysisState: Sendable {
 @MainActor
 @Observable
 final class NicheExplorerCoordinator {
-    private(set) var status: ExplorerStatus = .idle
+    private(set) var commands = ExplorerCommands()
+    private(set) var visit: UUID? = UUID()
+    var canTrack: Bool { visit != nil && commands.canTrack }
     var feedbackError: String?
     private var relatedQuery: (query: String, source: NicheSourceMode)?
     private(set) var analysisState: AnalysisState = .idle
@@ -1076,37 +1150,29 @@ final class NicheExplorerCoordinator {
     var activeCreatorFilter: CreatorHandle?
     var activeHashtag: String?
     var selectedIDs = Set<PostKey>() {
-        didSet { pendingImportIDs.formIntersection(selectedIDs) }
+        didSet { commands.retain(selectedIDs) }
     }
-    @ObservationIgnored private var pendingImportIDs = Set<PostKey>()
     var inspectingVideo: Video?
 
-    @ObservationIgnored private var operationTask: Task<Void, Never>?
+    @ObservationIgnored private(set) var operationTask: Task<Void, Never>?
     @ObservationIgnored private var analysisTask: Task<Void, Never>?
 
-    func importSelection(_ posts: [NichePost], save: () async throws -> Int) async -> ExplorerStatus {
-        guard !Task.isCancelled else { return .idle }
-        pendingImportIDs = selectedIDs.intersection(posts.map(\.id))
-        let count: Int
-        let warnings: [String]
-        do {
-            count = try await save()
-            warnings = []
-        } catch let issues as CatalogSaveIssues {
-            count = issues.saved
-            warnings = issues.errors
-        } catch {
-            guard !Task.isCancelled else { return .idle }
-            pendingImportIDs.removeAll()
-            return .failed(message: error.localizedDescription)
+    func canImport(_ posts: [NichePost]) -> Bool {
+        visit != nil && !commands.isBusy && !posts.isEmpty && posts.allSatisfy { selectedIDs.contains($0.id) }
+    }
+
+    @discardableResult
+    func importSelection(_ posts: [NichePost], query: String,
+                         save: @escaping @MainActor ([NichePost], String) async throws -> Int) -> Task<Void, Never>? {
+        guard canImport(posts) else { return nil }
+        let selection = ExplorerCommands.Selection(query: query, posts: posts, retained: Set(posts.map(\.id)))
+        return start(.importing(selection)) { owner, id in
+            let result: Result<Int, Error>
+            do { result = .success(try await save(selection.posts, selection.query)) }
+            catch { result = .failure(error) }
+            let confirmed = owner.commands.finishImport(result, id: id)
+            if !confirmed.isEmpty { owner.selectedIDs.subtract(confirmed) }
         }
-        guard !Task.isCancelled else { return .idle }
-        if count == posts.count { selectedIDs.subtract(pendingImportIDs) }
-        pendingImportIDs.removeAll()
-        let message = "Imported \(count) of \(posts.count) selected post(s)."
-        let warning = warnings.isEmpty ? "The catalog did not confirm the whole selection." : warnings.joined(separator: " · ")
-        if count == 0 && !posts.isEmpty { return .failed(message: message + " " + warning) }
-        return warnings.isEmpty && count == posts.count ? .succeeded(message) : .partial(message: message, warning: warning)
     }
 
     func toggleOrganicHashtag(_ tag: String, scope: inout NicheContentFilter) {
@@ -1116,7 +1182,7 @@ final class NicheExplorerCoordinator {
 
     func exploreRelated(_ target: String, current: String, source: NicheSourceMode,
                         changeQuery: (String) -> Void, start: () -> Void) {
-        guard !status.isBusy else { return }
+        guard !commands.isBusy else { return }
         if target == current {
             start()
         } else {
@@ -1128,7 +1194,7 @@ final class NicheExplorerCoordinator {
     func queryChanged(to query: String, source: NicheSourceMode, prepare: () -> Void, start: () -> Void) {
         let requested = relatedQuery
         relatedQuery = nil
-        if status.isSearching { cancelAll() }
+        if commands.isSearching { cancelAll() }
         resetResults()
         prepare()
         if requested?.query == query && requested?.source == source { start() }
@@ -1209,35 +1275,131 @@ final class NicheExplorerCoordinator {
 
     @discardableResult
     func runOperation(
-        initialStatus: ExplorerStatus,
+        initialStatus: ExplorerActivity,
         work: @escaping @MainActor () async -> ExplorerStatus
     ) -> Task<Void, Never>? {
-        if status == .tracking || (status.isBusy && initialStatus != .tracking) { return nil }
+        runOperation(initialStatus: initialStatus) { _ in await work() }
+    }
+
+    @discardableResult
+    func runOperation(
+        initialStatus: ExplorerActivity,
+        work: @escaping @MainActor (@MainActor (String) -> Bool) async -> ExplorerStatus
+    ) -> Task<Void, Never>? {
+        start(.operation(initialStatus)) { owner, id in
+            let result = await work { label in
+                !Task.isCancelled && owner.commands.advance(label, id: id)
+            }
+            owner.commands.finish(result, id: id)
+        }
+    }
+
+    private func start(_ command: ExplorerCommands.Command,
+                       work: @escaping @MainActor (NicheExplorerCoordinator, UUID) async -> Void) -> Task<Void, Never>? {
+        let id = UUID()
+        guard visit != nil, commands.begin(command, id: id) else { return nil }
         feedbackError = nil
         operationTask?.cancel()
-        status = initialStatus
         let task = Task { [weak self] in
-            guard !Task.isCancelled else { return }
-            let finalStatus = await work()
-            guard !Task.isCancelled, let self else { return }
-            self.status = finalStatus
+            guard let self, self.commands.active?.id == id else { return }
+            guard !Task.isCancelled else {
+                self.commands.cancelBeforeStart(id: id)
+                self.operationTask = nil
+                return
+            }
+            await work(self, id)
+            if !self.commands.isBusy { self.operationTask = nil }
         }
         operationTask = task
         return task
     }
 
-    func advance(to progress: ExplorerStatus) -> Bool {
-        guard !Task.isCancelled else { return false }
-        status = progress
-        return true
+    func appear() {
+        if visit == nil { visit = UUID() }
+    }
+
+    func leave() {
+        visit = nil
+        cancelAll()
+        selectedIDs.removeAll()
     }
 
     func cancelAll() {
         relatedQuery = nil
-        status = .idle
+        commands = ExplorerCommands()
         resetAnalysis()
         operationTask?.cancel()
         operationTask = nil
+    }
+}
+
+struct ExplorerTrackingMenu: View {
+    let coordinator: NicheExplorerCoordinator
+    let handle: CreatorHandle
+    let platform: Platform
+    let tracking: (content: Bool, ads: Bool)
+    let save: (CreatorHandle, Platform, CreatorTrackingEdit) async throws -> Void
+
+    var body: some View {
+        menu(for: coordinator.visit).disabled(!coordinator.canTrack)
+    }
+
+    func menu(for visit: UUID?) -> CreatorTrackingMenu {
+        CreatorTrackingMenu(tracksContent: tracking.content, tracksAds: tracking.ads, observedHandle: handle) { edit in
+            guard visit == coordinator.visit else { return }
+            coordinator.runOperation(initialStatus: .tracking) {
+                do {
+                    try await save(handle, platform, edit)
+                    return .succeeded(edit.confirmation(for: handle))
+                } catch {
+                    return .failed(message: error.localizedDescription)
+                }
+            }
+        }
+    }
+}
+
+struct ExplorerCommandFeedback: View {
+    let commands: ExplorerCommands
+
+    var body: some View {
+        switch commands.active?.command {
+        case .operation(.tracking):
+            Text("Saving creator tracking…").font(SwissFont.micro)
+        case .operation(.scraping(let label)):
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.mini)
+                Text(label).font(SwissFont.micro).foregroundStyle(SwissColor.ink)
+            }
+        case .importing(let selection):
+            Text("Importing posts for “\(selection.query)”…").font(SwissFont.micro)
+        case .operation(.searching), nil:
+            EmptyView()
+        }
+        receipt(commands.importReceipt)
+        receipt(commands.status)
+    }
+
+    @ViewBuilder private func receipt(_ status: ExplorerStatus) -> some View {
+        switch status {
+        case .idle: EmptyView()
+        case .succeeded(let message):
+            Text(message).font(SwissFont.micro).foregroundStyle(SwissColor.positive)
+        case .partial(let message, let warning):
+            HStack(spacing: 12) {
+                Text(message).font(SwissFont.micro).foregroundStyle(SwissColor.positive)
+                Text(warning).font(SwissFont.micro).foregroundStyle(SwissColor.accent)
+            }
+        case .failed(let message, let termsURL):
+            HStack(spacing: 12) {
+                Text(message).font(SwissFont.micro).foregroundStyle(SwissColor.accent)
+                if let termsURL {
+                    Link("Accept Oriane terms ↗", destination: termsURL)
+                        .font(SwissFont.microStrong)
+                        .foregroundStyle(SwissColor.ink)
+                }
+            }
+        }
     }
 }
 
@@ -1261,6 +1423,7 @@ struct NicheExplorerView: View {
     @Binding var query: String
     @Binding var catalogPlatform: Platform
     private var platformFilter: Platform { sourceMode.resultPlatform(catalogPlatform: catalogPlatform) }
+    let importBlock: String?
     let onImport: ([NichePost], String, String, SessionContext) async throws -> Int
     var onSyncWindow: ((RankingWindowScrape, String, RankingWindow, String, SessionContext) async throws -> SyncWindowReport)? = nil
     var onToggleFavorite: ((Video, Bool) async throws -> Void)? = nil
@@ -1284,7 +1447,7 @@ struct NicheExplorerView: View {
     @State private var generatedBrief: CreativeBrief?
     @State private var showKeySheet = false
 
-    private var status: ExplorerStatus { coordinator.status }
+    private var commands: ExplorerCommands { coordinator.commands }
     @State private var backend: FirecrawlBackend = FirecrawlKeyStore.loadBackend()
     @State private var localURLInput = FirecrawlKeyStore.loadLocalURL()
     @State private var hasStoredKey = FirecrawlKeyStore.load() != nil
@@ -1402,6 +1565,7 @@ struct NicheExplorerView: View {
             contentArea(list, analysisState: analysis)
         }
         .onAppear {
+            coordinator.appear()
             dataScope = preferredCatalogScope(for: query, platform: catalogPlatform)
         }
         .onChange(of: query) { _, newQuery in
@@ -1491,11 +1655,11 @@ struct NicheExplorerView: View {
             } start: { startRelatedSearch() }
         }
         .onChange(of: sourceMode) { _, _ in
-            if coordinator.status.isSearching { coordinator.cancelAll() }
+            if coordinator.commands.isSearching { coordinator.cancelAll() }
             coordinator.resetResults()
         }
         .onDisappear {
-            coordinator.cancelAll()
+            coordinator.leave()
         }
     }
 
@@ -1605,32 +1769,32 @@ struct NicheExplorerView: View {
                     .labelsHidden()
                     .controlSize(.small)
                     .frame(maxWidth: 64)
-                    Button(status.isSearching ? "Searching…" : "Explore") {
+                    Button(commands.isSearching ? "Searching…" : "Explore") {
                         runSearch()
                     }
                     .buttonStyle(SwissPrimaryButtonStyle())
-                    .disabled(status.isBusy || query.trimmingUnicodeWhitespace.isEmpty)
+                    .disabled(commands.isBusy || query.trimmingUnicodeWhitespace.isEmpty)
                 } else {
-                    Button(status.isScraping ? "Scraping…" : "Scrape \(selectedWindow.shortLabel) Top 100") {
+                    Button(commands.isScraping ? "Scraping…" : "Scrape \(selectedWindow.shortLabel) Top 100") {
                         scrapeAllForTopic()
                     }
                     .buttonStyle(SwissPrimaryButtonStyle())
-                    .disabled(status.isBusy || normalizedQuery.isEmpty)
+                    .disabled(commands.isBusy || normalizedQuery.isEmpty)
 
                     Button("Scrape All 3 Windows") {
                         scrapeBothPlatforms()
                     }
                     .buttonStyle(SwissOutlineButtonStyle())
-                    .disabled(status.isBusy || normalizedQuery.isEmpty)
+                    .disabled(commands.isBusy || normalizedQuery.isEmpty)
                     .help("Scrape Top 100 for all 3 windows (TikTok, YouTube Shorts, YouTube Long-Form) and update Top 50 rankings")
 
                     Menu {
                         Button("Scrape Suggestions") { scrapeSuggestionsOnly() }
-                            .disabled(status.isBusy || normalizedQuery.isEmpty)
+                            .disabled(commands.isBusy || normalizedQuery.isEmpty)
                         Button(platformFilter == .youtube ? "Scrape Top 10 Channels" : "Scrape Top 10 Users") { scrapeTopUsersOnly() }
-                            .disabled(status.isBusy || normalizedQuery.isEmpty)
+                            .disabled(commands.isBusy || normalizedQuery.isEmpty)
                         Button("Scrape Videos & Tags") { scrapeVideosOnly() }
-                            .disabled(status.isBusy || normalizedQuery.isEmpty)
+                            .disabled(commands.isBusy || normalizedQuery.isEmpty)
                     } label: {
                         Text("Scrapers")
                             .font(.system(size: 12, weight: .medium))
@@ -1738,11 +1902,13 @@ struct NicheExplorerView: View {
                     }
 
                     if sourceMode == .alexandria && !selected.isEmpty {
-                        Button(status.isImporting ? "Importing…" : "Import (\(selected.count))") {
+                        let visit = coordinator.visit
+                        Button(commands.isImporting ? "Importing…" : "Import (\(selected.count))") {
+                            guard coordinator.visit == visit else { return }
                             importSelected(selected, query: current.query)
                         }
                         .buttonStyle(SwissPrimaryButtonStyle(compact: true))
-                        .disabled(status.isBusy)
+                        .disabled(importBlock != nil || !coordinator.canImport(selected))
                     }
 
                     if list.canGenerateBrief {
@@ -1784,33 +1950,10 @@ struct NicheExplorerView: View {
             if let error = coordinator.feedbackError {
                 Text(error).font(SwissFont.micro).foregroundStyle(SwissColor.accent)
             }
-            switch status {
-            case .idle, .searching, .importing:
-                EmptyView()
-            case .tracking:
-                Text("Saving creator tracking…").font(SwissFont.micro)
-            case .scraping(let label):
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.mini)
-                    Text(label).font(SwissFont.micro).foregroundStyle(SwissColor.ink)
-                }
-            case .succeeded(let message):
-                Text(message).font(SwissFont.micro).foregroundStyle(SwissColor.positive)
-            case .partial(let message, let warning):
-                HStack(spacing: 12) {
-                    Text(message).font(SwissFont.micro).foregroundStyle(SwissColor.positive)
-                    Text(warning).font(SwissFont.micro).foregroundStyle(SwissColor.accent)
-                }
-            case .failed(let message, let termsURL):
-                HStack(spacing: 12) {
-                    Text(message).font(SwissFont.micro).foregroundStyle(SwissColor.accent)
-                    if let termsURL {
-                        Link("Accept Oriane terms ↗", destination: termsURL)
-                            .font(SwissFont.microStrong)
-                            .foregroundStyle(SwissColor.ink)
-                    }
-                }
+            if let importBlock, !commands.isImporting {
+                Text(importBlock).font(SwissFont.micro)
             }
+            ExplorerCommandFeedback(commands: commands)
         }
         .padding(.horizontal, 28)
         .padding(.top, 20)
@@ -1820,7 +1963,7 @@ struct NicheExplorerView: View {
 
     @ViewBuilder
     private func contentArea(_ list: NicheResultList?, analysisState: AnalysisState) -> some View {
-        if status.isSearching {
+        if commands.isSearching {
             VStack(spacing: 10) {
                 ProgressView()
                 Text("Searching Firecrawl Alexandria (Oriane TikTok index)…")
@@ -2000,13 +2143,8 @@ struct NicheExplorerView: View {
                             }
                             .frame(width: 72, alignment: .trailing)
 
-                            CreatorTrackingMenu(
-                                tracksContent: tracking.content,
-                                tracksAds: tracking.ads, observedHandle: creator.handle
-                            ) { edit in
-                                updateCreatorTracking(handle: creator.handle, platform: creator.platform, edit: edit)
-                            }
-                            .disabled(status == .tracking)
+                            ExplorerTrackingMenu(coordinator: coordinator, handle: creator.handle, platform: creator.platform,
+                                                 tracking: tracking, save: onSetTracking)
 
                             if let url = creator.platform.profileURL(handle: creator.handle) {
                                 Link("↗", destination: url)
@@ -2067,13 +2205,8 @@ struct NicheExplorerView: View {
 
                             Spacer()
 
-                            CreatorTrackingMenu(
-                                tracksContent: tracking.content,
-                                tracksAds: tracking.ads, observedHandle: user.handle
-                            ) { edit in
-                                updateCreatorTracking(handle: user.handle, platform: user.platform, edit: edit)
-                            }
-                            .disabled(status == .tracking)
+                            ExplorerTrackingMenu(coordinator: coordinator, handle: user.handle, platform: user.platform,
+                                                 tracking: tracking, save: onSetTracking)
 
                             if let url = user.platform.profileURL(handle: user.handle) {
                                 Link("↗", destination: url)
@@ -2182,7 +2315,7 @@ struct NicheExplorerView: View {
                                         .foregroundStyle(isSelected ? SwissColor.surface : SwissColor.inkTertiary)
                                 }
                                 .buttonStyle(.plain)
-                                .disabled(status.isBusy)
+                                .disabled(commands.isBusy)
                                 .help("Search \"\(item.tag)\" as a new niche")
                             }
                             .padding(.horizontal, 8)
@@ -2203,7 +2336,7 @@ struct NicheExplorerView: View {
                                 Button("\(niche) ↗") {
                                     exploreRelatedNiche(niche)
                                 }
-                                .disabled(status.isBusy)
+                                .disabled(commands.isBusy)
                                 .buttonStyle(SwissOutlineButtonStyle(compact: true))
                             }
                         }
@@ -2239,7 +2372,7 @@ struct NicheExplorerView: View {
                         syncExplorerStats(refresh.videos)
                     }
                     .buttonStyle(SwissOutlineButtonStyle(compact: true))
-                    .disabled(status.isBusy || refresh.videos.isEmpty)
+                    .disabled(commands.isBusy || refresh.videos.isEmpty)
                     .help("Fetch real creator handles, titles, exact views, likes, publish dates, and follower counts for these results")
                 }
             }
@@ -2403,13 +2536,8 @@ struct NicheExplorerView: View {
                             .buttonStyle(SwissIconButtonStyle())
                             .help(catalogVideo.favorite ? "Unfavorite video" : "Favorite to preserve permanently")
                         }
-                        CreatorTrackingMenu(
-                            tracksContent: tracking.content,
-                            tracksAds: tracking.ads, observedHandle: post.handle
-                        ) { edit in
-                            updateCreatorTracking(handle: post.handle, platform: post.platform, edit: edit)
-                        }
-                        .disabled(status == .tracking)
+                        ExplorerTrackingMenu(coordinator: coordinator, handle: post.handle, platform: post.platform,
+                                             tracking: tracking, save: onSetTracking)
                         if let url = URL(string: post.postUrl) {
                             Link("↗", destination: url)
                                 .font(.system(size: 12, weight: .semibold))
@@ -2439,17 +2567,6 @@ struct NicheExplorerView: View {
             .font(.caption.monospacedDigit())
             .foregroundStyle(.secondary)
             .help("\(name): \(count.map { $0.formatted() } ?? "Unavailable")")
-    }
-
-    private func updateCreatorTracking(handle: CreatorHandle, platform: Platform, edit: CreatorTrackingEdit) {
-        coordinator.runOperation(initialStatus: .tracking) {
-            do {
-                try await onSetTracking(handle, platform, edit)
-                return .succeeded(edit.confirmation(for: handle))
-            } catch {
-                return .failed(message: error.localizedDescription)
-            }
-        }
     }
 
     private func exploreRelatedNiche(_ niche: String) {
@@ -2665,7 +2782,7 @@ struct NicheExplorerView: View {
         let resolved = resolvedSession(for: platform, queryOverride: q)
         let session = resolved.context
         let authHeader = resolved.authHeader
-        coordinator.runOperation(initialStatus: .scraping("1/3 Scraping \(platform.displayName) suggested searches…")) {
+        coordinator.runOperation(initialStatus: .scraping("1/3 Scraping \(platform.displayName) suggested searches…")) { advance in
             var notes: [String] = []
             var failures: [String] = []
             do {
@@ -2680,7 +2797,7 @@ struct NicheExplorerView: View {
                 failures += issues.errors
             } catch { failures.append("Suggestions: \(error.localizedDescription)") }
 
-            guard coordinator.advance(to: .scraping("2/3 Scraping top 10 \(platform.displayName) creators…")) else { return .idle }
+            guard advance("2/3 Scraping top 10 \(platform.displayName) creators…") else { return .idle }
             do {
                 let users = platform == .youtube
                     ? try await YouTubeLocalScraper.scrapeTopCreators(topic: q, localBaseURL: base, authHeader: authHeader)
@@ -2693,7 +2810,7 @@ struct NicheExplorerView: View {
                 failures += issues.errors
             } catch { failures.append("Creators: \(error.localizedDescription)") }
 
-            guard coordinator.advance(to: .scraping("3/3 Scraping \(window.shortLabel) Top 100 window…")) else { return .idle }
+            guard advance("3/3 Scraping \(window.shortLabel) Top 100 window…") else { return .idle }
             do {
                 let summary = try await scrapeWindowPosts(
                     topic: q,
@@ -2747,7 +2864,7 @@ struct NicheExplorerView: View {
         let ttResolved = resolvedSession(for: .tiktok, queryOverride: q)
         let ytResolved = resolvedSession(for: .youtube, queryOverride: q)
 
-        coordinator.runOperation(initialStatus: .scraping("Scraping Top 100 across all 3 windows for \"\(q)\"…")) {
+        coordinator.runOperation(initialStatus: .scraping("Scraping Top 100 across all 3 windows for \"\(q)\"…")) { advance in
             var notes: [String] = []
             var failures: [String] = []
 
@@ -2755,7 +2872,7 @@ struct NicheExplorerView: View {
             // is never consumed by optional suggestions/users metadata scrapes beforehand.
             for win in RankingWindow.allCases {
                 let resolved = win.platform == .tiktok ? ttResolved : ytResolved
-                guard coordinator.advance(to: .scraping("Scraping \(win.shortLabel) Top 100 (\(resolved.matchedReason)) for \"\(q)\"…")) else { return .idle }
+                guard advance("Scraping \(win.shortLabel) Top 100 (\(resolved.matchedReason)) for \"\(q)\"…") else { return .idle }
                 do {
                     let summary = try await scrapeWindowPosts(
                         topic: q,
@@ -2772,7 +2889,7 @@ struct NicheExplorerView: View {
                 }
             }
 
-            guard coordinator.advance(to: .scraping("Updating suggestions & top creators for \"\(q)\"…")) else { return .idle }
+            guard advance("Updating suggestions & top creators for \"\(q)\"…") else { return .idle }
             for platform in [Platform.tiktok, .youtube] {
                 let resolved = platform == .tiktok ? ttResolved : ytResolved
                 let metadata = await Self.refreshMetadata(platform: platform, suggestions: {
@@ -2804,7 +2921,7 @@ struct NicheExplorerView: View {
             showKeySheet = true
             return
         }
-        guard !coordinator.status.isBusy else { return }
+        guard !coordinator.commands.isBusy else { return }
         let currentQuery = query
         let currentSort = apiSort
         let currentLimit = resultLimit
@@ -2831,11 +2948,9 @@ struct NicheExplorerView: View {
     }
 
     private func importSelected(_ chosen: [NichePost], query: String) {
-        guard !chosen.isEmpty else { return }
-        coordinator.runOperation(initialStatus: .importing) {
-            await coordinator.importSelection(chosen) {
-                try await onImport(chosen, query, "Firecrawl Alexandria (Oriane)", .anonymous)
-            }
+        guard importBlock == nil else { return }
+        coordinator.importSelection(chosen, query: query) { posts, topic in
+            try await onImport(posts, topic, "Firecrawl Alexandria (Oriane)", .anonymous)
         }
     }
 }
