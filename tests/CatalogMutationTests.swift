@@ -798,13 +798,15 @@ extension CatalogTests {
     }
 
     @MainActor static func testCommittedBatchCancellation() async throws {
-        let creator = try decodeCreator(id: "a", displayName: "A", accounts: [("tiktok", "alice", nil), ("youtube", "alice", nil)])
+        let creator = try decodeCreator(id: "a", displayName: "A", accounts: [
+            ("tiktok", "alice", nil), ("tiktok", "studio", nil), ("tiktok", "reviews", nil), ("youtube", "alice", nil)
+        ])
         for (followers, partial) in [(false, false), (false, true), (true, false)] {
             var writes = 0, scheduled = false
             let runner = BatchRefreshRunner()
             let plan = BatchRefreshPlan(terms: followers ? [] : ["coffee", "tea"], includeTikTok: true, includeYouTube: false,
                                         includeTrackedCreators: true, trackedCreators: [creator], localBaseURL: "unused")
-            let deps = BatchRefreshDependencies(scrapeTikTok: { _, _, _ in [] }, scrapeYouTube: { _, _, _ in [] },
+            let deps = BatchRefreshDependencies(scrapeTikTok: { _, _, _ in .init(posts: []) }, scrapeYouTube: { _, _, _ in .init(posts: []) },
                 importPosts: { _, _, _, _ in
                     writes += 1
                     runner.cancel()
@@ -822,7 +824,7 @@ extension CatalogTests {
             try expectEqual(writes, 1)
             try expectEqual(completed, 1)
             try expectEqual(logs.first?.succeeded, !partial)
-            try expect(summary.contains(followers ? "0 video snapshot(s) saved, 3 creator(s) updated" : "2 video snapshot(s) saved"), summary)
+            try expect(summary.contains(followers ? "0 video snapshot(s) saved, 3 account(s) updated" : "2 video snapshot(s) saved"), summary)
             try expect(!scheduled, "Cancelled run advanced the schedule")
         }
     }
@@ -850,7 +852,7 @@ extension CatalogTests {
                     let plan = BatchRefreshPlan(terms: followers ? [] : ["coffee"], includeTikTok: false, includeYouTube: true,
                                                 includeTrackedCreators: followers, trackedCreators: [creator], localBaseURL: "unused")
                     var scheduled = false
-                    let deps = BatchRefreshDependencies(scrapeTikTok: { _, _, _ in [] }, scrapeYouTube: { _, _, _ in [post] },
+                    let deps = BatchRefreshDependencies(scrapeTikTok: { _, _, _ in .init(posts: []) }, scrapeYouTube: { _, _, _ in .init(posts: [post]) },
                         importPosts: { try await store.importNichePosts($0, topic: $1, source: $2, session: $3) },
                         fetchFollowers: { try await store.fetchAndSaveFollowers(platform: $0, handles: $1) },
                         latestLibrary: { Library() }, recordRefreshNow: { scheduled = true })
@@ -861,7 +863,7 @@ extension CatalogTests {
                     try expectEqual(cancelled, cancelReload)
                     try expectEqual(logs.first?.succeeded, false)
                     try expect(logs.first?.detail.contains("Library reload") == true, summary)
-                    try expect(!scheduled && summary.contains(followers ? "1 creator(s) updated" : "1 video snapshot(s) saved"), summary)
+                    try expect(!scheduled && summary.contains(followers ? "1 account(s) updated" : "1 video snapshot(s) saved"), summary)
                     let library = try await CatalogClient.fetchLibrary(runner: sqlite)
                     if followers { try expectEqual(library.followerCount(platform: .youtube, handle: CreatorHandle("alice")), 101) }
                     else { try expectEqual(library.videos.map(\.postId), ["abcdefghijk"]) }

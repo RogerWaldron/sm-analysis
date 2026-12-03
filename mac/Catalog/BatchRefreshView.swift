@@ -52,17 +52,25 @@ enum BatchRefreshStore {
     private static let lastRefreshKey = "SMAnalysis.lastBatchRefreshAt"
     private static let scheduleDaysKey = "SMAnalysis.autoRefreshDays"
 
-    static var lastRefreshDate: Date? {
-        lastRefreshDate(defaults: .standard)
-    }
-
     static func lastRefreshDate(defaults: UserDefaults) -> Date? {
-        let ts = defaults.double(forKey: lastRefreshKey)
-        return ts > 0 ? Date(timeIntervalSince1970: ts) : nil
+        guard let seconds = number(forKey: lastRefreshKey, defaults: defaults) else { return nil }
+        return Date(timeIntervalSince1970: seconds)
     }
 
     static func recordRefreshNow(now: Date = Date(), defaults: UserDefaults = .standard) {
+        guard now.timeIntervalSince1970.isFinite else { return }
         defaults.set(now.timeIntervalSince1970, forKey: lastRefreshKey)
+    }
+
+    private static func number(forKey key: String, defaults: UserDefaults) -> Double? {
+        let stored = defaults.object(forKey: key)
+        let value: Double?
+        if let number = stored as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
+            value = number.doubleValue
+        } else {
+            value = (stored as? String).flatMap(Double.init)
+        }
+        return value.flatMap { $0.isFinite ? $0 : nil }
     }
 
     static var schedule: AutoRefreshSchedule {
@@ -71,7 +79,8 @@ enum BatchRefreshStore {
     }
 
     static func loadSchedule(defaults: UserDefaults = .standard) -> AutoRefreshSchedule {
-        let days = defaults.integer(forKey: scheduleDaysKey)
+        guard let value = number(forKey: scheduleDaysKey, defaults: defaults),
+              let days = Int(exactly: value) else { return .off }
         return AutoRefreshSchedule(rawValue: days) ?? .off
     }
 
@@ -85,7 +94,7 @@ enum BatchRefreshStore {
 
     static func isDueForBackgroundRefresh(now: Date, defaults: UserDefaults = .standard) -> Bool {
         let interval = loadSchedule(defaults: defaults).rawValue
-        guard interval > 0 else { return false }
+        guard interval > 0, now.timeIntervalSince1970.isFinite else { return false }
         guard let last = lastRefreshDate(defaults: defaults) else { return true }
         return now.timeIntervalSince(last) >= Double(interval) * 86_400.0
     }
@@ -175,26 +184,49 @@ struct BatchRefreshPlan: Sendable {
     let terms: [String]
     let includeTikTok: Bool
     let includeYouTube: Bool
-    let includeTrackedCreators: Bool
-    let trackedCreators: [Creator]
+    let followerGroups: [(platform: Platform, handles: [CreatorHandle])]
+    let eligibleCreatorCount: Int
     let localBaseURL: String
+
+    init(terms: [String], includeTikTok: Bool, includeYouTube: Bool, includeTrackedCreators: Bool,
+         trackedCreators: [Creator], localBaseURL: String) {
+        self.terms = terms
+        self.includeTikTok = includeTikTok
+        self.includeYouTube = includeYouTube
+        self.localBaseURL = localBaseURL
+        let accounts = trackedCreators.map { $0.accounts.filter { $0.handle.canFetchFollowerCount } }
+        eligibleCreatorCount = accounts.count(where: { !$0.isEmpty })
+        followerGroups = includeTrackedCreators ? Platform.allCases.compactMap { platform in
+            let handles = accounts.joined().filter { $0.platform == platform }.map(\.handle).uniqued()
+            return handles.isEmpty ? nil : (platform, handles)
+        } : []
+    }
 
     var plannedStepsCount: Int {
         let perTopic = (includeTikTok ? 1 : 0) + (includeYouTube ? 1 : 0)
-        var count = terms.count * perTopic
-        if includeTrackedCreators && !trackedCreators.isEmpty {
-            let hasTT = trackedCreators.contains { $0.accounts.contains { $0.platform == .tiktok } }
-            let hasYT = trackedCreators.contains { $0.accounts.contains { $0.platform == .youtube } }
-            if hasTT { count += 1 }
-            if hasYT { count += 1 }
-        }
-        return count
+        return terms.count * perTopic + followerGroups.count
+    }
+}
+
+struct BatchTopicCollection: Sendable {
+    let posts: [NichePost]
+    let succeeded: Bool
+
+    init(posts: [NichePost], succeeded: Bool = true) {
+        self.posts = posts
+        self.succeeded = succeeded
+    }
+
+    init(tikTok outcome: FirecrawlLocalScraper.TikTokScrapeOutcome) throws {
+        try outcome.requireSessionForResults()
+        self.init(posts: outcome.posts, succeeded: outcome.collectionSucceeded)
     }
 }
 
 struct BatchRefreshDependencies {
-    var scrapeTikTok: @Sendable (String, String, ResolvedResearchSession) async throws -> [NichePost]
-    var scrapeYouTube: @Sendable (String, String, ResolvedResearchSession) async throws -> [NichePost]
+    typealias TopicScraper = @Sendable (String, String, ResolvedResearchSession) async throws -> BatchTopicCollection
+    var scrapeTikTok: TopicScraper
+    var scrapeYouTube: TopicScraper
     var importPosts: @MainActor ([NichePost], String, String, SessionContext) async throws -> Int
     var syncWindow: (@MainActor (RankingWindowScrape, String, RankingWindow, String, SessionContext) async throws -> SyncWindowReport)? = nil
     var scrapeWindow: (@Sendable (String, RankingWindow, String, Set<String>, ResolvedResearchSession) async throws -> RankingWindowScrape)? = nil
@@ -208,7 +240,7 @@ struct BatchRefreshDependencies {
         onSyncWindow: (@MainActor (RankingWindowScrape, String, RankingWindow, String, SessionContext) async throws -> SyncWindowReport)? = nil,
         onFetchFollowers: @escaping @MainActor (Platform, [CreatorHandle]) async throws -> Int,
         latestLibrary: @escaping @MainActor () -> Library,
-        recordRefreshNow: @escaping @MainActor () -> Void = { BatchRefreshStore.recordRefreshNow() }
+        recordRefreshNow: @escaping @MainActor () -> Void
     ) -> BatchRefreshDependencies {
         BatchRefreshDependencies(
             scrapeTikTok: { term, baseURL, resolved in
@@ -218,15 +250,15 @@ struct BatchRefreshDependencies {
                     authHeader: resolved.authHeader
                 )
                 await MainActor.run { outcome.sessionHealth.apply(to: resolved) }
-                try outcome.requireSessionForResults()
-                return outcome.posts
+                return try BatchTopicCollection(tikTok: outcome)
             },
             scrapeYouTube: { term, baseURL, resolved in
-                return try await YouTubeLocalScraper.scrapeTopicVideos(
+                let posts = try await YouTubeLocalScraper.scrapeTopicVideos(
                     topic: term,
                     localBaseURL: baseURL,
                     authHeader: resolved.authHeader
                 )
+                return BatchTopicCollection(posts: posts)
             },
             importPosts: onImportPosts,
             syncWindow: onSyncWindow,
@@ -297,7 +329,7 @@ final class BatchRefreshRunner {
             let issues = error as? CatalogSaveIssues
             if Self.isCancellationError(error) || issues?.reloadCancelled == true || Task.isCancelled || state.isCancelling {
                 state.requestCancel()
-                if (issues?.saved ?? 0) == 0 { return .cancelled }
+                if issues == nil { return .cancelled }
             }
             state.recordStep(BatchRefreshLogItem(label: label, detail: error.localizedDescription, succeeded: false))
             return .failed(saved: issues?.saved ?? 0)
@@ -326,7 +358,7 @@ final class BatchRefreshRunner {
             var totalCreatorsUpdated = 0
             var failedCount = 0
 
-            let topicPlatforms: [(platform: Platform, enabled: Bool, activityPrefix: String, source: String, scrape: @Sendable (String, String, ResolvedResearchSession) async throws -> [NichePost])] = [
+            let topicPlatforms: [(platform: Platform, enabled: Bool, activityPrefix: String, source: String, scrape: BatchRefreshDependencies.TopicScraper)] = [
                 (.tiktok, plan.includeTikTok, "Scraping TikTok", "Batch refresh (TikTok)", dependencies.scrapeTikTok),
                 (.youtube, plan.includeYouTube, "Scraping YouTube Shorts & Long-Form", "Batch refresh (YouTube)", dependencies.scrapeYouTube),
             ]
@@ -344,22 +376,30 @@ final class BatchRefreshRunner {
                             var top50Total = 0
                             var prunedTotal = 0
                             var errors: [String] = []
+                            var receipts: [String] = []
                             for win in windows {
-                                try Task.checkCancellation()
-                                let resolved = dependencies.resolveSession(spec.platform, term)
-                                let frozen = dependencies.latestLibrary().frozenFavoritePostIDs(forTerm: term, window: win, scope: SessionDataScope(session: resolved.context))
                                 do {
+                                    try Task.checkCancellation()
+                                    let resolved = dependencies.resolveSession(spec.platform, term)
+                                    let frozen = dependencies.latestLibrary().frozenFavoritePostIDs(forTerm: term, window: win, scope: SessionDataScope(session: resolved.context))
                                     let posts = try await scrapeWindow(term, win, plan.localBaseURL, frozen, resolved)
                                     try Task.checkCancellation()
+                                    if !posts.collectionSucceeded {
+                                        errors.append("\(win.shortLabel): ranking collection was incomplete.")
+                                    }
                                     let report = try await syncWindow(posts, term, win, "\(spec.source) [\(win.shortLabel)]", resolved.context)
-                                    totalVideosSaved += report.saved
                                     savedInStep += report.saved
-                                    if report.reloadCancelled { throw CancellationError() }
                                     top50Total += report.top50Count
                                     prunedTotal += report.prunedCount
+                                    receipts.append("\(win.shortLabel): \(report.saved) saved, \(report.prunedCount) pruned")
                                     errors += report.issues.map { "\(win.shortLabel): \($0)" }
+                                    if report.reloadCancelled { throw CancellationError() }
                                 } catch {
-                                    if Self.isCancellationError(error) { throw error }
+                                    if Self.isCancellationError(error) || Task.isCancelled {
+                                        guard !receipts.isEmpty || !errors.isEmpty else { throw CancellationError() }
+                                        throw CatalogSaveIssues(saved: savedInStep,
+                                            errors: receipts + errors + ["Stopped during \(win.shortLabel)."], reloadCancelled: true)
+                                    }
                                     errors.append("\(win.shortLabel): \(error.localizedDescription)")
                                 }
                             }
@@ -367,8 +407,9 @@ final class BatchRefreshRunner {
                             return (savedInStep, "Top 50: \(top50Total) · Tracked: \(savedInStep) · Pruned: \(prunedTotal)")
                         }
                         switch outcome {
-                        case .succeeded: break
-                        case .failed:
+                        case .succeeded(let saved): totalVideosSaved += saved
+                        case .failed(let saved):
+                            totalVideosSaved += saved
                             failedCount += 1
                         case .cancelled: break outerLoop
                         }
@@ -378,11 +419,17 @@ final class BatchRefreshRunner {
                             label: "\(spec.platform.displayName) · \(term)",
                             activity: "\(spec.activityPrefix) for \"\(term)\"…"
                         ) {
-                            let posts = try await spec.scrape(term, plan.localBaseURL, resolved)
+                            let collection = try await spec.scrape(term, plan.localBaseURL, resolved)
                             try Task.checkCancellation()
-                            let saved = try await dependencies.importPosts(posts, term, spec.source, resolved.context)
-                            let withViews = posts.filter { $0.views != nil }.count
-                            return (saved, "Saved \(saved) video(s) (\(withViews) with views)")
+                            if !collection.succeeded && collection.posts.isEmpty {
+                                throw FirecrawlError.invalidResponse("Could not verify the \(spec.platform.displayName) collection.")
+                            }
+                            let saved = try await dependencies.importPosts(collection.posts, term, spec.source, resolved.context)
+                            guard collection.succeeded else {
+                                throw CatalogSaveIssues(saved: saved, errors: ["\(spec.platform.displayName) collection was incomplete."])
+                            }
+                            let withViews = collection.posts.count { $0.views != nil }
+                            return (saved, "Saved \(saved) video(s) · collected \(withViews) with views")
                         }
                         switch outcome {
                         case .succeeded(let saved): totalVideosSaved += saved
@@ -395,31 +442,25 @@ final class BatchRefreshRunner {
                 }
             }
 
-            if !Task.isCancelled && !self.state.isCancelling && plan.includeTrackedCreators && !plan.trackedCreators.isEmpty {
-                let followerSpecs: [(platform: Platform, unit: String)] = [
-                    (.tiktok, "follower"),
-                    (.youtube, "subscriber"),
-                ]
-                for spec in followerSpecs {
-                    if Task.isCancelled || self.state.isCancelling { break }
-                    let handles = plan.trackedCreators.flatMap {
-                        $0.accounts.filter { $0.platform == spec.platform }.map(\.handle)
+            for (platform, handles) in plan.followerGroups {
+                if Task.isCancelled || self.state.isCancelling { break }
+                let unit = platform == .tiktok ? "follower" : "subscriber"
+                let outcome = await self.runStep(
+                    label: "Tracked \(platform.displayName) creators",
+                    activity: "Refreshing \(unit) counts for \(handles.count) tracked \(platform.displayName) account(s)…"
+                ) {
+                    let updated = try await dependencies.fetchFollowers(platform, handles)
+                    guard updated == handles.count else {
+                        throw CatalogSaveIssues(saved: updated, errors: ["Updated \(updated) of \(handles.count) \(platform.displayName) accounts."], unit: .creators)
                     }
-                    guard !handles.isEmpty else { continue }
-                    let outcome = await self.runStep(
-                        label: "Tracked \(spec.platform.displayName) creators",
-                        activity: "Refreshing \(spec.unit) counts for \(handles.count) tracked \(spec.platform.displayName) creator(s)…"
-                    ) {
-                        let updated = try await dependencies.fetchFollowers(spec.platform, handles)
-                        return (updated, "Updated \(spec.unit) counts for \(updated) creator(s)")
-                    }
-                    switch outcome {
-                    case .succeeded(let updated): totalCreatorsUpdated += updated
-                    case .failed(let saved):
-                        totalCreatorsUpdated += saved
-                        failedCount += 1
-                    case .cancelled: break
-                    }
+                    return (updated, "Updated \(unit) counts for \(updated) account(s)")
+                }
+                switch outcome {
+                case .succeeded(let updated): totalCreatorsUpdated += updated
+                case .failed(let saved):
+                    totalCreatorsUpdated += saved
+                    failedCount += 1
+                case .cancelled: break
                 }
             }
 
@@ -441,7 +482,7 @@ final class BatchRefreshRunner {
             } else {
                 statusPrefix = "Partial refresh"
             }
-            let creatorNote = totalCreatorsUpdated > 0 ? ", \(totalCreatorsUpdated) creator(s) updated" : ""
+            let creatorNote = totalCreatorsUpdated > 0 ? ", \(totalCreatorsUpdated) account(s) updated" : ""
             let failNote = failedCount > 0 ? " (\(failedCount) warning\(failedCount == 1 ? "" : "s"))" : ""
             let summary = "\(statusPrefix): \(totalVideosSaved) video snapshot(s) saved\(creatorNote)\(failNote)."
             self.state.finish(summary: summary, deltas: computedDeltas)
@@ -461,6 +502,8 @@ struct BatchRefreshSheet: View {
     let allActiveTerms: [String]
     let trackedCreators: [Creator]
     let librarySnapshot: Library
+    let lastRefresh: Date?
+    let recordRefreshNow: @MainActor () -> Void
     let onImportPosts: @MainActor ([NichePost], String, String, SessionContext) async throws -> Int
     var onSyncWindow: (@MainActor (RankingWindowScrape, String, RankingWindow, String, SessionContext) async throws -> SyncWindowReport)? = nil
     let onFetchFollowers: @MainActor (Platform, [CreatorHandle]) async throws -> Int
@@ -473,7 +516,6 @@ struct BatchRefreshSheet: View {
     @State private var includeYouTube = true
     @State private var includeTrackedCreators = true
     @State private var runner = BatchRefreshRunner()
-    @State private var lastRefresh: Date? = BatchRefreshStore.lastRefreshDate
     @State private var autoSchedule: AutoRefreshSchedule = BatchRefreshStore.schedule
 
     private var state: BatchRefreshState { runner.state }
@@ -496,11 +538,9 @@ struct BatchRefreshSheet: View {
         )
     }
 
-    private var plannedStepsCount: Int {
-        currentPlan.plannedStepsCount
-    }
-
     var body: some View {
+        let plan = currentPlan
+        let plannedStepsCount = plan.plannedStepsCount
         VStack(alignment: .leading, spacing: 0) {
             // Pinned Header (never clipped when results/logs grow)
             HStack(alignment: .top) {
@@ -546,8 +586,8 @@ struct BatchRefreshSheet: View {
                         HStack(spacing: 18) {
                             Toggle("TikTok videos", isOn: $includeTikTok).disabled(state.isRunning)
                             Toggle("YouTube Shorts + Long-Form", isOn: $includeYouTube).disabled(state.isRunning)
-                            Toggle("Tracked creators (\(trackedCreators.count))", isOn: $includeTrackedCreators)
-                                .disabled(state.isRunning || trackedCreators.isEmpty)
+                            Toggle("Tracked creators (\(plan.eligibleCreatorCount))", isOn: $includeTrackedCreators)
+                                .disabled(state.isRunning || plan.eligibleCreatorCount == 0)
                             Spacer(minLength: 0)
                         }
                         .toggleStyle(.checkbox)
@@ -685,7 +725,7 @@ struct BatchRefreshSheet: View {
             HStack {
                 Text(plannedStepsCount == 0
                     ? "Select at least one niche or platform."
-                    : "\(plannedStepsCount) step(s) queued · \(FirecrawlKeyStore.loadLocalURL())")
+                    : "\(plannedStepsCount) step(s) queued · \(plan.localBaseURL)")
                     .font(SwissFont.microTabular)
                     .foregroundStyle(SwissColor.inkSecondary)
                     .lineLimit(1)
@@ -695,7 +735,7 @@ struct BatchRefreshSheet: View {
                         .buttonStyle(SwissOutlineButtonStyle(destructive: true))
                         .disabled(state.isCancelling)
                 } else {
-                    Button("Start Refresh") { runBatchRefresh() }
+                    Button("Start Refresh") { runBatchRefresh(plan) }
                         .buttonStyle(SwissPrimaryButtonStyle())
                         .disabled(plannedStepsCount == 0)
                 }
@@ -716,17 +756,14 @@ struct BatchRefreshSheet: View {
         }
     }
 
-    private func runBatchRefresh() {
+    private func runBatchRefresh(_ plan: BatchRefreshPlan) {
         let deps = BatchRefreshDependencies.live(
             onImportPosts: onImportPosts,
             onSyncWindow: onSyncWindow,
             onFetchFollowers: onFetchFollowers,
             latestLibrary: latestLibrary,
-            recordRefreshNow: {
-                BatchRefreshStore.recordRefreshNow()
-                lastRefresh = BatchRefreshStore.lastRefreshDate
-            }
+            recordRefreshNow: recordRefreshNow
         )
-        runner.start(plan: currentPlan, librarySnapshot: librarySnapshot, dependencies: deps)
+        runner.start(plan: plan, librarySnapshot: librarySnapshot, dependencies: deps)
     }
 }

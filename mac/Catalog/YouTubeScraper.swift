@@ -306,7 +306,7 @@ enum YouTubeLocalScraper {
         }
 
         guard let initial else {
-            return RankingWindowScrape(posts: [], window: window, observedAt: now, collectionSucceeded: false)
+            return RankingWindowScrape(posts: [], window: window, observedAt: now, collectionSucceeded: true)
         }
         var page = searchResults(in: initial)
         let targets = page.targets
@@ -360,7 +360,9 @@ enum YouTubeLocalScraper {
             }
 
             try Task.checkCancellation()
-            let result = RankingWindowScrape(posts: posts, window: window, observedAt: now, collectionSucceeded: posts.count >= targetCount)
+            let exhausted = !page.hasContinuation && decoded.identifiedAll && prefix.count == order.count && candidates.isEmpty
+            let result = RankingWindowScrape(posts: posts, window: window, observedAt: now,
+                                             collectionSucceeded: posts.count >= targetCount || exhausted)
             guard posts.count < targetCount, decoded.identifiedAll, visitedTokens.count < 6,
                   let token = page.nextToken, let apiKey, visitedTokens.insert(token).inserted,
                   let continuation = await fetchInnertubeContinuation(apiKey: apiKey, clientVersion: clientVersion,
@@ -369,6 +371,7 @@ enum YouTubeLocalScraper {
                 return result
             }
             page = searchResults(in: continuation, targets: targets)
+            guard page.receivedContinuation else { return result }
         }
     }
 
@@ -804,8 +807,7 @@ enum YouTubeLocalScraper {
         httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async -> [CreatorHandle: Int] {
         return await concurrentCompactMapValues(handles, maxConcurrency: 6) { handle in
-            guard !handle.isPlaceholder, handle.rawValue.wholeMatch(of: /[\p{L}\p{M}\p{N}._·-]+/) != nil,
-                  let profile = platform.profileURL(handle: handle) else { return nil }
+            guard handle.canFetchFollowerCount, let profile = platform.profileURL(handle: handle) else { return nil }
             var request = URLRequest(url: profile)
             request.timeoutInterval = 7
             request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
@@ -1238,6 +1240,8 @@ enum YouTubeLocalScraper {
     private struct SearchResults {
         var items: [[String: Any]] = []
         var nextToken: String?
+        var hasContinuation = false
+        var receivedContinuation = false
         var skippedNonVideo = false
         var targets: Set<String>
     }
@@ -1276,7 +1280,9 @@ enum YouTubeLocalScraper {
                 return
             }
             if let continuation = object["continuationItemRenderer"] as? [String: Any] {
-                if !inShelf, let endpoint = continuation["continuationEndpoint"] as? [String: Any],
+                guard !inShelf else { return }
+                page.hasContinuation = true
+                if let endpoint = continuation["continuationEndpoint"] as? [String: Any],
                    let command = endpoint["continuationCommand"] as? [String: Any],
                    let token = command["token"] as? String, !token.isEmpty {
                     page.nextToken = token
@@ -1290,7 +1296,10 @@ enum YouTubeLocalScraper {
             for key in ["appendContinuationItemsAction", "reloadContinuationItemsCommand"] {
                 if let action = object[key] as? [String: Any] {
                     if let target = action["targetId"] as? String, !targets.contains(target) { return }
-                    if let rows = action["continuationItems"] { visit(rows) }
+                    if let rows = action["continuationItems"] as? [Any] {
+                        page.receivedContinuation = true
+                        visit(rows)
+                    }
                     return
                 }
             }

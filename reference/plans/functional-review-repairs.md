@@ -1154,3 +1154,22 @@ Follow-up found during verification. For FP-751, check platform and profile iden
 
 For FP-754, retain a digest for a newly expired imported credential and check the currently selected file on the next resolution. Test file rotation both before and after the failure is acknowledged, plus legacy and app-managed expiration. For FP-755, propagate a login wall without results as a sign-in error through the unranked batch and array-returning scraper as well as the ranked consumer.
 For FP-755, exercise a reported redirect to public search, a login redirect, and a real ranking with a login navigation link. Use the supplied response location and submitted query when establishing the source of the returned page.
+
+## Batch refresh scheduling and completion at 2eaf894
+
+| Finding | Repair | Verification |
+| --- | --- | --- |
+| FP-760 | Start initial loading and provider checks from one workspace entry point. Await any in-flight foreground work before deciding on a due refresh. Recheck cancellation, readiness and preferences at admission. | Release the health and library fixtures in each order. Check one quiet run, no early requests, and no schedule write on a failed load or disabled schedule. |
+| FP-761 | Keep the cumulative ranked receipts and ordered warnings through cancellation, returning the saved count through the same step outcome used by the other operations. | Stop before a write, between YouTube windows and on a cancelled reload. Compare log, totals, window calls, warnings and persisted schedule effects. |
+| FP-762 | Build platform groups from distinct, lookup-eligible handles. Use those groups for admission and execution. Compare the saved count with the submitted count. | Run full, partial, empty and ineligible-only fixtures. Verify submitted handles, saved totals, success flags and timestamp effects. |
+| FP-763 | Decode preference numbers without Boolean or lossy conversion. Preserve exact numeric choices, finite timestamps and existing elapsed intervals. | Use isolated defaults and fixed dates to cover all four schedules, just before/at/after each deadline, invalid fields, numeric compatibility, epoch and invalid writes. |
+| FP-764 | Route manual and background success through one observable last-refresh date with the store's defaults and clock. Pass it to the sheet. | Observe the property during a quiet run, perform a manual success, and reopen the store to verify both dates. Build the actual sheet wiring. |
+| FP-765 | Capture every kept term. Report missing revisions, skip those requests and only persist success if the full set completed. | Exercise absent, partial and complete revision maps, recording request topics, errors and persisted dates. |
+
+| Follow-up | Repair | Verification |
+| --- | --- | --- |
+| FP-766 | Retain collection success separately from eligibility to prune. Distinguish a verified final YouTube page from an interrupted continuation or uncertain prefix, and include collection failure in the batch result. | Use the real YouTube pagination fixture for an exhausted short window, an interrupted page and an unrecognized reply. Compare saved prefix, pruning, activity log and whether the runner advanced the schedule. Retain TikTok collection failure through the same handoff. |
+
+FP-762 also uses account counts in the summary: one creator can have several refreshed accounts on the same or different platforms.
+
+For FP-766, carry posts and collection success through the import-only batch adapter as well. Exercise a partial TikTok collection with a usable saved post, a complete collection and an unverified empty result.

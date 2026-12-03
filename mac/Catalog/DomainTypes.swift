@@ -148,7 +148,8 @@ enum WindowMembershipStatus: String, Codable, Hashable, Sendable {
 /// The ordered, distinct posts actually collected for one ranking window.
 struct RankingWindowScrape: Sendable {
     let posts: [NichePost]
-    let isComplete: Bool
+    let collectionSucceeded: Bool
+    var isComplete: Bool { collectionSucceeded && posts.count == RankingWindow.trackedLimit }
     let observedAt: Date
 
     init(posts: [NichePost], window: RankingWindow, observedAt: Date, collectionSucceeded: Bool) {
@@ -158,7 +159,7 @@ struct RankingWindowScrape: Sendable {
             .prefix(RankingWindow.trackedLimit)
             .enumerated()
             .map { $0.element.withRank($0.offset + 1) }
-        isComplete = collectionSucceeded && self.posts.count == RankingWindow.trackedLimit
+        self.collectionSucceeded = collectionSucceeded
     }
 }
 
@@ -193,6 +194,10 @@ struct CreatorHandle: Hashable, Codable, Comparable, Sendable, CustomStringConve
             || canonical == "youtube_shorts"
             || canonical == "youtube_creator"
             || canonical == "unknown"
+    }
+
+    var canFetchFollowerCount: Bool {
+        !isPlaceholder && rawValue.wholeMatch(of: /[\p{L}\p{M}\p{N}._·-]+/) != nil
     }
 
     var display: String { "@\(rawValue)" }

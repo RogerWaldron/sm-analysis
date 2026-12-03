@@ -138,6 +138,12 @@ actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Startup admits a due batch after both prerequisites", testBatchStartupReadiness),
+            ("Follower batches require each eligible account", testBatchFollowerCompletion),
+            ("Batch schedule preferences and elapsed boundaries", testBatchSchedulePreferences),
+            ("Manual and quiet success publish one refresh date", testBatchRefreshPublication),
+            ("Quiet refresh requires each kept topic revision", testBatchTopicRevisions),
+            ("Unranked batches preserve collection outcomes", testUnrankedBatchCollection),
             ("Stat session stays bound to the dispatched request", testStatSessionAtDispatch),
             ("Named downloads use private credential snapshots", testDownloadCredentialSnapshot),
             ("Late health replies respect the selected credential", testCredentialHealthHandoff),
@@ -890,29 +896,41 @@ struct CatalogTests {
                                     trackedCreators:[], localBaseURL:"http://fixture.invalid")
         enum Stop { case beforeFirstWrite, duringFirstReload, betweenWindows }
         for stop in [Stop.beforeFirstWrite, .duringFirstReload, .betweenWindows] {
+            let windows = RecordingBox<RankingWindow>()
             let store = CatalogStore(cliRunner: { args in
                 if args.first == "sync-window" {
-                    return Data(#"{"saved":1,"prunedCount":0,"top50Count":1,"top100Count":1,"skippedFrozenFavorites":0,"droppedFavorites":0,"errors":[]}"#.utf8)
+                    return Data(#"{"saved":1,"prunedCount":2,"top50Count":1,"top100Count":1,"skippedFrozenFavorites":0,"droppedFavorites":0,"errors":["one entry rejected"]}"#.utf8)
                 }
                 throw CancellationError()
             })
             let runner = BatchRefreshRunner()
             var scheduled = false
-            let deps = BatchRefreshDependencies(scrapeTikTok:{_,_,_ in []}, scrapeYouTube:{_,_,_ in []}, importPosts:{_,_,_,_ in 0},
+            let deps = BatchRefreshDependencies(scrapeTikTok:{_,_,_ in .init(posts: [])}, scrapeYouTube:{_,_,_ in .init(posts: [])}, importPosts:{_,_,_,_ in 0},
                 syncWindow:{ scrape,term,window,source,session in
                     if stop == .duringFirstReload {
                         return try await store.syncWindowPosts(scrape,topic:term,window:window,source:source,session:session)
                     }
                     return SyncWindowReport(saved:1,skippedFrozenFavorites:0,prunedCount:0,droppedFavorites:0,top50Count:1,top100Count:1,errors:[])
                 }, scrapeWindow:{ _,window,_,_,_ in
+                    await windows.append(window)
                     if stop == .beforeFirstWrite || window == .youtubeShorts { throw CancellationError() }
                     return RankingWindowScrape(posts:[],window:window,observedAt:Date(),collectionSucceeded:true)
                 }, fetchFollowers:{_,_ in 0}, latestLibrary:{ Library() }, recordRefreshNow:{ scheduled = true })
             await runner.start(plan:plan, librarySnapshot:Library(), dependencies:deps)?.value
-            guard case let .finished(_,_,summary,cancelled,_,_) = runner.state else { throw TestFailure(description:"Batch did not finish") }
+            guard case let .finished(completed,_,summary,cancelled,logs,_) = runner.state else { throw TestFailure(description:"Batch did not finish") }
             try expect(cancelled && !scheduled, "Cancellation must not advance the schedule")
             let saved = stop == .beforeFirstWrite ? 0 : 1
             try expect(summary.contains("\(saved) video snapshot(s) saved"), summary)
+            try expectEqual(await windows.snapshot(), stop == .betweenWindows ? [.youtubeLong, .youtubeShorts] : [.youtubeLong])
+            try expectEqual(completed, saved)
+            try expectEqual(logs.count, saved)
+            if saved > 0 {
+                let item = try require(logs.first)
+                try expect(!item.succeeded && item.detail.contains("YT Long-Form: 1 saved"), item.detail)
+                if stop == .duringFirstReload {
+                    try expect(item.detail.contains("2 pruned") && item.detail.contains("one entry rejected") && item.detail.contains("reload"), item.detail)
+                }
+            }
         }
     }
 
@@ -1005,7 +1023,7 @@ struct CatalogTests {
             var writes = 0
             let runner = BatchRefreshRunner()
             let dependencies = BatchRefreshDependencies(
-                scrapeTikTok: { _,_,_ in [] }, scrapeYouTube: { _,_,_ in [] }, importPosts: { _,_,_,_ in 0 },
+                scrapeTikTok: { _,_,_ in .init(posts: []) }, scrapeYouTube: { _,_,_ in .init(posts: []) }, importPosts: { _,_,_,_ in 0 },
                 syncWindow: { _,_,_,_,_ in
                     writes += 1
                     return SyncWindowReport(saved: 0, skippedFrozenFavorites: 0, prunedCount: 0, droppedFavorites: 0,
@@ -1544,9 +1562,9 @@ struct CatalogTests {
 
         let deps = BatchRefreshDependencies(
             scrapeTikTok: { _, _, _ in
-                [NichePost(rank: 1, platform: .tiktok, postId: "100", handle: CreatorHandle("Alice"), session: .anonymous, caption: "ASL Intro", postUrl: "https://www.tiktok.com/@Alice/video/100", thumbnailUrl: nil, publishedAt: nil, hashtags: ["asl"], views: 2_500, likes: 120, comments: nil, shares: nil)]
+                .init(posts: [NichePost(rank: 1, platform: .tiktok, postId: "100", handle: CreatorHandle("Alice"), session: .anonymous, caption: "ASL Intro", postUrl: "https://www.tiktok.com/@Alice/video/100", thumbnailUrl: nil, publishedAt: nil, hashtags: ["asl"], views: 2_500, likes: 120, comments: nil, shares: nil)])
             },
-            scrapeYouTube: { _, _, _ in [] },
+            scrapeYouTube: { _, _, _ in .init(posts: []) },
             importPosts: { posts, _, _, _ in posts.count },
             fetchFollowers: { _, handles in handles.count },
             latestLibrary: { afterLib },
@@ -1566,7 +1584,7 @@ struct CatalogTests {
         try expect(!cancelled, "Run should not be marked cancelled")
         try expectEqual(logs.count, 3)
         try expect(logs.allSatisfy(\.succeeded), "All 3 steps should succeed")
-        try expect(summary.contains("Refresh complete: 1 video snapshot(s) saved, 1 creator(s) updated."), "Unexpected summary: \(summary)")
+        try expect(summary.contains("Refresh complete: 1 video snapshot(s) saved, 1 account(s) updated."), "Unexpected summary: \(summary)")
         try expectEqual(deltas.count, 1)
         try expectEqual(deltas[0].change.views, 1_500)
     }
@@ -1585,7 +1603,7 @@ struct CatalogTests {
         let deps = BatchRefreshDependencies(
             scrapeTikTok: { _, _, _ in throw FirecrawlError.apiError("TikTok timeout") },
             scrapeYouTube: { _, _, _ in
-                [NichePost(rank: 1, platform: .youtube, postId: "yt1", handle: CreatorHandle("Bob"), session: .anonymous, caption: "YT ASL", postUrl: "https://www.youtube.com/watch?v=yt1", thumbnailUrl: nil, publishedAt: nil, hashtags: [], views: 500, likes: nil, comments: nil, shares: nil)]
+                .init(posts: [NichePost(rank: 1, platform: .youtube, postId: "yt1", handle: CreatorHandle("Bob"), session: .anonymous, caption: "YT ASL", postUrl: "https://www.youtube.com/watch?v=yt1", thumbnailUrl: nil, publishedAt: nil, hashtags: [], views: 500, likes: nil, comments: nil, shares: nil)])
             },
             importPosts: { posts, _, _, _ in posts.count },
             fetchFollowers: { _, _ in 0 },
@@ -1622,9 +1640,9 @@ struct CatalogTests {
         let deps = BatchRefreshDependencies(
             scrapeTikTok: { _, _, _ in
                 try await gate.signalStartedAndWait()
-                return []
+                return .init(posts: [])
             },
-            scrapeYouTube: { _, _, _ in [] },
+            scrapeYouTube: { _, _, _ in .init(posts: []) },
             importPosts: { _, _, _, _ in 0 },
             fetchFollowers: { _, _ in 0 },
             latestLibrary: { Library() },
@@ -2905,16 +2923,23 @@ struct CatalogTests {
         firstPageContents.append(["continuationItemRenderer": ["continuationEndpoint": ["continuationCommand": ["token": "NEXT"]]]])
         let page = try JSONSerialization.data(withJSONObject: ["contents": firstPageContents])
         let html = #"<script>"INNERTUBE_API_KEY":"TESTKEY";var ytInitialData = "# + String(decoding: page, as: UTF8.self) + ";</script>"
-        let interrupted = try await YouTubeLocalScraper.scrapeWindowVideos(
-            topic: "sample", window: .youtubeLong, localBaseURL: "http://localhost:3002",
-            httpLoader: { request in
-                let url = request.url!
-                let first = url.path == "/results"
-                return (first ? Data(html.utf8) : Data(), makeHTTPResponse(url: url, status: first ? 200 : 503))
-            }
-        )
-        try expectEqual(interrupted.posts.count, 10)
-        try expect(!interrupted.isComplete, "A failed second page must disable pruning")
+        try await checkBatchRankingOutcome(ytWindowPosts, window: .youtubeLong, succeeded: true)
+        for status in [503, 200] {
+            let interrupted = try await YouTubeLocalScraper.scrapeWindowVideos(
+                topic: "sample", window: .youtubeLong, localBaseURL: "http://localhost:3002",
+                httpLoader: { request in
+                    let url = request.url!
+                    let first = url.path == "/results"
+                    return (first ? Data(html.utf8) : Data("{}".utf8), makeHTTPResponse(url: url, status: first ? 200 : status))
+                }
+            )
+            try expectEqual(interrupted.posts.count, 10)
+            try expect(!interrupted.isComplete, "A failed or unreadable second page must disable pruning")
+            try await checkBatchRankingOutcome(interrupted, window: .youtubeLong, succeeded: false)
+        }
+        let partialTikTok = FirecrawlLocalScraper.TikTokScrapeOutcome(posts: [], sessionHealth: .notApplicable,
+            observedAt: Date(), collectionSucceeded: false, primaryRankCount: 0, confirmedEmptyRanking: true)
+        try await checkBatchRankingOutcome(partialTikTok.windowScrape, window: .tiktok, succeeded: false)
 
         // 4. TikTok whole-word discover slug filtering & multi-page Top-100 harvesting
         let slugs = FirecrawlLocalScraper.discoverSlugs(
@@ -3273,7 +3298,7 @@ struct CatalogTests {
             let fetched = RecordingBox<SessionContext>()
             let runner = BatchRefreshRunner()
             let deps = BatchRefreshDependencies(
-                scrapeTikTok: { _, _, _ in [] }, scrapeYouTube: { _, _, _ in [] },
+                scrapeTikTok: { _, _, _ in .init(posts: []) }, scrapeYouTube: { _, _, _ in .init(posts: []) },
                 importPosts: { _, _, _, _ in 0 },
                 syncWindow: { _, _, window, _, context in
                     stored.append(context)

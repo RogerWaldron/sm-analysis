@@ -257,11 +257,8 @@ struct CatalogView: View {
             let preferred = SessionDataScope.preferredScope(videos: library.videos, allowAllAccounts: true)
             risingScope = SessionDataScope.preferredAvailableScope(available, retaining: preferred)
         }
-        .task {
-            if !loadState.isLoaded { run() }
-        }
         .onChange(of: firecrawlURL, initial: true) { _, url in
-            store.checkFirecrawlHealth(baseURL: url)
+            store.openWorkspace(baseURL: url) { pruneStaleFilters() }
         }
         .sheet(item: $activeSheet, onDismiss: {
             if let next = pendingSheet {
@@ -366,6 +363,8 @@ struct CatalogView: View {
                 allActiveTerms: keptNiches + researchSearchTerms,
                 trackedCreators: library.creators.filter(\.isTracked),
                 librarySnapshot: library,
+                lastRefresh: store.lastBatchRefresh,
+                recordRefreshNow: store.recordBatchRefresh,
                 onImportPosts: { posts, topic, source, session in
                     try await importNichePosts(posts, topic: topic, source: source, session: session)
                 },

@@ -92,6 +92,7 @@ final class CatalogStore {
     var loadState: CatalogLoadState = .uninitialized
     var error: String?
     var localFirecrawlOnline: Bool? = nil
+    private(set) var lastBatchRefresh: Date?
 
     @ObservationIgnored private let cliRunner: CLICommandRunner
     @ObservationIgnored private let httpLoader: HTTPDataLoader
@@ -115,6 +116,12 @@ final class CatalogStore {
         self.httpLoader = httpLoader
         self.defaults = defaults
         self.now = now
+        lastBatchRefresh = BatchRefreshStore.lastRefreshDate(defaults: defaults)
+    }
+
+    func recordBatchRefresh() {
+        BatchRefreshStore.recordRefreshNow(now: now(), defaults: defaults)
+        lastBatchRefresh = BatchRefreshStore.lastRefreshDate(defaults: defaults)
     }
 
     var savedNiches: Set<String> { topics.savedKeys }
@@ -373,6 +380,12 @@ final class CatalogStore {
     }
 
     @discardableResult
+    func openWorkspace(baseURL: String, onReloaded: @escaping @MainActor () -> Void = {}) -> Task<Void, Never> {
+        if loadState == .uninitialized { run(onReloaded: onReloaded) }
+        return checkFirecrawlHealth(baseURL: baseURL)
+    }
+
+    @discardableResult
     func checkFirecrawlHealth(baseURL: String? = nil) -> Task<Void, Never> {
         let resolvedURL = baseURL ?? FirecrawlKeyStore.loadLocalURL(defaults: defaults)
         healthTask?.cancel()
@@ -382,19 +395,22 @@ final class CatalogStore {
             let online = await FirecrawlHealthChecker.checkLocal(baseURL: resolvedURL, httpLoader: self.httpLoader)
             guard !Task.isCancelled else { return }
             self.localFirecrawlOnline = online
-            if online
-                && BatchRefreshStore.isDueForBackgroundRefresh(now: self.now(), defaults: self.defaults)
-                && !self.keptNiches.isEmpty {
-                await self.runQuietBackgroundRefresh(baseURL: resolvedURL)
+            guard online, BatchRefreshStore.isDueForBackgroundRefresh(now: self.now(), defaults: self.defaults) else { return }
+            while self.loadState.isBusy, let loading = self.activeTask {
+                await loading.value
+                guard !Task.isCancelled else { return }
             }
+            guard self.loadState.isLoaded,
+                  BatchRefreshStore.isDueForBackgroundRefresh(now: self.now(), defaults: self.defaults) else { return }
+            await self.runQuietBackgroundRefresh(baseURL: resolvedURL)
         }
         healthTask = task
         return task
     }
 
     func runQuietBackgroundRefresh(baseURL: String) async {
-        let terms = keptNiches.compactMap { term in
-            library.savedTopicRevisions[AnalyticsCore.normalizedTerm(term)].map { (term, $0) }
+        let terms = keptNiches.map { term in
+            (term, library.savedTopicRevisions[AnalyticsCore.normalizedTerm(term)])
         }
         guard !Task.isCancelled, !terms.isEmpty, !loadState.isBusy else { return }
         let id = UUID()
@@ -410,6 +426,10 @@ final class CatalogStore {
         var failures: [String] = []
         for (term, revision) in terms {
             guard isCurrent() else { return }
+            guard let revision, !revision.isEmpty else {
+                failures.append("Missing saved topic revision for \(term). Reload the catalog and retry.")
+                continue
+            }
             let ttResolved = ResearchSessionStore.resolveSession(forPlatform: .tiktok, term: term, defaults: defaults)
             do {
                 let outcome = try await FirecrawlLocalScraper.scrapeTopicVideosResult(
@@ -447,7 +467,7 @@ final class CatalogStore {
         }
         guard isCurrent() else { return }
         if failures.isEmpty {
-            BatchRefreshStore.recordRefreshNow(now: now(), defaults: defaults)
+            recordBatchRefresh()
         } else {
             error = "Auto-refresh completed with errors:\n" + failures.prefix(3).joined(separator: "\n")
         }
