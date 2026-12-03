@@ -138,6 +138,11 @@ actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Scorecard maximum requires measured views", testScorecardMeasuredMaximum),
+            ("Scorecard links carry the row source and format", testScorecardDashboardVisit),
+            ("Dashboard opens the account and format shown on the scorecard", testScorecardDashboardPresentation),
+            ("Scorecard highlights are independent of row order", testScorecardHighlightOrder),
+            ("Scorecard CSV identifies the source of each measurement", testScorecardExportSource),
             ("Batch imports preserve observation time across delay and replay", testBatchObservationInstants),
             ("Batch readers validate the YouTube response identity", testYouTubeBatchResponseIdentity),
             ("Only verified empty searches acknowledge a batch", testBatchEmptySearchEvidence),
@@ -1133,7 +1138,7 @@ struct CatalogTests {
         let post = try JSONDecoder().decode(Video.self, from: JSONSerialization.data(withJSONObject: multiAccount))
         for (scope, expected) in [(SessionDataScope.account("Home"), 0), (.account("Work"), 1), (.allAccounts, 1)] {
             let library = Library(videos: [post]).scoped(to: scope)
-            let row = AnalyticsCore.buildScorecardRow(for: "coffee", library: library, savedNiches: [], scope: scope)
+            let row = try require(AnalyticsCore.scorecardRows(for: ["coffee"], videos: [post], savedNiches: [], scope: scope).first)
             try expectEqual(row.tiktokSlice.videoCount, expected)
             try expectEqual(AnalyticsCore.videos(in: library, matchingTerm: "coffee").count, expected)
             try expectEqual(GalleryFilter().searchTerms(in: library).contains("coffee"), expected == 1)
@@ -1199,8 +1204,9 @@ struct CatalogTests {
         try expectEqual(slice.uniqueCreators, 2)
         try expectEqual(slice.topCreatorShare, 0.75)
         try expectEqual(AnalyticsCore.computeFormatSlice(videos: [shared,linked], outlierCount: 0).uniqueCreators, 1)
-        let csv = ResearchExporter.scorecardCSV(rows: [AnalyticsCore.buildScorecardRow(for: "coffee", library: Library(videos: [peer,shared]), savedNiches: [])], format: .all)
-        try expectEqual(csv.components(separatedBy: "\n").last?.components(separatedBy: ",").suffix(2).map { $0 }, ["0.0","75.0"])
+        let rows = AnalyticsCore.scorecardRows(for: ["coffee"], videos: [peer,shared], savedNiches: [], scope: .anonymous)
+        let csv = ResearchExporter.scorecardCSV(rows: rows, format: .all)
+        try expectEqual(csv.components(separatedBy: "\n").last?.components(separatedBy: ",").suffix(4).map { $0 }, ["0.0","75.0","anonymous",""])
         let md = ResearchExporter.nicheReportMarkdown(term: "coffee", platform: .youtube, sliceLabel: "All", scopedVideos: [shared,peer], topVideos: [], outliers: [:], hashtags: [], comments: [])
         try expect(md.contains("300 / 200"), "Even cohort export")
         let shorts = try (0..<50).map { try decodeVideo(platform: "youtube", postId: "short\($0)", handle: "youtube_shorts") }
@@ -1756,8 +1762,7 @@ struct CatalogTests {
             try decodeVideo(platform: "youtube", postId: "y1", handle: "Monopoly", title: "Full ASL Course", views: 2_000, likes: 80),
             try decodeVideo(platform: "youtube", postId: "y2", handle: "Monopoly", title: "ASL Lesson 2", views: 1_500, likes: 50),
         ]
-        let lib = Library(videos: ttVideos + ytLong)
-        let row = AnalyticsCore.buildScorecardRow(for: "asl", library: lib, savedNiches: ["asl"])
+        let row = try require(AnalyticsCore.scorecardRows(for: ["asl"], videos: ttVideos + ytLong, savedNiches: ["asl"], scope: .anonymous).first)
         try expect(row.isKeptNiche, "Row should reflect kept niche status")
         try expectEqual(row.tiktokSlice.videoCount, 4)
         try expectEqual(row.tiktokSlice.adCount, 2)

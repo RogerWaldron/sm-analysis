@@ -78,7 +78,7 @@ enum ResearchExporter {
         hashtags: [(tag: String, count: Int)],
         comments: [(author: String?, text: String, likes: Int?)]
     ) -> String {
-        let views = scopedVideos.compactMap(\.views)
+        let views = scopedVideos.compactMap(\.measuredViews)
         let medViews = AnalyticsCore.median(views).map(SwissNumber.compact) ?? "—"
         let topViews = views.max().map { SwissNumber.compact($0) } ?? "—"
         let adCount = scopedVideos.filter(\.isLikelyAd).count
@@ -99,7 +99,7 @@ enum ResearchExporter {
             lines.append("| # | Creator | Title | Views | Outlier | Like % |")
             lines.append("|---:|---|---|---:|---|---:|")
             for (idx, v) in topVideos.enumerated() {
-                let vStr = v.views.map { SwissNumber.compact($0) } ?? "—"
+                let vStr = v.measuredViews.map { SwissNumber.compact($0) } ?? "—"
                 let outStr = outliers[v.id]?.best?.badgeText ?? "—"
                 let likeStr = v.likeRate.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))%" } ?? "—"
                 lines.append("| \(idx + 1) | @\(inlineText(v.handle.rawValue)) | \(inlineText(v.name)) | \(vStr) | \(outStr) | \(likeStr) |")
@@ -132,10 +132,15 @@ enum ResearchExporter {
             value.formatted(.number.locale(Locale(identifier: "en_US_POSIX")).grouping(.never).precision(.fractionLength(digits)))
         }
         var lines = [
-            "Term,Kept Niche,Format,Opportunity Score,Videos,Unique Creators,TikTok Median,YT Shorts Median,YT Long Median,Breakouts,Ads %,Top Creator Share %"
+            "Term,Kept Niche,Format,Opportunity Score,Videos,Unique Creators,TikTok Median,YT Shorts Median,YT Long Median,Breakouts,Ads %,Top Creator Share %,Data Source,Account"
         ]
         for row in rows {
             let s = row.metrics(for: active)
+            let source: (kind: String, account: String) = switch row.scope {
+            case .anonymous: ("anonymous", "")
+            case .allAccounts: ("allAccounts", "")
+            case .account(let label): ("account", label)
+            }
             let cols: [String] = [
                 ResearchExporter.csvEscape(row.term),
                 row.isKeptNiche ? "yes" : "no",
@@ -149,6 +154,7 @@ enum ResearchExporter {
                 "\(s.outlierCount)",
                 s.adPercent.map { decimal($0 * 100, digits: 1...1) } ?? "",
                 s.topCreatorShare.map { decimal($0 * 100, digits: 1...1) } ?? "",
+                source.kind, csvEscape(source.account),
             ]
             lines.append(cols.joined(separator: ","))
         }

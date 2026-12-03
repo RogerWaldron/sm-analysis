@@ -1205,3 +1205,18 @@ For FP-768, reconstruct explicit status independently of revision presence. Veri
 For FP-774, share YouTube identity validation with channel and refinement reads, and apply the existing TikTok location decision to discover requests. Test a redirected discover page with a distinct post ID alongside an accepted primary post.
 
 For FP-774, exercise a search containing both literal plus signs and a space, including a provider that reports the space as a plus. Check the submitted query string on the transport.
+
+## Niche scorecard decisions at 7abf7a2
+
+| ID | Repair | Verification |
+| --- | --- | --- |
+| FP-778 | Use nonnegative measured views for the format maximum and median. | Decode absent, negative, zero and positive totals. Check the displayed slice's maximum and median in each format and in All. |
+| FP-779 | Pass the source and format from both scorecard links through the workspace visit. Open the matching dashboard tab and keep the requested source selectable even when the topic has zero matching rows. | Check every format, an empty topic, every source kind, an unrelated preference, changing visits and ordinary sidebar defaults. Build the app to verify the entry-point wiring. |
+| FP-780 | Use normalized topic identity as the last comparison for all three highlights. Keep existing evidence thresholds and the commercial share/count ordering. | Permute tied rows with different scores, exercise a strict winner, zero reach, missing evidence and a different format. |
+| FP-781 | Append source kind and escaped account label to the CSV. Capture the source alongside the selected format when exporting. | Check all source kinds including reserved-looking labels and CSV punctuation, two account-specific measurements, and the existing column contract. |
+
+Run the catalog suite and repository checks, build the macOS app and inspect its signature.
+
+FP-779 and FP-781 share the row's measurement source. Project the input videos once inside the scorecard builder and include that source on each immutable row. Both consumers can then read it directly, including deferred CSV writes. The dashboard picker must retain an explicitly requested zero-count source throughout that visit.
+
+For FP-778 verify dashboard report summary and per-post values as well. Reuse the nonnegative view projection already applied by the traffic and hook cards. For FP-779 render the dashboard with an explicit source and Shorts handoff and inspect the selected source and format on screen.

@@ -788,6 +788,7 @@ struct Video: Decodable, Identifiable, Sendable {
     var sessionBadgeLabel: String { session.badgeLabel }
 
     var views: Int? { latestTotals?.views?.value ?? metrics.views }
+    var measuredViews: Int? { views.flatMap { $0 >= 0 ? $0 : nil } }
     var likes: Int? { latestTotals?.likes?.value ?? metrics.likes }
     var comments: Int? { latestTotals?.comments?.value ?? metrics.comments }
     var shares: Int? { latestTotals?.shares?.value ?? metrics.shares }

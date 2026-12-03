@@ -73,6 +73,7 @@ enum SessionDataScope: Hashable, Sendable {
         in videos: [Video],
         assignedAccountNames: [String] = [],
         includeAllAccountsOption: Bool = false,
+        including requestedScope: SessionDataScope? = nil,
         matching: ((Video, SessionDataScope) -> Bool)? = nil
     ) -> [(scope: SessionDataScope, count: Int)] {
         var anonCount = 0
@@ -97,7 +98,9 @@ enum SessionDataScope: Hashable, Sendable {
                 }
             }
         }
-        for rawName in assignedAccountNames {
+        var accountNames = assignedAccountNames
+        if case .account(let name) = requestedScope { accountNames.append(name) }
+        for rawName in accountNames {
             let trimmed = rawName.trimmingUnicodeWhitespace
             guard !trimmed.isEmpty else { continue }
             let key = accountKey(trimmed)
@@ -110,13 +113,13 @@ enum SessionDataScope: Hashable, Sendable {
             if lhs.count != rhs.count { return lhs.count > rhs.count }
             return lhs.display.localizedCaseInsensitiveCompare(rhs.display) == .orderedAscending
         }
-        if includeAllAccountsOption && sortedAccounts.count >= 2 {
+        if includeAllAccountsOption && (sortedAccounts.count >= 2 || requestedScope == .allAccounts) {
             result.append((.allAccounts, authCount))
         }
         for entry in sortedAccounts {
             result.append((.account(entry.display), entry.count))
         }
-        if anonCount > 0 || result.isEmpty {
+        if anonCount > 0 || result.isEmpty || requestedScope == .anonymous {
             result.append((.anonymous, anonCount))
         }
         return result
@@ -180,6 +183,7 @@ struct DataSourceBanner: View {
     let videos: [Video]
     var assignedAccountNames: [String] = []
     var includeAllAccountsOption: Bool = false
+    var requestedScope: SessionDataScope? = nil
 
     var matching: ((Video, SessionDataScope) -> Bool)? = nil
 
@@ -187,7 +191,7 @@ struct DataSourceBanner: View {
         SessionDataScope.availableScopes(
             in: videos,
             assignedAccountNames: assignedAccountNames,
-            includeAllAccountsOption: includeAllAccountsOption, matching: matching
+            includeAllAccountsOption: includeAllAccountsOption, including: requestedScope, matching: matching
         )
     }
 

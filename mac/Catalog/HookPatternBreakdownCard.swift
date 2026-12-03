@@ -164,10 +164,6 @@ enum HookPatternClassifier {
     }
 }
 
-private extension Video {
-    var patternViews: Int? { views.flatMap { $0 >= 0 ? $0 : nil } }
-}
-
 struct HookPatternSample {
     private let ranked: [Video]
     private let sliceMedian: Double?
@@ -175,12 +171,12 @@ struct HookPatternSample {
 
     init(videos: [Video], label: String) {
         let sorted = videos.sorted { lhs, rhs in
-            let left = lhs.patternViews ?? -1
-            let right = rhs.patternViews ?? -1
+            let left = lhs.measuredViews ?? -1
+            let right = rhs.measuredViews ?? -1
             return left == right ? lhs.postKey.description < rhs.postKey.description : left > right
         }
         ranked = Array(sorted.prefix(25))
-        sliceMedian = AnalyticsCore.median(videos.compactMap(\.patternViews))
+        sliceMedian = AnalyticsCore.median(videos.compactMap(\.measuredViews))
         input = HookPatternInput(format: label, videos: ranked.prefix(20).map { video in
             HookPatternInput.Entry(postId: video.postKey.description, title: String(video.name.prefix(140)),
                                    hook: String(HookPatternClassifier.hookHint(video).prefix(140)),
@@ -192,7 +188,7 @@ struct HookPatternSample {
         Dictionary(grouping: ranked) {
             assignments[$0.postKey.description] ?? HookPatternClassifier.classifyDeterministic($0)
         }.map { pattern, group in
-            let views = group.compactMap(\.patternViews)
+            let views = group.compactMap(\.measuredViews)
             let median = AnalyticsCore.median(views)
             let multiplier = sliceMedian.flatMap { base in base > 0 ? median.map { $0 / base } : nil }
             return HookPatternBucket(pattern: pattern, videos: group, medianViews: median, withViewsCount: views.count,
@@ -455,7 +451,7 @@ struct HookPatternBreakdownCard: View {
                                                 .foregroundStyle(SwissColor.inkSecondary)
                                                 .lineLimit(1)
                                             Spacer()
-                                            Text(video.patternViews.map { SwissNumber.compact($0) } ?? "—")
+                                            Text(video.measuredViews.map { SwissNumber.compact($0) } ?? "—")
                                                 .font(SwissFont.microTabular)
                                                 .foregroundStyle(SwissColor.ink)
                                                 .frame(width: 56, alignment: .trailing)

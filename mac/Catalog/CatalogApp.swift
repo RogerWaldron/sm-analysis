@@ -426,7 +426,7 @@ struct CatalogView: View {
                 allTerms: keptNiches + researchSearchTerms,
                 savedNiches: savedNiches,
                 library: library,
-                onOpenDashboard: { navigate(to: .topic($0)) },
+                onOpenDashboard: { term, selection in navigate(to: .topic(term), scorecard: selection) },
                 onToggleSavedNiche: { toggleSavedNiche($0) },
                 onBatchRefresh: { activeSheet = .batchRefresh }
             )
@@ -442,6 +442,7 @@ struct CatalogView: View {
             let normalized = AnalyticsCore.normalizedTerm(term)
             SearchTermDashboardView(
                 term: term,
+                scorecardSelection: navigation.scorecardSelection,
                 isSavedNiche: savedNiches.contains(normalized),
                 isArchived: archivedTopics.contains(normalized),
                 library: library,
@@ -488,6 +489,7 @@ struct CatalogView: View {
                     try await store.setFavorite(video, favorite: favorite)
                 }
             )
+            .id(navigation.scorecardSelection)
         case .nicheExplorer:
             NicheExplorerWorkspace(library: library) { results, mode, scope in
                 NicheExplorerView(
@@ -737,8 +739,8 @@ struct CatalogView: View {
         }
     }
 
-    private func navigate(to target: WorkspaceRoute, explorerTopic: String? = nil) {
-        navigation.visit(target, explorerTopic: explorerTopic)
+    private func navigate(to target: WorkspaceRoute, explorerTopic: String? = nil, scorecard: ScorecardSelection? = nil) {
+        navigation.visit(target, explorerTopic: explorerTopic, scorecard: scorecard)
         selected = nil
         chosen.removeAll()
         switch target {

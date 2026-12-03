@@ -32,7 +32,7 @@ struct NicheScorecardView: View {
     let allTerms: [String]
     let savedNiches: Set<String>
     let library: Library
-    let onOpenDashboard: (String) -> Void
+    let onOpenDashboard: (String, ScorecardSelection) -> Void
     let onToggleSavedNiche: (String) -> Void
     let onBatchRefresh: () -> Void
 
@@ -40,10 +40,6 @@ struct NicheScorecardView: View {
     @State private var formatFilter: ScorecardFormatFilter = .all
     @State private var sort: ScorecardSort = .opportunity
     @State private var dataScope: SessionDataScope = .anonymous
-
-    private var scopedLibrary: Library {
-        library.scoped(to: dataScope)
-    }
 
     private var candidateTerms: [String] {
         switch scope {
@@ -55,8 +51,7 @@ struct NicheScorecardView: View {
     }
 
     private var rows: [NicheScorecardRow] {
-        let scoped = scopedLibrary
-        let built = candidateTerms.map { AnalyticsCore.buildScorecardRow(for: $0, library: scoped, savedNiches: savedNiches, scope: dataScope) }
+        let built = AnalyticsCore.scorecardRows(for: candidateTerms, videos: library.videos, savedNiches: savedNiches, scope: dataScope)
         let activeFormat = formatFilter
         switch sort {
         case .opportunity:
@@ -213,11 +208,8 @@ struct NicheScorecardView: View {
     private func highlightsRow(rows: [NicheScorecardRow]) -> some View {
         let active = formatFilter
         let bestReach = NicheScorecardRow.highestMedianReach(in: rows, format: active)
-        let mostOpen = rows.filter { $0.metrics(for: active).topCreatorShare != nil }.min {
-            ($0.metrics(for: active).topCreatorShare ?? 1) < ($1.metrics(for: active).topCreatorShare ?? 1)
-        }
-        let highestCommercial = rows.max { $1.metrics(for: active).hasHigherAdShare(than: $0.metrics(for: active)) }
-        let topAdMetrics = highestCommercial?.metrics(for: active)
+        let mostOpen = NicheScorecardRow.mostOpen(in: rows, format: active)
+        let highestCommercial = NicheScorecardRow.highestCommercialIntent(in: rows, format: active)
 
         return SwissKPIStrip(items: [
             SwissKPIItem(
@@ -232,11 +224,12 @@ struct NicheScorecardView: View {
             ),
             SwissKPIItem(
                 label: "Highest Commercial Intent",
-                value: (topAdMetrics?.adCount ?? 0) > 0 ? (highestCommercial?.term ?? "—") : "—",
-                detail: (topAdMetrics?.adCount ?? 0) > 0
-                    ? "\(((topAdMetrics?.adPercent ?? 0) * 100).formatted(.number.precision(.fractionLength(0))))% ads (\(topAdMetrics?.adCount ?? 0) posts)"
-                    : "No sponsored posts yet",
-                emphasize: (topAdMetrics?.adCount ?? 0) > 0
+                value: highestCommercial?.term ?? "—",
+                detail: highestCommercial.map {
+                    let metrics = $0.metrics(for: active)
+                    return "\(((metrics.adPercent ?? 0) * 100).formatted(.number.precision(.fractionLength(0))))% ads (\(metrics.adCount) posts)"
+                } ?? "No sponsored posts yet",
+                emphasize: highestCommercial != nil
             ),
         ])
     }
@@ -273,6 +266,7 @@ struct NicheScorecardView: View {
 
             ForEach(rows) { row in
                 let slice = row.metrics(for: active)
+                let open = { onOpenDashboard(row.term, row.dashboardSelection(for: active)) }
                 HStack(spacing: 12) {
                     HStack(alignment: .top, spacing: 8) {
                         Button {
@@ -287,9 +281,7 @@ struct NicheScorecardView: View {
                         .help(row.isKeptNiche ? "Remove from Niche section" : "Keep as Niche")
 
                         VStack(alignment: .leading, spacing: 3) {
-                            Button {
-                                onOpenDashboard(row.term)
-                            } label: {
+                            Button(action: open) {
                                 Text(row.term)
                                     .font(SwissFont.bodyStrong)
                                     .foregroundStyle(SwissColor.ink)
@@ -355,9 +347,7 @@ struct NicheScorecardView: View {
                         .help(slice.topCreatorHandle.map { "Top \(active.rawValue) creator @\($0) holds this share of views" } ?? "No views recorded yet")
                         .frame(width: concW, alignment: .trailing)
 
-                    Button("Open") {
-                        onOpenDashboard(row.term)
-                    }
+                    Button("Open", action: open)
                     .buttonStyle(SwissOutlineButtonStyle(compact: true))
                     .frame(width: actionW, alignment: .trailing)
                 }

@@ -311,6 +311,7 @@ private struct TopicDeletionAlert: ViewModifier {
 struct SearchTermDashboardView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let term: String
+    var scorecardSelection: ScorecardSelection? = nil
     let isSavedNiche: Bool
     let isArchived: Bool
     let library: Library
@@ -530,7 +531,7 @@ struct SearchTermDashboardView: View {
                 scope: $dataScope,
                 videos: library.videos,
                 assignedAccountNames: assignedNames,
-                includeAllAccountsOption: true, matching: matchesTopic
+                includeAllAccountsOption: true, requestedScope: scorecardSelection?.scope, matching: matchesTopic
             )
             SwissHairline()
             headerBar
@@ -609,7 +610,7 @@ struct SearchTermDashboardView: View {
         .navigationTitle(term)
         .onAppear { selectTopicDefaults() }
         .onReceive(NotificationCenter.default.publisher(for: ResearchSessionStore.didChangeNotification)) { _ in
-            selectTopicDefaults()
+            if scorecardSelection == nil { selectTopicDefaults() }
         }
         .onChange(of: term) { _, _ in
             statusMessage = nil
@@ -669,7 +670,7 @@ struct SearchTermDashboardView: View {
                     InlineVideoPreview(moviePath: path)
                 }
                 SwissKPIStrip(items: [
-                    SwissKPIItem(label: "Views", value: video.views.map { SwissNumber.compact($0) } ?? "—", detail: video.viewsDelta.flatMap { $0 > 0 ? "+\(SwissNumber.compact($0)) delta" : nil } ?? "Total"),
+                    SwissKPIItem(label: "Views", value: video.measuredViews.map { SwissNumber.compact($0) } ?? "—", detail: video.viewsDelta.flatMap { $0 > 0 ? "+\(SwissNumber.compact($0)) delta" : nil } ?? "Total"),
                     SwissKPIItem(label: "Likes", value: video.likes.map { SwissNumber.compact($0) } ?? "—", detail: video.likeRate.map { "\(($0 * 100).formatted(.number.precision(.fractionLength(1))))% rate" } ?? "—"),
                     SwissKPIItem(label: "Comments", value: video.comments.map { SwissNumber.compact($0) } ?? "—", detail: "\(video.usableComments.count) mined"),
                     SwissKPIItem(label: "Shares", value: video.shares.map { SwissNumber.compact($0) } ?? "—", detail: video.isLikelyAd ? "Ad / Sponsored" : "Organic"),
@@ -980,7 +981,7 @@ struct SearchTermDashboardView: View {
     }
 
     private var kpiRow: some View {
-        let views = scopedVideos.compactMap(\.views)
+        let views = scopedVideos.compactMap(\.measuredViews)
         let medianViews = AnalyticsCore.median(views)
         let topViews = views.max()
         let medianRate = AnalyticsCore.median(organicVideos.compactMap(\.likeRate), includingZero: true)
@@ -1201,7 +1202,7 @@ struct SearchTermDashboardView: View {
                             .help("Seen for \(seenDays) day(s) — click title to view rank movement graph")
                             .frame(width: 44, alignment: .trailing)
 
-                        Text(video.views.map { SwissNumber.compact($0) } ?? "—")
+                        Text(video.measuredViews.map { SwissNumber.compact($0) } ?? "—")
                             .font(SwissFont.tabularStrong)
                             .foregroundStyle(SwissColor.ink)
                             .frame(width: 62, alignment: .trailing)
@@ -1717,6 +1718,13 @@ struct SearchTermDashboardView: View {
     }
 
     private func selectTopicDefaults() {
+        if let scorecardSelection {
+            let tabs = scorecardSelection.dashboardTabs(for: term, in: library)
+            dataScope = scorecardSelection.scope
+            platformFilter = tabs.platform
+            youtubeFormatTab = tabs.youtube
+            return
+        }
         let scope = SessionDataScope.preferredScope(term: term, videos: library.videos, allowAllAccounts: true, matching: matchesTopic)
         dataScope = scope
         platformFilter = library.dashboardPlatform(for: term, scope: scope, retaining: platformFilter)

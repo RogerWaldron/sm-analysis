@@ -28,16 +28,19 @@ struct WorkspaceNavigation {
     }
 
     private(set) var route: WorkspaceRoute = .allVideos
+    private(set) var scorecardSelection: ScorecardSelection?
     var nicheQuery = ""
     var adTopic: String?
     private var visitID = UUID()
     private var pending: UUID?
 
-    mutating func visit(_ destination: WorkspaceRoute, explorerTopic: String? = nil) {
+    mutating func visit(_ destination: WorkspaceRoute, explorerTopic: String? = nil, scorecard: ScorecardSelection? = nil) {
         visitID = UUID()
         cancelPendingNavigation()
         route = destination
+        scorecardSelection = nil
         switch destination {
+        case .topic: scorecardSelection = scorecard
         case .adExplorer: adTopic = explorerTopic
         case .nicheExplorer: nicheQuery = explorerTopic ?? ""
         default: break
@@ -98,6 +101,20 @@ enum ScorecardFormatFilter: String, CaseIterable, Identifiable, Sendable {
     var id: String { rawValue }
 }
 
+struct ScorecardSelection: Hashable, Sendable {
+    let scope: SessionDataScope
+    let format: ScorecardFormatFilter
+
+    func dashboardTabs(for term: String, in library: Library) -> (platform: Platform, youtube: YouTubeFormatTab) {
+        switch format {
+        case .all: (library.dashboardPlatform(for: term, scope: scope, retaining: .tiktok), .all)
+        case .tiktok: (.tiktok, .all)
+        case .ytShorts: (.youtube, .shorts)
+        case .ytLong: (.youtube, .longForm)
+        }
+    }
+}
+
 struct FormatSliceMetrics: Equatable, Sendable {
     let videoCount: Int
     let outlierCount: Int
@@ -119,13 +136,18 @@ struct FormatSliceMetrics: Equatable, Sendable {
 
 struct NicheScorecardRow: Identifiable, Sendable {
     let term: String
+    let scope: SessionDataScope
     let isKeptNiche: Bool
     let tiktokSlice: FormatSliceMetrics
     let ytShortsSlice: FormatSliceMetrics
     let ytLongSlice: FormatSliceMetrics
     let allSlice: FormatSliceMetrics
 
-    var id: String { term.lowercased() }
+    var id: String { AnalyticsCore.normalizedTerm(term) }
+
+    func dashboardSelection(for format: ScorecardFormatFilter) -> ScorecardSelection {
+        ScorecardSelection(scope: scope, format: format)
+    }
 
     func metrics(for format: ScorecardFormatFilter) -> FormatSliceMetrics {
         switch format {
@@ -157,9 +179,29 @@ struct NicheScorecardRow: Identifiable, Sendable {
     }
 
     static func highestMedianReach(in rows: [Self], format: ScorecardFormatFilter) -> (term: String, channel: String, median: Double)? {
-        rows.compactMap { row in
+        rows.lazy.compactMap { row in
             row.bestChannelLabel(for: format).map { (term: row.term, channel: $0.name, median: $0.median) }
-        }.max { $0.median < $1.median }
+        }.min {
+            if $0.median != $1.median { return $0.median > $1.median }
+            return AnalyticsCore.normalizedTerm($0.term) < AnalyticsCore.normalizedTerm($1.term)
+        }
+    }
+
+    static func mostOpen(in rows: [Self], format: ScorecardFormatFilter) -> Self? {
+        rows.lazy.compactMap { row in
+            row.metrics(for: format).topCreatorShare.map { (row: row, share: $0) }
+        }.min {
+            if $0.share != $1.share { return $0.share < $1.share }
+            return $0.row.id < $1.row.id
+        }?.row
+    }
+
+    static func highestCommercialIntent(in rows: [Self], format: ScorecardFormatFilter) -> Self? {
+        rows.lazy.filter { $0.metrics(for: format).adCount > 0 }.min { lhs, rhs in
+            let a = lhs.metrics(for: format), b = rhs.metrics(for: format)
+            if a.adPercent != b.adPercent || a.adCount != b.adCount { return a.hasHigherAdShare(than: b) }
+            return lhs.id < rhs.id
+        }
     }
 }
 
@@ -277,7 +319,8 @@ enum AnalyticsCore {
             ? topCreator.map { Double($0.views) / Double(totalViews) }
             : nil
 
-        let med = medianOverride ?? median(videos.compactMap(\.views))
+        let measuredViews = videos.compactMap(\.measuredViews)
+        let med = medianOverride ?? median(measuredViews)
         let bestMed = med ?? 0
         let reachScore = bestMed > 0 ? min(45.0, max(0.0, (log10(bestMed) - 2.0) * 11.25)) : 0.0
         let opennessScore = topShare.map { (1.0 - min(1.0, max(0.0, $0))) * 25.0 } ?? 10.0
@@ -295,21 +338,25 @@ enum AnalyticsCore {
             topCreatorShare: topShare,
             uniqueCreators: Set(videos.map(\.creatorId)).count,
             medianViews: med,
-            maxViews: videos.compactMap(\.views).max(),
+            maxViews: measuredViews.max(),
             opportunityScore: score
         )
     }
 
-    static func buildScorecardRow(
+    static func scorecardRows(for terms: [String], videos: [Video], savedNiches: Set<String>, scope: SessionDataScope) -> [NicheScorecardRow] {
+        guard !terms.isEmpty else { return [] }
+        let scopedVideos = videos.compactMap { $0.projected(in: scope) }
+        return terms.map { buildScorecardRow(for: $0, scopedVideos: scopedVideos, savedNiches: savedNiches, scope: scope) }
+    }
+
+    private static func buildScorecardRow(
         for term: String,
-        library: Library,
+        scopedVideos: [Video],
         savedNiches: Set<String>,
-        scope: SessionDataScope = .allAccounts
+        scope: SessionDataScope
     ) -> NicheScorecardRow {
         let q = normalizedTerm(term)
-        // The caller supplies the scoped library. Each post contributes its scoped metrics once,
-        // even when several included accounts match the term.
-        let videos = library.videos.filter { $0.matchesTerm(term, in: scope) }
+        let videos = scopedVideos.filter { $0.matchesTerm(term, in: scope) }
         let tiktok = videos.filter { $0.platform == .tiktok }
         let ytShorts = videos.filter { $0.platform == .youtube && $0.isYouTubeShort }
         let ytLong = videos.filter { $0.platform == .youtube && !$0.isYouTubeShort }
@@ -336,6 +383,7 @@ enum AnalyticsCore {
 
         return NicheScorecardRow(
             term: term,
+            scope: scope,
             isKeptNiche: savedNiches.contains(q),
             tiktokSlice: ttSlice,
             ytShortsSlice: ytShortSlice,

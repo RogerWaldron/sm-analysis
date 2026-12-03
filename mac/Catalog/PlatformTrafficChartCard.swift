@@ -88,10 +88,6 @@ private enum TrafficSeries: String, CaseIterable {
     }
 }
 
-private extension Video {
-    var trafficViews: Int? { views.flatMap { $0 >= 0 ? $0 : nil } }
-}
-
 struct TrafficChartSample {
     private let buckets: [(series: TrafficSeries, totalCount: Int, videos: [Video])]
     let matchedLimit: Int?
@@ -102,7 +98,7 @@ struct TrafficChartSample {
         availablePlatforms = Set(grouped.keys.map(\.platform))
         let series = TrafficSeries.allCases.filter { !shortFormOnly || $0 != .longForm }
         let measuredCounts = series.map { key in
-            grouped[key, default: []].count { $0.trafficViews != nil }
+            grouped[key, default: []].count { $0.measuredViews != nil }
         }.filter { $0 > 0 }
         let limit = matchTopN && measuredCounts.count >= 2 ? measuredCounts.min().map { min($0, 15) } : nil
         matchedLimit = limit
@@ -110,7 +106,7 @@ struct TrafficChartSample {
             let all = grouped[key, default: []]
             guard let limit else { return (key, all.count, all) }
             let ranked = all.compactMap { video -> (video: Video, views: Int)? in
-                guard let views = video.trafficViews else { return nil }
+                guard let views = video.measuredViews else { return nil }
                 return (video, views)
             }.sorted { lhs, rhs in
                 lhs.views == rhs.views ? lhs.video.postId < rhs.video.postId : lhs.views > rhs.views
@@ -121,7 +117,7 @@ struct TrafficChartSample {
 
     func summaries(now: Date) -> [TrafficSeriesSummary] {
         buckets.map { bucket in
-            let measured = bucket.videos.filter { $0.trafficViews != nil }
+            let measured = bucket.videos.filter { $0.measuredViews != nil }
             let views = measured.compactMap(\.views)
             let organic = measured.filter { !$0.isLikelyAd }
             let organicViews = organic.compactMap(\.views).reduce(0.0) { $0 + Double($1) }
@@ -154,7 +150,7 @@ struct TrafficChartSample {
                 OutlierMetricItem(id: $0.id, video: $0)
             })
             for video in slice {
-                guard let views = video.trafficViews else { continue }
+                guard let views = video.measuredViews else { continue }
                 let kind: String
                 if outliers[video.id] != nil {
                     kind = "Outlier"
@@ -187,7 +183,7 @@ struct TrafficChartSample {
 
         let published = buckets.flatMap { bucket in
             bucket.videos.compactMap { video -> (TrafficSeries, Date, Int)? in
-                guard let views = video.trafficViews, let timestamp = video.publishedAt,
+                guard let views = video.measuredViews, let timestamp = video.publishedAt,
                       let month = bucketStart(timestamp, unit: .month) else { return nil }
                 return (bucket.series, month, views)
             }

@@ -125,31 +125,36 @@ extension CatalogTests {
             let rules = store.library.customKeywords(forTerm: "tea")
             try expectEqual(rules.map(\.phrase), ["floral"])
 
-            // Inspect the actual empty dashboard in a hosted, offscreen macOS window.
-            _ = NSApplication.shared
-            let dashboard = SearchTermDashboardView(term: "tea", isSavedNiche: true, isArchived: false,
-                library: store.library, onToggleSavedNiche: {}, onArchive: {}, onRestore: {}, onDelete: { _ in },
-                onOpenNicheExplorer: { _, _ in }, onOpenAdExplorer: { _, _ in }, onSetTracking: { _, _, _ in },
-                onResolveYouTubeCreators: { _, _ in 0 }, onFetchFollowers: { _, _ in 0 },
-                batchDeconstruction: { _ in fatalError("Unexpected deconstruction") },
-                onDownloadVideo: { _ in throw CancellationError() }, onTagVideo: { _, _, _, _, _, _ in throw CancellationError() },
-                onReconcileLesson: { _ in }, onSaveComments: { _, _ in 0 },
-                onAddOpportunityKeyword: store.addOpportunityKeyword, onRemoveOpportunityKeyword: store.removeOpportunityKeyword)
-            let host = NSHostingView(rootView: dashboard)
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 1500),
-                                  styleMask: .borderless, backing: .buffered, defer: false)
-            window.contentView = host
-            defer { window.contentView = nil }
-            host.layoutSubtreeIfNeeded()
-            let bitmap = try require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-            host.cacheDisplay(in: host.bounds, to: bitmap)
-            let request = VNRecognizeTextRequest()
-            try VNImageRequestHandler(cgImage: try require(bitmap.cgImage)).perform([request])
-            let labels = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+            let labels = try dashboardLabels(term: "tea", library: store.library,
+                                             addKeyword: store.addOpportunityKeyword, removeKeyword: store.removeOpportunityKeyword)
             try expect(labels.contains { $0.localizedCaseInsensitiveContains("Custom Triggers") },
                        "Missing trigger control on empty dashboard. Rendered text: \(labels)")
             await draft.remove(try require(rules.first), using: store.removeOpportunityKeyword)?.value
             try expect(store.library.opportunityKeywords.isEmpty, "An empty topic must permit removal")
         }
+    }
+
+    @MainActor static func dashboardLabels(term: String, library: Library, selection: ScorecardSelection? = nil,
+                                           addKeyword: OpportunityKeywordWrite? = nil, removeKeyword: OpportunityKeywordWrite? = nil) throws -> [String] {
+        _ = NSApplication.shared
+        let dashboard = SearchTermDashboardView(term: term, scorecardSelection: selection, isSavedNiche: true, isArchived: false,
+            library: library, onToggleSavedNiche: {}, onArchive: {}, onRestore: {}, onDelete: { _ in },
+            onOpenNicheExplorer: { _, _ in }, onOpenAdExplorer: { _, _ in }, onSetTracking: { _, _, _ in },
+            onResolveYouTubeCreators: { _, _ in 0 }, onFetchFollowers: { _, _ in 0 },
+            batchDeconstruction: { _ in fatalError("Unexpected deconstruction") },
+            onDownloadVideo: { _ in throw CancellationError() }, onTagVideo: { _, _, _, _, _, _ in throw CancellationError() },
+            onReconcileLesson: { _ in }, onSaveComments: { _, _ in 0 },
+            onAddOpportunityKeyword: addKeyword, onRemoveOpportunityKeyword: removeKeyword)
+        let host = NSHostingView(rootView: dashboard)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 1500),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        let bitmap = try require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        let request = VNRecognizeTextRequest()
+        try VNImageRequestHandler(cgImage: try require(bitmap.cgImage)).perform([request])
+        return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
     }
 }

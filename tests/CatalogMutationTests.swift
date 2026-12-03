@@ -1118,9 +1118,7 @@ extension CatalogTests {
         let videos = try [("zero", 0), ("coffee", 400)].map { name, views in
             try decodeVideo(platform: "tiktok", postId: name, handle: "owner", title: name, views: views)
         }
-        let rows = ["absent", "zero", "coffee"].map {
-            AnalyticsCore.buildScorecardRow(for: $0, library: Library(videos: videos), savedNiches: [])
-        }
+        let rows = AnalyticsCore.scorecardRows(for: ["absent", "zero", "coffee"], videos: videos, savedNiches: [], scope: .anonymous)
         try expectEqual(NicheScorecardRow.highestMedianReach(in: rows, format: .ytShorts)?.term, nil)
         try expectEqual(NicheScorecardRow.highestMedianReach(in: Array(rows.prefix(2)), format: .all)?.term, "zero")
         let best = NicheScorecardRow.highestMedianReach(in: rows, format: .tiktok)
@@ -1183,7 +1181,7 @@ extension CatalogTests {
             try decodeVideo(platform: "tiktok", postId: "b", handle: "one", views: 1002),
             try decodeVideo(platform: "youtube", postId: "c", handle: "two", title: "ASL #ad", views: 0),
         ]
-        let row = AnalyticsCore.buildScorecardRow(for: "asl", library: Library(videos: videos), savedNiches: [])
+        let row = try require(AnalyticsCore.scorecardRows(for: ["asl"], videos: videos, savedNiches: [], scope: .anonymous).first)
         func cells(_ format: ScorecardFormatFilter) -> [String] {
             ResearchExporter.scorecardCSV(rows: [row], format: format)
                 .components(separatedBy: "\n")[1].components(separatedBy: ",")
@@ -1202,7 +1200,7 @@ extension CatalogTests {
             try decodeVideo(platform: "youtube", postId: "short1", handle: "youtube_shorts", views: 5),
             try decodeVideo(platform: "youtube", postId: "short2", handle: "youtube_shorts", views: 8),
         ]
-        let mixed = AnalyticsCore.buildScorecardRow(for: "asl", library: Library(videos: videos + more), savedNiches: [])
+        let mixed = try require(AnalyticsCore.scorecardRows(for: ["asl"], videos: videos + more, savedNiches: [], scope: .anonymous).first)
         let csv = ResearchExporter.scorecardCSV(rows: [mixed], format: .all)
         try expectEqual(Array(csv.components(separatedBy: "\n")[1].components(separatedBy: ",")[6...8]), ["1002", "6.5", "2.5"])
     }
@@ -1223,7 +1221,7 @@ extension CatalogTests {
 
     static func testResearchCSVCombiningMarks() throws {
         for (term, quoted) in [("a,\u{301}b", "\"a,\u{301}b\""), ("a\"\u{301}b", "\"a\"\"\u{301}b\"")] {
-            let row = AnalyticsCore.buildScorecardRow(for: term, library: Library(videos: []), savedNiches: [])
+            let row = try require(AnalyticsCore.scorecardRows(for: [term], videos: [], savedNiches: [], scope: .anonymous).first)
             let csv = ResearchExporter.scorecardCSV(rows: [row], format: .all)
             try expect(csv.contains("\n" + quoted + ","), "The term must occupy one quoted CSV column")
 
