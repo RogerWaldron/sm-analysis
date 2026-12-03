@@ -1625,7 +1625,7 @@ fn upgrading_v11_preserves_scope_and_recovers_chronological_rank() {
     assert_eq!(db.json(&["library"])["nicheCreators"].as_array().unwrap().len(), 2);
     let conn = rusqlite::Connection::open(path).unwrap();
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 36);
+    assert_eq!(version, 37);
 }
 
 #[test]
@@ -5276,4 +5276,82 @@ fn deleted_topics_stay_deleted_on_legacy_import_replay() {
     db.ok(&["set-topic-state", "Tea", "--state", "saved"]);
     db.submit_json("import-topic-states", &legacy);
     assert_eq!(db.json(&["library"])["savedNiches"], json!(["existing","other","tea"]));
+}
+
+#[test]
+fn batch_topic_revision_survives_upgrade_and_rejects_stale_rankings_and_imports() {
+    let db = Catalog::new();
+    let revision = |term: &str| db.json(&["library"])["batchTopicRevisions"][term].as_str().unwrap().to_owned();
+    let observe = |term: &str, at: i64| {
+        let post = if term == "research" { "11" } else { "12" };
+        db.save(&check(at, json!([{"postId":post, "topic":term, "views":1}])));
+    };
+    db.ok(&["set-topic-state", "keep", "--state", "saved"]);
+    db.ok(&["set-topic-state", "active", "--state", "saved"]);
+    db.ok(&["set-topic-state", "active", "--state", "active"]);
+    db.ok(&["delete-topic", "research"]);
+    observe("research", 100);
+    observe("unrelated", 101);
+    let conn = rusqlite::Connection::open(db.0.path().join("creators.sqlite3")).unwrap();
+    // Reopen an actual v36 deletion marker and pending explicit workspace revisions.
+    conn.execute_batch("ALTER TABLE legacy_topic_import_exclusion DROP COLUMN revision; PRAGMA user_version=36;").unwrap();
+    let unrelated = revision("unrelated");
+    let path = db.0.path().join("input.json");
+    let apply = |term: &str, rev: &str, is_ranked: bool, empty: bool| {
+        if is_ranked {
+            let entries = if empty { vec![] } else { vec![json!({"rank":1,"creator":"author","video":{"postId":"123","views":10}})] };
+            fs::write(&path, json!({"term":term,"topicRevision":rev,"window":"tiktok",
+                "scrapedAt":300,"source":"batch","entries":entries}).to_string()).unwrap();
+            db.cmd(&["sync-window", path.to_str().unwrap()])
+        } else {
+            let checks = if empty { vec![] } else { vec![json!({"platform":"tiktok","creator":"author","singlePost":true,
+                "checkedAt":400,"status":"complete","source":"batch","videos":[{"postId":"13","topic":term,"views":10}]})] };
+            fs::write(&path, json!(checks).to_string()).unwrap();
+            db.cmd(&["record-checks", path.to_str().unwrap(), "--refresh-topic", term, rev])
+        }
+    };
+    for term in ["keep", "active", "research"] {
+        let old = revision(term);
+        assert!(apply(term, &old, false, true).status.success());
+        db.ok(&["set-topic-state", term, "--state", "archived"]);
+        for ranked in [false, true] {
+            assert!(!apply(term, &old, ranked, false).status.success());
+        }
+        db.ok(&["delete-topic", term]);
+        assert!(!apply(term, &old, true, false).status.success());
+        if term == "research" { observe(term, 200); } else { db.ok(&["set-topic-state", term, "--state", "saved"]); }
+        let fresh = revision(term);
+        assert_ne!(old, fresh);
+        for ranked in [false, true] {
+            for empty in [false, true] {
+                let rejected = apply(term, &old, ranked, empty);
+                assert!(!rejected.status.success());
+                assert!(String::from_utf8_lossy(&rejected.stderr).contains("changed since"));
+            }
+        }
+        assert!(apply(term, &fresh, true, false).status.success());
+        assert!(apply(term, &fresh, false, true).status.success());
+        assert_eq!(revision("unrelated"), unrelated);
+    }
+    for (term, state) in [("keep", "saved"), ("active", "archived")] {
+        db.ok(&["set-topic-state", term, "--state", state]);
+        if state == "archived" {
+            conn.execute("DELETE FROM topic_refresh_revision WHERE term=?1", [term]).unwrap();
+        } else {
+            conn.execute("UPDATE topic_refresh_revision SET revision='' WHERE term=?1", [term]).unwrap();
+        }
+        let library = db.json(&["library"]);
+        let list = if state == "saved" { "savedNiches" } else { "archivedTopics" };
+        assert!(library[list].as_array().unwrap().contains(&json!(term)));
+        assert!(library["batchTopicRevisions"][term].is_null());
+        assert!(library["savedTopicRevisions"][term].is_null());
+        for rev in ["", "research:"] {
+            assert!(!apply(term, rev, true, false).status.success());
+        }
+    }
+    let active = revision("research");
+    fs::write(&path, json!([{"platform":"tiktok","creator":"author","singlePost":true,"checkedAt":500,"status":"complete",
+        "source":"batch","videos":[{"postId":"14","topic":"unrelated"}]}]).to_string()).unwrap();
+    assert!(!db.cmd(&["record-checks", path.to_str().unwrap(), "--refresh-topic","research",&active]).status.success());
+    assert!(db.json(&["library"])["videos"].as_array().unwrap().iter().all(|v| v["postId"] != "14"));
 }

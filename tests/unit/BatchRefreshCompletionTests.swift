@@ -43,6 +43,7 @@ extension CatalogTests {
             let library = AsyncGate(), health = AsyncGate(), searches = RecordingBox<String>()
             let now = Date(timeIntervalSince1970: 1_700_000_000)
             let store = CatalogStore(cliRunner: { args in
+                if args.first == "record-checks" { return try acknowledgeEmptyBatch(args, revisions: ["tea":"v1"]) }
                 try expectEqual(args, ["library"])
                 try await library.signalStartedAndWait()
                 if order == .failedLoad { throw TestFailure(description: "catalog unavailable") }
@@ -170,8 +171,19 @@ extension CatalogTests {
             try expectEqual(BatchRefreshStore.loadSchedule(defaults: defaults), .off, "\(value)")
             try expect(!BatchRefreshStore.isDueForBackgroundRefresh(now: Date.distantFuture, defaults: defaults), "\(value)")
         }
+        for schedule in [AutoRefreshSchedule.daily, .everyThreeDays, .weekly] {
+            let days = schedule.rawValue
+            for exact in [String(days), "+000\(days).000", ".00\(days)E+3", "\(days)00e-2"] {
+                defaults.set(exact, forKey: "SMAnalysis.autoRefreshDays")
+                try expectEqual(BatchRefreshStore.loadSchedule(defaults: defaults), schedule, exact)
+            }
+            for fraction in ["\(days).00000000000000001", "\(days - 1).99999999999999999"] {
+                defaults.set(fraction, forKey: "SMAnalysis.autoRefreshDays")
+                try expectEqual(BatchRefreshStore.loadSchedule(defaults: defaults), .off, fraction)
+                try expect(!BatchRefreshStore.isDueForBackgroundRefresh(now: .distantFuture, defaults: defaults), fraction)
+            }
+        }
         defaults.set("3", forKey: "SMAnalysis.autoRefreshDays")
-        try expectEqual(BatchRefreshStore.loadSchedule(defaults: defaults), .everyThreeDays)
         for invalid: Any in [true, "bad", Double.infinity, Double.nan, [10]] {
             defaults.set(invalid, forKey: "SMAnalysis.lastBatchRefreshAt")
             try expectEqual(BatchRefreshStore.lastRefreshDate(defaults: defaults), nil, "\(invalid)")
@@ -187,7 +199,7 @@ extension CatalogTests {
         defer { defaults.removePersistentDomain(forName: name) }
         let quietDate = Date(timeIntervalSince1970: 1000), manualDate = quietDate.addingTimeInterval(100)
         let clock = Mutex(quietDate)
-        let store = CatalogStore(httpLoader: { req in
+        let store = CatalogStore(cliRunner: { try acknowledgeEmptyBatch($0, revisions: ["tea":"v1"]) }, httpLoader: { req in
             (emptyBatchPage, makeHTTPResponse(url: try require(req.url)))
         }, defaults: defaults, now: { clock.withLock { $0 } })
         store.library = Library(savedNiches: ["tea"], savedTopicRevisions: ["tea": "v1"])
@@ -215,7 +227,7 @@ extension CatalogTests {
             let name = UUID().uuidString, defaults = try require(UserDefaults(suiteName: name))
             defer { defaults.removePersistentDomain(forName: name) }
             let requests = RecordingBox<URLComponents>()
-            let store = CatalogStore(httpLoader: { req in
+            let store = CatalogStore(cliRunner: { try acknowledgeEmptyBatch($0, revisions: revisions) }, httpLoader: { req in
                 await requests.append(try batchSearchURL(req))
                 return (emptyBatchPage, makeHTTPResponse(url: try require(req.url)))
             }, defaults: defaults, now: { now })

@@ -333,6 +333,9 @@ enum CatalogCommand {
         /// Save only while the post topic is still saved at this revision.
         #[arg(long)]
         saved_topic_revision: Option<String>,
+        /// Require the submitted topic and its revision for every observation, including empty collections.
+        #[arg(long, num_args = 2, value_names = ["TERM", "REVISION"], conflicts_with = "saved_topic_revision", allow_hyphen_values = true)]
+        refresh_topic: Option<Vec<String>>,
     },
     /// Update follower/subscriber counts for multiple creators in one transaction.
     SetFollowersBatch { file: PathBuf },
@@ -833,7 +836,8 @@ fn delete_topic(db: &mut Connection, raw_term: &str) -> Result<usize> {
     ensure!(!term.is_empty(), "topic term cannot be blank");
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-    tx.execute("INSERT OR IGNORE INTO legacy_topic_import_exclusion(term_digest) VALUES (?1)",
+    tx.execute("INSERT INTO legacy_topic_import_exclusion(term_digest,revision) VALUES (?1,hex(randomblob(16)))
+        ON CONFLICT(term_digest) DO UPDATE SET revision=excluded.revision",
         [Sha256::digest(term.as_bytes()).as_slice()])?;
 
     let posts: Vec<(String, String)> = {
@@ -981,6 +985,7 @@ fn delete_topic(db: &mut Connection, raw_term: &str) -> Result<usize> {
 struct SyncWindowInput {
     term: String,
     window: RankingWindowArg,
+    topic_revision: Option<String>,
     scraped_at: i64,
     source: String,
     #[serde(default)]
@@ -1214,6 +1219,31 @@ fn legacy_window_posts(
         .collect::<rusqlite::Result<_>>()?)
 }
 
+// Research-only topics have no topic_state row. A committed deletion starts a new
+// lifetime even if a later observation independently discovers the same term.
+fn research_topic_revision(db: &Connection, term: &str) -> Result<String> {
+    let marker: Option<String> = db.prepare_cached("SELECT revision FROM legacy_topic_import_exclusion WHERE term_digest=?1")?
+        .query_row([Sha256::digest(term.as_bytes()).as_slice()], |row| row.get(0)).optional()?;
+    Ok(format!("research:{}", marker.unwrap_or_default()))
+}
+
+fn require_refresh_topic(db: &Connection, term: &str, revision: &str) -> Result<()> {
+    let state: Option<(String, Option<String>)> = db.prepare_cached(
+        "SELECT status, revision FROM topic_state LEFT JOIN topic_refresh_revision USING(term) WHERE term=?1"
+    )?.query_row([term], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
+    let matches = match state {
+        Some((status, current)) => status != "archived" && !revision.is_empty() && current.as_deref() == Some(revision),
+        None => !term.is_empty() && revision == research_topic_revision(db, term)? && db.prepare_cached(
+            "SELECT 1 FROM window_membership WHERE term=?1
+             UNION ALL SELECT 1 FROM niche_suggestion WHERE catalog_term(query)=?1
+             UNION ALL SELECT 1 FROM niche_creator WHERE catalog_term(query)=?1
+             UNION ALL SELECT 1 FROM observed_video WHERE catalog_term(topic)=?1 LIMIT 1"
+        )?.exists([term])?,
+    };
+    ensure!(matches, "Topic '{term}' changed since this refresh was selected. Reload the catalog and retry.");
+    Ok(())
+}
+
 fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
     let file = fs::canonicalize(file).context("opening window sync file")?;
     let input: SyncWindowInput = crate::read(&file)?;
@@ -1235,6 +1265,9 @@ fn sync_window(db: &mut Connection, file: &Path) -> Result<SyncWindowReport> {
 
     let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
+    if let Some(revision) = &input.topic_revision {
+        require_refresh_topic(&tx, &term, revision)?;
+    }
     let session_key = session_identity(session_mode_str, Some(&requested_label));
     tx.execute("INSERT OR IGNORE INTO ranking_account(session_mode,session_key,session_label) VALUES (?1,?2,?3)",
         params![session_mode_str, session_key, requested_label])?;
@@ -1670,12 +1703,23 @@ struct BatchRecordReport {
     errors: Vec<String>,
 }
 
-fn record_batch(db: &mut Connection, file: &Path, skip_dropped_favorites: bool, saved_topic_revision: Option<&str>) -> Result<BatchRecordReport> {
+fn record_batch(db: &mut Connection, file: &Path, skip_dropped_favorites: bool, saved_topic_revision: Option<&str>, refresh_topic: Option<&[String]>) -> Result<BatchRecordReport> {
     let file = fs::canonicalize(file).context("opening batch creator checks")?;
     let checks: Vec<Check> = crate::read(&file)?;
     let base = file.parent().context("check batch must be a file")?;
     let mut changed_posts = BTreeMap::<String, Vec<String>>::new();
     let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(fields) = refresh_topic {
+        let [term, revision] = fields else { bail!("topic refresh requires a term and revision") };
+        let key = topic_key(term);
+        require_refresh_topic(&tx, &key, revision)?;
+        ensure!(checks.iter().all(|check| check.single_post && check.videos.len() == 1
+            && check.videos[0].topic.as_deref().map(topic_key).as_ref() == Some(&key)),
+            "topic refresh contains observations for another topic");
+        if checks.is_empty() {
+            return Ok(BatchRecordReport { saved: 0, errors: Vec::new(), export_error: None });
+        }
+    }
     let mut saved = 0usize;
     let mut errors: Vec<String> = Vec::new();
     for check in checks {
@@ -2596,7 +2640,7 @@ fn connect(path: &Path) -> Result<Connection> {
         )?;
         ensure!(empty, "selected database already contains other tables");
         tx.execute_batch(include_str!("schema.sql"))?;
-    } else if app == CREATOR_DB_APP_ID && (1..=36).contains(&version) {
+    } else if app == CREATOR_DB_APP_ID && (1..=37).contains(&version) {
         if version < 2 {
             tx.execute_batch(
                 "ALTER TABLE account_check ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'anonymous' CHECK(session_mode IN ('anonymous','authenticated'));
@@ -2849,7 +2893,7 @@ fn connect(path: &Path) -> Result<Connection> {
     }
     tx.commit()?;
     db.pragma_update(None, "foreign_keys", true)?;
-    if version < 36 {
+    if version < 37 {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prior: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if prior < 20 {
@@ -2942,6 +2986,12 @@ fn connect(path: &Path) -> Result<Connection> {
                 term_digest BLOB PRIMARY KEY
             ) WITHOUT ROWID;
             PRAGMA user_version=36;")?;
+        }
+        if prior < 37 {
+            if !tx.prepare("SELECT 1 FROM pragma_table_info('legacy_topic_import_exclusion') WHERE name='revision'")?.exists([])? {
+                tx.execute_batch("ALTER TABLE legacy_topic_import_exclusion ADD COLUMN revision TEXT NOT NULL DEFAULT '';")?;
+            }
+            tx.execute_batch("PRAGMA user_version=37;")?;
         }
         tx.commit()?;
     }
@@ -3126,8 +3176,8 @@ pub fn run(args: CatalogArgs) -> Result<()> {
                 publication?;
             }
         }
-        CatalogCommand::RecordChecks { file, skip_dropped_favorites, saved_topic_revision } => {
-            let report = record_batch(&mut db, &file, skip_dropped_favorites, saved_topic_revision.as_deref())?;
+        CatalogCommand::RecordChecks { file, skip_dropped_favorites, saved_topic_revision, refresh_topic } => {
+            let report = record_batch(&mut db, &file, skip_dropped_favorites, saved_topic_revision.as_deref(), refresh_topic.as_deref())?;
             println!("{}", serde_json::to_string(&report)?);
         }
         CatalogCommand::SetFollowersBatch { file } => {

@@ -48,6 +48,7 @@ struct Library: Decodable, Sendable {
     let activeTopics: [String]
     let savedNiches: [String]?
     let savedTopicRevisions: [String: String]
+    let batchTopicRevisions: [String: String]
     let archivedTopics: [String]?
     let opportunityKeywords: [CustomOpportunityKeyword]
 
@@ -62,7 +63,7 @@ struct Library: Decodable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case mediaFolder, playlists, creators, videos, outliers
-        case nicheSuggestions, nicheCreators, activeTopics, savedNiches, savedTopicRevisions, archivedTopics
+        case nicheSuggestions, nicheCreators, activeTopics, savedNiches, savedTopicRevisions, batchTopicRevisions, archivedTopics
         case opportunityKeywords
     }
 
@@ -77,6 +78,7 @@ struct Library: Decodable, Sendable {
         activeTopics: [String] = [],
         savedNiches: [String]? = nil,
         savedTopicRevisions: [String: String] = [:],
+        batchTopicRevisions: [String: String]? = nil,
         archivedTopics: [String]? = nil,
         opportunityKeywords: [CustomOpportunityKeyword] = []
     ) {
@@ -90,6 +92,7 @@ struct Library: Decodable, Sendable {
         self.activeTopics = activeTopics
         self.savedNiches = savedNiches
         self.savedTopicRevisions = savedTopicRevisions
+        self.batchTopicRevisions = batchTopicRevisions ?? savedTopicRevisions
         self.archivedTopics = archivedTopics
         self.opportunityKeywords = opportunityKeywords
         let indices = Self.buildIndices(creators: creators, nicheCreators: nicheCreators)
@@ -111,6 +114,7 @@ struct Library: Decodable, Sendable {
             activeTopics: try c.decodeIfPresent([String].self, forKey: .activeTopics) ?? [],
             savedNiches: try c.decodeIfPresent([String].self, forKey: .savedNiches),
             savedTopicRevisions: try c.decodeIfPresent([String: String].self, forKey: .savedTopicRevisions) ?? [:],
+            batchTopicRevisions: try c.decodeIfPresent([String: String].self, forKey: .batchTopicRevisions),
             archivedTopics: try c.decodeIfPresent([String].self, forKey: .archivedTopics),
             opportunityKeywords: try c.decodeIfPresent([CustomOpportunityKeyword].self, forKey: .opportunityKeywords) ?? []
         )
@@ -293,6 +297,7 @@ struct Library: Decodable, Sendable {
             activeTopics: activeTopics,
             savedNiches: savedNiches,
             savedTopicRevisions: savedTopicRevisions,
+            batchTopicRevisions: batchTopicRevisions,
             archivedTopics: archivedTopics,
             opportunityKeywords: opportunityKeywords
         )

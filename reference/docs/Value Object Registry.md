@@ -1,12 +1,13 @@
 # Value object registry
 
-This registry records validated values examined in the functional programming audit. The entries cover playlist links, YouTube channel destinations and catalog observation scopes. A covered entry has passing construction and reconstruction checks through its consumer. The TikTok listing response and database playlist row carry fields derived from the playlist link.
+This registry records validated values examined in the functional programming audit. The entries cover playlist links, YouTube channel destinations, catalog observation scopes and refresh intervals. A covered entry has passing construction and reconstruction checks through its consumer. The TikTok listing response and database playlist row carry fields derived from the playlist link.
 
 | ID | Value | Status |
 | --- | --- | --- |
 | VO-PLAYLIST-001 | [PlaylistLink](../../mac/Playlist/TikTokPlaylist.swift#L14) | Covered |
 | VO-YT-001 | [ChannelDestination](../../mac/Catalog/YouTubeScraper.swift#L884) | Covered |
 | VO-CATALOG-001 | [SessionDataScope](../../mac/Catalog/ResearchSession.swift#L8) | Covered |
+| VO-CATALOG-002 | [AutoRefreshSchedule](../../mac/Catalog/BatchRefreshView.swift#L34) | Covered |
 
 ## VO-PLAYLIST-001 · PlaylistLink
 
@@ -35,3 +36,11 @@ Opening a topic chooses the historical account scope from the assigned profile m
 The account manager uses this same key to reject a new profile whose name would merge its observations with another profile on the same platform. Another platform can use the same label. Existing duplicate profiles and their historical observations are preserved. [Profile management regression](../../tests/unit/ResearchProfileManagementTests.swift) · [Audit](../audits/functional-programming/review.md#research-profile-management-at-0dd60d2)
 
 Dashboard stat sync records the session of the request that produced the measurement. A cookie expiring before the response arrives does not move the returned count to Anonymous. A later request can produce a separate anonymous count for the same post. [Request-to-SQLite regression](../../tests/unit/ResearchCredentialUseTests.swift#L5)
+
+Automatic and manual batch collection check the selected profile before dispatch. If it needs sign-in, the batch records the failed account step. A separately selected Anonymous topic can still collect data. [Batch session regression](../../tests/unit/BatchRefreshAdmissionTests.swift#L118)
+
+## VO-CATALOG-002 · AutoRefreshSchedule
+
+The batch scheduler offers Off, Daily, Every 3d and Weekly. The stored integer is the number of elapsed 24-hour intervals between successful refreshes. Equality is by the selected case. The next run is due at the deadline, regardless of locale or time zone. Off, an invalid interval or a nonfinite evaluation time prevents scheduled work. With an enabled schedule, a missing last-success date makes the next run due.
+
+The settings buttons store the enum's raw integer. The preference reader also accepts exactly equivalent decimal strings, including scientific notation. Booleans, unsupported numbers and fractions that round to a supported number resolve to Off. The regression exercises all offered intervals and the instants immediately before, at and after each deadline. [Preference reader](../../mac/Catalog/BatchRefreshView.swift#L80) · [Regression](../../tests/unit/BatchRefreshCompletionTests.swift#L156)

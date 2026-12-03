@@ -364,17 +364,7 @@ struct CatalogView: View {
                 trackedCreators: library.creators.filter(\.isTracked),
                 librarySnapshot: library,
                 lastRefresh: store.lastBatchRefresh,
-                recordRefreshNow: store.recordBatchRefresh,
-                onImportPosts: { posts, topic, source, session in
-                    try await importNichePosts(posts, topic: topic, source: source, session: session)
-                },
-                onSyncWindow: { posts, topic, window, source, session in
-                    try await store.syncWindowPosts(posts, topic: topic, window: window, source: source, session: session)
-                },
-                onFetchFollowers: { platform, handles in
-                    try await fetchAndSaveFollowers(platform: platform, handles: handles)
-                },
-                latestLibrary: { library }
+                makeDependencies: store.batchRefreshDependencies
             )
         }
     }

@@ -397,6 +397,7 @@ pub(super) struct Library {
     active_topics: Vec<String>,
     saved_niches: Vec<String>,
     saved_topic_revisions: BTreeMap<String, String>,
+    batch_topic_revisions: BTreeMap<String, String>,
     archived_topics: Vec<String>,
     opportunity_keywords: Vec<OpportunityKeyword>,
 }
@@ -943,18 +944,22 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
     let mut topic_state_stmt = db.prepare(
-        "SELECT term, status, revision FROM topic_state JOIN topic_refresh_revision USING(term) ORDER BY term",
+        "SELECT term, status, revision FROM topic_state LEFT JOIN topic_refresh_revision USING(term) ORDER BY term",
     )?;
     let mut active_topics = Vec::new();
     let mut saved_niches = Vec::new();
     let mut saved_topic_revisions = BTreeMap::new();
+    let mut batch_topic_revisions = BTreeMap::new();
     let mut archived_topics = Vec::new();
     for row in topic_state_stmt.query_map([], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))
     })? {
         let (term, status, revision) = row?;
+        if status != "archived" && let Some(revision) = revision.filter(|value| !value.is_empty()) {
+            if status == "saved" { saved_topic_revisions.insert(term.clone(), revision.clone()); }
+            batch_topic_revisions.insert(term.clone(), revision);
+        }
         if status == "saved" {
-            saved_topic_revisions.insert(term.clone(), revision);
             saved_niches.push(term);
         } else if status == "archived" {
             archived_topics.push(term);
@@ -980,6 +985,22 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
+    // Use the topic evidence visible to CatalogTopics, including scoped observations.
+    let explicit: BTreeSet<_> = archived_topics.iter().chain(&active_topics).chain(&saved_niches).collect();
+    let evidence = videos.iter().flat_map(|video| {
+        video.topic.iter()
+            .chain(video.scoped_metrics.iter().filter(|scope| !scope.all_accounts).filter_map(|scope| scope.topic.as_ref()))
+            .chain(video.window_memberships.iter().map(|membership| &membership.term))
+    }).chain(niche_suggestions.iter().map(|row| &row.query))
+      .chain(niche_creators.iter().map(|row| &row.query));
+    for raw in evidence {
+        let term = super::topic_key(raw);
+        if term.is_empty() || explicit.contains(&term) { continue; }
+        if let std::collections::btree_map::Entry::Vacant(entry) = batch_topic_revisions.entry(term) {
+            let revision = super::research_topic_revision(db, entry.key())?;
+            entry.insert(revision);
+        }
+    }
     Ok(Library {
         media_folder,
         playlists: super::playlist::all(db)?,
@@ -991,6 +1012,7 @@ pub(super) fn read_at(db: &Connection, now_ts: i64) -> Result<Library> {
         active_topics,
         saved_niches,
         saved_topic_revisions,
+        batch_topic_revisions,
         archived_topics,
         opportunity_keywords,
     })

@@ -138,6 +138,11 @@ actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Foreground and quiet activity survive either completion order", testOverlappingBatchActivity),
+            ("Initial reload retains foreground command ownership", testForegroundAdmissionDuringInitialReload),
+            ("Batch writers reject a replaced topic", testBatchRevisionAtWrite),
+            ("Batch dispatch requires its assigned research profile", testBatchSessionAdmission),
+            ("Batch follower fallback uses the submitted service and eligible accounts", testBatchFollowerRouting),
             ("Startup admits a due batch after both prerequisites", testBatchStartupReadiness),
             ("Follower batches require each eligible account", testBatchFollowerCompletion),
             ("Batch schedule preferences and elapsed boundaries", testBatchSchedulePreferences),
@@ -1096,7 +1101,7 @@ struct CatalogTests {
         try expectEqual(measured?["views"] as? Int,120)
         try expect(measured?["likes"] == nil && measured?["topic"] == nil, "Work fields must stay out of anonymous measurements")
 
-        let refreshed = CatalogStore(cliRunner: { _ in Data("{}".utf8) }, httpLoader: { req in
+        let refreshed = CatalogStore(cliRunner: { try acknowledgeEmptyBatch($0, revisions: ["coffee": "test-revision"]) }, httpLoader: { req in
             (Data(#"{"data":{"markdown":"No results found"}}"#.utf8),makeHTTPResponse(url:req.url!))
         }, defaults: defaults, now: { now })
         let saved = try JSONDecoder().decode(Library.self, from: Data(#"{"savedNiches":["coffee"],"savedTopicRevisions":{"coffee":"test-revision"},"videos":[{"platform":"youtube","postId":"abcdefghijk","creatorId":"y","handle":"author","checkedAt":1000,"topic":"coffee"}]}"#.utf8))

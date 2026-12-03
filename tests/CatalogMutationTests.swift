@@ -551,6 +551,8 @@ extension CatalogTests {
             await gate.releaseAll()
             await refresh.value
             try expectEqual(store.allSearchTerms, [])
+            try expectEqual(store.lastBatchRefresh, nil)
+            try expect(store.error?.contains("changed since") == true, "Stale scheduled work was acknowledged")
             try expect(try await CatalogClient.fetchLibrary(runner: runner).videos.isEmpty, "Deleted post returned after refresh")
         }
     }
@@ -886,6 +888,7 @@ extension CatalogTests {
         let now = Date(timeIntervalSince1970: 10_000)
         let store = CatalogStore(cliRunner: { args in
             if args == ["library"] { return library }
+            if args.first == "record-checks", let empty = try? acknowledgeEmptyBatch(args, revisions: ["coffee":"one"]) { return empty }
             await writes.append(args[0])
             return Data("1".utf8)
         }, httpLoader: { request in

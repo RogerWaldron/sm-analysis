@@ -1173,3 +1173,21 @@ For FP-755, exercise a reported redirect to public search, a login redirect, and
 FP-762 also uses account counts in the summary: one creator can have several refreshed accounts on the same or different platforms.
 
 For FP-766, carry posts and collection success through the import-only batch adapter as well. Exercise a partial TikTok collection with a usable saved post, a complete collection and an unverified empty result.
+
+## Batch refresh admission and overlapping runs at 46f05e6
+
+| Finding | Repair | Verification |
+| --- | --- | --- |
+| FP-767 | Keep foreground state and the current quiet activity with their respective owners. Derive the visible load state with foreground activity taking priority. | Hold HTTP while a foreground command starts and finishes. Reverse the completion order and exercise the existing quiet replacement regression. |
+| FP-768 | Export revisions for all refreshable topics in the library snapshot. Reuse the state revision for saved and active topics. For topics known only from research, distinguish successive deletions using the existing hashed deletion record. Bind the submitted revision to the ranked and unranked writer, including confirmed empty results. | Test archive, deletion and recreation during a suspended run against disposable SQLite catalogs. Include saved, active and evidence-only topics, independent topics, fresh retry, an empty result and upgrade compatibility. |
+| FP-769 | Inspect the resolved profile before dispatching batch topic and assigned follower requests. Retain the sign-in reason and any independent saves. Use the catalog clock for store-owned resolution. | Exercise both providers with an unavailable profile and real Anonymous selection, check request and write counts and schedule effects, and confirm eligible followers still update alongside a rejected account. |
+
+FP-770 uses the same separation as FP-767. Publish library revisions independently, retain the foreground handle until its owner settles, and reject a second command while that owner is in flight.
+
+FP-771 passes the submitted service address into the store's follower operation. Change the preference between submission and a TikTok fallback request and inspect the actual HTTP destination.
+
+FP-772 keeps the supported integer intervals and numeric legacy decimal strings. Verify exact decimal/scientific representations and fractions that round to each positive interval, then rerun the scheduler tests.
+
+FP-771 also covers automatic follower backfill after a saved topic observation. Pass the same submitted service address through ranked sync and unranked import, and verify their fallback requests.
+
+For FP-768, reconstruct explicit status independently of revision presence. Verify a saved and archived topic with evidence and a missing or empty revision. Neither may acquire a research-only revision or accept a guarded write.

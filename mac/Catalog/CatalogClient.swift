@@ -86,6 +86,7 @@ struct SyncWindowEntryPayload: Encodable, Sendable {
 
 struct SyncWindowPayload: Encodable, Sendable {
     let term: String
+    let topicRevision: String?
     let window: RankingWindow
     let scrapedAt: Int64
     let source: String
@@ -260,10 +261,10 @@ enum CatalogClient {
         session: SessionContext,
         now: Date = Date(),
         skipDroppedFavorites: Bool = false,
-        savedTopicRevision: String? = nil,
+        topicRevision: String? = nil,
         runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
     ) async throws -> BatchRecordReport {
-        guard !posts.isEmpty else { return BatchRecordReport(saved: 0, errors: []) }
+        guard !posts.isEmpty || topicRevision != nil else { return BatchRecordReport(saved: 0, errors: []) }
         let tsNow = try observationTimestamp(now)
 
         let checks: [AccountCheckPayload] = posts.map { post in
@@ -299,15 +300,15 @@ enum CatalogClient {
             )
         }
 
-        return try await recordChecks(checks, skipDroppedFavorites: skipDroppedFavorites, savedTopicRevision: savedTopicRevision, runner: runner)
+        return try await recordChecks(checks, skipDroppedFavorites: skipDroppedFavorites, refreshTopic: topicRevision.map { (topic, $0) }, runner: runner)
     }
 
-    static func recordChecks(_ checks: [AccountCheckPayload], skipDroppedFavorites: Bool = false, savedTopicRevision: String? = nil, runner: CLICommandRunner) async throws -> BatchRecordReport {
-        guard !checks.isEmpty else { return BatchRecordReport(saved: 0, errors: []) }
+    static func recordChecks(_ checks: [AccountCheckPayload], skipDroppedFavorites: Bool = false, refreshTopic: (term: String, revision: String)? = nil, runner: CLICommandRunner) async throws -> BatchRecordReport {
+        guard !checks.isEmpty || refreshTopic != nil else { return BatchRecordReport(saved: 0, errors: []) }
         return try await withTempJSONFile(checks) { file in
             var arguments = ["record-checks", file.path]
             if skipDroppedFavorites { arguments.append("--skip-dropped-favorites") }
-            if let savedTopicRevision { arguments += ["--saved-topic-revision", savedTopicRevision] }
+            if let refreshTopic { arguments += ["--refresh-topic", refreshTopic.term, refreshTopic.revision] }
             let data = try await runner(arguments)
             if let report = try? JSONDecoder().decode(BatchRecordReport.self, from: data),
                (0...checks.count).contains(report.saved) {
@@ -464,6 +465,7 @@ enum CatalogClient {
         session: SessionContext,
         prune: Bool = true,
         complete: Bool = false,
+        topicRevision: String? = nil,
         now: Date = Date(),
         runner: CLICommandRunner = DefaultAsyncDependencies.cliRunner
     ) async throws -> SyncWindowReport {
@@ -504,6 +506,7 @@ enum CatalogClient {
             }
         let payload = SyncWindowPayload(
             term: term,
+            topicRevision: topicRevision,
             window: window,
             scrapedAt: tsNow,
             source: source,

@@ -53,7 +53,7 @@ enum BatchRefreshStore {
     private static let scheduleDaysKey = "SMAnalysis.autoRefreshDays"
 
     static func lastRefreshDate(defaults: UserDefaults) -> Date? {
-        guard let seconds = number(forKey: lastRefreshKey, defaults: defaults) else { return nil }
+        guard let seconds = number(defaults.object(forKey: lastRefreshKey)) else { return nil }
         return Date(timeIntervalSince1970: seconds)
     }
 
@@ -62,8 +62,7 @@ enum BatchRefreshStore {
         defaults.set(now.timeIntervalSince1970, forKey: lastRefreshKey)
     }
 
-    private static func number(forKey key: String, defaults: UserDefaults) -> Double? {
-        let stored = defaults.object(forKey: key)
+    private static func number(_ stored: Any?) -> Double? {
         let value: Double?
         if let number = stored as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
             value = number.doubleValue
@@ -79,9 +78,18 @@ enum BatchRefreshStore {
     }
 
     static func loadSchedule(defaults: UserDefaults = .standard) -> AutoRefreshSchedule {
-        guard let value = number(forKey: scheduleDaysKey, defaults: defaults),
-              let days = Int(exactly: value) else { return .off }
-        return AutoRefreshSchedule(rawValue: days) ?? .off
+        let stored = defaults.object(forKey: scheduleDaysKey)
+        guard let value = number(stored), let days = Int(exactly: value),
+              let schedule = AutoRefreshSchedule(rawValue: days), schedule != .off else { return .off }
+        if let decimal = stored as? String {
+            // Double establishes the magnitude. Check the significant digits too, since
+            // a fractional preference can round to one of the integer intervals.
+            let coefficient = decimal.prefix { $0 != "e" && $0 != "E" }
+            let digits = coefficient.filter { $0 != "." && $0 != "+" }
+            let zeroes = CharacterSet(charactersIn: "0")
+            guard digits.trimmingCharacters(in: zeroes) == String(days).trimmingCharacters(in: zeroes) else { return .off }
+        }
+        return schedule
     }
 
     static func saveSchedule(_ schedule: AutoRefreshSchedule, defaults: UserDefaults = .standard) {
@@ -233,67 +241,7 @@ struct BatchRefreshDependencies {
     var fetchFollowers: @MainActor (Platform, [CreatorHandle]) async throws -> Int
     var latestLibrary: @MainActor () -> Library
     var recordRefreshNow: @MainActor () -> Void
-    var resolveSession: @MainActor (Platform, String) -> ResolvedResearchSession = { _, _ in .anonymous }
-
-    static func live(
-        onImportPosts: @escaping @MainActor ([NichePost], String, String, SessionContext) async throws -> Int,
-        onSyncWindow: (@MainActor (RankingWindowScrape, String, RankingWindow, String, SessionContext) async throws -> SyncWindowReport)? = nil,
-        onFetchFollowers: @escaping @MainActor (Platform, [CreatorHandle]) async throws -> Int,
-        latestLibrary: @escaping @MainActor () -> Library,
-        recordRefreshNow: @escaping @MainActor () -> Void
-    ) -> BatchRefreshDependencies {
-        BatchRefreshDependencies(
-            scrapeTikTok: { term, baseURL, resolved in
-                let outcome = try await FirecrawlLocalScraper.scrapeTopicVideosResult(
-                    topic: term,
-                    localBaseURL: baseURL,
-                    authHeader: resolved.authHeader
-                )
-                await MainActor.run { outcome.sessionHealth.apply(to: resolved) }
-                return try BatchTopicCollection(tikTok: outcome)
-            },
-            scrapeYouTube: { term, baseURL, resolved in
-                let posts = try await YouTubeLocalScraper.scrapeTopicVideos(
-                    topic: term,
-                    localBaseURL: baseURL,
-                    authHeader: resolved.authHeader
-                )
-                return BatchTopicCollection(posts: posts)
-            },
-            importPosts: onImportPosts,
-            syncWindow: onSyncWindow,
-            scrapeWindow: { term, window, baseURL, skipIDs, resolved in
-                switch window {
-                case .tiktok:
-                    let outcome = try await FirecrawlLocalScraper.scrapeTopicVideosResult(
-                        topic: term,
-                        targetCount: RankingWindow.trackedLimit,
-                        includeRelated: false,
-                        localBaseURL: baseURL,
-                        authHeader: resolved.authHeader,
-                        skipEnrichmentIDs: skipIDs
-                    )
-                    await MainActor.run { outcome.sessionHealth.apply(to: resolved) }
-                    return try outcome.windowScrape
-                case .youtubeShorts, .youtubeLong:
-                    return try await YouTubeLocalScraper.scrapeWindowVideos(
-                        topic: term,
-                        window: window,
-                        targetCount: RankingWindow.trackedLimit,
-                        localBaseURL: baseURL,
-                        authHeader: resolved.authHeader,
-                        skipEnrichmentIDs: skipIDs
-                    )
-                }
-            },
-            fetchFollowers: onFetchFollowers,
-            latestLibrary: latestLibrary,
-            recordRefreshNow: recordRefreshNow,
-            resolveSession: { platform, term in
-                ResearchSessionStore.resolveSession(forPlatform: platform, term: term)
-            }
-        )
-    }
+    var resolveSession: @MainActor (Platform, String) throws -> ResolvedResearchSession = { _, _ in .anonymous }
 }
 
 /// Testable `@MainActor` runner that owns the structured `Task` lifecycle and `BatchRefreshState` transitions.
@@ -380,7 +328,7 @@ final class BatchRefreshRunner {
                             for win in windows {
                                 do {
                                     try Task.checkCancellation()
-                                    let resolved = dependencies.resolveSession(spec.platform, term)
+                                    let resolved = try dependencies.resolveSession(spec.platform, term)
                                     let frozen = dependencies.latestLibrary().frozenFavoritePostIDs(forTerm: term, window: win, scope: SessionDataScope(session: resolved.context))
                                     let posts = try await scrapeWindow(term, win, plan.localBaseURL, frozen, resolved)
                                     try Task.checkCancellation()
@@ -414,11 +362,11 @@ final class BatchRefreshRunner {
                         case .cancelled: break outerLoop
                         }
                     } else {
-                        let resolved = dependencies.resolveSession(spec.platform, term)
                         let outcome = await self.runStep(
                             label: "\(spec.platform.displayName) · \(term)",
                             activity: "\(spec.activityPrefix) for \"\(term)\"…"
                         ) {
+                            let resolved = try dependencies.resolveSession(spec.platform, term)
                             let collection = try await spec.scrape(term, plan.localBaseURL, resolved)
                             try Task.checkCancellation()
                             if !collection.succeeded && collection.posts.isEmpty {
@@ -503,11 +451,7 @@ struct BatchRefreshSheet: View {
     let trackedCreators: [Creator]
     let librarySnapshot: Library
     let lastRefresh: Date?
-    let recordRefreshNow: @MainActor () -> Void
-    let onImportPosts: @MainActor ([NichePost], String, String, SessionContext) async throws -> Int
-    var onSyncWindow: (@MainActor (RankingWindowScrape, String, RankingWindow, String, SessionContext) async throws -> SyncWindowReport)? = nil
-    let onFetchFollowers: @MainActor (Platform, [CreatorHandle]) async throws -> Int
-    let latestLibrary: @MainActor () -> Library
+    let makeDependencies: @MainActor (Library, String) -> BatchRefreshDependencies
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -757,13 +701,7 @@ struct BatchRefreshSheet: View {
     }
 
     private func runBatchRefresh(_ plan: BatchRefreshPlan) {
-        let deps = BatchRefreshDependencies.live(
-            onImportPosts: onImportPosts,
-            onSyncWindow: onSyncWindow,
-            onFetchFollowers: onFetchFollowers,
-            latestLibrary: latestLibrary,
-            recordRefreshNow: recordRefreshNow
-        )
+        let deps = makeDependencies(librarySnapshot, plan.localBaseURL)
         runner.start(plan: plan, librarySnapshot: librarySnapshot, dependencies: deps)
     }
 }
