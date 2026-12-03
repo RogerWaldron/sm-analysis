@@ -72,7 +72,7 @@ enum YouTubeLocalScraper {
             URLQueryItem(name: "gl", value: "us"),
             URLQueryItem(name: "q", value: trimmed),
         ]
-        guard let url = components.url?.absoluteString else { throw FirecrawlError.invalidResponse("Invalid autocomplete URL.") }
+        guard let url = components.formQueryURL?.absoluteString else { throw FirecrawlError.invalidResponse("Invalid autocomplete URL.") }
         do {
             let page = try await FirecrawlLocalScraper.scrapePage(url: url, localBaseURL: localBaseURL, authHeader: nil, httpLoader: httpLoader)
             if let terms = autocompleteTerms(from: page, keyword: trimmed) {
@@ -91,8 +91,8 @@ enum YouTubeLocalScraper {
         search.host = "www.youtube.com"
         search.path = "/results"
         search.queryItems = [URLQueryItem(name: "search_query", value: trimmed)]
-        guard let url = search.url?.absoluteString else { throw FirecrawlError.invalidResponse("Invalid YouTube search URL.") }
-        let page = try await FirecrawlLocalScraper.scrapePage(url: url, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
+        guard let url = search.formQueryURL else { throw FirecrawlError.invalidResponse("Invalid YouTube search URL.") }
+        let page = try await searchPage(at: url, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
         let terms = try refinementTerms(from: page)
         return dedupe(terms.filter { SwissLanguageFilter.isEnglishSuggestion($0) }, excluding: trimmed, limit: 15)
     }
@@ -229,8 +229,8 @@ enum YouTubeLocalScraper {
             URLQueryItem(name: "search_query", value: trimmed),
             URLQueryItem(name: "sp", value: "EgIQAg=="),
         ]
-        guard let url = components.url?.absoluteString else { throw FirecrawlError.invalidResponse("Invalid channel search URL.") }
-        let page = try await FirecrawlLocalScraper.scrapePage(url: url, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
+        guard let url = components.formQueryURL else { throw FirecrawlError.invalidResponse("Invalid channel search URL.") }
+        let page = try await searchPage(at: url, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
         return try parseChannels(from: page, limit: 10)
     }
 
@@ -250,9 +250,12 @@ enum YouTubeLocalScraper {
         components.host = "www.youtube.com"
         components.path = "/results"
         components.queryItems = [URLQueryItem(name: "search_query", value: trimmed)]
-        guard let url = components.url?.absoluteString else { return [] }
-        let page = try await FirecrawlLocalScraper.scrapePage(url: url, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
-        let parsed = try page.verified(parseVideos(from: page, now: now))
+        guard let url = components.formQueryURL else { throw FirecrawlError.invalidResponse("Invalid YouTube search URL.") }
+        let page = try await searchPage(at: url, localBaseURL: localBaseURL, authHeader: authHeader, httpLoader: httpLoader)
+        let parsed = parseVideos(from: page, now: now)
+        guard !parsed.isEmpty || confirmsEmptyVideos(page) else {
+            throw FirecrawlError.invalidResponse("Could not verify the YouTube video results.")
+        }
         var cache = EnrichmentCache()
         return await finalizeParsedPosts(parsed, authHeader: authHeader, skipEnrichmentIDs: [], cache: &cache, httpLoader: httpLoader)
     }
@@ -285,22 +288,25 @@ enum YouTubeLocalScraper {
                 URLQueryItem(name: "search_query", value: trimmed),
                 URLQueryItem(name: "sp", value: "EgIQAQ=="),
             ]
-        guard let searchURL = components.url else { throw URLError(.badURL) }
+        guard let searchURL = components.formQueryURL else { throw URLError(.badURL) }
 
         // Try direct Safari-UA fetch first (fast and preserves full Innertube API key + continuation tokens);
         // fall back to Firecrawl Local when direct HTTP fails or omits ytInitialData.
         var html = await fetchDirectHTML(url: searchURL, authHeader: authHeader, httpLoader: httpLoader) ?? ""
         var initial = extractYTInitialData(from: html)
         if initial == nil {
-            let fcPage = try await FirecrawlLocalScraper.scrapePage(
-                url: searchURL.absoluteString,
+            if !html.isEmpty && confirmsEmptyVideos(.init(markdown: "", html: html, links: [])) {
+                return RankingWindowScrape(posts: [], window: window, observedAt: now, collectionSucceeded: true)
+            }
+            let fcPage = try await searchPage(
+                at: searchURL,
                 localBaseURL: localBaseURL,
                 authHeader: authHeader,
                 httpLoader: httpLoader
             )
             html = fcPage.html
             initial = extractYTInitialData(from: html)
-            if initial == nil && !fcPage.showsNoResults {
+            if initial == nil && !confirmsEmptyVideos(fcPage) {
                 throw FirecrawlError.invalidResponse("Could not verify the order of YouTube search results.")
             }
         }
@@ -322,8 +328,7 @@ enum YouTubeLocalScraper {
             let decoded = parseVideos(fromItems: page.items, now: now, stopAtMissingID: true)
             if visitedTokens.isEmpty && decoded.posts.isEmpty && decoded.identifiedAll {
                 let fallback = FirecrawlLocalScraper.PageResult(markdown: "", html: html, links: [])
-                let contents = (initial as? [String: Any])?["contents"] as? [Any]
-                guard page.skippedNonVideo || fallback.showsNoResults || contents?.isEmpty == true else {
+                guard confirmsEmptyVideos(fallback) || (page.hasContinuation && !page.unrecognized && page.skippedNonVideo) else {
                     throw FirecrawlError.invalidResponse("Could not identify YouTube search results.")
                 }
             }
@@ -360,7 +365,7 @@ enum YouTubeLocalScraper {
             }
 
             try Task.checkCancellation()
-            let exhausted = !page.hasContinuation && decoded.identifiedAll && prefix.count == order.count && candidates.isEmpty
+            let exhausted = !page.hasContinuation && !page.unrecognized && decoded.identifiedAll && prefix.count == order.count && candidates.isEmpty
             let result = RankingWindowScrape(posts: posts, window: window, observedAt: now,
                                              collectionSucceeded: posts.count >= targetCount || exhausted)
             guard posts.count < targetCount, decoded.identifiedAll, visitedTokens.count < 6,
@@ -400,6 +405,36 @@ enum YouTubeLocalScraper {
                               comments: evidence.compactMap(\.comments).max(), shares: evidence.compactMap(\.shares).max())
     }
 
+    private static func matchesSearch(_ location: URL?, requested: URL) -> Bool {
+        guard let location, let route = youtubeRoute(location), route.percentEncodedPath == "/results",
+              let original = URLComponents(url: requested, resolvingAgainstBaseURL: false) else { return false }
+        return route.formValues(named: "search_query") == original.formValues(named: "search_query")
+            && route.formValues(named: "sp") == original.formValues(named: "sp")
+    }
+
+    private static func searchPage(at url: URL, localBaseURL: String, authHeader: String?,
+                                   httpLoader: @escaping HTTPDataLoader) async throws -> FirecrawlLocalScraper.PageResult {
+        let page = try await FirecrawlLocalScraper.scrapePage(url: url.absoluteString, localBaseURL: localBaseURL,
+                                                            authHeader: authHeader, httpLoader: httpLoader)
+        guard page.reportedURLs.allSatisfy({ matchesSearch($0, requested: url) }) else {
+            throw FirecrawlError.invalidResponse("The returned YouTube page does not match the requested search.")
+        }
+        return page
+    }
+
+    private static func confirmsEmptyVideos(_ page: FirecrawlLocalScraper.PageResult) -> Bool {
+        let roots = scriptObjects(from: page.html, assignment: "ytInitialData", includeMalformed: true)
+        if roots.isEmpty {
+            return page.hasStandaloneNotice(for: .videos, rejecting: { videoDestination($0) != nil })
+        }
+        return roots.allSatisfy { value in
+            guard let root = value as? [String: Any], root["error"] == nil, root["contents"] != nil else { return false }
+            let result = searchResults(in: root)
+            return result.items.isEmpty && !result.unrecognized && !result.hasContinuation
+                && (result.primaryEmpty || result.skippedNonVideo)
+        }
+    }
+
     private static func fetchDirectHTML(
         url: URL,
         authHeader: String? = nil,
@@ -417,8 +452,7 @@ enum YouTubeLocalScraper {
             req.setValue(header, forHTTPHeaderField: "Cookie")
         }
         guard let (data, resp) = try? await httpLoader(req),
-              let http = resp as? HTTPURLResponse,
-              (200...299).contains(http.statusCode) else {
+              let final = completeResponseURL(resp), matchesSearch(final, requested: url) else {
             return nil
         }
         return String(decoding: data, as: UTF8.self)
@@ -466,8 +500,8 @@ enum YouTubeLocalScraper {
         guard let jsonData = try? JSONSerialization.data(withJSONObject: body) else { return nil }
         req.httpBody = jsonData
         guard let (data, resp) = try? await httpLoader(req),
-              let http = resp as? HTTPURLResponse,
-              (200...299).contains(http.statusCode),
+              let final = completeResponseURL(resp), let route = youtubeRoute(final),
+              route.percentEncodedPath == url.path, singleQueryValue("key", in: route) == apiKey,
               let parsed = try? JSONSerialization.jsonObject(with: data) else {
             return nil
         }
@@ -1242,6 +1276,8 @@ enum YouTubeLocalScraper {
         var nextToken: String?
         var hasContinuation = false
         var receivedContinuation = false
+        var primaryEmpty = false
+        var unrecognized = false
         var skippedNonVideo = false
         var targets: Set<String>
     }
@@ -1259,13 +1295,21 @@ enum YouTubeLocalScraper {
         }
         func visit(_ value: Any, inShelf: Bool = false) {
             if let rows = value as? [Any] {
+                if rows.isEmpty && !inShelf { page.primaryEmpty = true }
                 for row in rows { visit(row, inShelf: inShelf) }
                 return
             }
-            guard let object = value as? [String: Any] else { return }
-            if ["playlistRenderer", "channelRenderer", "radioRenderer", "gridPlaylistRenderer",
-                "gridChannelRenderer"].contains(where: { object[$0] != nil }) {
-                page.skippedNonVideo = true
+            guard let object = value as? [String: Any] else { page.unrecognized = true; return }
+            if let message = object["messageRenderer"] as? [String: Any],
+               let label = rendererText(message["text"]),
+               FirecrawlLocalScraper.PageResult.ResultKind.videos.matchesEmptyLabel(label.lowercased()) {
+                if !inShelf { page.primaryEmpty = true }
+                return
+            }
+            if let key = ["playlistRenderer", "channelRenderer", "radioRenderer", "gridPlaylistRenderer",
+                          "gridChannelRenderer"].first(where: { object[$0] != nil }) {
+                if object[key] is [String: Any] { page.skippedNonVideo = true }
+                else { page.unrecognized = true }
                 return
             }
             if let lockup = object["lockupViewModel"] as? [String: Any],
@@ -1290,7 +1334,7 @@ enum YouTubeLocalScraper {
                 return
             }
             if let columns = object["twoColumnSearchResultsRenderer"] as? [String: Any] {
-                if let primary = columns["primaryContents"] { visit(primary) }
+                if let primary = columns["primaryContents"] { visit(primary) } else { page.unrecognized = true }
                 return
             }
             for key in ["appendContinuationItemsAction", "reloadContinuationItemsCommand"] {
@@ -1314,6 +1358,7 @@ enum YouTubeLocalScraper {
                 if let child = object[key] { visit(child, inShelf: inShelf); return }
             }
             // An unfamiliar container with video results leaves their rank uncertain.
+            page.unrecognized = true
             if containsVideo(object) { page.items.append([:]) }
         }
         visit(root)

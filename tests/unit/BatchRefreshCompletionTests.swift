@@ -138,7 +138,8 @@ extension CatalogTests {
             var imports: [[PostKey]] = [], recorded = false
             let runner = BatchRefreshRunner()
             let deps = BatchRefreshDependencies(scrapeTikTok: { _,_,_ in try BatchTopicCollection(tikTok: source) },
-                scrapeYouTube: { _,_,_ in .init(posts: []) }, importPosts: { values, _, _, _ in
+                scrapeYouTube: { _,_,_ in .init(posts: []) }, importPosts: { collection, _, _, _ in
+                    let values = collection.posts
                     imports.append(values.map(\.postKey))
                     return values.count
                 }, fetchFollowers: { _,_ in 0 }, latestLibrary: { Library() }, recordRefreshNow: { recorded = true })

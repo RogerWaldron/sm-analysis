@@ -109,7 +109,7 @@ extension CatalogTests {
                 try expect(fresh.videos.isEmpty, "Stale response wrote observations")
                 try expect(fresh.batchTopicRevisions != snapshot.batchTopicRevisions, "Fixture did not replace the topic")
                 let next = store.batchRefreshDependencies(snapshot: fresh, baseURL: plan.localBaseURL)
-                try expectEqual(try await next.importPosts([post], term, "retry", .anonymous), 1)
+                try expectEqual(try await next.importPosts(.init(posts: [post]), term, "retry", .anonymous), 1)
                 try expectEqual(try await CatalogClient.fetchLibrary(runner: sqlite).videos.first?.views, 42)
             }
         }
@@ -201,7 +201,7 @@ extension CatalogTests {
                     let scrape = RankingWindowScrape(posts: [post], window: .tiktok, observedAt: Date(), collectionSucceeded: true)
                     try expectEqual(try await sync(scrape, "tea", .tiktok, "ranked", .anonymous).saved, 1)
                 } else {
-                    try expectEqual(try await deps.importPosts([post], "tea", "unranked", .anonymous), 1)
+                    try expectEqual(try await deps.importPosts(.init(posts: [post]), "tea", "unranked", .anonymous), 1)
                 }
                 let backfill = await requests.snapshot().suffix(2)
                 try expectEqual(backfill.first?.path, "/@\(handle)")

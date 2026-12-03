@@ -20,10 +20,14 @@ struct MomentumDeltaItem: Identifiable {
     let title: String
     let change: ViewCountChange
 
-    static func gains(before: [PostKey: Int], after: [Video]) -> [Self] {
-        after.compactMap { video -> Self? in
-            guard let change = ViewCountChange(from: before[video.postKey], to: video.views), change.views > 0 else { return nil }
-            return Self(id: video.postKey, handle: video.handle, title: video.name, change: change)
+    static func gains(before: [Video], after: [Video]) -> [Self] {
+        let originals = Dictionary(before.map { ($0.postKey, $0) }, uniquingKeysWith: { _, latest in latest })
+        return after.compactMap { video -> Self? in
+            let scope = SessionDataScope(session: video.session)
+            guard let prior = originals[video.postKey]?.projected(in: scope),
+                  let current = video.projected(in: scope),
+                  let change = ViewCountChange(from: prior.views, to: current.views), change.views > 0 else { return nil }
+            return Self(id: current.postKey, handle: current.handle, title: current.name, change: change)
         }.sorted { lhs, rhs in
             if lhs.change.views != rhs.change.views { return lhs.change.views > rhs.change.views }
             return (lhs.id.platform.rawValue, lhs.id.postId) < (rhs.id.platform.rawValue, rhs.id.postId)
@@ -219,15 +223,37 @@ struct BatchRefreshPlan: Sendable {
 struct BatchTopicCollection: Sendable {
     let posts: [NichePost]
     let succeeded: Bool
+    let observedAt: Date
 
-    init(posts: [NichePost], succeeded: Bool = true) {
+    init(posts: [NichePost], observedAt: Date, succeeded: Bool = true) {
         self.posts = posts
+        self.observedAt = observedAt
         self.succeeded = succeeded
     }
 
     init(tikTok outcome: FirecrawlLocalScraper.TikTokScrapeOutcome) throws {
         try outcome.requireSessionForResults()
-        self.init(posts: outcome.posts, succeeded: outcome.collectionSucceeded)
+        self.init(posts: outcome.posts, observedAt: outcome.observedAt, succeeded: outcome.collectionSucceeded)
+    }
+
+    @MainActor
+    func save(for platform: Platform, using write: () async throws -> Int) async throws -> Int {
+        if succeeded { return try await write() }
+        let warning = "\(platform.displayName) collection was incomplete."
+        guard !posts.isEmpty else {
+            throw FirecrawlError.invalidResponse("Could not verify the \(platform.displayName) collection.")
+        }
+        let saved: Int
+        do {
+            saved = try await write()
+        } catch let issues as CatalogSaveIssues {
+            throw CatalogSaveIssues(saved: issues.saved, errors: [warning] + issues.errors,
+                                    unit: issues.unit, reloadCancelled: issues.reloadCancelled)
+        } catch {
+            let cancelled = error is CancellationError || (error as? URLError)?.code == .cancelled
+            throw CatalogSaveIssues(saved: 0, errors: [warning, error.localizedDescription], reloadCancelled: cancelled)
+        }
+        throw CatalogSaveIssues(saved: saved, errors: [warning])
     }
 }
 
@@ -235,7 +261,7 @@ struct BatchRefreshDependencies {
     typealias TopicScraper = @Sendable (String, String, ResolvedResearchSession) async throws -> BatchTopicCollection
     var scrapeTikTok: TopicScraper
     var scrapeYouTube: TopicScraper
-    var importPosts: @MainActor ([NichePost], String, String, SessionContext) async throws -> Int
+    var importPosts: @MainActor (BatchTopicCollection, String, String, SessionContext) async throws -> Int
     var syncWindow: (@MainActor (RankingWindowScrape, String, RankingWindow, String, SessionContext) async throws -> SyncWindowReport)? = nil
     var scrapeWindow: (@Sendable (String, RankingWindow, String, Set<String>, ResolvedResearchSession) async throws -> RankingWindowScrape)? = nil
     var fetchFollowers: @MainActor (Platform, [CreatorHandle]) async throws -> Int
@@ -291,11 +317,6 @@ final class BatchRefreshRunner {
         dependencies: BatchRefreshDependencies
     ) -> Task<Void, Never>? {
         guard !state.isRunning, plan.plannedStepsCount > 0 else { return nil }
-        let beforeViews: [PostKey: Int] = Dictionary(
-            librarySnapshot.videos.compactMap { v in v.views.map { (v.postKey, $0) } },
-            uniquingKeysWith: { _, latest in latest }
-        )
-
         state.start(total: plan.plannedStepsCount)
 
         let task = Task { [weak self] in
@@ -369,12 +390,8 @@ final class BatchRefreshRunner {
                             let resolved = try dependencies.resolveSession(spec.platform, term)
                             let collection = try await spec.scrape(term, plan.localBaseURL, resolved)
                             try Task.checkCancellation()
-                            if !collection.succeeded && collection.posts.isEmpty {
-                                throw FirecrawlError.invalidResponse("Could not verify the \(spec.platform.displayName) collection.")
-                            }
-                            let saved = try await dependencies.importPosts(collection.posts, term, spec.source, resolved.context)
-                            guard collection.succeeded else {
-                                throw CatalogSaveIssues(saved: saved, errors: ["\(spec.platform.displayName) collection was incomplete."])
+                            let saved = try await collection.save(for: spec.platform) {
+                                try await dependencies.importPosts(collection, term, spec.source, resolved.context)
                             }
                             let withViews = collection.posts.count { $0.views != nil }
                             return (saved, "Saved \(saved) video(s) · collected \(withViews) with views")
@@ -413,7 +430,7 @@ final class BatchRefreshRunner {
             }
 
             let afterLibrary = dependencies.latestLibrary()
-            let computedDeltas = MomentumDeltaItem.gains(before: beforeViews, after: afterLibrary.videos)
+            let computedDeltas = MomentumDeltaItem.gains(before: librarySnapshot.videos, after: afterLibrary.videos)
 
             let wasCancelled = Task.isCancelled || self.state.isCancelling
             if wasCancelled {

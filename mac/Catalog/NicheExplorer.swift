@@ -2852,9 +2852,6 @@ enum FirecrawlLocalScraper {
 
         func tikTokSearchLocation(for request: String) -> SearchLocation {
             guard let requested = URLComponents(string: request) else { return .other }
-            func query(_ parts: URLComponents) -> [String?] {
-                (parts.queryItems ?? []).filter { $0.name == "q" }.map(\.value)
-            }
             var login = false
             for location in reportedURLs {
                 guard let location, let parts = URLComponents(url: location, resolvingAgainstBaseURL: false),
@@ -2864,7 +2861,7 @@ enum FirecrawlLocalScraper {
                 if parts.percentEncodedPath == "/login" || parts.percentEncodedPath.hasPrefix("/login/") {
                     login = true
                 } else if parts.host?.lowercased() != requested.host?.lowercased() ||
-                            parts.percentEncodedPath != requested.percentEncodedPath || query(parts) != query(requested) {
+                            parts.percentEncodedPath != requested.percentEncodedPath || parts.formValues(named: "q") != requested.formValues(named: "q") {
                     return .other
                 }
             }
@@ -3079,7 +3076,7 @@ enum FirecrawlLocalScraper {
         components.host = "www.tiktok.com"
         components.path = path
         components.queryItems = queryItems
-        return components.url?.absoluteString ?? "https://www.tiktok.com"
+        return components.formQueryURL?.absoluteString ?? "https://www.tiktok.com"
     }
 
     static func scrapeSuggestedSearches(
@@ -3403,7 +3400,7 @@ enum FirecrawlLocalScraper {
                 URLQueryItem(name: "ds", value: "yt"),
                 URLQueryItem(name: "q", value: q),
             ]
-            guard let url = comps?.url else { continue }
+            guard let url = comps?.formQueryURL else { continue }
             var req = URLRequest(url: url)
             req.timeoutInterval = 5
             req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", forHTTPHeaderField: "User-Agent")
@@ -3490,14 +3487,18 @@ enum FirecrawlLocalScraper {
         localBaseURL: String,
         authHeader: String? = nil,
         skipEnrichmentIDs: Set<String> = [],
+        observedAt: Date = Date(),
         httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async throws -> TikTokScrapeOutcome {
         let trimmed = topic.trimmingUnicodeWhitespace
         guard !trimmed.isEmpty else {
             throw FirecrawlError.apiError("Enter a topic to scrape videos and tags.")
         }
-        let observedAt = Date()
-        let ts = String(Int(observedAt.timeIntervalSince1970 * 1000))
+        guard let milliseconds = Int64(exactly: (observedAt.timeIntervalSince1970 * 1000).rounded(.towardZero)),
+              ObservationTime.unixSeconds(observedAt.timeIntervalSince1970) != nil else {
+            throw FirecrawlError.invalidResponse("Invalid TikTok observation time.")
+        }
+        let ts = String(milliseconds)
         let isAuthenticated = !(authHeader?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
 
         var collected: [NichePost] = []
@@ -3652,7 +3653,7 @@ enum FirecrawlLocalScraper {
                                 authHeader: authHeader,
                                 scrollPasses: 0,
                                 httpLoader: httpLoader
-                            ) else {
+                            ), page.tikTokSearchLocation(for: discoverURL) == .requested else {
                                 return (idx, nil)
                             }
                             return (idx, parseTopicVideos(from: page, observedAt: observedAt))

@@ -855,7 +855,7 @@ extension CatalogTests {
                                                 includeTrackedCreators: followers, trackedCreators: [creator], localBaseURL: "unused")
                     var scheduled = false
                     let deps = BatchRefreshDependencies(scrapeTikTok: { _, _, _ in .init(posts: []) }, scrapeYouTube: { _, _, _ in .init(posts: [post]) },
-                        importPosts: { try await store.importNichePosts($0, topic: $1, source: $2, session: $3) },
+                        importPosts: { try await store.importNichePosts($0.posts, topic: $1, source: $2, session: $3, observedAt: $0.observedAt) },
                         fetchFollowers: { try await store.fetchAndSaveFollowers(platform: $0, handles: $1) },
                         latestLibrary: { Library() }, recordRefreshNow: { scheduled = true })
                     await runner.start(plan: plan, librarySnapshot: Library(), dependencies: deps)?.value
@@ -2357,8 +2357,11 @@ extension CatalogTests {
         before[unchanged.postKey] = 2
         before[unmeasured.postKey] = 2
         let videos = tied + [crossPlatform, leader, invalid, drop, unchanged, unmeasured, newPost]
+        let originals = try before.map { key, views in
+            try metricVideo(key.postId, ["platform": key.platform.rawValue, "views": views])
+        }
         for ordered in [videos, Array(videos.reversed())] {
-            let items = MomentumDeltaItem.gains(before: before, after: ordered)
+            let items = MomentumDeltaItem.gains(before: originals, after: ordered)
             try expectEqual(items.map(\.id.description), ["tiktok:leader", "tiktok:a", "tiktok:b", "tiktok:c", "tiktok:d", "tiktok:e", "youtube:a"])
             let leaderChange = try require(items.first).change
             let percent = 100.0.formatted(.number.precision(.fractionLength(1)))

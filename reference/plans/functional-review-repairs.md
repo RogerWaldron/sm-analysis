@@ -1191,3 +1191,17 @@ FP-772 keeps the supported integer intervals and numeric legacy decimal strings.
 FP-771 also covers automatic follower backfill after a saved topic observation. Pass the same submitted service address through ranked sync and unranked import, and verify their fallback requests.
 
 For FP-768, reconstruct explicit status independently of revision presence. Verify a saved and archived topic with evidence and a missing or empty revision. Neither may acquire a research-only revision or accept a guarded write.
+
+## Batch refresh execution and durable outcomes at 90fd274
+
+| ID | Repair | Verification |
+| --- | --- | --- |
+| FP-773 | Capture a store-supplied instant when each provider search starts, carry it in the unranked collection and use it for both relative publication times and database checks. Preserve the ranked observation time. | Change the clock during network work, inspect stored history after late import and replay, and cover the manual and scheduled entry points and invalid time. |
+| FP-774 | Validate the final YouTube search route, submitted query and filter in direct responses and every supplied Firecrawl location. Reuse the reader's complete-response rule for direct search and continuation. | Submit wrong queries and filters, malformed or conflicting locations and partial replies. Verify fallback, equivalent URLs, and retention of the verified prefix when continuation fails. |
+| FP-775 | Require a verified primary empty result or standalone empty notice before acknowledging an empty YouTube search. | Exercise the batch consumer with a genuine primary notice, standalone notice, unrelated notice and malformed search. Inspect write and schedule effects. |
+| FP-776 | Share the unranked import outcome handling. Report both collection and writer failures in order, carry committed counts and cancellation, and skip unverified empty imports. | Exercise independent failures, their combination, cancellation, and complete collections. Check runner logs, counts, and quiet-refresh diagnostics. |
+| FP-777 | Compare both snapshots in the latest observation's specific session. Use the existing catalog projection and view-count validation. | Check a first observation in another account, a returning account with an earlier baseline, same-account gain, and deterministic ties. |
+
+For FP-774, share YouTube identity validation with channel and refinement reads, and apply the existing TikTok location decision to discover requests. Test a redirected discover page with a distinct post ID alongside an accepted primary post.
+
+For FP-774, exercise a search containing both literal plus signs and a space, including a provider that reports the space as a plus. Check the submitted query string on the transport.

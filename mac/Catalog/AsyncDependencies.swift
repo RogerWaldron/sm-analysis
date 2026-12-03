@@ -6,6 +6,21 @@ typealias HTTPDataLoader = @Sendable (URLRequest) async throws -> (Data, URLResp
 /// Injectable CLI subprocess runner so `CatalogClient` can be tested without spawning `sm-analysis`.
 typealias CLICommandRunner = @Sendable ([String]) async throws -> Data
 
+extension URLComponents {
+    // Search providers decode query fields as HTML forms, where a raw plus means a space.
+    var formQueryURL: URL? {
+        var encoded = self
+        encoded.percentEncodedQuery = percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        return encoded.url
+    }
+
+    func formValues(named name: String) -> [String?] {
+        var decoded = self
+        decoded.percentEncodedQuery = percentEncodedQuery?.replacingOccurrences(of: "+", with: "%20")
+        return (decoded.queryItems ?? []).filter { $0.name == name }.map(\.value)
+    }
+}
+
 enum DefaultAsyncDependencies {
     private static let researchSession: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral

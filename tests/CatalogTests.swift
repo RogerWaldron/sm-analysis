@@ -138,6 +138,11 @@ actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Batch imports preserve observation time across delay and replay", testBatchObservationInstants),
+            ("Batch readers validate the YouTube response identity", testYouTubeBatchResponseIdentity),
+            ("Only verified empty searches acknowledge a batch", testBatchEmptySearchEvidence),
+            ("Batch import keeps collection and write warnings", testBatchCombinedWarnings),
+            ("Batch momentum compares one research account", testBatchGainsUseOneAccount),
             ("Foreground and quiet activity survive either completion order", testOverlappingBatchActivity),
             ("Initial reload retains foreground command ownership", testForegroundAdmissionDuringInitialReload),
             ("Batch writers reject a replaced topic", testBatchRevisionAtWrite),
@@ -1570,7 +1575,7 @@ struct CatalogTests {
                 .init(posts: [NichePost(rank: 1, platform: .tiktok, postId: "100", handle: CreatorHandle("Alice"), session: .anonymous, caption: "ASL Intro", postUrl: "https://www.tiktok.com/@Alice/video/100", thumbnailUrl: nil, publishedAt: nil, hashtags: ["asl"], views: 2_500, likes: 120, comments: nil, shares: nil)])
             },
             scrapeYouTube: { _, _, _ in .init(posts: []) },
-            importPosts: { posts, _, _, _ in posts.count },
+            importPosts: { collection, _, _, _ in collection.posts.count },
             fetchFollowers: { _, handles in handles.count },
             latestLibrary: { afterLib },
             recordRefreshNow: { recordedNow = true }
@@ -1610,7 +1615,7 @@ struct CatalogTests {
             scrapeYouTube: { _, _, _ in
                 .init(posts: [NichePost(rank: 1, platform: .youtube, postId: "yt1", handle: CreatorHandle("Bob"), session: .anonymous, caption: "YT ASL", postUrl: "https://www.youtube.com/watch?v=yt1", thumbnailUrl: nil, publishedAt: nil, hashtags: [], views: 500, likes: nil, comments: nil, shares: nil)])
             },
-            importPosts: { posts, _, _, _ in posts.count },
+            importPosts: { collection, _, _, _ in collection.posts.count },
             fetchFollowers: { _, _ in 0 },
             latestLibrary: { Library() },
             recordRefreshNow: {}

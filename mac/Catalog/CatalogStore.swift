@@ -417,6 +417,7 @@ final class CatalogStore {
 
     func batchRefreshDependencies(snapshot: Library, baseURL: String) -> BatchRefreshDependencies {
         let revisions = snapshot.batchTopicRevisions
+        let clock = now
         let loader = httpLoader
         func target(for term: String) throws -> BatchTopicRefresh {
             guard let value = revisions[AnalyticsCore.normalizedTerm(term)], !value.isEmpty else {
@@ -430,22 +431,26 @@ final class CatalogStore {
                     topic: term,
                     localBaseURL: baseURL,
                     authHeader: resolved.authHeader,
+                    observedAt: clock(),
                     httpLoader: loader
                 )
                 await MainActor.run { outcome.sessionHealth.apply(to: resolved, defaults: self.defaults) }
                 return try BatchTopicCollection(tikTok: outcome)
             },
             scrapeYouTube: { term, baseURL, resolved in
+                let observedAt = clock()
                 let posts = try await YouTubeLocalScraper.scrapeTopicVideos(
                     topic: term,
                     localBaseURL: baseURL,
                     authHeader: resolved.authHeader,
+                    now: observedAt,
                     httpLoader: loader
                 )
-                return BatchTopicCollection(posts: posts)
+                return BatchTopicCollection(posts: posts, observedAt: observedAt)
             },
-            importPosts: { posts, term, source, session in
-                try await self.importNichePosts(posts, topic: term, source: source, session: session, batch: target(for: term))
+            importPosts: { collection, term, source, session in
+                try await self.importNichePosts(collection.posts, topic: term, source: source, session: session,
+                                                observedAt: collection.observedAt, batch: target(for: term))
             },
             syncWindow: { scrape, term, window, source, session in
                 try await self.syncWindowPosts(scrape, topic: term, window: window, source: source, session: session, batch: target(for: term))
@@ -460,6 +465,7 @@ final class CatalogStore {
                         localBaseURL: baseURL,
                         authHeader: resolved.authHeader,
                         skipEnrichmentIDs: skipIDs,
+                        observedAt: clock(),
                         httpLoader: loader
                     )
                     await MainActor.run { outcome.sessionHealth.apply(to: resolved, defaults: self.defaults) }
@@ -472,6 +478,7 @@ final class CatalogStore {
                         localBaseURL: baseURL,
                         authHeader: resolved.authHeader,
                         skipEnrichmentIDs: skipIDs,
+                        now: clock(),
                         httpLoader: loader
                     )
                 }
@@ -513,27 +520,32 @@ final class CatalogStore {
                     topic: term,
                     localBaseURL: baseURL,
                     authHeader: ttResolved.authHeader,
+                    observedAt: now(),
                     httpLoader: httpLoader
                 )
                 guard isCurrent() else { return }
                 outcome.sessionHealth.apply(to: ttResolved, defaults: defaults)
-                try outcome.requireSessionForResults()
-                _ = try await importNichePosts(outcome.posts, topic: term, source: "Auto refresh TikTok", session: ttResolved.context, skipDroppedFavorites: true, batch: batch)
-                if !outcome.collectionSucceeded { failures.append("TikTok (\(term)): incomplete collection") }
+                let collection = try BatchTopicCollection(tikTok: outcome)
+                _ = try await collection.save(for: .tiktok) {
+                    try await importNichePosts(collection.posts, topic: term, source: "Auto refresh TikTok",
+                        session: ttResolved.context, observedAt: collection.observedAt, skipDroppedFavorites: true, batch: batch)
+                }
             } catch {
                 failures.append("TikTok (\(term)): \(error.localizedDescription)")
             }
             guard isCurrent() else { return }
             do {
                 let ytResolved = try batchSession(platform: .youtube, term: term)
+                let observedAt = now()
                 let ytPosts = try await YouTubeLocalScraper.scrapeTopicVideos(
                     topic: term,
                     localBaseURL: baseURL,
                     authHeader: ytResolved.authHeader,
+                    now: observedAt,
                     httpLoader: httpLoader
                 )
                 guard isCurrent() else { return }
-                _ = try await importNichePosts(ytPosts, topic: term, source: "Auto refresh YouTube", session: ytResolved.context, skipDroppedFavorites: true, batch: batch)
+                _ = try await importNichePosts(ytPosts, topic: term, source: "Auto refresh YouTube", session: ytResolved.context, observedAt: observedAt, skipDroppedFavorites: true, batch: batch)
             } catch {
                 failures.append("YouTube (\(term)): \(error.localizedDescription)")
             }
@@ -563,7 +575,7 @@ final class CatalogStore {
         return receipt
     }
 
-    func importNichePosts(_ posts: [NichePost], topic: String, source: String, session: SessionContext, skipDroppedFavorites: Bool = false, batch: BatchTopicRefresh? = nil) async throws -> Int {
+    func importNichePosts(_ posts: [NichePost], topic: String, source: String, session: SessionContext, observedAt: Date? = nil, skipDroppedFavorites: Bool = false, batch: BatchTopicRefresh? = nil) async throws -> Int {
         let owners = Dictionary(library.videos.map { ($0.postKey, $0.handle) }, uniquingKeysWith: { _, latest in latest })
         let attributedPosts = posts.map { post in
             guard post.handle.isPlaceholder, let owner = owners[post.postKey], !owner.isPlaceholder else { return post }
@@ -574,7 +586,7 @@ final class CatalogStore {
             topic: topic,
             source: source,
             session: session,
-            now: now(),
+            now: observedAt ?? now(),
             skipDroppedFavorites: skipDroppedFavorites,
             topicRevision: batch?.revision,
             runner: cliRunner
