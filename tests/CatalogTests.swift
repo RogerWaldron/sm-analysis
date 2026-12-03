@@ -138,6 +138,10 @@ actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Dashboard batch controls exclude competing work", testDashboardBatchControls),
+            ("Dashboard analysis admission, stop and restart", testDashboardAnalysisAdmission),
+            ("Dashboard comment receipts and stale delivery", testDashboardCommentAdmission),
+            ("Dashboard departure preserves submitted saves", testDashboardBatchDeparture),
             ("Favorite survives failed reload", testFavoriteRecovery),
             ("Favorite rejection, lost reply and conflicting snapshot", testFavoriteOutcomes),
             ("Concurrent favorites and stale reads", testFavoriteOrdering),

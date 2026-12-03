@@ -479,7 +479,8 @@ final class BatchDeconstructionRunner {
     func start(
         videos: [Video],
         limit: Int = 5,
-        dependencies: BatchDeconstructionDependencies
+        dependencies: BatchDeconstructionDependencies,
+        onFinish: @escaping @MainActor () -> Void = {}
     ) -> Task<Void, Never>? {
         guard !state.isRunning else { return nil }
         var targets: [Video] = []
@@ -491,14 +492,17 @@ final class BatchDeconstructionRunner {
         }
         guard !targets.isEmpty else {
             state = .finished(completed: 0, failed: 0, cancelled: false, summary: limit <= 0 ? "No videos requested." : "All top breakout videos are already deconstructed.")
+            onFinish()
             return nil
         }
 
         state = .running(step: 0, total: targets.count, label: "Starting batch deconstruction…", completed: 0, failed: 0)
 
-        let task = Task { [weak self] in
-            guard let self else { return }
-            defer { self.activeTask = nil }
+        let task = Task {
+            defer {
+                self.activeTask = nil
+                onFinish()
+            }
 
             var completed = 0
             var failed = 0
@@ -577,7 +581,7 @@ final class BatchDeconstructionRunner {
     }
 
     func cancel() {
-        activeTask?.cancel()
-        activeTask = nil
+        guard let activeTask, !activeTask.isCancelled else { return }
+        activeTask.cancel()
     }
 }

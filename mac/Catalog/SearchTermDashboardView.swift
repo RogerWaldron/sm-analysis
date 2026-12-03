@@ -63,7 +63,7 @@ enum DashboardVideoSort: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-struct DashboardVideoSelection {
+struct DashboardVideoSelection: Equatable {
     let term: String
     let window: RankingWindow?
     let sort: DashboardVideoSort
@@ -151,6 +151,17 @@ struct DashboardVideoSelection {
 
     func organicHashtags(in videos: [Video]) -> [(tag: String, count: Int)] {
         ContentClassifier.organicTagCounts(in: videos.lazy.filter { !$0.isLikelyAd }.map(\.hashtags), query: term)
+    }
+}
+
+struct DashboardCommentSource {
+    let baseURL: String
+    let authHeader: String?
+    var httpLoader: HTTPDataLoader = DefaultAsyncDependencies.httpLoader
+
+    @MainActor static func current(platform: Platform, term: String) -> Self {
+        Self(baseURL: FirecrawlKeyStore.loadLocalURL(),
+             authHeader: ResearchSessionStore.resolveSession(forPlatform: platform, term: term).authHeader)
     }
 }
 
@@ -323,6 +334,7 @@ struct SearchTermDashboardView: View {
     let onTagVideo: (Video, String?, String?, String?, String?, CreativeDeconstruction?) async throws -> CreativeTagReceipt
     let onReconcileLesson: @MainActor (PostKey) async throws -> Void
     let onSaveComments: CommentWriter
+    var commentSource: @MainActor (Platform, String) -> DashboardCommentSource = DashboardCommentSource.current
     var onAddOpportunityKeyword: OpportunityKeywordWrite? = nil
     var onRemoveOpportunityKeyword: OpportunityKeywordWrite? = nil
     var onSyncStats: (([Video], String, SessionDataScope) async throws -> (videosUpdated: Int, followersUpdated: Int))? = nil
@@ -338,8 +350,7 @@ struct SearchTermDashboardView: View {
     @State private var resolvingCreators = false
     @State private var fetchingFollowers = false
     @State private var syncingStats = false
-    @State private var scrapingTopComments = false
-    @State private var deconstructionRunner = BatchDeconstructionRunner()
+    @State private var batches = DashboardBatches()
     @State private var selectedOpportunityTab: OpportunityCategory = .frustration
     @State private var selectedMentionEntity: String? = nil
     @State private var opportunityCopy = HookBankFeedback<HookBankCopyResult>()
@@ -400,6 +411,9 @@ struct SearchTermDashboardView: View {
             )
             SwissHairline()
             headerBar(topic: topic, adCount: ads.count)
+            if let result = batches.comments {
+                commentFeedback(result)
+            }
             SwissHairline()
             ScrollView {
                 VStack(alignment: .leading, spacing: 28) {
@@ -448,7 +462,7 @@ struct SearchTermDashboardView: View {
                             .id(AnalyticsCore.normalizedTerm(term))
                     }
                     if !cohort.ranked.isEmpty {
-                        vocSection(ranked: cohort.ranked)
+                        vocSection(cohort: cohort)
                     }
                 }
                 .padding(.horizontal, 28)
@@ -876,39 +890,27 @@ struct SearchTermDashboardView: View {
                             }
                         }
                         .buttonStyle(SwissOutlineButtonStyle(compact: true))
-                        .disabled(batch.videos.isEmpty || syncingStats || deconstructionRunner.state.isRunning)
+                        .disabled(batch.videos.isEmpty || syncingStats || batches.analysisID != nil)
                         .help("Fetch exact views, likes, publish dates, velocity, and missing follower counts for Breakout & Top Videos")
                     }
 
-                    if deconstructionRunner.state.isRunning {
+                    if let id = batches.analysisID {
                         Button("Stop Deconstruct") {
-                            deconstructionRunner.cancel()
+                            batches.stop(id)
                         }
                         .buttonStyle(SwissOutlineButtonStyle(destructive: true, compact: true))
                     } else {
                         Button("Analyze or Sync up to 5") {
-                            deconstructionRunner.start(videos: ranked, limit: 5, dependencies: batchDeconstruction(dataScope))
+                            guard let request = currentBatch(for: cohort) else { return }
+                            batches.analyze(request, dependencies: batchDeconstruction)
                         }
                         .buttonStyle(SwissOutlineButtonStyle(compact: true))
-                        .disabled(ranked.isEmpty || scrapingTopComments)
+                        .disabled(!batches.canStart(ranked))
                         .help("In the displayed order, analyze videos or update their lesson files. Process up to five that need work.")
                     }
 
-                    Button {
-                        scrapeTopBreakoutComments(DashboardCommentBatch(videos: ranked))
-                    } label: {
-                        if scrapingTopComments {
-                            HStack(spacing: 5) {
-                                ProgressView().controlSize(.mini)
-                                Text("Scraping comments…")
-                            }
-                        } else {
-                            Text("Scrape Top Comments (\(ranked.count))")
-                        }
-                    }
-                    .buttonStyle(SwissOutlineButtonStyle(compact: true))
-                    .disabled(ranked.isEmpty || scrapingTopComments || deconstructionRunner.state.isRunning)
-                    .help("Scrape comment sections ONLY for these Breakout & Top Videos to mine frustration, request, and mention opportunities")
+                    commentButton(for: cohort, showCount: true)
+                        .help("Scrape comment sections ONLY for these Breakout & Top Videos to mine frustration, request, and mention opportunities")
 
                     Button("Explore all \(slice.count) →") {
                         onOpenNicheExplorer(term, platformFilter)
@@ -919,7 +921,7 @@ struct SearchTermDashboardView: View {
                 }
             }
 
-            switch deconstructionRunner.state {
+            switch batches.analysis {
             case .idle:
                 EmptyView()
             case .running(let step, let total, let label, let completed, _):
@@ -1100,7 +1102,7 @@ struct SearchTermDashboardView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: deconstructionRunner.state)
+        .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: batches.analysis)
     }
 
     private func topCreatorsSection(_ creators: [DerivedTopicCreator]) -> some View {
@@ -1321,7 +1323,8 @@ struct SearchTermDashboardView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func vocSection(ranked: [Video]) -> some View {
+    private func vocSection(cohort: DashboardCohort) -> some View {
+        let ranked = cohort.ranked
         let report = CommentOpportunityAnalyzer.analyze(videos: ranked, customKeywords: customKeywordsForTerm, selectedTopic: term)
         let results = OpportunityResults(report: report, selectedEntity: selectedMentionEntity, choiceLimit: 12, category: selectedOpportunityTab)
 
@@ -1332,20 +1335,7 @@ struct SearchTermDashboardView: View {
                 subtitle: "Breakout & Top Videos (\(report.sourceVideoCount))"
             ) {
                 HStack(spacing: 10) {
-                    Button {
-                        scrapeTopBreakoutComments(DashboardCommentBatch(videos: ranked))
-                    } label: {
-                        if scrapingTopComments {
-                            HStack(spacing: 5) {
-                                ProgressView().controlSize(.mini)
-                                Text("Scraping…")
-                            }
-                        } else {
-                            Text("Scrape Top Comments")
-                        }
-                    }
-                    .buttonStyle(SwissOutlineButtonStyle(compact: true))
-                    .disabled(scrapingTopComments || ranked.isEmpty)
+                    commentButton(for: cohort, showCount: false)
 
                     Button("Ad Explorer →") {
                         onOpenAdExplorer(term, platformFilter)
@@ -1474,28 +1464,57 @@ struct SearchTermDashboardView: View {
         .onChange(of: results.entity, initial: true) { _, entity in selectedMentionEntity = entity }
     }
 
-    private func scrapeTopBreakoutComments(_ batch: DashboardCommentBatch) {
-        guard !batch.videos.isEmpty, !scrapingTopComments else { return }
-        scrapingTopComments = true
-        statusMessage = nil
-        errorMessage = nil
-        let baseURL = FirecrawlKeyStore.loadLocalURL()
-        let authHeader = ResearchSessionStore.resolveSession(
-            forPlatform: platformFilter,
-            term: term
-        ).authHeader
-
-        Task {
-            defer { scrapingTopComments = false }
-            let report = await batch.collect(localBaseURL: baseURL, authHeader: authHeader, save: onSaveComments)
-            let summary = report.summary(targetCount: batch.videos.count)
-            if report.extractedComments > 0 { statusMessage = summary }
-            if !report.failures.isEmpty {
-                errorMessage = report.failures.joined(separator: "\n")
-            } else if report.extractedComments == 0 {
-                errorMessage = summary
+    private func commentFeedback(_ result: DashboardCommentResult) -> some View {
+        let messages = VStack(alignment: .leading, spacing: 3) {
+            Text("\(result.selection.term) · \(result.selection.sliceLabel) · \(result.scope.displayName)")
+                .foregroundStyle(SwissColor.inkSecondary)
+            Text(result.summary)
+                .foregroundStyle(result.report.savedComments > 0 ? SwissColor.positive : SwissColor.caution)
+            if !result.report.failures.isEmpty {
+                Text(result.report.failures.joined(separator: "\n"))
+                    .foregroundStyle(SwissColor.accent)
             }
         }
+        .font(SwissFont.micro)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        return HStack(alignment: .top) {
+            ViewThatFits(in: .vertical) {
+                messages
+                ScrollView { messages }.frame(height: 120)
+            }
+            .frame(maxHeight: 120)
+            .fixedSize(horizontal: false, vertical: true)
+            Button("Dismiss") { batches.dismissComments(result.id) }
+        }
+        .padding(.horizontal, 28)
+        .padding(.vertical, 8)
+        .background(SwissColor.surface)
+    }
+
+    private func currentBatch(for displayed: DashboardCohort) -> DashboardBatchRequest? {
+        guard batches.canStart(displayed.ranked), displayed.selection == videoSelection,
+              displayed.scope == dataScope else { return nil }
+        let current = DashboardCohort(selection: videoSelection, library: library, scope: dataScope, now: Date())
+        guard current.ranked.map(\.postKey) == displayed.ranked.map(\.postKey) else { return nil }
+        return DashboardBatchRequest(selection: current.selection, scope: current.scope, ranked: current.ranked)
+    }
+
+    private func commentButton(for cohort: DashboardCohort, showCount: Bool) -> some View {
+        Button {
+            guard let request = currentBatch(for: cohort) else { return }
+            batches.collect(request, source: commentSource, save: onSaveComments)
+        } label: {
+            if batches.collectionID != nil {
+                HStack(spacing: 5) {
+                    ProgressView().controlSize(.mini)
+                    Text(showCount ? "Scraping comments…" : "Scraping…")
+                }
+            } else {
+                Text(showCount ? "Scrape Top Comments (\(cohort.ranked.count))" : "Scrape Top Comments")
+            }
+        }
+        .buttonStyle(SwissOutlineButtonStyle(compact: true))
+        .disabled(!batches.canStart(cohort.ranked))
     }
 
     private func selectTopicDefaults() {

@@ -489,6 +489,7 @@ struct CatalogView: View {
                 favoriteStore: store
             )
             .id(navigation.dashboardEntry)
+            .id(normalized)
         case .nicheExplorer:
             NicheExplorerWorkspace(library: library) { results, mode, scope in
                 NicheExplorerView(

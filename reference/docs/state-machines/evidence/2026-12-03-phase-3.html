@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Dashboard batch verification</title><link rel="stylesheet" href="../style.css"></head>
+<body><main>
+<h1>Phase 3 · Dashboard batch admission</h1>
+<nav><a href="../../State%20Machine%20Contracts.html">Contracts</a> · <a href="../sm-008.html#sm-008">SM-008</a> · <a href="../../../audits/state-machines/index.html#sm-f02">SM-F02</a> · <a href="../../../plans/state-machine-repairs.html#phase-3">Plan</a> · <a href="2026-12-03.html#sm-008">Baseline</a></nav>
+<p>3 December 2026 · Working tree based on main at 6bc77fa · Apple Silicon, macOS 27.2.1, Swift 6.4 in Swift 6 mode. The two pre-existing functional review edits are outside this repair.</p>
+<section id="controls">
+<h2>Both rendered comment controls</h2>
+<p>In an isolated copy of the original dashboard, the fixture supplied an offline comment source and held the first analysis download. The upper click resolved no source. Clicking Opportunity Signals failed the same assertion with “Opportunity Signals started comments during analysis: expected [], got ["Tea"]”. The dependency substitution recorded dispatch before network work. Earlier failures locating a rendered label did not establish the defect.</p>
+<p><a href="../../../../tests/unit/DashboardBatchTests.swift#L112">testDashboardBatchControls</a> mounts the full SwiftUI dashboard in an AppKit window with a ranked TikTok row. Vision locates the two distinct buttons. Local mouse events exercise both during analysis. Neither resolves a comment source. The light appearance check compares the faded labels with their own enabled rendering. After the held download ends, the lower button starts one collection. While that request is held, Analyze cannot create another runner dependency or download. After the failing collection settles, the upper button starts one more collection.</p>
+</section>
+<section id="owners">
+<h2>Direct admission and settlement</h2>
+<ul>
+<li><a href="../../../../tests/unit/DashboardBatchTests.swift#L187">testDashboardAnalysisAdmission</a> distinguishes refusal, synchronous no work and a real start. It checks duplicates before suspension, direct comments during analysis, early completion and repeated Stop during an uncooperative save. The acknowledged save and lesson warning survive. The next target never starts. An obsolete Stop and finish leave a replacement alone. A missing row fails, the next analysis succeeds and its receipt survives comment collection.</li>
+<li><a href="../../../../tests/unit/DashboardBatchTests.swift#L290">testDashboardCommentAdmission</a> checks empty targets, duplicate clicks, reverse exclusion, ordered saves, submitted scope, saved and extracted counts, refresh warnings and cancellation from a live adapter. It delivers a duplicate report, an obsolete report during the next attempt and an obsolete dismissal after that attempt finishes. Only matching dismissal clears the result.</li>
+<li>Existing coverage includes <a href="../../../../tests/CatalogMutationTests.swift#L6884">cancellation before save</a>, <a href="../../../../tests/CatalogMutationTests.swift#L6642">download warnings</a>, <a href="../../../../tests/CatalogTests.swift#L2438">runner execution</a> and <a href="../../../../tests/CatalogMutationTests.swift#L448">comment collection outcomes</a>.</li>
+</ul>
+</section>
+<section id="departure">
+<h2>Departure and window navigation</h2>
+<p><a href="../../../../tests/unit/DashboardBatchTests.swift#L353">testDashboardBatchDeparture</a> releases the first presentation owner before its comment task runs. A replacement sees only its own failed collection. An independent CLI read of the temporary SQLite catalog finds the first visit’s saved comment.</p>
+<p>A temporary native host mounted the app’s <a href="../../../../mac/Catalog/CatalogApp.swift#L442">CatalogView</a> with a fixture store, offline comment source and a hook calling the existing navigation handler. With no dashboard entry on any visit, it pressed comment controls on Tea, Coffee and Tea again, holding requests across both topic changes. Each visit admitted its own request and showed collection progress. Releasing the gate restored the launch control. This exercises app composition separately from the signed bundle. It does not exercise sidebar gestures or live services.</p>
+</section>
+<h2>Project checks and limits</h2>
+<p id="checks"><code>make test-swift</code> passed all 616 groups, including the four new regressions. <code>make check</code> passed the playlist probe, 135 Rust integration tests and all 616 Swift groups. <code>make app</code> built and signed the macOS bundle. <code>git diff --check</code> passed.</p>
+<p>Validated 277 local references. Headless Chrome loaded ten diagrams across eight pages at widths of 390 and 1080 pixels without page overflow. The SM-008 diagram was rendered locally with Mermaid 11.12.0.</p>
+<p>Intermediate checks exposed a stale animation binding, an isolation error in the temporary window host and unreliable whole-line recognition of compact controls and spinners. The hosted test now finds each button within a line. An isolated compiler run failed to link temporary objects in batch mode and was repeated without that mode.</p>
+<p>Filtering can still hide analysis progress, Stop and the summary. <a href="../../../plans/state-machine-repairs.html#phase-4">Phase 4</a> owns that behavior. <a href="../../../plans/state-machine-repairs.html#phase-5">Phase 5</a> owns the remaining shared feedback. No live provider, restart, cross-window serialization or rollback guarantee was tested.</p>
+</main></body></html>

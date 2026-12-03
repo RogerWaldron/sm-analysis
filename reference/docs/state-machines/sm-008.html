@@ -5,47 +5,36 @@
 <nav><a href="../State%20Machine%20Contracts.html">Contracts</a> · <a href="../../audits/state-machines/index.html">Audit findings</a> · <a href="evidence/2026-12-03.html">Evidence</a> · <a href="../../plans/state-machine-repairs.html#phase-3">Implementation phase 3</a> · <a href="../../plans/state-machine-repairs.html#phase-4">Implementation phase 4</a></nav>
 <section id="sm-008">
 <h2>SM-008 · Dashboard analysis and comment admission</h2>
-<p><strong>Open <a href="../../audits/state-machines/index.html#sm-f02">SM-F02</a>, <a href="../../audits/state-machines/index.html#sm-f03">SM-F03</a></strong> · Source trace at aa1ab04</p>
-<p>The dashboard holds a BatchDeconstructionRunner and a separate comment flag. Each batch captures ordered targets. Current filters decide whether the controls and summary are rendered.</p>
-<figure><img src="diagrams/sm-008.svg" alt="Diagram unavailable. Read the Mermaid source or the transition table below." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Current behavior, rendered locally with Mermaid 11.12.0. Scroll horizontally for wide diagrams.</figcaption></figure>
+<p><a href="../../audits/state-machines/index.html#sm-f02">SM-F02</a> has one admission rule as of phase 3. <a href="../../audits/state-machines/index.html#sm-f03">SM-F03</a> remains open. See the <a href="evidence/2026-12-03-phase-3.html">phase 3 checks and limits</a>.</p>
+<p>One <a href="../../../mac/Catalog/DashboardBatches.swift">DashboardBatches</a> belongs to a dashboard visit. The <a href="../../../mac/Catalog/CatalogApp.swift#L492">window</a> keys that visit by normalized topic and dashboard entry. Changing a filter within the visit leaves the submitted work alone. Other windows have their own admission state.</p>
+<p>Idle accepts one eligible action. Collecting holds the attempt ID, submitted selection, scope and ranked posts until the comment task returns. Analyzing holds a fresh ID and the runner that owns progress and cancellation. Completed results survive the other kind of work. Retired denotes disposal of that presentation owner.</p>
+<figure><img src="diagrams/sm-008.svg" alt="Dashboard batch transitions. Guards and effects follow." onerror="this.nextElementSibling.textContent='Diagram failed to load. Open the Mermaid source below.'"><figcaption>Implemented admission and visit lifetime · Mermaid 11.12.0 · Offline SVG</figcaption></figure>
 <details><summary>Mermaid source</summary><pre>stateDiagram-v2
-    [*] --&gt; Available
-    Available --&gt; Running : analyze
-    Running --&gt; Running : next target
-    Running --&gt; Overlapping : lower comment button
-    Overlapping --&gt; Running : comments settle first
-    Running --&gt; Hidden : empty filter
-    Hidden --&gt; Running : restore rows
-    Running --&gt; Finished : stop or finish
-    Hidden --&gt; Finished : finish
-    Overlapping --&gt; Finished : analysis settles
-    Finished --&gt; Running : start again
-    Available --&gt; Collecting : collect comments
-    Collecting --&gt; Available : settle</pre></details>
-<h2>Transitions</h2>
-<p>Names describe observable phases. Independent tasks can remain active when the selected operation settles. Each row is traced in <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L426">SearchTermDashboardView.swift 426</a> · <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L450">SearchTermDashboardView.swift 450</a> · <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L897">SearchTermDashboardView.swift 897</a> · <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L924">SearchTermDashboardView.swift 924</a> · <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L936">SearchTermDashboardView.swift 936</a> · <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L1367">SearchTermDashboardView.swift 1367</a> · <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L1508">SearchTermDashboardView.swift 1508</a> · <a href="../../../mac/Catalog/CreativeDeconstructor.swift#L474">CreativeDeconstructor.swift 474</a> · <a href="../../../mac/Catalog/CreativeDeconstructor.swift#L499">CreativeDeconstructor.swift 499</a> · <a href="../../../mac/Catalog/CatalogStore.swift#L900">CatalogStore.swift 900</a>.</p>
-<div class="scroll"><table><thead><tr><th scope="col">From</th><th scope="col">Event</th><th scope="col">To</th><th scope="col">Guard, effect and rejection</th></tr></thead><tbody>
-<tr><td>Available</td><td>analyze</td><td>Running</td><td>Reject an active runner. Select up to five items needing work. An empty target set finishes immediately. UI blocks start during comment collection.</td></tr>
-<tr><td>Running</td><td>next target</td><td>Running</td><td>Re-read by key in the submitted scope. Download if needed, then reconcile an existing lesson or analyze and tag after cancellation checks. Keep counts and warnings.</td></tr>
-<tr><td>Running</td><td>lower comment button</td><td>Overlapping</td><td>Opportunity Signals admits a nonempty batch when comments are idle. The upper button refuses this same event.</td></tr>
-<tr><td>Overlapping</td><td>comments settle first</td><td>Running</td><td>Publish the comment summary independently. Analysis can also finish first.</td></tr>
-<tr><td>Running</td><td>empty filter</td><td>Hidden</td><td>The runner continues. Both progress and the sole Stop control leave the layout.</td></tr>
-<tr><td>Hidden</td><td>restore rows</td><td>Running</td><td>Show controls again if still active. A completed summary is also conditional on rows.</td></tr>
-<tr><td>Running</td><td>stop or finish</td><td>Finished</td><td>Stop requests cancellation. The runner settles with known counts. Another start waits for settlement.</td></tr>
-<tr><td>Hidden</td><td>finish</td><td>Finished</td><td>Keep the result in the runner while the section remains absent.</td></tr>
-<tr><td>Overlapping</td><td>analysis settles</td><td>Finished</td><td>An independent comment task can still finish and update the header.</td></tr>
-<tr><td>Finished</td><td>start again</td><td>Running</td><td>A new nonempty run replaces the summary.</td></tr>
-<tr><td>Available</td><td>collect comments</td><td>Collecting</td><td>Either button can start the same nonempty batch while idle. Reject another comment start and block analysis while collecting.</td></tr>
-<tr><td>Collecting</td><td>settle</td><td>Available</td><td>Release the comment flag and show the summary or errors.</td></tr>
+    [*] --&gt; Idle
+    Idle --&gt; Collecting : collect ranked posts
+    Idle --&gt; Analyzing : analyze ranked posts
+    Collecting --&gt; Collecting : refuse either start
+    Analyzing --&gt; Analyzing : refuse either start
+    Analyzing --&gt; Analyzing : matching Stop requests cancellation once
+    Collecting --&gt; Idle : matching report
+    Analyzing --&gt; Idle : no work or matching finish
+    Collecting --&gt; Retired : leave visit
+    Analyzing --&gt; Retired : leave visit
+    Idle --&gt; Retired : leave visit
+    Retired --&gt; [*]</pre></details>
+<h2>Transitions and effects</h2>
+<div class="scroll"><table><thead><tr><th>Event</th><th>Guard and destination</th><th>Effects and enforcement</th><th>Evidence</th></tr></thead><tbody>
+<tr><td>Either comment button or Analyze</td><td>Require idle and nonempty rows. At dispatch match the displayed selection, scope and ordered keys against the current ranking. Otherwise stay put.</td><td>The <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L1494">dashboard</a> checks the slice. The owner checks admission again before resolving dependencies. Repeated or competing starts leave progress and receipts intact.</td><td><a href="evidence/2026-12-03-phase-3.html#controls">Both buttons</a> and <a href="evidence/2026-12-03-phase-3.html#owners">direct calls</a>. Expiry between render and click is source traced.</td></tr>
+<tr><td>Admit comments</td><td>Enter Collecting before resolving the source or yielding. Clear the previous comment result.</td><td><a href="../../../mac/Catalog/DashboardBatches.swift#L87">Collect</a> freezes the source and ranked videos. <a href="../../../mac/Catalog/CommentMiner.swift#L603">Save</a> processes distinct post keys in order and retains individual failures.</td><td><a href="evidence/2026-12-03-phase-3.html#owners">Ordered saves</a></td></tr>
+<tr><td>Comment report</td><td>Only the matching collecting attempt returns to Idle. Ignore duplicate and foreign reports.</td><td>Release the task. Show one <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L1467">result</a> with submitted topic, slice, account scope, counts and issues. Distinguish empty extraction from extracted comments that could not be saved. A failed refresh can accompany a saved count. Feedback stays beside the header. Long reports scroll. <a href="../../../mac/Catalog/DashboardBatches.swift#L112">Dismiss</a> clears only the identified result and never admits work.</td><td><a href="evidence/2026-12-03-phase-3.html#owners">Partial, failed and late reports</a></td></tr>
+<tr><td>Admit analysis</td><td>Reserve Analyzing. If every row is current, settle inline to Idle with the no-work summary. Empty input was refused earlier.</td><td>Use the <a href="../../../mac/Catalog/CatalogStore.swift#L1010">submitted scope</a>. The <a href="../../../mac/Catalog/CreativeDeconstructor.swift#L479">runner</a> takes up to five eligible posts in order. It rechecks each key, downloads as needed, reconciles a lesson or analyzes and tags. Preserve warnings.</td><td><a href="evidence/2026-12-03-phase-3.html#owners">No work, rejection and runner checks</a></td></tr>
+<tr><td>Stop or filter change</td><td>Stay Analyzing. Only Stop for this attempt may request cancellation, once. Keep both starts blocked until settlement.</td><td>The <a href="../../../mac/Catalog/CreativeDeconstructor.swift#L583">runner</a> retains its task. A filter change can still hide the <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L897">controls</a>.</td><td><a href="evidence/2026-12-03-phase-3.html#owners">Held save and obsolete Stop</a>. Visibility remains open.</td></tr>
+<tr><td>Analysis finishes</td><td>Only the matching attempt with a finished runner returns to Idle.</td><td>Retain the <a href="../../../mac/Catalog/SearchTermDashboardView.swift#L924">summary</a>, including acknowledged work, errors and warnings. Ignore early, duplicate and obsolete completion.</td><td><a href="evidence/2026-12-03-phase-3.html#owners">Stop, failure and restart</a></td></tr>
+<tr><td>Leave or reopen</td><td>Retire presentation. A new visit starts idle with fresh identity.</td><td>Already submitted work may finish and refresh the store. Weak delivery targets only the original owner. No automatic replay, cross-window exclusion or restoration of tasks after restart.</td><td><a href="evidence/2026-12-03-phase-3.html#departure">Independent catalog read</a>. The same record covers window navigation between topics.</td></tr>
 </tbody></table></div>
-<h2>Evidence and limits</h2>
-<p>SM-F02 and SM-F03 are open. The runner checks cover work ordering and some cancellation boundaries. Both rendered launch paths and empty rankings need interaction coverage. Sync Stats also gates asymmetrically. Intended overlap there is unresolved.</p>
-<p><a href="../../../tests/CatalogMutationTests.swift#L6885">testCreativeBatchCancellationBeforeSave</a> · <a href="../../../tests/CatalogMutationTests.swift#L6643">testBatchDownloadWarnings</a> · <a href="../../../tests/CatalogTests.swift#L2427">testRisingFeedBatchDeconAndOutreach</a> · <a href="../../../tests/CatalogMutationTests.swift#L448">testCommentCollectionOutcomes</a></p>
-<p><a href="evidence/2026-12-03.html#sm-008">Execution record</a> distinguishes executed checks from source-only edges.</p>
-<h3><a href="../../audits/state-machines/index.html#sm-f02">SM-F02</a> · Two comment buttons enforce different admission rules</h3>
-<p>Start analysis on a ranked dashboard with an eligible target. The upper Scrape Top Comments button disables itself during analysis. The lower Opportunity Signals button remains enabled. Its shared handler checks only nonempty targets and comment activity, so it can dispatch the same collection that the upper control refuses. The reverse direction already blocks starting analysis during comments.</p>
-<p><strong>Proposed change</strong> Use one admission decision for both controls and the handler. The two existing exclusion checks support mutual exclusion. If overlap is intentional, enable both paths consistently and document the policy.</p>
-<p><strong>Distinguishing check</strong> Hold analysis, invoke each control and the handler, and count zero collections under the existing exclusion rule. After settlement admit exactly one. Reverse the order and check analysis admission too.</p>
+<h2>Outcome boundaries</h2>
+<p>The catalog and lesson writers determine what persisted. Cancellation cannot undo an acknowledged save. Missing confirmation does not establish rollback. A later user action starts a new attempt. The presentation owner adds no transaction or durable retry. Sync Stats retains its existing asymmetry. Analysis disables the stats button, but active stats do not bar analysis. Comments can overlap stats.</p>
+<p>The <a href="evidence/2026-12-03.html#sm-008">original evidence</a> and <a href="evidence/2026-12-03-phase-3.html#controls">before-fix reproduction</a> describe the earlier split rule. Opportunity Signals used to start comments while analysis disabled the upper button.</p>
 <h3><a href="../../audits/state-machines/index.html#sm-f03">SM-F03</a> · Filtering can hide Stop and the analysis result</h3>
 <p>Start analysis on a populated platform. Switch the same dashboard to a platform without ranked rows. The runner remains in view state and keeps its original scope, but the conditional top section contains the only Stop action, progress and summary. Switching back can restore them. If the original rows disappear, recovery depends on finding another populated selection.</p>
 <p><strong>Proposed change</strong> Render progress, Stop and the terminal receipt at the dashboard level while work or its receipt exists. Retain the submitted topic, platform and scope there. Keep only new work admission dependent on eligible rows.</p>
