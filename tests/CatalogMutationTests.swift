@@ -1140,7 +1140,7 @@ extension CatalogTests {
         let uniform = AnalyticsCore.deriveTopicCreators(from: cohort(Array(repeating: 10, count: 10)), postOutliers: [:], fallbackPlatform: .tiktok)
         try expect((small + uniform).allSatisfy { $0.creatorOutlier == nil }, "Insufficient and uniform cohorts should both have no winner")
         for lift in [2.0, 10, 12] {
-            let signal = OutlierSignal(metric: "Likes", value: 10 * lift, peerMedian: 10, multiplier: lift, peerCount: 3, isRate: false)
+            let signal = OutlierSignal(metric: "Likes", lift: try require(BreakoutLift(count: Int128(10 * lift), lower: 10, upper: 10)), peerCount: 3, isRate: false)
             let creators = AnalyticsCore.deriveTopicCreators(from: cohort([100, 10, 10, 10]),
                 postOutliers: [key: PostOutlierSummary(signals: [signal])], fallbackPlatform: .tiktok)
             let leader = try require(creators.first)

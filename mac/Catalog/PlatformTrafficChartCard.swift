@@ -74,15 +74,11 @@ private enum TrafficSeries: String, CaseIterable {
     case longForm = "YouTube Long-Form"
 
     init(video: Video, normalizedTerm: String?) {
-        guard video.platform == .youtube else { self = .tiktok; return }
-        // A post may be ranked in both windows. Count it once, using metadata to break ambiguity.
-        let memberships = video.windowMemberships.filter {
-            $0.window.platform == .youtube && AnalyticsCore.normalizedTerm($0.term) == normalizedTerm
+        switch video.summaryWindow(normalizedTerm: normalizedTerm) {
+        case .tiktok: self = .tiktok
+        case .youtubeShorts: self = .shorts
+        case .youtubeLong: self = .longForm
         }
-        let active = memberships.filter { $0.status != .dropped }
-        let windows = Set((active.isEmpty ? memberships : active).map(\.window))
-        let window = windows.count == 1 ? windows.first : video.rankingWindow
-        self = window == .youtubeShorts ? .shorts : .longForm
     }
 
     var platform: Platform { self == .tiktok ? .tiktok : .youtube }

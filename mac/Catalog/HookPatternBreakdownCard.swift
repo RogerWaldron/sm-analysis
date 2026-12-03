@@ -28,9 +28,15 @@ enum HookTitlePattern: String, CaseIterable, Identifiable, Sendable {
 struct HookPatternBucket: Identifiable {
     let pattern: HookTitlePattern
     let videos: [Video]
-    let medianViews: Double?
+    let reach: ViewMedian?
+    var medianViews: Double? { reach?.value }
     let withViewsCount: Int
-    let multiplierVsSlice: Double?
+    let sliceMedian: ViewMedian?
+    var multiplierVsSlice: Double? { sliceMedian.flatMap { reach?.multiple(of: $0) } }
+    var isOutperformer: Bool {
+        guard let reach, let sliceMedian else { return false }
+        return reach.reaches(3, over: 2, of: sliceMedian)
+    }
     let topVideo: Video?
 
     var id: String { pattern.id }
@@ -166,7 +172,7 @@ enum HookPatternClassifier {
 
 struct HookPatternSample {
     private let ranked: [Video]
-    private let sliceMedian: Double?
+    private let sliceMedian: ViewMedian?
     let input: HookPatternInput
 
     init(videos: [Video], label: String) {
@@ -176,7 +182,7 @@ struct HookPatternSample {
             return left == right ? lhs.postKey.description < rhs.postKey.description : left > right
         }
         ranked = Array(sorted.prefix(25))
-        sliceMedian = AnalyticsCore.median(videos.compactMap(\.views))
+        sliceMedian = ViewMedian(ordered: sorted.compactMap(\.views))
         input = HookPatternInput(format: label, videos: ranked.prefix(20).map { video in
             HookPatternInput.Entry(postId: video.postKey.description, title: String(video.name.prefix(140)),
                                    hook: String(HookPatternClassifier.hookHint(video).prefix(140)),
@@ -189,34 +195,33 @@ struct HookPatternSample {
             assignments[$0.postKey.description] ?? HookPatternClassifier.classifyDeterministic($0)
         }.map { pattern, group in
             let views = group.compactMap(\.views)
-            let median = AnalyticsCore.median(views)
-            let multiplier = sliceMedian.flatMap { base in base > 0 ? median.map { $0 / base } : nil }
-            return HookPatternBucket(pattern: pattern, videos: group, medianViews: median, withViewsCount: views.count,
-                                     multiplierVsSlice: multiplier, topVideo: views.isEmpty ? nil : group.first)
+            // Grouping preserves the descending view order of ranked.
+            return HookPatternBucket(pattern: pattern, videos: group, reach: ViewMedian(ordered: views),
+                                     withViewsCount: views.count, sliceMedian: sliceMedian,
+                                     topVideo: views.isEmpty ? nil : group.first)
         }.sorted { lhs, rhs in
-            let left = lhs.medianViews ?? -1
-            let right = rhs.medianViews ?? -1
-            if left != right { return left > right }
+            if lhs.reach != rhs.reach { return AnalyticsCore.descending(lhs.reach, rhs.reach, tie: false) }
             if lhs.videos.count != rhs.videos.count { return lhs.videos.count > rhs.videos.count }
             return lhs.pattern.rawValue < rhs.pattern.rawValue
         }
     }
 
     static func takeaway(buckets: [HookPatternBucket], label: String) -> String? {
-        let scored = buckets.compactMap { bucket in bucket.medianViews.map { (bucket: bucket, median: $0) } }
+        let scored = buckets.compactMap { bucket in bucket.reach.map { (bucket: bucket, median: $0) } }
         guard scored.count >= 2, let best = scored.first else { return nil }
         let leaders = scored.prefix { $0.median == best.median }
         if leaders.count > 1 {
             let names = leaders.map { $0.bucket.pattern.rawValue }.joined(separator: ", ")
-            return "\(names) tie for highest median views (\(SwissNumber.compact(best.median))) in \(label)."
+            return "\(names) tie for highest median views (\(SwissNumber.compact(best.median.value))) in \(label)."
         }
         let others = scored.dropFirst()
         if let baseline = others.first(where: { $0.bucket.pattern == .howToTutorial }) ?? others.last,
-           baseline.median > 0, best.median / baseline.median >= 1.25 {
-            let ratio = (best.median / baseline.median).formatted(.number.precision(.fractionLength(1)))
-            return "\(best.bucket.pattern.rawValue) has \(ratio)× the median views of \(baseline.bucket.pattern.rawValue) in \(label) (\(SwissNumber.compact(best.median)) vs. \(SwissNumber.compact(baseline.median)))."
+           best.median.reaches(5, over: 4, of: baseline.median),
+           let multiple = best.median.multiple(of: baseline.median) {
+            let ratio = multiple.formatted(.number.precision(.fractionLength(1)))
+            return "\(best.bucket.pattern.rawValue) has \(ratio)× the median views of \(baseline.bucket.pattern.rawValue) in \(label) (\(SwissNumber.compact(best.median.value)) vs. \(SwissNumber.compact(baseline.median.value)))."
         }
-        return "\(best.bucket.pattern.rawValue) leads \(label) with \(SwissNumber.compact(best.median)) median views across \(best.bucket.withViewsCount) measured video(s)."
+        return "\(best.bucket.pattern.rawValue) leads \(label) with \(SwissNumber.compact(best.median.value)) median views across \(best.bucket.withViewsCount) measured video(s)."
     }
 }
 
@@ -273,7 +278,7 @@ struct HookPatternBreakdownCard: View {
     @State private var expandedPattern: HookTitlePattern?
 
     private func barColor(for bucket: HookPatternBucket, index: Int) -> Color {
-        if let mult = bucket.multiplierVsSlice, mult >= 1.5 {
+        if bucket.isOutperformer {
             return SwissColor.accent
         }
         return index == 0 ? SwissColor.ink : SwissColor.seriesSecondary
@@ -347,7 +352,7 @@ struct HookPatternBreakdownCard: View {
                                 if let mult = bucket.multiplierVsSlice {
                                     Text("\(mult.formatted(.number.precision(.fractionLength(1))))×")
                                         .font(SwissFont.kicker.monospacedDigit())
-                                        .foregroundStyle(mult >= 1.5 ? SwissColor.accent : SwissColor.inkSecondary)
+                                        .foregroundStyle(bucket.isOutperformer ? SwissColor.accent : SwissColor.inkSecondary)
                                 }
                                 Text("n=\(bucket.withViewsCount)")
                                     .font(SwissFont.kicker.monospacedDigit())
@@ -388,7 +393,7 @@ struct HookPatternBreakdownCard: View {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(activeBuckets.enumerated()), id: \.element.id) { idx, bucket in
                         let isExpanded = expandedPattern == bucket.pattern
-                        let isOutperformer = (bucket.multiplierVsSlice ?? 0) >= 1.5
+                        let isOutperformer = bucket.isOutperformer
                         VStack(alignment: .leading, spacing: 6) {
                             Button {
                                 withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {

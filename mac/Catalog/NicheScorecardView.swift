@@ -63,9 +63,7 @@ struct NicheScorecardView: View {
                 return l.opportunityScore != r.opportunityScore ? l.opportunityScore > r.opportunityScore : l.videoCount > r.videoCount
             }
         case .medianReach:
-            return built.sorted {
-                ($0.metrics(for: activeFormat).medianViews ?? -1) > ($1.metrics(for: activeFormat).medianViews ?? -1)
-            }
+            return NicheScorecardRow.byMedianReach(built, format: activeFormat)
         case .commercialIntent:
             return built.sorted {
                 let l = $0.metrics(for: activeFormat)

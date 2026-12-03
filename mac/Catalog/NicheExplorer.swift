@@ -886,10 +886,8 @@ struct NicheResultList {
         case .apiOrder: return filtered
         case .outlierScore:
             return filtered.sorted {
-                let lhs = outliers[$0.id]?.maxMultiplier ?? 0
-                let rhs = outliers[$1.id]?.maxMultiplier ?? 0
-                if lhs != rhs { return lhs > rhs }
-                return ($0.views ?? -1) > ($1.views ?? -1)
+                BreakoutLift.descending(outliers[$0.id]?.best?.lift, outliers[$1.id]?.best?.lift,
+                                        tie: ($0.views ?? -1) > ($1.views ?? -1))
             }
         case .punchAboveWeight:
             return filtered.sorted {

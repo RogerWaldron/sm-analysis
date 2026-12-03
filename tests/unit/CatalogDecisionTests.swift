@@ -54,7 +54,7 @@ extension CatalogTests {
         }
     }
 
-    private static func trafficMembership(_ term: String, _ window: RankingWindow, status: String = "top50",
+    static func trafficMembership(_ term: String, _ window: RankingWindow, status: String = "top50",
                                           account: String? = nil) -> [String: Any] {
         var fields: [String: Any] = ["term": term, "window": window.rawValue, "status": status,
                                      "currentRank": 4, "firstSeenAt": 10, "lastSeenAt": 20, "daysSeen": 2]
@@ -145,7 +145,7 @@ extension CatalogTests {
 }
 
 extension CatalogTests {
-    private static func explorerRows(_ posts: [Video], sort: NicheLocalSort, library: Library = Library()) -> [NichePost] {
+    static func explorerRows(_ posts: [Video], sort: NicheLocalSort, library: Library = Library()) -> [NichePost] {
         let now = Date(timeIntervalSince1970: 2000)
         let rows = posts.map { NichePost.catalogResult($0, term: "Tea", window: .tiktok, scope: .anonymous) }
         let response = NicheSearchResponse(query: "Tea", posts: rows, totalIndexed: rows.count, fetchedAt: now)

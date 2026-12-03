@@ -1294,3 +1294,20 @@ The [review](../audits/functional-programming/review.md#catalog-decisions-at-35e
 Run the native catalog suite, playlist probe, Rust integration and unit tests and app build. Check the signature, bundled helpers, final diff and records.
 
 Completed on the working tree over 35eefe0. All eight repairs, regression cases and build checks passed. The linked audit records original behavior, the hosted evaluation counts, the independent fraction comparisons and verification limits.
+
+## Catalog analysis and export at df65970
+
+The [review](../audits/functional-programming/review.md#catalog-analysis-and-export-at-df65970) records the original evidence. Apply these repairs together so downstream decisions share the same values.
+
+| Finding | Repair and verification |
+| --- | --- |
+| FP-813 | Extract the topic format rule on projected Video. Group once in the scorecard. Check competing terms, sessions, active and dropped evidence, ambiguous formats, breakout cohorts, navigation and exported counts. |
+| FP-814 | Represent a measured view median in integer half units. Use it for channel, topic and table ordering and serialize exact decimal text. Check odd, even, equivalent, zero, missing and largest counts, both input orders and CSV. |
+| FP-815 | Use the same median for hook ties and compare the two rational thresholds exactly. Check either side, equality, absent measurements and zero. |
+| FP-816 | Retain the candidate and central peer evidence for count and paired-rate lift. Reuse bounded wide products. Check exact and adjacent comparisons against independent fractions, ties and consumer ordering for dashboard, creators and both Explorers. |
+| FP-817 | Keep quantile offsets in range and evaluate each required endpoint once. Exercise virtual large spans, clamping, nonfinite fractions, exact indices, interpolation and callback counts. |
+| FP-818 | Reuse descending measurements in the full hook slice and ordered groups. Compare against independent full and prefix examples through assignment changes and inspect remaining sorts. |
+
+Update the value registry. Run the catalog suite, playlist and Rust checks, build and verify the app and bundled helpers, then review the diff and record results and limits.
+
+Completed on the working tree over df65970. All six findings are verified. The linked review records seven new regression cases, independent arithmetic and evaluation checks, the final native run, package verification and evidence limits.

@@ -173,7 +173,8 @@ struct FormatSliceMetrics: Equatable, Sendable {
     var topCreatorHandle: String? { concentration?.handle }
     var topCreatorShare: Double? { concentration?.share }
     let uniqueCreators: Int
-    let medianViews: Double?
+    let reach: ViewMedian?
+    var medianViews: Double? { reach?.value }
     let maxViews: Int?
     let opportunityScore: Int
 
@@ -213,33 +214,25 @@ struct NicheScorecardRow: Identifiable, Sendable {
         }
     }
 
-    func bestChannelLabel(for format: ScorecardFormatFilter) -> (name: String, median: Double)? {
-        let candidates: [(String, Double?)] = switch format {
-        case .tiktok:
-            [("TikTok", tiktokSlice.medianViews)]
-        case .ytShorts:
-            [("YT Shorts", ytShortsSlice.medianViews)]
-        case .ytLong:
-            [("YT Long-Form", ytLongSlice.medianViews)]
-        case .all:
-            [
-                ("TikTok", tiktokSlice.medianViews),
-                ("YT Shorts", ytShortsSlice.medianViews),
-                ("YT Long-Form", ytLongSlice.medianViews),
-            ]
-        }
-        return candidates
-            .compactMap { name, med in med.map { (name, $0) } }
-            .max { $0.1 < $1.1 }
+    func bestChannelLabel(for format: ScorecardFormatFilter) -> (name: String, reach: ViewMedian)? {
+        let channels: [ScorecardFormatFilter] = format == .all ? [.tiktok, .ytShorts, .ytLong] : [format]
+        return channels.compactMap { channel in
+            metrics(for: channel).reach.map { (name: channel.rawValue, reach: $0) }
+        }.max { $0.reach < $1.reach }
+    }
+
+    static func byMedianReach(_ rows: [Self], format: ScorecardFormatFilter) -> [Self] {
+        rows.sorted { AnalyticsCore.descending($0.metrics(for: format).reach, $1.metrics(for: format).reach, tie: false) }
     }
 
     static func highestMedianReach(in rows: [Self], format: ScorecardFormatFilter) -> (term: String, channel: String, median: Double)? {
-        rows.lazy.compactMap { row in
-            row.bestChannelLabel(for: format).map { (term: row.term, channel: $0.name, median: $0.median) }
+        let winner = rows.lazy.compactMap { row in
+            row.bestChannelLabel(for: format).map { (term: row.term, channel: $0.name, reach: $0.reach) }
         }.min {
-            if $0.median != $1.median { return $0.median > $1.median }
+            if $0.reach != $1.reach { return $0.reach > $1.reach }
             return AnalyticsCore.normalizedTerm($0.term) < AnalyticsCore.normalizedTerm($1.term)
         }
+        return winner.map { ($0.term, $0.channel, $0.reach.value) }
     }
 
     static func mostOpen(in rows: [Self], format: ScorecardFormatFilter) -> Self? {
@@ -276,7 +269,7 @@ struct DerivedTopicCreator: Identifiable, Sendable {
     var bestOutlierSignal: OutlierSignal? {
         guard let post = bestVideoOutlier?.best else { return creatorOutlier?.best }
         guard let creator = creatorOutlier?.best else { return post }
-        return creator.multiplier > post.multiplier ? creator : post
+        return creator.lift > post.lift ? creator : post
     }
     var bestOutlierMultiplier: Double {
         bestOutlierSignal?.multiplier ?? 0
@@ -357,15 +350,15 @@ enum AnalyticsCore {
     static func computeFormatSlice(
         videos: [Video],
         outlierCount: Int,
-        medianOverride: Double? = nil
+        medianOverride: ViewMedian? = nil
     ) -> FormatSliceMetrics {
         let adCount = videos.filter(\.isLikelyAd).count
         let adPercent = videos.isEmpty ? nil : Double(adCount) / Double(videos.count)
 
         let concentration = CreatorConcentration.measured(in: videos)
         let measuredViews = videos.compactMap(\.views)
-        let med = medianOverride ?? median(measuredViews)
-        let bestMed = med ?? 0
+        let med = medianOverride ?? ViewMedian(measuredViews)
+        let bestMed = med?.value ?? 0
         let reachScore = bestMed > 0 ? min(45.0, max(0.0, (log10(bestMed) - 2.0) * 11.25)) : 0.0
         let opennessScore = concentration.map { (1 - $0.share) * 25 } ?? 10
         let breakoutRate = videos.isEmpty ? 0.0 : Double(outlierCount) / Double(videos.count)
@@ -380,7 +373,7 @@ enum AnalyticsCore {
             adPercent: adPercent,
             concentration: concentration,
             uniqueCreators: Set(videos.lazy.filter { !$0.handle.isPlaceholder }.map(\.creatorId)).count,
-            medianViews: med,
+            reach: med,
             maxViews: measuredViews.max(),
             opportunityScore: score
         )
@@ -400,27 +393,17 @@ enum AnalyticsCore {
     ) -> NicheScorecardRow {
         let q = normalizedTerm(term)
         let videos = scopedVideos.filter { $0.matchesTerm(term, in: scope) }
-        let tiktok = videos.filter { $0.platform == .tiktok }
-        let ytShorts = videos.filter { $0.platform == .youtube && $0.isYouTubeShort }
-        let ytLong = videos.filter { $0.platform == .youtube && !$0.isYouTubeShort }
-
-        let ttOutliers = CohortOutlierDetector.detect(in: tiktok.map {
-            OutlierMetricItem(id: $0.postKey, video: $0)
-        }).count
-        let ytShortOutliers = CohortOutlierDetector.detect(in: ytShorts.map {
-            OutlierMetricItem(id: $0.postKey, video: $0)
-        }).count
-        let ytLongOutliers = CohortOutlierDetector.detect(in: ytLong.map {
-            OutlierMetricItem(id: $0.postKey, video: $0)
-        }).count
-
-        let ttSlice = computeFormatSlice(videos: tiktok, outlierCount: ttOutliers)
-        let ytShortSlice = computeFormatSlice(videos: ytShorts, outlierCount: ytShortOutliers)
-        let ytLongSlice = computeFormatSlice(videos: ytLong, outlierCount: ytLongOutliers)
-        let bestAllMed = [ttSlice.medianViews, ytShortSlice.medianViews, ytLongSlice.medianViews].compactMap { $0 }.max()
+        let groups = Dictionary(grouping: videos) { $0.summaryWindow(normalizedTerm: q) }
+        func slice(_ window: RankingWindow) -> FormatSliceMetrics {
+            let posts = groups[window, default: []]
+            let outliers = CohortOutlierDetector.detect(in: posts.map { OutlierMetricItem(id: $0.postKey, video: $0) })
+            return computeFormatSlice(videos: posts, outlierCount: outliers.count)
+        }
+        let ttSlice = slice(.tiktok), ytShortSlice = slice(.youtubeShorts), ytLongSlice = slice(.youtubeLong)
+        let bestAllMed = [ttSlice.reach, ytShortSlice.reach, ytLongSlice.reach].compactMap { $0 }.max()
         let allSlice = computeFormatSlice(
             videos: videos,
-            outlierCount: ttOutliers + ytShortOutliers + ytLongOutliers,
+            outlierCount: ttSlice.outlierCount + ytShortSlice.outlierCount + ytLongSlice.outlierCount,
             medianOverride: bestAllMed
         )
 
@@ -471,10 +454,8 @@ enum AnalyticsCore {
                 postOutliers[item.postKey].map { (key: item.postKey, summary: $0) }
             }
             let bestPost = matchingOutliers.min {
-                if $0.summary.maxMultiplier != $1.summary.maxMultiplier {
-                    return $0.summary.maxMultiplier > $1.summary.maxMultiplier
-                }
-                return ($0.key.platform.rawValue, $0.key.postId) < ($1.key.platform.rawValue, $1.key.postId)
+                BreakoutLift.descending($0.summary.best?.lift, $1.summary.best?.lift,
+                    tie: ($0.key.platform.rawValue, $0.key.postId) < ($1.key.platform.rawValue, $1.key.postId))
             }
             return DerivedTopicCreator(
                 platform: platform,
@@ -489,10 +470,7 @@ enum AnalyticsCore {
             )
         }
 
-        return derived.sorted { lhs, rhs in
-            if lhs.bestOutlierMultiplier != rhs.bestOutlierMultiplier {
-                return lhs.bestOutlierMultiplier > rhs.bestOutlierMultiplier
-            }
+        func breaksTie(_ lhs: DerivedTopicCreator, _ rhs: DerivedTopicCreator) -> Bool {
             if lhs.totalViews != rhs.totalViews {
                 return (lhs.totalViews ?? -1) > (rhs.totalViews ?? -1)
             }
@@ -501,16 +479,31 @@ enum AnalyticsCore {
             }
             return lhs.handle < rhs.handle
         }
+        return derived.sorted {
+            BreakoutLift.descending($0.bestOutlierSignal?.lift, $1.bestOutlierSignal?.lift, tie: breaksTie($0, $1))
+        }
     }
 
-    /// Total linear-interpolated quantile over an ascending indexable sequence.
+    /// Linearly interpolate finite measurements. Clamp outside [0, 1]. NaN has no position.
     static func quantile(count: Int, fraction: Double, valueAt: (Int) -> Double) -> Double? {
-        guard count > 0 else { return nil }
-        let clamped = min(1.0, max(0.0, fraction))
-        let index = Double(count - 1) * clamped
-        let lower = valueAt(Int(floor(index)))
-        let upper = valueAt(Int(ceil(index)))
-        return lower + (upper - lower) * (index - floor(index))
+        guard count > 0, !fraction.isNaN else { return nil }
+        if count == 1 || fraction <= 0 { return valueAt(0) }
+        if fraction >= 1 { return valueAt(count - 1) }
+
+        // Multiply the integer span by the 53-bit significand before rounding.
+        // Swift's nonmasking right shift yields zero for shifts beyond the word width.
+        let bits = Double.significandBitCount
+        let shift = bits - fraction.exponent
+        let significand = UInt128(fraction.significand * Double(UInt64(1) << bits))
+        let position = UInt128(count - 1) * significand
+        let index = position >> shift
+        let remainder = position - (index << shift)
+        let lower = valueAt(Int(index))
+        guard remainder != 0 else { return lower }
+        let upper = valueAt(Int(index) + 1)
+        let weight = Double(sign: .plus, exponent: -shift, significand: Double(remainder))
+        if lower.sign != upper.sign { return lower * (1 - weight) + upper * weight }
+        return lower + (upper - lower) * weight
     }
 
     static func median(_ values: [Double], includingZero: Bool = false) -> Double? {
@@ -519,7 +512,7 @@ enum AnalyticsCore {
     }
 
     static func median(_ values: [Int]) -> Double? {
-        median(values.map(Double.init), includingZero: true)
+        ViewMedian(values)?.value
     }
 
     static func video(_ video: Video, matchesTerm term: String, includeHandle: Bool = false) -> Bool {

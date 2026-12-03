@@ -1,6 +1,6 @@
 # Value object registry
 
-This registry records validated values examined in the functional programming audit. The entries cover playlist links, YouTube channel destinations, catalog observation scopes, refresh intervals, creator concentration, engagement measurements, view changes, breakout rates and views per follower. A covered entry has passing construction and reconstruction checks through its consumer. The TikTok listing response and database playlist row carry fields derived from the playlist link.
+This registry records validated values examined in the functional programming audit. A covered entry has passing construction and reconstruction checks through its consumer. The TikTok listing response and database playlist row carry fields derived from the playlist link.
 
 | ID | Value | Status |
 | --- | --- | --- |
@@ -13,6 +13,8 @@ This registry records validated values examined in the functional programming au
 | VO-CATALOG-005 | [ViewMomentum](../../mac/Catalog/DomainTypes.swift#L383) | Covered |
 | VO-CATALOG-006 | [BreakoutRate](../../mac/Catalog/BreakoutRate.swift) | Covered |
 | VO-CATALOG-007 | [ViewsPerFollower](../../mac/Catalog/DomainTypes.swift#L284) | Covered |
+| VO-CATALOG-008 | [ViewMedian](../../mac/Catalog/ViewMedian.swift) | Covered |
+| VO-CATALOG-009 | [BreakoutLift](../../mac/Catalog/BreakoutLift.swift) | Covered |
 
 ## VO-PLAYLIST-001 · PlaylistLink
 
@@ -85,3 +87,15 @@ The same paired ratio now orders like rates in the two Explorers. An organic hit
 The library combines nonnegative post views with a positive audience count for the same platform and handle. A missing count, placeholder owner or zero denominator supplies no ratio. Measured zero views give a real ratio of zero. The dashboard uses the selected source for estimates. Tracked account counts still take precedence.
 
 Equality and ordering compare fractions, so 10 views per two followers ties five views per one follower. The original follower count remains available for the label. Both cross products and the inclusive fivefold threshold fit in Int128 for every pair of nonnegative native counts. Dashboard, Explorer and pipeline ordering retain their own tie rules. Badges and the deterministic outreach draft use the exact threshold. Display and the optional model prompt receive rounded numeric values. The ratio is rebuilt from catalog evidence on each read and has no stored representation. [Ranking and outreach checks](../../tests/unit/CatalogDecisionTests.swift#L156)
+
+## VO-CATALOG-008 · ViewMedian
+
+The median of measured whole views is a multiple of half a view. The two middle counts sum to at most twice Int.max. For odd samples the same count contributes twice. Missing and negative counts are excluded, measured zero participates and an empty sample has no median. The hook sample already has valid counts in descending order, so its constructor can read the middle pair directly.
+
+Equality and ordering use the sum. A zero baseline has no multiplier. Hook comparisons use integer products, and scorecard CSV preserves whole and half units as decimal text. Charts, compact labels and continuous scoring receive a Double. Each calculation derives the value from the selected posts. [Scorecard and hook regressions](../../tests/unit/CatalogAnalysisTests.swift)
+
+## VO-CATALOG-009 · BreakoutLift
+
+A lift compares a candidate count or paired rate with the mean of the two middle peer measurements. The candidate and both peers must be nonnegative, the peers ordered and the upper peer positive. The detector repeats the middle measurement for odd peer counts. It applies its existing qualification rules before emitting a signal.
+
+Two lifts are equal when the ratios agree, including across different metrics. Exact cross products preserve ordering when displayed multipliers coincide. A true tie still uses the consumer's secondary ordering. This value is derived in memory. Labels and the Rising Feed composite score use its numeric approximation. [Lift comparisons and consumers](../../tests/unit/CatalogAnalysisTests.swift) · [Qualification checks](../../tests/unit/CreatorEvidenceTests.swift)

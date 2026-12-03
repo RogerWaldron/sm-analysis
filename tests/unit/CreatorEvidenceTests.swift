@@ -97,14 +97,14 @@ extension CatalogTests {
     static func testCreatorBreakoutOrder() throws {
         let a = try metricVideo("a", ["handle": "Alice"])
         let z = try metricVideo("z", ["handle": "alice"])
-        func signal(_ name: String, _ lift: Double) -> PostOutlierSummary {
-            PostOutlierSummary(signals: [OutlierSignal(metric: name, value: 10 * lift, peerMedian: 10,
-                                                       multiplier: lift, peerCount: 3, isRate: false)])
+        func signal(_ name: String, _ lift: Int128) throws -> PostOutlierSummary {
+            let evidence = try require(BreakoutLift(count: 10 * lift, lower: 10, upper: 10))
+            return PostOutlierSummary(signals: [OutlierSignal(metric: name, lift: evidence, peerCount: 3, isRate: false)])
         }
         for posts in [[a, z], [z, a]] {
-            for (lift, expected) in [(9.0, "Comments"), (10, "Comments"), (11, "Likes")] {
+            for (lift, expected) in [(Int128(9), "Comments"), (10, "Comments"), (11, "Likes")] {
                 let leaders = AnalyticsCore.deriveTopicCreators(from: posts.map(CreatorAggregationInput.init(video:)),
-                    postOutliers: [a.postKey: signal("Comments", 10), z.postKey: signal("Likes", lift)], fallbackPlatform: .tiktok)
+                    postOutliers: [a.postKey: try signal("Comments", 10), z.postKey: try signal("Likes", lift)], fallbackPlatform: .tiktok)
                 let leader = try require(leaders.first)
                 try expectEqual(leader.handle.rawValue, "Alice")
                 try expectEqual(leader.outlierVideoCount, 2)

@@ -869,6 +869,20 @@ struct Video: Decodable, Identifiable, Sendable {
         }
     }
 
+    /// Assign a scoped post once in cross-format summaries, even if it ranks in both windows.
+    func summaryWindow(normalizedTerm: String?) -> RankingWindow {
+        guard platform == .youtube, let normalizedTerm else { return rankingWindow }
+        var active = Set<RankingWindow>(), dropped = Set<RankingWindow>()
+        for entry in windowMemberships where entry.window.platform == .youtube
+            && AnalyticsCore.normalizedTerm(entry.term) == normalizedTerm {
+            if entry.status == .dropped { dropped.insert(entry.window) }
+            else { active.insert(entry.window) }
+        }
+        let windows = active.isEmpty ? dropped : active
+        if windows.count == 1, let window = windows.first { return window }
+        return rankingWindow
+    }
+
     var allObservedSessions: [SessionContext] {
         let seriesSessions = scopedMetrics.compactMap { $0.allAccounts ? nil : $0.session }
         return (observedSessions + [session] + seriesSessions + windowMemberships.map(\.session)).uniqued()

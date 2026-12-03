@@ -110,10 +110,8 @@ struct DashboardVideoSelection {
             }
         case .outlier:
             sorted = videos.sorted { lhs, rhs in
-                let lMult = map[lhs.id]?.maxMultiplier ?? 0
-                let rMult = map[rhs.id]?.maxMultiplier ?? 0
-                if lMult != rMult { return lMult > rMult }
-                return Video.byViewsThenKey(lhs, rhs)
+                BreakoutLift.descending(map[lhs.id]?.best?.lift, map[rhs.id]?.best?.lift,
+                                        tie: Video.byViewsThenKey(lhs, rhs))
             }
         case .rising:
             sorted = AnalyticsCore.rankedByMomentum(videos)

@@ -2,9 +2,10 @@ import Foundation
 
 struct OutlierSignal: Identifiable, Sendable {
     let metric: String
-    let value: Double
-    let peerMedian: Double
-    let multiplier: Double
+    let lift: BreakoutLift
+    var value: Double { lift.value }
+    var peerMedian: Double { lift.peerMedian }
+    var multiplier: Double { lift.multiplier }
     let peerCount: Int
     let isRate: Bool
 
@@ -91,7 +92,7 @@ enum CohortOutlierDetector {
         let counts: [(String, KeyPath<OutlierMetricItem<ID>, Int128?>)] = [
             ("Views", \.views), ("Likes", \.likes), ("Shares", \.shares), ("Comments", \.comments)
         ]
-        var allSignals = counts.flatMap { name, key in
+        var allSignals: [(id: ID, signal: OutlierSignal)] = counts.flatMap { name, key in
             evaluate(metric: name, isRate: false, entries: items.compactMap { item in
                 item[keyPath: key].flatMap { $0 >= 0 ? (item.id, $0) : nil }
             }, breakout: countBreakout)
@@ -103,8 +104,7 @@ enum CohortOutlierDetector {
         let grouped = Dictionary(grouping: allSignals, by: \.id)
         return grouped.mapValues { pairs in
             let sorted = pairs.map(\.signal).sorted { lhs, rhs in
-                if lhs.multiplier != rhs.multiplier { return lhs.multiplier > rhs.multiplier }
-                return lhs.metric < rhs.metric
+                BreakoutLift.descending(lhs.lift, rhs.lift, tie: lhs.metric < rhs.metric)
             }
             return PostOutlierSummary(signals: sorted)
         }
@@ -114,15 +114,14 @@ enum CohortOutlierDetector {
     /// computes leave-one-out quantiles in O(1) via index skipping.
     private static func evaluate<ID: Hashable & Sendable, Value: Comparable>(
         metric: String, isRate: Bool, entries: [(ID, Value)],
-        breakout: (Value, Int, (Int) -> Value) -> (value: Double, median: Double)?
+        breakout: (Value, Int, (Int) -> Value) -> BreakoutLift?
     ) -> [(id: ID, signal: OutlierSignal)] {
         guard entries.count >= minimumCohortSize else { return [] }
         let sorted = entries.sorted { $0.1 < $1.1 }
         let peerCount = sorted.count - 1
         return sorted.enumerated().compactMap { skip, candidate in
             guard let result = breakout(candidate.1, peerCount, { sorted[$0 < skip ? $0 : $0 + 1].1 }) else { return nil }
-            return (candidate.0, OutlierSignal(metric: metric, value: result.value, peerMedian: result.median,
-                multiplier: result.value / result.median, peerCount: peerCount, isRate: isRate))
+            return (candidate.0, OutlierSignal(metric: metric, lift: result, peerCount: peerCount, isRate: isRate))
         }
     }
 
@@ -132,7 +131,7 @@ enum CohortOutlierDetector {
         return ((span / 4) * quarter + remainder / 4, UInt128(remainder % 4))
     }
 
-    private static func rateBreakout(_ value: BreakoutRate, peerCount: Int, peerAt: (Int) -> BreakoutRate) -> (Double, Double)? {
+    private static func rateBreakout(_ value: BreakoutRate, peerCount: Int, peerAt: (Int) -> BreakoutRate) -> BreakoutLift? {
         let span = peerCount - 1
         let lower = peerAt(span / 2), upper = peerAt(peerCount / 2)
         guard upper.likes > 0, value > lower else { return nil }
@@ -148,10 +147,10 @@ enum CohortOutlierDetector {
         // 8 × candidate + 12 × Q1 > 20 × Q3, with no rounding at the fence.
         guard BreakoutRate.compare([(value, 8)] + weightedQuartile(1, factor: 3),
                                    weightedQuartile(3, factor: 5)) == .orderedDescending else { return nil }
-        return (value.value, (lower.value + upper.value) / 2)
+        return BreakoutLift(rate: value, lower: lower, upper: upper)
     }
 
-    private static func countBreakout(_ value: Int128, peerCount: Int, peerAt: (Int) -> Int128) -> (Double, Double)? {
+    private static func countBreakout(_ value: Int128, peerCount: Int, peerAt: (Int) -> Int128) -> BreakoutLift? {
         let span = peerCount - 1
         func fourTimesQuartile(_ quarter: Int) -> WeightedCount {
             let (lower, weight) = quartile(quarter, span: span)
@@ -165,8 +164,7 @@ enum CohortOutlierDetector {
         // candidate >= 9/5 median, and candidate > (5 Q3 - 3 Q1) / 2.
         guard median4 > WeightedCount(0), candidate * (4 * lift.denominator) >= median4 * lift.numerator,
               candidate * 8 + fourTimesQuartile(1) * 3 > fourTimesQuartile(3) * 5 else { return nil }
-        let median = (Double(peerAt(span / 2)) + Double(peerAt(peerCount / 2))) / 2
-        return (Double(value), median)
+        return BreakoutLift(count: value, lower: peerAt(span / 2), upper: peerAt(peerCount / 2))
     }
 
     // Counts fit in Int128, but quartile comparisons use up to 36 times a count.

@@ -3,7 +3,7 @@ import Foundation
 /// Compare paired likes and views exactly for ranking and threshold decisions.
 struct BreakoutRate: Comparable, Sendable {
     let likes: UInt128
-    private let views: UInt128
+    let views: UInt128
 
     static let organicHitThreshold = Self(perThousand: 30)
     static let lowEngagementThreshold = Self(perThousand: 5)
@@ -38,13 +38,24 @@ struct BreakoutRate: Comparable, Sendable {
     /// (candidate and two endpoints per quartile), independent of cohort size.
     static func compare(_ left: [(Self, UInt128)], _ right: [(Self, UInt128)]) -> ComparisonResult {
         let terms = left + right
-        func numerator(_ indices: Range<Int>) -> [UInt128] {
-            // Little-endian words. One factor per rate plus the weight and a spare carry word.
-            var sum = Array(repeating: UInt128.zero, count: terms.count + 2)
-            for index in indices {
-                var product = [terms[index].1]
-                for (i, term) in terms.enumerated() {
-                    let factor = i == index ? term.0.likes : term.0.views
+        let products = terms.indices.map { index in
+            [terms[index].1] + terms.indices.map { i in i == index ? terms[i].0.likes : terms[i].0.views }
+        }
+        return ExactProducts.compare(Array(products.prefix(left.count)), Array(products.dropFirst(left.count)))
+    }
+}
+
+/// Compare two sums of unsigned products without rounding. The rate fence and lift
+/// each have at most six factors per product, independent of cohort size.
+enum ExactProducts {
+    static func compare(_ left: [[UInt128]], _ right: [[UInt128]]) -> ComparisonResult {
+        // Little-endian words. Each factor needs at most one word, plus one for summation.
+        let width = max(left.map(\.count).max() ?? 0, right.map(\.count).max() ?? 0) + 1
+        func sum(_ terms: [[UInt128]]) -> [UInt128] {
+            var sum = Array(repeating: UInt128.zero, count: width)
+            for factors in terms {
+                var product: [UInt128] = [1]
+                for factor in factors {
                     var carry: UInt128 = 0
                     for j in product.indices {
                         let (high, low) = product[j].multipliedFullWidth(by: factor)
@@ -64,7 +75,7 @@ struct BreakoutRate: Comparable, Sendable {
             }
             return sum.reversed()
         }
-        let lhs = numerator(0..<left.count), rhs = numerator(left.count..<terms.count)
+        let lhs = sum(left), rhs = sum(right)
         if lhs == rhs { return .orderedSame }
         return lhs.lexicographicallyPrecedes(rhs) ? .orderedAscending : .orderedDescending
     }
