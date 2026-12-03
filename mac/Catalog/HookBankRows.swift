@@ -31,7 +31,7 @@ struct HookBankHook: Identifiable {
         let analysis = video.parsedDeconstruction
         let fields = [headline, video.name, video.handle.display, topic, brand, type, format, cta,
                       angle, analysis?.openingText.joined(separator: " ")]
-        return fields.compactMap { $0 }.joined(separator: " ").lowercased().contains(query)
+        return fields.contains { $0?.lowercased().contains(query) == true }
     }
 
     var teaserCopy: String? { video.hookCopy(includingCTA: true) }
@@ -70,7 +70,9 @@ struct HookBankRows {
             (typeKey == nil || row.type.map(AnalyticsCore.normalizedTerm) == typeKey) && row.matches(query)
         }.sorted { Video.byViewsThenKey($0.video, $1.video) }
         quotes = CatalogQuote.ranked(in: videos, topic: topic) { row in
-            query.isEmpty || row.comment.text.lowercased().contains(query) || row.video.handle.display.lowercased().contains(query)
+            query.isEmpty || row.comment.text.lowercased().contains(query)
+                || row.video.handle.display.lowercased().contains(query)
+                || row.topic?.lowercased().contains(query) == true
         }
         hooksHiddenByFilters = hooks.isEmpty && (!candidates.isEmpty ||
             (topic != nil && library.videos.contains { HookBankHook($0, topic: nil) != nil }))

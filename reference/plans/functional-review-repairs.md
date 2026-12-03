@@ -1442,3 +1442,23 @@ Run the native app and check targets, inspect signature and diff, and record res
 FP-878 also needs the batch runner to preserve the selected listing when resolving the latest attachment. Verify the submitted window and fresh movie metadata together, both with an existing attachment and after download.
 
 All ten repairs, FP-870 through FP-879, are verified on 254f193 plus the working changes. The expanded window test passed with both an existing attachment and a download. The app build, strict signature verification, playlist probe, 135 Rust integration tests, nine Rust unit tests, 575 Swift groups and whitespace checks passed. The audit records the individual outcomes and limits.
+
+## Hook pattern analysis at b6477f9
+
+The [audit](../audits/functional-programming/review.md#hook-pattern-analysis-at-b6477f9) records the original cases. Implement and verify the following before closing the pass.
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-880 | Share the continuous deadline with brief enhancement. Hold a model reply past expiry and cancellation, check retry ownership and verify both callers. |
+| FP-881 | Use observed captions and resolved hooks before bounding the prompt. Compare serialized values under topic changes, synthetic labels and padding. |
+| FP-882 | Show the number of model assignments among displayed posts. Check partial and full coverage, including failed refresh. |
+| FP-883 | Share copy acknowledgement, exact text matching and operation expiry. Exercise refusal, edited text and repeated writes. |
+| FP-884 | Offer access beyond the initial opportunity limits. Check both boundaries, ordering and narrow filters. |
+| FP-885 | Match individual hook fields and include the displayed quote topic. Exercise false cross-field hits and real OCR, topic and creator searches. |
+| FP-886 | Base empty guidance on scoped raw and processed counts and topic selection. Test absent, excluded, ignored and unmatched evidence. |
+| FP-887 | Admit only supported entries in the ranked prefix. Check empty requests make no call and excluded posts keep local classification. |
+| FP-888 | Index opportunity sources once for both actions. Verify first occurrence, missing media and platform separation. |
+
+Run the native app build, signature verification, playlist and catalog suites, and check the final diff and report links.
+
+FP-880 through FP-888 are verified on b6477f9 plus the working changes. The native app build, strict signature, playlist probe, 135 Rust integration tests, nine Rust unit tests and 582 Swift groups passed. The audit records the decision checks and limits of the injected effects.

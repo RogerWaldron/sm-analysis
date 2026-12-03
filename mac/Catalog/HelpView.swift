@@ -422,7 +422,7 @@ struct AnalyticsHelpView: View {
                 ) {
                     bullet("Instant Format-Specific Clustering", "Clusters the top 25 videos in the active platform/format and Recency slice into 6 concrete buckets: Mistake / Myth-Bust, Listicle / Numbered, How-To / Tutorial, POV / Relatable, Song / Challenge, and Demo / General.")
                     bullet("Median Views & Slice Multiplier", "Plots each pattern's median views as an aligned bar chart and compares it against the active slice median (e.g. 2.4× the median views of the whole slice) so you know which creative angle wins in TikTok vs. YouTube Shorts vs. YouTube Long-Form.")
-                    bullet("Expandable Examples & AI Refinement", "Click any pattern row to inspect its top example videos, or click Refine with AI to run on-device Apple Intelligence classification (10s timeout) over the top 20 titles.")
+                    bullet("Expandable Examples & AI Refinement", "Expand a pattern to see examples. Refine with AI uses titles, hook labels and hashtags from eligible videos in the top 20. The count shows how many displayed videos received a classification. If the request takes more than ten seconds, the chart keeps its previous results.")
                 }
             }
             .frame(maxWidth: 820, alignment: .leading)

@@ -51,3 +51,46 @@ enum DefaultAsyncDependencies {
         try await CatalogTool.run(arguments)
     }
 }
+
+enum ModelDeadline<Value: Sendable>: Sendable {
+    case completed(Value)
+    case expired
+    case interrupted
+    case cancelled
+
+    static func run(
+        for duration: Duration,
+        waitUntil: @escaping @Sendable (ContinuousClock.Instant) async throws -> Void,
+        operation: @escaping @Sendable () async -> Value
+    ) async -> Self {
+        guard !Task.isCancelled else { return .cancelled }
+        let deadline = ContinuousClock.now.advanced(by: duration)
+        // A task group would wait for a provider that ignores cancellation.
+        let (results, output) = AsyncStream<Self>.makeStream(bufferingPolicy: .bufferingOldest(1))
+        let timer = Task {
+            do {
+                try await waitUntil(deadline)
+                output.yield(.expired)
+            } catch {
+                if !Task.isCancelled { output.yield(.interrupted) }
+            }
+        }
+        let model = Task {
+            guard !Task.isCancelled else { return }
+            guard ContinuousClock.now < deadline else {
+                output.yield(.expired)
+                return
+            }
+            let value = await operation()
+            output.yield(ContinuousClock.now < deadline ? .completed(value) : .expired)
+        }
+        defer {
+            output.finish()
+            timer.cancel()
+            model.cancel()
+        }
+        var iterator = results.makeAsyncIterator()
+        guard let result = await iterator.next(), !Task.isCancelled else { return .cancelled }
+        return result
+    }
+}

@@ -342,7 +342,7 @@ struct SearchTermDashboardView: View {
     @State private var deconstructionRunner = BatchDeconstructionRunner()
     @State private var selectedOpportunityTab: OpportunityCategory = .frustration
     @State private var selectedMentionEntity: String? = nil
-    @State private var copiedOpportunityID: String? = nil
+    @State private var opportunityCopy = HookBankFeedback<HookBankCopyResult>()
     @State private var overflowHovered = false
     @State private var pendingDeletion: TopicDeletionRequest?
     @State private var inspectingPost: PostKey?
@@ -461,6 +461,7 @@ struct SearchTermDashboardView: View {
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         .background(SwissColor.canvas)
         .navigationTitle(term)
+        .expireCopyFeedback($opportunityCopy)
         .onAppear { selectTopicDefaults() }
         .onReceive(NotificationCenter.default.publisher(for: ResearchSessionStore.didChangeNotification)) { _ in
             if dashboardEntry == nil { selectTopicDefaults() }
@@ -1450,77 +1451,52 @@ struct SearchTermDashboardView: View {
                         .foregroundStyle(SwissColor.inkTertiary)
                         .padding(.vertical, 4)
                 } else {
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(results.matches.prefix(30)) { match in
-                            let barColor: Color = switch match.category {
-                            case .frustration: SwissColor.accent
-                            case .request: SwissColor.caution
-                            case .mention: SwissColor.positive
-                            }
-                            let isCopied = copiedOpportunityID == match.id
-
-                            HStack(alignment: .top, spacing: 12) {
-                                Rectangle()
-                                    .fill(barColor)
-                                    .frame(width: 2)
-
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text("“\(match.commentText)”")
-                                        .font(SwissFont.body)
-                                        .foregroundStyle(SwissColor.ink)
-                                        .textSelection(.enabled)
-
-                                    HStack(spacing: 8) {
-                                        SwissTag(match.matchedTrigger, tone: match.category == .frustration ? .accent : .neutral)
-                                        Button {
-                                            if let target = ranked.first(where: { $0.postKey == match.videoPostKey }) {
-                                                inspectingPost = target.postKey
-                                            }
-                                        } label: {
-                                            Text("@\(match.videoHandle) · \(match.videoTitle)")
-                                                .font(SwissFont.micro)
-                                                .foregroundStyle(SwissColor.inkSecondary)
-                                                .lineLimit(1)
-                                        }
-                                        .buttonStyle(SwissLinkButtonStyle())
-
-                                        if let likes = match.likes, likes > 0 {
-                                            Text("\(SwissNumber.compact(likes)) likes")
-                                                .font(SwissFont.microTabular)
-                                                .foregroundStyle(SwissColor.inkTertiary)
-                                        }
-                                    }
-                                }
-
-                                Spacer()
-
-                                Button {
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(match.commentText, forType: .string)
-                                    let id = match.id
-                                    withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
-                                        copiedOpportunityID = id
-                                    }
-                                    Task { @MainActor in
-                                        try? await Task.sleep(for: .milliseconds(1600))
-                                        if copiedOpportunityID == id {
-                                            withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
-                                                copiedOpportunityID = nil
-                                            }
-                                        }
-                                    }
-                                } label: {
-                                    Text(isCopied ? "Copied" : "Copy")
-                                        .frame(minWidth: 42)
-                                        .contentTransition(.opacity)
-                                }
-                                .buttonStyle(SwissOutlineButtonStyle(active: isCopied, compact: true))
-                            }
-                            .padding(.vertical, 8)
-                            .swissRowHover()
-                            .fixedSize(horizontal: false, vertical: true)
-                            SwissHairline()
+                    OpportunityRows(preview: .init(matches: results.matches, limit: 30)) { match in
+                        let barColor: Color = switch match.category {
+                        case .frustration: SwissColor.accent
+                        case .request: SwissColor.caution
+                        case .mention: SwissColor.positive
                         }
+
+                        HStack(alignment: .top, spacing: 12) {
+                            Rectangle()
+                                .fill(barColor)
+                                .frame(width: 2)
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("“\(match.commentText)”")
+                                    .font(SwissFont.body)
+                                    .foregroundStyle(SwissColor.ink)
+                                    .textSelection(.enabled)
+
+                                HStack(spacing: 8) {
+                                    SwissTag(match.matchedTrigger, tone: match.category == .frustration ? .accent : .neutral)
+                                    Button {
+                                        inspectingPost = match.videoPostKey
+                                    } label: {
+                                        Text("@\(match.videoHandle) · \(match.videoTitle)")
+                                            .font(SwissFont.micro)
+                                            .foregroundStyle(SwissColor.inkSecondary)
+                                            .lineLimit(1)
+                                    }
+                                    .buttonStyle(SwissLinkButtonStyle())
+
+                                    if let likes = match.likes, likes > 0 {
+                                        Text("\(SwissNumber.compact(likes)) likes")
+                                            .font(SwissFont.microTabular)
+                                            .foregroundStyle(SwissColor.inkTertiary)
+                                    }
+                                }
+                            }
+
+                            Spacer()
+
+                            EvidenceCopyButton(text: match.commentText, target: .opportunity(match.id), feedback: $opportunityCopy)
+                        }
+                        .padding(.vertical, 8)
+                        .swissRowHover()
+                        .fixedSize(horizontal: false, vertical: true)
+                        SwissHairline()
                     }
                 }
             }

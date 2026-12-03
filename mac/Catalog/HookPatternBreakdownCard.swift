@@ -83,18 +83,13 @@ struct HookPatternInput: Hashable, Encodable, Sendable {
 }
 
 enum HookPatternClassifier {
-    static func hookHint(_ video: Video) -> String {
-        let manual = video.hookType?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return manual.isEmpty ? (video.parsedDeconstruction?.hookType ?? "") : manual
-    }
-
     static func classifyDeterministic(_ video: Video) -> HookTitlePattern {
         func words(_ field: String) -> String {
             let plain = field.lowercased().filter { $0 != "'" && $0 != "’" }
             return " " + plain.split { !$0.isLetter && !$0.isNumber }.joined(separator: " ") + " "
         }
-        let hint = words(hookHint(video))
-        let text = ([words(video.title ?? ""), hint] + video.hashtags.map(words)).joined(separator: "\n")
+        let hint = words(video.resolvedHookType ?? "")
+        let text = ([words(video.postKey.observedCaption(video.title) ?? ""), hint] + video.hashtags.map(words)).joined(separator: "\n")
         func contains(_ phrases: [String]) -> Bool {
             phrases.contains { text.contains(" \($0) ") }
         }
@@ -134,39 +129,38 @@ enum HookPatternClassifier {
         return .demoOther
     }
 
-    static func refineWithAI(input: HookPatternInput) async -> [String: HookTitlePattern]? {
-        let model = SystemLanguageModel.default
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        guard case .available = model.availability, !input.videos.isEmpty,
-              let data = try? encoder.encode(input) else { return nil }
-        let prompt = String(decoding: data, as: UTF8.self)
-        let instructions = "Assign each supplied postId one hook pattern from the six allowed labels using its title, hook and hashtags."
-        do {
-            let result = try await withThrowingTaskGroup(of: [String: HookTitlePattern]?.self) { group -> [String: HookTitlePattern]? in
-                group.addTask {
-                    let session = LanguageModelSession(model: model, instructions: instructions)
-                    #if compiler(>=6.4)
-                    let options = GenerationOptions(samplingMode: .greedy)
-                    #else
-                    let options = GenerationOptions(sampling: .greedy)
-                    #endif
-                    let res = try await session.respond(to: prompt, generating: GeneratedPatternBatch.self, options: options)
-                    let accepted = input.accepted(res.content.assignments.map { ($0.postId, $0.pattern) })
-                    return accepted.isEmpty ? nil : accepted
-                }
-                group.addTask {
-                    try await Task.sleep(for: .seconds(10))
-                    return nil
-                }
-                let first = try await group.next() ?? nil
-                group.cancelAll()
-                return first
+    static func refineWithAI(
+        input: HookPatternInput,
+        generate: @escaping @Sendable (String) async throws -> [(postId: String, pattern: String)] = generateAssignments,
+        waitUntil: @escaping @Sendable (ContinuousClock.Instant) async throws -> Void = { try await Task.sleep(until: $0, clock: .continuous) }
+    ) async -> [String: HookTitlePattern]? {
+        guard !input.videos.isEmpty else { return nil }
+        let result = await ModelDeadline<[String: HookTitlePattern]>.run(for: .seconds(10), waitUntil: waitUntil) {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            do {
+                let prompt = String(decoding: try encoder.encode(input), as: UTF8.self)
+                return input.accepted(try await generate(prompt))
+            } catch {
+                return [:]
             }
-            return result
-        } catch {
-            return nil
         }
+        guard case .completed(let assignments) = result, !assignments.isEmpty else { return nil }
+        return assignments
+    }
+
+    private static func generateAssignments(_ prompt: String) async throws -> [(postId: String, pattern: String)] {
+        let model = SystemLanguageModel.default
+        guard case .available = model.availability else { return [] }
+        let instructions = "Assign each supplied postId one hook pattern from the six allowed labels using its title, hook and hashtags."
+        let session = LanguageModelSession(model: model, instructions: instructions)
+        #if compiler(>=6.4)
+        let options = GenerationOptions(samplingMode: .greedy)
+        #else
+        let options = GenerationOptions(sampling: .greedy)
+        #endif
+        let response = try await session.respond(to: prompt, generating: GeneratedPatternBatch.self, options: options)
+        return response.content.assignments.map { ($0.postId, $0.pattern) }
     }
 }
 
@@ -183,11 +177,19 @@ struct HookPatternSample {
         }
         ranked = Array(sorted.prefix(25))
         sliceMedian = ViewMedian(ordered: sorted.compactMap(\.views))
-        input = HookPatternInput(format: label, videos: ranked.prefix(20).map { video in
-            HookPatternInput.Entry(postId: video.postKey.description, title: String(video.name.prefix(140)),
-                                   hook: String(HookPatternClassifier.hookHint(video).prefix(140)),
-                                   hashtags: Array(video.hashtags.prefix(5)))
+        input = HookPatternInput(format: label, videos: ranked.prefix(20).compactMap { video in
+            let title = video.postKey.observedCaption(video.title) ?? ""
+            let hook = video.resolvedHookType ?? ""
+            let tags = Array(video.hashtags.lazy.compactMap(CreativeDeconstruction.nonblank).prefix(5))
+            guard !title.isEmpty || !hook.isEmpty || !tags.isEmpty else { return nil }
+            return HookPatternInput.Entry(postId: video.postKey.description, title: String(title.prefix(140)),
+                                          hook: String(hook.prefix(140)), hashtags: tags)
         })
+    }
+
+    func refinementLabel(assignments: [String: HookTitlePattern]) -> String {
+        guard !assignments.isEmpty else { return "Refine with AI" }
+        return "AI refined \(assignments.count) of \(ranked.count)"
     }
 
     func buckets(assignments: [String: HookTitlePattern]) -> [HookPatternBucket] {
@@ -250,7 +252,7 @@ enum HookPatternRefinement {
     }
 
     mutating func start(_ input: HookPatternInput) {
-        guard pending(for: input) == nil else { return }
+        guard !input.videos.isEmpty, pending(for: input) == nil else { return }
         self = .running(Request(input: input, previous: assignments(for: input)))
     }
 
@@ -309,16 +311,17 @@ struct HookPatternBreakdownCard: View {
                                 Text("Refining…")
                             }
                         } else {
-                            Text(assignments.isEmpty ? "Refine with AI" : "AI Refined")
+                            Text(sample.refinementLabel(assignments: assignments))
                         }
                     }
                     .buttonStyle(SwissOutlineButtonStyle(active: !assignments.isEmpty, compact: true))
-                    .disabled(request != nil)
-                    .help("Use on-device Apple Intelligence to refine hook/title bucket assignments for the top 20 videos")
+                    .disabled(request != nil || input.videos.isEmpty)
+                    .help(input.videos.isEmpty ? "No titles, hooks or hashtags in the top 20 videos."
+                          : "Refine up to 20 videos with Apple Intelligence. Other videos keep their local classifications.")
                 }
 
                 if case let .failed(owner, _) = refinement, owner == input {
-                    Text(assignments.isEmpty ? "AI refinement didn’t complete. Showing title-based patterns." : "AI refinement didn’t complete. Showing the previous refinement.")
+                    Text(assignments.isEmpty ? "AI refinement didn’t complete. Showing local patterns." : "AI refinement didn’t complete. Showing the previous refinement.")
                         .font(SwissFont.micro)
                         .foregroundStyle(SwissColor.inkSecondary)
                 }

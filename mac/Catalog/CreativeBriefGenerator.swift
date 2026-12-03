@@ -326,41 +326,23 @@ enum CreativeBriefGenerator {
     ) async -> BriefEnhancement {
         guard !Task.isCancelled else { return .cancelled }
         guard !base.references.isEmpty else { return .retained("No references available for enhancement.") }
-        let deadline = ContinuousClock.now.advanced(by: .seconds(12))
-        let expired = BriefEnhancement.retained("Apple Intelligence timed out after 12s — showing structured brief.")
-        // A task group would wait for a cancelled model request before returning the timeout.
-        let (results, output) = AsyncStream<BriefEnhancement>.makeStream(bufferingPolicy: .bufferingOldest(1))
-        let timer = Task {
+        let result = await ModelDeadline<BriefEnhancement>.run(for: .seconds(12), waitUntil: waitUntil) {
             do {
-                try await waitUntil(deadline)
-                output.yield(expired)
-            } catch {
-                if !Task.isCancelled { output.yield(.retained("Enhancement interrupted — showing structured brief.")) }
-            }
-        }
-        let model = Task {
-            guard !Task.isCancelled else { return }
-            let result: BriefEnhancement
-            do {
-                if let content = try await generate(base) {
-                    result = content.checked(for: base).map(BriefEnhancement.enhanced)
-                        ?? .retained("Apple Intelligence returned an incomplete brief — showing structured brief.")
-                } else {
-                    result = .retained("Apple Intelligence unavailable on this Mac — showing structured brief.")
+                guard let content = try await generate(base) else {
+                    return .retained("Apple Intelligence unavailable on this Mac — showing structured brief.")
                 }
+                return content.checked(for: base).map(BriefEnhancement.enhanced)
+                    ?? .retained("Apple Intelligence returned an incomplete brief — showing structured brief.")
             } catch {
-                result = .retained("Apple Intelligence skipped (\(error.localizedDescription)) — showing structured brief.")
+                return .retained("Apple Intelligence skipped (\(error.localizedDescription)) — showing structured brief.")
             }
-            output.yield(ContinuousClock.now < deadline ? result : expired)
         }
-        defer {
-            output.finish()
-            timer.cancel()
-            model.cancel()
+        switch result {
+        case .completed(let value): return value
+        case .expired: return .retained("Apple Intelligence timed out after 12s — showing structured brief.")
+        case .interrupted: return .retained("Enhancement interrupted — showing structured brief.")
+        case .cancelled: return .cancelled
         }
-        var iterator = results.makeAsyncIterator()
-        guard let result = await iterator.next(), !Task.isCancelled else { return .cancelled }
-        return result
     }
 
     private static func generateContent(_ base: CreativeBrief) async throws -> GeneratedCreativeBrief? {
