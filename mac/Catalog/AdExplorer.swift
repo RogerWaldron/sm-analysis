@@ -737,7 +737,7 @@ private struct AdInspector: View {
                         adRow("Format", decon.creativeFormat)
                         adRow("CTA", decon.cta)
                         adRow("Angle", decon.marketingAngle)
-                        adRow("App reveal", decon.appRevealTiming)
+                        adRow("App timing", decon.appRevealTiming)
                         if !decon.onScreenHookText.isEmpty {
                             Text("0–3s OCR: \(decon.onScreenHookText.prefix(4).joined(separator: " · "))")
                                 .font(SwissFont.micro)

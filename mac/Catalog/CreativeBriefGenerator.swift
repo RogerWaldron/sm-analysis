@@ -27,6 +27,17 @@ struct BriefReferenceItem: Identifiable, Sendable {
 }
 
 extension BriefReferenceItem {
+    static let commentLimit = 4
+
+    static func commentSample(_ texts: some Sequence<String>) -> [String] {
+        var sample: [String] = []
+        for text in texts where CommentOpportunityAnalyzer.isProcessable(text) {
+            sample.append(text)
+            if sample.count == commentLimit { break }
+        }
+        return sample
+    }
+
     init(video: Video, outlierNote: String?) {
         self.init(key: video.postKey, handle: video.handle, title: video.name,
                   url: AnalyticsCore.postURL(for: video)?.absoluteString ?? "https://www.tiktok.com/@\(video.handle)/video/\(video.postId)",
@@ -47,7 +58,7 @@ extension BriefReferenceItem {
                   hookType: catalog?.resolvedHookType, rankingWindow: window,
                   creativeFormat: catalog?.resolvedMarketingFormat,
                   cta: catalog?.resolvedCTA,
-                  outlierNote: outlierNote, sampleComments: catalog?.usableComments.map(\.text) ?? [])
+                  outlierNote: outlierNote, sampleComments: Self.commentSample((catalog?.savedComments ?? []).lazy.map(\.text)))
     }
 }
 
@@ -122,6 +133,23 @@ struct CreativeBrief: Identifiable, Sendable {
         self.generatedByModel = generatedByModel
     }
 
+    var modelReferences: [BriefReferenceItem] {
+        var sample = Array(references.prefix(8))
+        if format == .mixed, sample.count < references.count {
+            let represented = Set(sample.map(\.rankingWindow))
+            if let missing = references.dropFirst(sample.count).first(where: { !represented.contains($0.rankingWindow) }) {
+                sample[sample.count - 1] = missing
+            }
+        }
+        return sample
+    }
+
+    var referenceSummary: String {
+        generatedByModel
+            ? "Enhanced with Apple Intelligence · \(modelReferences.count) of \(references.count) references supplied to the model"
+            : "Structured brief · \(references.count) reference(s)"
+    }
+
     var markdown: String {
         var lines: [String] = []
         lines.append("# \(title)")
@@ -168,9 +196,11 @@ struct CreativeBrief: Identifiable, Sendable {
         }
         lines.append("")
         lines.append("## Reference Videos")
+        let submitted = generatedByModel ? Set(modelReferences.map(\.id)) : []
         for ref in references {
             let stats = [
                 ref.rankingWindow.platform == .youtube ? ref.rankingWindow.displayName : nil,
+                submitted.contains(ref.id) ? "Supplied to model" : nil,
                 ref.creativeFormat,
                 ref.views.map { "\($0.formatted(.number.notation(.compactName))) views" },
                 ref.outlierNote,
@@ -182,7 +212,7 @@ struct CreativeBrief: Identifiable, Sendable {
 }
 
 @Generable
-private struct GeneratedCreativeBrief {
+struct GeneratedCreativeBrief {
     @Guide(description: "Short campaign brief title.")
     var title: String
     @Guide(description: "One-sentence target audience definition.")
@@ -197,6 +227,30 @@ private struct GeneratedCreativeBrief {
     var shotList: [String]
     @Guide(description: "Two to three concrete call-to-action lines tailored to the platform and format.")
     var ctaOptions: [String]
+}
+
+extension GeneratedCreativeBrief {
+    func checked(for base: CreativeBrief) -> CreativeBrief? {
+        let hooks = distinctLines(hookVariations, limit: 3)
+        let shots = distinctLines(shotList, limit: 6)
+        let calls = distinctLines(ctaOptions, limit: 3)
+        guard let title = CreativeDeconstruction.nonblank(title),
+              let audience = CreativeDeconstruction.nonblank(targetAudience),
+              let angle = CreativeDeconstruction.nonblank(coreAngle),
+              hooks.count == 3, shots.count >= (base.format == .longForm ? 5 : 4), calls.count >= 2 else { return nil }
+        let pain = distinctLines(painPointsAddressed, limit: 4)
+        return CreativeBrief(id: base.id, topic: base.topic, title: title, platform: base.platform,
+            format: base.format, targetAudience: audience, coreAngle: angle,
+            painPointsAddressed: pain.isEmpty ? base.painPointsAddressed : pain,
+            hookVariations: hooks, shotList: shots, ctaOptions: calls, references: base.references,
+            opportunityContext: base.opportunityContext, generatedByModel: true)
+    }
+}
+
+enum BriefEnhancement: Sendable {
+    case enhanced(CreativeBrief)
+    case retained(String)
+    case cancelled
 }
 
 enum CreativeBriefGenerator {
@@ -229,19 +283,12 @@ enum CreativeBriefGenerator {
         opportunities: OpportunityAnalysisReport? = nil
     ) async -> CreativeBrief {
         let fallback = instantBrief(topic: topic, platform: platform, format: format, items: items, opportunities: opportunities)
-        let (enhanced, _) = await enhanceWithAI(base: fallback, timeoutSeconds: 12)
-        return enhanced ?? fallback
+        if case .enhanced(let brief) = await enhanceWithAI(base: fallback) { return brief }
+        return fallback
     }
 
     static func modelPrompt(for base: CreativeBrief) throws -> String {
-        var sample = Array(base.references.prefix(8))
-        if base.format == .mixed, sample.count < base.references.count {
-            let represented = Set(sample.map(\.rankingWindow))
-            if let missing = base.references.dropFirst(sample.count).first(where: { !represented.contains($0.rankingWindow) }) {
-                sample[sample.count - 1] = missing
-            }
-        }
-        let encodedItems = sample.map { item -> [String: Any] in
+        let encodedItems = base.modelReferences.map { item -> [String: Any] in
             [
                 "creator": "@\(item.handle)",
                 "title": String(item.title.prefix(160)),
@@ -252,7 +299,7 @@ enum CreativeBriefGenerator {
                 "format": item.creativeFormat ?? "",
                 "cta": item.cta ?? "",
                 "outlier": item.outlierNote ?? "",
-                "comments": Array(item.sampleComments.prefix(4).map { String($0.prefix(120)) }),
+                "comments": item.sampleComments.prefix(BriefReferenceItem.commentLimit).map { String($0.prefix(120)) },
             ]
         }
         var payload: [String: Any] = [
@@ -274,16 +321,51 @@ enum CreativeBriefGenerator {
 
     static func enhanceWithAI(
         base: CreativeBrief,
-        timeoutSeconds: Double = 12
-    ) async -> (brief: CreativeBrief?, note: String?) {
-        let model = SystemLanguageModel.default
-        guard case .available = model.availability else {
-            return (nil, "Apple Intelligence unavailable on this Mac — showing structured brief.")
+        generate: @escaping @Sendable (CreativeBrief) async throws -> GeneratedCreativeBrief? = generateContent,
+        waitUntil: @escaping @Sendable (ContinuousClock.Instant) async throws -> Void = { try await Task.sleep(until: $0, clock: .continuous) }
+    ) async -> BriefEnhancement {
+        guard !Task.isCancelled else { return .cancelled }
+        guard !base.references.isEmpty else { return .retained("No references available for enhancement.") }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(12))
+        let expired = BriefEnhancement.retained("Apple Intelligence timed out after 12s — showing structured brief.")
+        // A task group would wait for a cancelled model request before returning the timeout.
+        let (results, output) = AsyncStream<BriefEnhancement>.makeStream(bufferingPolicy: .bufferingOldest(1))
+        let timer = Task {
+            do {
+                try await waitUntil(deadline)
+                output.yield(expired)
+            } catch {
+                if !Task.isCancelled { output.yield(.retained("Enhancement interrupted — showing structured brief.")) }
+            }
         }
-        guard !base.references.isEmpty else {
-            return (nil, nil)
+        let model = Task {
+            guard !Task.isCancelled else { return }
+            let result: BriefEnhancement
+            do {
+                if let content = try await generate(base) {
+                    result = content.checked(for: base).map(BriefEnhancement.enhanced)
+                        ?? .retained("Apple Intelligence returned an incomplete brief — showing structured brief.")
+                } else {
+                    result = .retained("Apple Intelligence unavailable on this Mac — showing structured brief.")
+                }
+            } catch {
+                result = .retained("Apple Intelligence skipped (\(error.localizedDescription)) — showing structured brief.")
+            }
+            output.yield(ContinuousClock.now < deadline ? result : expired)
         }
+        defer {
+            output.finish()
+            timer.cancel()
+            model.cancel()
+        }
+        var iterator = results.makeAsyncIterator()
+        guard let result = await iterator.next(), !Task.isCancelled else { return .cancelled }
+        return result
+    }
 
+    private static func generateContent(_ base: CreativeBrief) async throws -> GeneratedCreativeBrief? {
+        let model = SystemLanguageModel.default
+        guard case .available = model.availability else { return nil }
         let formatGuidance: String = switch base.format {
         case .longForm:
             """
@@ -313,64 +395,14 @@ enum CreativeBriefGenerator {
             Ground every hook, outline beat, and CTA in the supplied reference items and user comments.
             """
 
-        guard let prompt = try? modelPrompt(for: base) else {
-            return (nil, "Could not serialize reference data.")
-        }
-        let topic = base.topic
-        let platform = base.platform
-        let format = base.format
-        let references = base.references
-        let opportunityContext = base.opportunityContext
-        let fallbackPainPoints = base.painPointsAddressed
-        let briefID = base.id
-
-        do {
-            let result: CreativeBrief? = try await withThrowingTaskGroup(of: CreativeBrief?.self) { group in
-                group.addTask {
-                    let session = LanguageModelSession(model: model, instructions: instructions)
-                    #if compiler(>=6.4)
-                    let options = GenerationOptions(samplingMode: .greedy)
-                    #else
-                    let options = GenerationOptions(sampling: .greedy)
-                    #endif
-                    let res = try await session.respond(
-                        to: prompt,
-                        generating: GeneratedCreativeBrief.self,
-                        options: options
-                    )
-                    let c = res.content
-                    return CreativeBrief(
-                        id: briefID,
-                        topic: topic,
-                        title: c.title,
-                        platform: platform,
-                        format: format,
-                        targetAudience: c.targetAudience,
-                        coreAngle: c.coreAngle,
-                        painPointsAddressed: c.painPointsAddressed.isEmpty ? fallbackPainPoints : c.painPointsAddressed,
-                        hookVariations: c.hookVariations,
-                        shotList: c.shotList,
-                        ctaOptions: c.ctaOptions,
-                        references: references,
-                        opportunityContext: opportunityContext,
-                        generatedByModel: true
-                    )
-                }
-                group.addTask {
-                    try await Task.sleep(for: .seconds(timeoutSeconds))
-                    return nil
-                }
-                let first = try await group.next() ?? nil
-                group.cancelAll()
-                return first
-            }
-            if let result {
-                return (result, nil)
-            }
-            return (nil, "Apple Intelligence timed out after \(Int(timeoutSeconds))s — showing structured brief.")
-        } catch {
-            return (nil, "Apple Intelligence skipped (\(error.localizedDescription)) — showing structured brief.")
-        }
+        let prompt = try modelPrompt(for: base)
+        let session = LanguageModelSession(model: model, instructions: instructions)
+        #if compiler(>=6.4)
+        let options = GenerationOptions(samplingMode: .greedy)
+        #else
+        let options = GenerationOptions(sampling: .greedy)
+        #endif
+        return try await session.respond(to: prompt, generating: GeneratedCreativeBrief.self, options: options).content
     }
 
     private static func deterministicFallback(
@@ -383,15 +415,15 @@ enum CreativeBriefGenerator {
         let cleanTopic = topic.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "App Campaign"
             : topic.trimmingCharacters(in: .whitespacesAndNewlines)
-        let topHooks = items.compactMap(\.hookType).filter { !$0.isEmpty }
-        let topCTAs = items.compactMap(\.cta).filter { !$0.isEmpty }
+        var firstHook: String? { items.lazy.compactMap(\.hookType).first { !$0.isEmpty } }
+        var firstCTA: String? { items.lazy.compactMap(\.cta).first { !$0.isEmpty } }
         let topRef = items.first
         let topViewsNote = topRef?.views.map { " (\($0.formatted(.number.notation(.compactName))) views)" } ?? ""
         let topHandleNote = topRef.map { "@\($0.handle)\(topViewsNote)" } ?? "top \(platform) creators"
         let topFrustration = opportunityContext?.frustrations.first
         let topRequest = opportunityContext?.requests.first
         let topCompetitor = opportunityContext?.mentions.first
-        let sampleComment = topFrustration ?? topRequest ?? items.flatMap(\.sampleComments).first
+        let sampleComment = topFrustration ?? topRequest ?? items.lazy.compactMap { $0.sampleComments.first }.first
 
         var painPoints: [String] = []
         if let f = topFrustration {
@@ -407,8 +439,8 @@ enum CreativeBriefGenerator {
         switch format {
         case .longForm:
             var ctas: [String] = []
-            if let observedCTA = topCTAs.first {
-                ctas.append("Proven reference CTA: \"\(observedCTA)\"")
+            if let observedCTA = firstCTA {
+                ctas.append("Reference CTA: \"\(observedCTA)\"")
             }
             ctas.append("Pinned comment + top line of description: direct link to try the workflow/app featured in the walkthrough.")
             ctas.append("End-screen bridge: point viewers to a follow-up deep-dive video so session watch time keeps compounding.")
@@ -479,8 +511,8 @@ enum CreativeBriefGenerator {
 
         case .shortForm:
             var ctas: [String] = []
-            if let observedCTA = topCTAs.first {
-                ctas.append("Proven reference CTA: \"\(observedCTA)\"")
+            if let observedCTA = firstCTA {
+                ctas.append("Reference CTA: \"\(observedCTA)\"")
             }
             ctas.append("Try it free today — link in bio.")
             ctas.append("Save this for later and comment \"\(cleanTopic.uppercased())\" for the link.")
@@ -501,7 +533,7 @@ enum CreativeBriefGenerator {
                         ?? "Social Proof / POV (0–3s): \"POV: You finally found an easier way to handle \(cleanTopic) in under 5 minutes a day.\"",
                 ],
                 shotList: [
-                    "0–3s: Visual + spoken hook\(topHooks.first.map { " (\($0))" } ?? "") with burned-in caption in the top third.",
+                    "0–3s: Visual + spoken hook\(firstHook.map { " (\($0))" } ?? "") with burned-in caption in the top third.",
                     "3–10s: Fast screen recording or creator POV showing the core \(cleanTopic) workflow in real time.",
                     sampleComment.map { "10–18s: Directly answer viewer objection/comment (e.g. \"\($0)\") with visual proof." }
                         ?? "10–18s: Address the top viewer objection (ease of use, speed, beginner-friendly flow) with visual proof.",
@@ -516,23 +548,76 @@ enum CreativeBriefGenerator {
     }
 }
 
-struct CreativeBriefSheet: View {
-    let initialBrief: CreativeBrief
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var brief: CreativeBrief
-    @State private var enhancing = false
-    @State private var statusNote: String?
-    @State private var copied = false
-    @State private var exportMessage: String?
-    @State private var exportFailed = false
+struct BriefDocument {
+    let markdown: String
+    let filename: String
+    private let version: String
 
-    init(brief: CreativeBrief) {
-        self.initialBrief = brief
-        self._brief = State(initialValue: brief)
+    init(_ brief: CreativeBrief) {
+        markdown = brief.markdown
+        version = brief.generatedByModel ? "enhanced" : "structured"
+        filename = brief.title.lowercased().replacingOccurrences(of: " ", with: "-")
+            .replacingOccurrences(of: "/", with: "-") + ".md"
     }
 
+    func export(pick: (String) -> URL?, write: (Data, URL) throws -> Void) -> BriefFeedback? {
+        guard let url = pick(filename) else { return nil }
+        do {
+            try write(Data(markdown.utf8), url)
+            return BriefFeedback(message: "Saved the \(version) brief to \(url.lastPathComponent)", failed: false)
+        } catch {
+            return BriefFeedback(message: "Export failed: \(error.localizedDescription)", failed: true)
+        }
+    }
+}
+
+struct BriefFeedback: Identifiable {
+    let id = UUID()
+    let message: String
+    let failed: Bool
+}
+
+struct BriefActions {
+    private(set) var copy: BriefFeedback?
+    var export: BriefFeedback?
+
+    mutating func copyDocument(_ document: BriefDocument, write: (String) -> Bool) {
+        let saved = write(document.markdown)
+        copy = BriefFeedback(message: saved ? "Copied" : "Could not copy the brief to the clipboard.", failed: !saved)
+    }
+
+    mutating func changedDocument() { copy = nil }
+
+    mutating func expireCopy(_ id: UUID) {
+        if copy?.id == id { copy = nil }
+    }
+
+    mutating func expireExport(_ id: UUID) {
+        if export?.id == id { export = nil }
+    }
+}
+
+struct CreativeBriefSheet: View {
+    let brief: CreativeBrief
+
     var body: some View {
+        BriefEditor(brief: brief).id(brief.id)
+    }
+}
+
+private struct BriefEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State var brief: CreativeBrief
+    @State private var enhancing = false
+    @State private var statusNote: String?
+    @State private var actions = BriefActions()
+
+    var body: some View {
+        let document = BriefDocument(brief)
+        let copied = actions.copy?.failed == false
+        let copyID = actions.copy?.id
+        let exportID = actions.export?.id
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -543,13 +628,11 @@ struct CreativeBriefSheet: View {
                     HStack(spacing: 6) {
                         if enhancing {
                             ProgressView().controlSize(.mini)
-                            Text("Enhancing with Apple Intelligence… · \(brief.references.count) reference(s)")
+                            Text("Enhancing with Apple Intelligence… · \(brief.modelReferences.count) of \(brief.references.count) references")
                                 .font(SwissFont.micro)
                                 .foregroundStyle(SwissColor.inkSecondary)
                         } else {
-                            Text(brief.generatedByModel
-                                ? "Enhanced with Apple Intelligence · \(brief.references.count) reference(s)"
-                                : "Structured brief · \(brief.references.count) reference(s)")
+                            Text(brief.referenceSummary)
                                 .font(SwissFont.micro)
                                 .foregroundStyle(SwissColor.inkSecondary)
                         }
@@ -564,16 +647,9 @@ struct CreativeBriefSheet: View {
                 Spacer()
                 HStack(spacing: 6) {
                     Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(brief.markdown, forType: .string)
-                        withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
-                            copied = true
-                        }
-                        Task { @MainActor in
-                            try? await Task.sleep(for: .milliseconds(1600))
-                            withAnimation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state) {
-                                copied = false
-                            }
+                        actions.copyDocument(document) { text in
+                            NSPasteboard.general.clearContents()
+                            return NSPasteboard.general.setString(text, forType: .string)
                         }
                     } label: {
                         Text(copied ? "Copied" : "Copy Markdown")
@@ -582,7 +658,7 @@ struct CreativeBriefSheet: View {
                     }
                     .buttonStyle(SwissOutlineButtonStyle(active: copied, compact: true))
 
-                    Button("Export .md") { exportMarkdown() }
+                    Button("Export .md") { exportMarkdown(document) }
                         .buttonStyle(SwissOutlineButtonStyle(compact: true))
 
                     Button("Done") { dismiss() }
@@ -591,17 +667,20 @@ struct CreativeBriefSheet: View {
                 }
             }
 
-            if let exportMessage {
-                Text(exportMessage)
+            if let copy = actions.copy, copy.failed {
+                Text(copy.message).font(SwissFont.micro).foregroundStyle(SwissColor.accent)
+            }
+            if let export = actions.export {
+                Text(export.message)
                     .font(SwissFont.micro)
-                    .foregroundStyle(exportFailed ? SwissColor.accent : SwissColor.positive)
+                    .foregroundStyle(export.failed ? SwissColor.accent : SwissColor.positive)
                     .transition(SwissMotion.transition(reduceMotion: reduceMotion))
             }
 
             SwissHairline(strong: true)
 
             ScrollView {
-                Text(brief.markdown)
+                Text(document.markdown)
                     .font(.system(size: 12, design: .monospaced))
                     .foregroundStyle(SwissColor.ink)
                     .textSelection(.enabled)
@@ -614,45 +693,48 @@ struct CreativeBriefSheet: View {
         .padding(22)
         .frame(minWidth: 540, idealWidth: 680, minHeight: 420, idealHeight: 560)
         .background(SwissColor.surface)
-        .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: exportMessage)
+        .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: exportID)
+        .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: copied)
         .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: statusNote)
         .animation(reduceMotion ? SwissMotion.reducedFade : SwissMotion.state, value: enhancing)
-        .task(id: initialBrief.id) {
+        .task {
             guard !brief.generatedByModel else { return }
             enhancing = true
-            let (enhanced, note) = await CreativeBriefGenerator.enhanceWithAI(base: brief, timeoutSeconds: 12)
+            let result = await CreativeBriefGenerator.enhanceWithAI(base: brief)
+            guard !Task.isCancelled else { return }
             enhancing = false
-            if let enhanced {
+            switch result {
+            case .enhanced(let enhanced):
+                actions.changedDocument()
                 brief = enhanced
                 statusNote = nil
-            } else {
+            case .retained(let note):
                 statusNote = note
+            case .cancelled:
+                break
             }
+        }
+        .task(id: copyID) {
+            guard let copyID, copied else { return }
+            do { try await Task.sleep(for: .milliseconds(1600)) } catch { return }
+            actions.expireCopy(copyID)
+        }
+        .task(id: exportID) {
+            guard let exportID, actions.export?.failed == false else { return }
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            actions.expireExport(exportID)
         }
     }
 
-    private func exportMarkdown() {
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [.plainText]
-        let slug = brief.title
-            .lowercased()
-            .replacingOccurrences(of: " ", with: "-")
-            .replacingOccurrences(of: "/", with: "-")
-        panel.nameFieldStringValue = "\(slug).md"
-        if panel.runModal() == .OK, let url = panel.url {
-            do {
-                try Data(brief.markdown.utf8).write(to: url, options: .atomic)
-                exportFailed = false
-                exportMessage = "Saved brief to \(url.lastPathComponent)"
-                let msg = exportMessage
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(3000))
-                    if exportMessage == msg { exportMessage = nil }
-                }
-            } catch {
-                exportFailed = true
-                exportMessage = "Export failed: \(error.localizedDescription)"
-            }
+    private func exportMarkdown(_ document: BriefDocument) {
+        let result = document.export { filename in
+            let panel = NSSavePanel()
+            panel.allowedContentTypes = [.plainText]
+            panel.nameFieldStringValue = filename
+            return panel.runModal() == .OK ? panel.url : nil
+        } write: { data, url in
+            try data.write(to: url, options: .atomic)
         }
+        if let result { actions.export = result }
     }
 }

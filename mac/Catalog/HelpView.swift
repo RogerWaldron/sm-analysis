@@ -248,7 +248,7 @@ struct HelpView: View {
                 ) {
                     bullet("Ad Velocity & Longevity", "Re-checking ads over time automatically computes Days active and Velocity (views/day), helping you separate evergreen winning spenders from short-lived tests.")
                     bullet("Competitor Brand & Format Tagging", "Tag any ad with Competitor brand / app, Creative format, Hook type, and CTA text in the Ad Inspector, then filter the grid by Brand or Format.")
-                    bullet("Swipe File Deconstruction (OCR + AI)", "For downloaded ads, click Deconstruct (OCR + AI) to extract 0–3s on-screen text with Vision OCR, transcribe spoken audio on-device, and classify hook, angle, app reveal timing, and CTA via Apple Intelligence—saved to both SQLite and lesson.json.")
+                    bullet("Swipe File Deconstruction (OCR + AI)", "For downloaded ads, click Deconstruct (OCR + AI) to read opening text, transcribe speech on device, and analyze the hook, angle, and call to action. New analyses report whether the word “app” appeared in text or speech during the first three seconds. Results are saved in the catalog and copied to the linked lesson when available.")
                     bullet("Comment Mining & VoC", "Click Mine VoC to scrape comments via Firecrawl Local and extract buyer Objections, Feature requests, and Verbatim hook phrases.")
                     bullet("Format-Aware Creative Briefs", "Click Generate Brief on any Dashboard, Niche Explorer, or Ad Explorer to open an instant Markdown brief (with YouTube Long-Form, Shorts, and Combined formats) enhanced on-device with Apple Intelligence and ready to copy or export as .md.")
                 }

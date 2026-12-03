@@ -680,31 +680,11 @@ enum CommentMiner {
     }
 }
 
-private func distinctLines(_ lines: some Sequence<String>, limit: Int) -> [String] {
-    var seen = Set<String>()
-    var result: [String] = []
-    for line in lines {
-        let value = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty, seen.insert(value).inserted else { continue }
-        result.append(value)
-        if result.count == limit { break }
-    }
-    return result
-}
-
 extension GeneratedVoCInsights {
     func checked(against sample: [String]) -> VoCInsights? {
-        func excerpt(_ candidate: String) -> String? {
-            let phrase = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !phrase.isEmpty else { return nil }
-            for comment in sample {
-                if let range = comment.firstRange(of: phrase) { return String(comment[range]) }
-            }
-            return nil
-        }
         let objections = distinctLines(self.objections, limit: 4)
         let requests = distinctLines(featureRequests, limit: 4)
-        let quotes = distinctLines(verbatimPhrases.lazy.compactMap(excerpt), limit: 5)
+        let quotes = distinctLines(verbatimPhrases.lazy.compactMap { sourceExcerpt($0, in: sample) }, limit: 5)
         guard !objections.isEmpty || !requests.isEmpty || !quotes.isEmpty else { return nil }
         return VoCInsights(objections: objections, featureRequests: requests, verbatimPhrases: quotes, generatedByModel: true)
     }

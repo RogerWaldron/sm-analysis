@@ -1419,3 +1419,26 @@ The [review](../audits/functional-programming/review.md#3-december-2026--functio
 Run the native checks, Rust unit tests, app build, signature and whitespace checks. Record verification and limits in the audit.
 
 FP-862 through FP-869 are verified on 442c7fd plus the working changes. Seven Swift groups and one Rust integration regression cover the eight findings. The full suite, separate Rust unit tests, app build, signature and whitespace checks passed. The review records the failed baseline ordering case, individual checks, tested sources and limits.
+
+## Creative analysis and briefs at 254f193
+
+The [audit](../audits/functional-programming/review.md#creative-analysis-and-briefs-at-254f193) records the original cases. Implement the following in Swift 6 and register the regressions in CatalogTests.
+
+| ID | Repair and verification |
+| --- | --- |
+| FP-870 | Return one enhancement outcome independently of provider shutdown. Cancel remaining work, reject cancelled publication and test expiry while withholding the reply, early success, errors and parent cancellation. |
+| FP-871 | Trim required fields and bound distinct options to the existing generation guidance. Check format minima, blanks, repeated entries, fallback pain points and retained identity. |
+| FP-872 | Use the actual clipboard result. Exercise success and refusal with the displayed Markdown. |
+| FP-873 | Scope transient feedback to each operation and capture one export snapshot. Exercise repeat actions, changed content, delayed expiry, picker cancellation and write failure. |
+| FP-874 | Stop after four eligible comments. Use first matches on demand. Count consumed inputs and check ordering, including a rejected prefix and excess tail. |
+| FP-875 | Accept quoted CTA evidence from one source or use local detection. Test invented and split claims, original Unicode bytes, fallback, manual precedence and downstream brief text. |
+| FP-876 | Derive the limited timing statement directly from timed opening evidence. Check both sides of three seconds and untimed mentions. |
+| FP-877 | Check required analysis fields before saving. Test incomplete responses and fallback alongside valid opening and metadata cases. |
+| FP-878 | Supply the result window and remove the blanket short-form premise. Check the actual model request across platform and window variants. |
+| FP-879 | Reuse the ordered prompt sample in the sheet and Markdown. Match counts and individual selected references to the submitted payload, retaining the full list. |
+
+Run the native app and check targets, inspect signature and diff, and record results and limits here and in the audit.
+
+FP-878 also needs the batch runner to preserve the selected listing when resolving the latest attachment. Verify the submitted window and fresh movie metadata together, both with an existing attachment and after download.
+
+All ten repairs, FP-870 through FP-879, are verified on 254f193 plus the working changes. The expanded window test passed with both an existing attachment and a download. The app build, strict signature verification, playlist probe, 135 Rust integration tests, nine Rust unit tests, 575 Swift groups and whitespace checks passed. The audit records the individual outcomes and limits.

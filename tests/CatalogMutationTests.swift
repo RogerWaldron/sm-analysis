@@ -2687,7 +2687,7 @@ extension CatalogTests {
         }
     }
 
-    static func testResultWindowProvenance() throws {
+    static func testResultWindowProvenance() async throws {
         let original = try catalogListing("short", window: .youtubeShorts, status: "top50", rank: 4)
         let library = Library(videos: [original])
         let shorts = library.windowPartition(forTerm: "coffee", window: .youtubeShorts, scope: .anonymous)
@@ -2701,6 +2701,10 @@ extension CatalogTests {
         try expectEqual(post.updating(likes: 3).resultWindow, .youtubeShorts)
         try expectEqual(BriefReferenceItem(video: listed, outlierNote: nil).rankingWindow, .youtubeShorts)
         try expectEqual(original.resultWindow, .youtubeLong)
+        try await checkBatchAnalysisWindow(listed)
+        try await checkAnalysisWindow(listed, expected: .youtubeShorts)
+        try await checkAnalysisWindow(original, expected: .youtubeLong)
+        try await checkAnalysisWindow(metricVideo("clip", [:]), expected: .tiktok)
     }
 
     static func testBriefCandidateWindows() throws {

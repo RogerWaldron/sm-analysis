@@ -59,7 +59,7 @@ extension Video {
 }
 
 @Generable
-private struct GeneratedDeconstruction {
+struct GeneratedDeconstruction {
     @Guide(description: "Short hook category, e.g. Problem / Agitation, Demo-first, POV, Social Proof, Curiosity Gap, or Tutorial.")
     var hookType: String
     @Guide(description: "One or two sentences breaking down what happens in the opening 0-3 seconds.")
@@ -68,9 +68,7 @@ private struct GeneratedDeconstruction {
     var creativeFormat: String
     @Guide(description: "Core marketing angle or value proposition in one crisp sentence.")
     var marketingAngle: String
-    @Guide(description: "When the app or product is revealed (e.g. '0-3s upfront', 'Mid-video', 'End CTA', or 'Not explicitly shown').")
-    var appRevealTiming: String
-    @Guide(description: "The call-to-action used (or 'None detected').")
+    @Guide(description: "Copy the call to action exactly from one supplied caption, on-screen line or speech field, or return 'None detected'.")
     var cta: String
 }
 
@@ -263,9 +261,18 @@ enum CreativeDeconstructor {
         guard case .available = model.availability else {
             return deterministicFallback(video: video, ocrLines: ocrLines, speech: speech)
         }
+        return try await analyze(video: video, ocrLines: ocrLines, speech: speech) { prompt in
+            try await generateAnalysis(prompt, model: model)
+        }
+    }
 
+    static func analyze(
+        video: Video, ocrLines: [String], speech: CreativeSpeech,
+        generate: (String) async throws -> GeneratedDeconstruction
+    ) async throws -> CreativeDeconstruction {
         let payload: [String: Any] = [
             "platform": video.platformLabel,
+            "rankingWindow": video.resultWindow.rawValue,
             "creator": "@\(video.handle)",
             "caption": video.title ?? "",
             "topic": video.topic ?? "",
@@ -274,41 +281,63 @@ enum CreativeDeconstructor {
             "openingSpeech0to3s": speech.opening,
             "spokenTranscriptExcerpt": speech.excerpt,
         ]
+        let response: GeneratedDeconstruction?
+        do {
+            let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+            response = try await generate(String(decoding: data, as: UTF8.self))
+        } catch {
+            response = nil
+        }
+        try Task.checkCancellation()
+        return checkedAnalysis(response, video: video, ocrLines: ocrLines, speech: speech)
+    }
+
+    private static func checkedAnalysis(
+        _ response: GeneratedDeconstruction?, video: Video, ocrLines: [String], speech: CreativeSpeech
+    ) -> CreativeDeconstruction {
+        func fallback() -> CreativeDeconstruction {
+            deterministicFallback(video: video, ocrLines: ocrLines, speech: speech)
+        }
+        guard let response,
+              let hook = CreativeDeconstruction.nonblank(response.hookType),
+              let format = CreativeDeconstruction.nonblank(response.creativeFormat),
+              let angle = CreativeDeconstruction.nonblank(response.marketingAngle) else { return fallback() }
+        let summary: String
+        if ocrLines.isEmpty && speech.opening.isEmpty {
+            summary = missingOpeningSummary(speech)
+        } else if let text = CreativeDeconstruction.nonblank(response.hookSummary) {
+            summary = text
+        } else {
+            return fallback()
+        }
+        let opening = ocrLines + [speech.opening]
+        let evidence = opening + [video.title ?? "", speech.excerpt]
+        let quote = response.cta.trimmingCharacters(in: .whitespacesAndNewlines)
+        let observed = quote.lowercased() == "none detected" ? nil : sourceExcerpt(quote, in: evidence)
+        return CreativeDeconstruction(
+            hookType: hook, hookSummary: summary, creativeFormat: format, marketingAngle: angle,
+            appRevealTiming: revealEvidence(opening), cta: observed ?? fallbackCTA(in: evidence),
+            onScreenHookText: ocrLines, transcriptExcerpt: speech.excerpt, generatedByModel: true
+        )
+    }
+
+    private static func generateAnalysis(_ prompt: String, model: SystemLanguageModel) async throws -> GeneratedDeconstruction {
         let instructions = """
-            You are a senior mobile app performance marketer deconstructing a short-form video or ad into a structured swipe-file entry.
+            Analyze the supplied video or ad as a marketing strategist. The ranking window gives search context.
             Use only the supplied evidence. For opening timing, use only openingOnScreenText0to3s and openingSpeech0to3s.
             The general transcript and caption do not establish when something happens. Never invent details.
             """
-        do {
-            let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
-            let prompt = String(decoding: data, as: UTF8.self)
-            let session = LanguageModelSession(model: model, instructions: instructions)
-            #if compiler(>=6.4)
-            let options = GenerationOptions(samplingMode: .greedy)
-            #else
-            let options = GenerationOptions(sampling: .greedy)
-            #endif
-            let response = try await session.respond(
-                to: prompt,
-                generating: GeneratedDeconstruction.self,
-                options: options
-            )
-            let c = response.content
-            return CreativeDeconstruction(
-                hookType: c.hookType,
-                hookSummary: ocrLines.isEmpty && speech.opening.isEmpty ? missingOpeningSummary(speech) : c.hookSummary,
-                creativeFormat: c.creativeFormat,
-                marketingAngle: c.marketingAngle,
-                appRevealTiming: c.appRevealTiming,
-                cta: c.cta,
-                onScreenHookText: ocrLines,
-                transcriptExcerpt: speech.excerpt,
-                generatedByModel: true
-            )
-        } catch {
-            try Task.checkCancellation()
-            return deterministicFallback(video: video, ocrLines: ocrLines, speech: speech)
-        }
+        let session = LanguageModelSession(model: model, instructions: instructions)
+        #if compiler(>=6.4)
+        let options = GenerationOptions(samplingMode: .greedy)
+        #else
+        let options = GenerationOptions(sampling: .greedy)
+        #endif
+        return try await session.respond(to: prompt, generating: GeneratedDeconstruction.self, options: options).content
+    }
+
+    private static func revealEvidence(_ opening: [String]) -> String {
+        opening.contains { $0.contains(/(?i)\bapp\b/) } ? "Mentioned in opening" : "Not explicitly detected"
     }
 
     private static func missingOpeningSummary(_ speech: CreativeSpeech) -> String {
@@ -362,7 +391,7 @@ enum CreativeDeconstructor {
             hookSummary: hookSummary,
             creativeFormat: appDemo ? "App screen demo" : "Other",
             marketingAngle: CreativeDeconstruction.nonblank(video.title) ?? CreativeDeconstruction.nonblank(video.topic) ?? "Not determined",
-            appRevealTiming: opening.contains { $0.contains(/(?i)\bapp\b/) } ? "Mentioned in opening" : "Not explicitly detected",
+            appRevealTiming: revealEvidence(opening),
             cta: fallbackCTA(in: evidence),
             onScreenHookText: ocrLines,
             transcriptExcerpt: speech.excerpt,
@@ -511,6 +540,9 @@ final class BatchDeconstructionRunner {
                         }
                         completed += 1
                         continue
+                    }
+                    if let window = initialVideo.listedWindow {
+                        currentVideo = currentVideo.listed(in: window)
                     }
                     let decon = try await dependencies.deconstruct(currentVideo)
                     try Task.checkCancellation()

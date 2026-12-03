@@ -241,8 +241,8 @@ struct Library: Decodable, Sendable {
         var hiddenCount = 0
         var droppedFavs: [Video] = []
 
-        for var video in videos where video.platform == window.platform {
-            video.listedWindow = window
+        for source in videos where source.platform == window.platform {
+            let video = source.listed(in: window)
             let membership = video.membership(forTerm: normalized, window: window, scope: scope)
             if membership?.status == .top50 || video.hasVisibleLegacyObservation(forTerm: normalized, window: window, scope: scope) {
                 visible.append(video)
@@ -848,7 +848,15 @@ struct Video: Decodable, Identifiable, Sendable {
     }
 
     // The same video can be listed in different windows for different terms.
-    fileprivate(set) var listedWindow: RankingWindow?
+    private(set) var listedWindow: RankingWindow?
+
+    func listed(in window: RankingWindow) -> Video {
+        guard window.platform == platform else { return self }
+        var copy = self
+        copy.listedWindow = window
+        return copy
+    }
+
     var resultWindow: RankingWindow { listedWindow ?? rankingWindow }
 
     static func byViewsThenKey(_ lhs: Video, _ rhs: Video) -> Bool {
