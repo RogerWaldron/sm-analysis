@@ -1262,7 +1262,7 @@ struct NicheExplorerView: View {
            let id = activeSessionID,
            let manual = sessionProfiles.first(where: { $0.id == id && $0.platform == platform }) {
             let source: SessionResolutionSource = .manualOverride(manual.name)
-            return .resolve(manual, credentials: manual.sessionExpired ? nil : manual.loadHeaderValue(), source: source, now: Date())
+            return .resolve(manual, credentials: manual.credentialsForRequest(), source: source, now: Date())
         }
         return ResearchSessionStore.resolveSession(
             forPlatform: platform,
@@ -2579,7 +2579,7 @@ struct NicheExplorerView: View {
                 skipEnrichmentIDs: frozenIDs
             )
             scrape = try outcome.windowForExplorer { health in
-                if let profile = resolved.profile { health.apply(to: profile) }
+                health.apply(to: resolved)
             }
         case .youtubeShorts, .youtubeLong:
             scrape = try await YouTubeLocalScraper.scrapeWindowVideos(
@@ -2848,6 +2848,55 @@ enum FirecrawlLocalScraper {
                     || (self == .channels && text == "no users found")
             }
         }
+        enum SearchLocation { case requested, login, other }
+
+        func tikTokSearchLocation(for request: String) -> SearchLocation {
+            guard let requested = URLComponents(string: request) else { return .other }
+            func query(_ parts: URLComponents) -> [String?] {
+                (parts.queryItems ?? []).filter { $0.name == "q" }.map(\.value)
+            }
+            var login = false
+            for location in reportedURLs {
+                guard let location, let parts = URLComponents(url: location, resolvingAgainstBaseURL: false),
+                      parts.scheme?.lowercased() == "https", let host = parts.host,
+                      ResearchCookies.belongs(host, to: .tiktok), parts.user == nil, parts.password == nil,
+                      parts.port == nil || parts.port == 443 else { return .other }
+                if parts.percentEncodedPath == "/login" || parts.percentEncodedPath.hasPrefix("/login/") {
+                    login = true
+                } else if parts.host?.lowercased() != requested.host?.lowercased() ||
+                            parts.percentEncodedPath != requested.percentEncodedPath || query(parts) != query(requested) {
+                    return .other
+                }
+            }
+            return login ? .login : .requested
+        }
+
+        var showsTikTokLoginPrompt: Bool {
+            func isLoginPrompt(_ text: String) -> Bool {
+                text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "log in to tiktok"
+            }
+            var visible = [String]()
+            var loginTitle = false
+            var loginDialog = false
+            CatalogHTML.visitPageElements(in: html) { element in
+                switch element {
+                case .title(let text): loginTitle = isLoginPrompt(String(text))
+                case .text(let text):
+                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { visible.append(trimmed) }
+                case let .tag(_, attributes, _):
+                    let fields = CatalogHTML.attributes(in: attributes)
+                    if fields["id"] == "login-modal" || fields["data-e2e"] == "login-modal" { loginDialog = true }
+                default: break
+                }
+                return loginTitle
+            }
+            if loginTitle || (loginDialog && visible.contains(where: isLoginPrompt)) { return true }
+            if !visible.isEmpty { return isLoginPrompt(visible.joined(separator: " ")) }
+            let text = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+            return isLoginPrompt(String(text.drop(while: { $0 == "#" })))
+        }
+
         var showsNoResults: Bool { showsNoResults(for: .videos) }
 
         func showsNoResults(for kind: ResultKind) -> Bool {
@@ -3375,12 +3424,10 @@ enum FirecrawlLocalScraper {
         case valid
         case expired
 
-        @MainActor func apply(to profile: ResearchSessionProfile, defaults: UserDefaults = .standard) {
-            switch self {
-            case .notApplicable: break
-            case .valid: ResearchSessionStore.markSessionExpired(profileID: profile.id, matching: profile, expired: false, defaults: defaults)
-            case .expired: ResearchSessionStore.markSessionExpired(profileID: profile.id, matching: profile, expired: true, defaults: defaults)
-            }
+        @MainActor func apply(to session: ResolvedResearchSession, defaults: UserDefaults = .standard) {
+            guard self == .expired, !Task.isCancelled,
+                  case let .authenticated(profile, credentials, _) = session, profile.platform == .tiktok else { return }
+            ResearchSessionStore.expireSession(profile, using: credentials, defaults: defaults)
         }
     }
 
@@ -3398,8 +3445,15 @@ enum FirecrawlLocalScraper {
             return try windowScrape
         }
 
+        func requireSessionForResults() throws {
+            if sessionHealth == .expired && posts.isEmpty {
+                throw FirecrawlError.apiError("TikTok requested sign-in. Sign in again to refresh this account.")
+            }
+        }
+
         var windowScrape: RankingWindowScrape {
             get throws {
+                try requireSessionForResults()
                 guard primaryRankCount > 0 || confirmedEmptyRanking else {
                     throw FirecrawlError.invalidResponse("Could not verify the TikTok ranking.")
                 }
@@ -3417,14 +3471,16 @@ enum FirecrawlLocalScraper {
         skipEnrichmentIDs: Set<String> = [],
         httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async throws -> [NichePost] {
-        try await scrapeTopicVideosResult(
+        let outcome = try await scrapeTopicVideosResult(
             topic: topic,
             targetCount: targetCount,
             localBaseURL: localBaseURL,
             authHeader: authHeader,
             skipEnrichmentIDs: skipEnrichmentIDs,
             httpLoader: httpLoader
-        ).posts
+        )
+        try outcome.requireSessionForResults()
+        return outcome.posts
     }
 
     static func scrapeTopicVideosResult(
@@ -3519,7 +3575,7 @@ enum FirecrawlLocalScraper {
         var confirmedEmptyPrimaryPages = 0
         var confirmedEmptyOriginalPages = 0
         var primaryRankCount = 0
-        var primarySearchYield = 0
+        var authenticatedRankingObserved = false
         for candidate in primaryURLs {
             if collected.count >= targetCount { break }
             do {
@@ -3530,17 +3586,28 @@ enum FirecrawlLocalScraper {
                     scrollPasses: candidate.scrollPasses,
                     httpLoader: httpLoader
                 )
+                let location = page.tikTokSearchLocation(for: candidate.url)
+                if isAuthenticated && location == .login {
+                    sawLoginWallWhileAuthenticated = true
+                    break
+                }
+                guard location == .requested else {
+                    throw FirecrawlError.invalidResponse("TikTok returned a different page for this search.")
+                }
                 let roots = videoRoots(from: page)
                 let primary = primaryVideoRows(roots)
                 let ranked = parseTopicVideos(from: page, source: .ranking(primary.rows), observedAt: observedAt)
+                if isAuthenticated && ranked.isEmpty && page.showsTikTokLoginPrompt {
+                    sawLoginWallWhileAuthenticated = true
+                    break
+                }
                 let parsed = includeRelated ? parseTopicVideos(from: page, source: .discovery(roots), observedAt: observedAt) : ranked
                 if primary.confirmsEmpty(on: page) {
                     confirmedEmptyPrimaryPages += 1
                     if isOriginalQuery(candidate.url) { confirmedEmptyOriginalPages += 1 }
                 }
-                primarySearchYield += parsed.count
-                if isAuthenticated && parsed.isEmpty && ResearchSessionStore.looksLikeExpiredTikTokSession(html: page.html, markdown: page.markdown) {
-                    sawLoginWallWhileAuthenticated = true
+                if isAuthenticated && URL(string: candidate.url)?.path == "/search/video" && !ranked.isEmpty {
+                    authenticatedRankingObserved = true
                 }
                 let startsRanking = collected.isEmpty && isOriginalQuery(candidate.url)
                 if startsRanking { primaryRankCount = merge(ranked) }
@@ -3556,15 +3623,15 @@ enum FirecrawlLocalScraper {
 
         let sessionHealth: TikTokSessionHealth = {
             guard isAuthenticated else { return .notApplicable }
-            if primarySearchYield > 0 { return .valid }
             if sawLoginWallWhileAuthenticated { return .expired }
+            if authenticatedRankingObserved { return .valid }
             return .notApplicable
         }()
 
         // Step 2: Expand via TikTok `/discover/<slug>` pages in parallel batches of 3.
         // TikTok caps anonymous `/search` to ~12 videos (or returns "Something went wrong"),
         // whereas `/discover/<slug>` pages reliably return 15–16 ranked videos per page.
-        if includeRelated && collected.count < targetCount && targetCount > 20 {
+        if includeRelated && !sawLoginWallWhileAuthenticated && collected.count < targetCount && targetCount > 20 {
             let suggestions = await fetchWholeWordTopicSuggestions(topic: trimmed, httpLoader: httpLoader)
             let slugs = discoverSlugs(for: trimmed, suggestions: suggestions)
             let batchSize = 3
@@ -3611,7 +3678,7 @@ enum FirecrawlLocalScraper {
             }
         }
 
-        if collected.isEmpty, let lastError {
+        if collected.isEmpty, !sawLoginWallWhileAuthenticated, let lastError {
             throw lastError
         }
         let emptyRanking = !sawLoginWallWhileAuthenticated && confirmedEmptyOriginalPages == primaryURLs.filter { isOriginalQuery($0.url) }.count
@@ -4276,6 +4343,7 @@ enum FirecrawlLocalScraper {
         expectedID: String,
         authHeader: String? = nil,
         observedAt: Date,
+        now: @Sendable () -> Date = { Date() },
         httpLoader: HTTPDataLoader
     ) async -> TikTokVideoStats? {
         var request = URLRequest(url: url)
@@ -4286,7 +4354,7 @@ enum FirecrawlLocalScraper {
         )
         request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
         if let authHeader {
-            guard let header = ResearchCookies.authenticatedHeader(authHeader, for: url) else { return nil }
+            guard let header = ResearchCookies.authenticatedHeader(authHeader, for: url, now: now()) else { return nil }
             request.setValue(header, forHTTPHeaderField: "Cookie")
         }
         guard let (data, response) = try? await httpLoader(request),
@@ -4306,6 +4374,7 @@ enum FirecrawlLocalScraper {
         for videos: [Video],
         authHeader: String? = nil,
         observedAt: Date = Date(),
+        now: @escaping @Sendable () -> Date = { Date() },
         httpLoader: @escaping HTTPDataLoader = DefaultAsyncDependencies.httpLoader
     ) async -> [PostKey: TikTokVideoStats] {
         let targets = videos.filter { $0.platform == .tiktok }
@@ -4313,7 +4382,7 @@ enum FirecrawlLocalScraper {
             guard let video = targets.first(where: { $0.postKey == key }),
                   let url = AnalyticsCore.postURL(for: video) else { return nil }
             return await fetchTikTokVideoStats(url: url, expectedID: video.postId, authHeader: authHeader,
-                                              observedAt: observedAt, httpLoader: httpLoader)
+                                              observedAt: observedAt, now: now, httpLoader: httpLoader)
         }
     }
 

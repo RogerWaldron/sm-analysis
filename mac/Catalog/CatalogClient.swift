@@ -564,7 +564,18 @@ enum CatalogClient {
 
     static func downloadVideo(_ command: MediaDownloadCommand, runner: CLICommandRunner) async throws -> MediaDownloadReceipt {
         var args = ["download-url"]
-        if let credential = command.credential { args.append("--cookie-file=" + credential.path) }
+        var snapshot: URL?
+        defer { if let snapshot { try? FileManager.default.removeItem(at: snapshot) } }
+        switch command.credential {
+        case .account(_, let cookies):
+            let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString + ".cookie")
+            try PrivateFile.write(cookies, to: file)
+            snapshot = file
+            args.append("--cookie-file=" + file.path)
+        case .file(let path):
+            args.append("--cookie-file=" + path)
+        case nil: break
+        }
         if let handle = command.handle, !handle.isPlaceholder { args.append("--handle=" + handle.rawValue) }
         if let topic = CreativeDeconstruction.nonblank(command.topic) { args.append("--topic=" + topic) }
         switch command.bucket {

@@ -15,14 +15,15 @@ enum ResearchCookies {
     }
 
     static func authenticatedHeader(_ credentials: String?, for url: URL?, now: Date = Date()) -> String? {
-        guard let host = url?.host, let header = header(credentials, for: url, now: now) else { return nil }
-        let platform: Platform = belongs(host, to: .youtube) ? .youtube : .tiktok
-        let hasLogin = header.split(separator: ";").contains { pair in
-            let fields = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-            return fields.count == 2 && !fields[1].isEmpty
-                && isLoginCookie(fields[0].trimmingCharacters(in: .whitespaces), for: platform)
-        }
-        return hasLogin ? header : nil
+        header(credentials, for: url, now: now, requiresLogin: true)
+    }
+
+    // Keep each serialized cookie inside its own name/value field.
+    private static func validPair(_ name: some StringProtocol, _ value: some StringProtocol) -> Bool {
+        !name.isEmpty && name.utf8.allSatisfy { byte in
+            (65...90).contains(byte) || (97...122).contains(byte) || (48...57).contains(byte) ||
+                "!#$%&'*+-.^_`|~".utf8.contains(byte)
+        } && !value.utf8.contains(59) && !value.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
     }
 
     static func usableForResearch(_ credentials: String?, platform: Platform, at now: Date) -> Bool {
@@ -33,7 +34,7 @@ enum ResearchCookies {
     /// Netscape format retains host-only and path rules and is also understood by yt-dlp.
     static func jar(_ cookies: [HTTPCookie], platform: Platform) -> String? {
         let rows = cookies.compactMap { cookie -> String? in
-            guard belongs(cookie.domain, to: platform) else { return nil }
+            guard belongs(cookie.domain, to: platform), validPair(cookie.name, cookie.value) else { return nil }
             let domain = cookie.domain.lowercased()
             let expiry: Int64
             if let date = cookie.expiresDate {
@@ -61,36 +62,41 @@ enum ResearchCookies {
         var rows = ["# Netscape HTTP Cookie File"]
         for pair in raw.split(separator: ";") {
             let fields = pair.trimmingCharacters(in: .whitespaces).split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-            guard fields.count == 2, !fields[0].isEmpty,
+            guard fields.count == 2, validPair(fields[0], fields[1]),
                   pair.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
             rows.append("\(host)\tFALSE\t/\tTRUE\t0\t\(fields[0])\t\(fields[1])")
         }
         return rows.count > 1 ? rows.joined(separator: "\n") : nil
     }
 
-    static func header(_ credentials: String?, for url: URL?, now: Date = Date()) -> String? {
+    static func header(_ credentials: String?, for url: URL?, now: Date = Date(), requiresLogin: Bool = false) -> String? {
         guard let credentials, let url, url.scheme == "https", let host = url.host?.lowercased(),
               belongs(host, to: .tiktok) || belongs(host, to: .youtube) else { return nil }
+        let platform: Platform = belongs(host, to: .youtube) ? .youtube : .tiktok
+        let jar: String
         if !credentials.contains("\t") && !credentials.hasPrefix("#") {
-            // Explicitly supplied legacy headers apply only to the platform's canonical HTTPS host.
             guard ["www.tiktok.com", "www.youtube.com"].contains(host),
-                  !credentials.isEmpty, credentials.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
-            return credentials
+                  credentials.rangeOfCharacter(from: .controlCharacters) == nil,
+                  let converted = Self.credentials(from: credentials, platform: platform) else { return nil }
+            jar = converted
+        } else {
+            jar = credentials
         }
         let path = url.path(percentEncoded: true).isEmpty ? "/" : url.path(percentEncoded: true)
-        let pairs = credentials.split(whereSeparator: \.isNewline).compactMap { row -> (Int, String)? in
+        let pairs = jar.split(whereSeparator: { $0 == "\n" || $0 == "\r\n" }).compactMap { row -> (scope: Int, field: String, login: Bool)? in
             let line = row.trimmingPrefix("#HttpOnly_")
             guard !line.hasPrefix("#") else { return nil }
             let f = line.split(separator: "\t", omittingEmptySubsequences: false)
-            guard f.count == 7, !f[5].isEmpty, let expires = Int64(f[4]),
+            guard f.count == 7, validPair(f[5], f[6]), let expires = Int64(f[4]),
                   expires == 0 || Double(expires) > now.timeIntervalSince1970 else { return nil }
             let domain = f[0].lowercased().trimmingPrefix(".")
             guard (host == domain || (f[1] == "TRUE" && host.hasSuffix("." + domain))),
                   belongs(String(domain), to: .tiktok) || belongs(String(domain), to: .youtube) else { return nil }
             let scope = String(f[2])
             guard scope.hasPrefix("/"), path == scope || path.hasPrefix(scope.hasSuffix("/") ? scope : scope + "/") else { return nil }
-            return (scope.count, "\(f[5])=\(f[6])")
-        }.sorted { $0.0 > $1.0 }.map(\.1)
-        return pairs.isEmpty ? nil : pairs.joined(separator: "; ")
+            return (scope.utf8.count, "\(f[5])=\(f[6])", !f[6].isEmpty && isLoginCookie(String(f[5]), for: platform))
+        }
+        guard !pairs.isEmpty, !requiresLogin || pairs.contains(where: \.login) else { return nil }
+        return pairs.sorted { $0.scope > $1.scope }.map(\.field).joined(separator: "; ")
     }
 }

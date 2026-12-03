@@ -138,6 +138,13 @@ actor RecordingBox<T: Sendable> {
 struct CatalogTests {
     static func main() async {
         let suites: [(String, @Sendable () async throws -> Void)] = [
+            ("Stat session stays bound to the dispatched request", testStatSessionAtDispatch),
+            ("Named downloads use private credential snapshots", testDownloadCredentialSnapshot),
+            ("Late health replies respect the selected credential", testCredentialHealthHandoff),
+            ("TikTok search distinguishes login walls from empty rankings", testTikTokLoginWallEvidence),
+            ("Assignment labels describe routing metadata", testAssignmentLabelsUseMetadata),
+            ("Cookie fields retain their individual meaning", testCookieFieldAdmission),
+            ("TikTok follower lookup requires the selected login", testFollowerRequestLoginAdmission),
             ("Unreadable profiles retain the account draft", testUnreadableProfileListRetainsDraft),
             ("Profile commands preserve intervening changes", testProfileCommandsUseCurrentRecord),
             ("Profile deletion prepares assignments and default", testProfileDeletionPreparesAllChanges),
@@ -3061,7 +3068,7 @@ struct CatalogTests {
         try expectEqual(rCreatorDirect.profile?.id, "adhd-acc", "Direct creator assignment must override creator's niche keywords")
 
         // 5. Session expiry flag persistence
-        ResearchSessionStore.markSessionExpired(profileID: "asl-acc", expired: true, defaults: defaults)
+        FirecrawlLocalScraper.TikTokSessionHealth.expired.apply(to: rAsl, defaults: defaults)
         let reloaded = ResearchSessionStore.loadProfiles(defaults: defaults)
         try expectEqual(reloaded.first(where: { $0.id == "asl-acc" })?.sessionExpired, true)
 
@@ -3099,7 +3106,7 @@ struct CatalogTests {
             "creatorId": "maker", "handle": "maker", "checkedAt": 1000, "topic": "adhd focus"]
         let galleryPost = try JSONDecoder().decode(Video.self, from: JSONSerialization.data(withJSONObject: topicData))
         let download = try CatalogMovieDownload.command(for: galleryPost, defaults: defaults, pickCookie: { nil })
-        try expectEqual(download.credential?.path, adhdPath, "TikTok download must use the assigned keyword account cookie")
+        try expectEqual(download.credential, .account(label: "ADHD Account", cookies: Data(try require(adhdProfile.loadHeaderValue()).utf8)), "TikTok download must use the assigned keyword account cookie")
 
         // 9. NichePost pure copy-update combinators preserve all fields
         let basePost = NichePost(

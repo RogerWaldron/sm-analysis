@@ -251,6 +251,7 @@ struct ResearchSessionProfile: Codable, Identifiable, Hashable, Sendable {
     var signInRevision: UUID?
     var lastSignedInAt: Double?
     var sessionExpired: Bool
+    private(set) var expiredFileDigest: Data?
 
     init(
         id: String,
@@ -274,7 +275,7 @@ struct ResearchSessionProfile: Codable, Identifiable, Hashable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case id, name, platform, authFilePath, notes
-        case assignedKeywords, signInRevision, lastSignedInAt, sessionExpired
+        case assignedKeywords, signInRevision, lastSignedInAt, sessionExpired, expiredFileDigest
     }
 
     init(from decoder: Decoder) throws {
@@ -288,6 +289,7 @@ struct ResearchSessionProfile: Codable, Identifiable, Hashable, Sendable {
         signInRevision = try c.decodeIfPresent(UUID.self, forKey: .signInRevision)
         lastSignedInAt = try c.decodeIfPresent(Double.self, forKey: .lastSignedInAt)
         sessionExpired = try c.decodeIfPresent(Bool.self, forKey: .sessionExpired) ?? false
+        expiredFileDigest = try c.decodeIfPresent(Data.self, forKey: .expiredFileDigest)
     }
 
     static func cleanKeywords(_ raw: [String]) -> [String] {
@@ -307,8 +309,29 @@ struct ResearchSessionProfile: Codable, Identifiable, Hashable, Sendable {
         cleanKeywords(csv.split(whereSeparator: { $0 == "," || $0 == ";" || $0 == "\n" }).map(String.init))
     }
 
+    func credentialsForRequest(read: (Self) -> String? = { $0.loadHeaderValue() }) -> String? {
+        guard !sessionExpired || expiredFileDigest != nil else { return nil }
+        return read(self)
+    }
+
     func hasUsableCredentials(at now: Date) -> Bool {
-        !sessionExpired && ResearchCookies.usableForResearch(loadHeaderValue(), platform: platform, at: now)
+        guard let credentials = credentialsForRequest() else { return false }
+        return accepts(credentials, at: now)
+    }
+
+    fileprivate func accepts(_ credentials: String, at now: Date) -> Bool {
+        !rejectsCredential(credentials) && ResearchCookies.usableForResearch(credentials, platform: platform, at: now)
+    }
+
+    fileprivate func rejectsCredential(_ credentials: String) -> Bool {
+        guard sessionExpired else { return false }
+        guard let expiredFileDigest else { return true }
+        return expiredFileDigest == Data(SHA256.hash(data: Data(credentials.utf8)))
+    }
+
+    var assignmentLabel: String {
+        guard sessionExpired else { return name }
+        return expiredFileDigest == nil ? "\(name) (Expired)" : "\(name) (Previous login expired)"
     }
 
     func matchesSignIn(_ other: Self) -> Bool {
@@ -322,12 +345,17 @@ struct ResearchSessionProfile: Codable, Identifiable, Hashable, Sendable {
         next.authFilePath = cookieFilePath
         next.lastSignedInAt = date.timeIntervalSince1970
         next.sessionExpired = false
+        next.expiredFileDigest = nil
         return next
     }
 
-    func withExpired(_ expired: Bool) -> Self {
+    func withExpired(_ expired: Bool, credential: String? = nil) -> Self {
         var next = self
         next.sessionExpired = !authFilePath.isEmpty && expired
+        next.expiredFileDigest = nil
+        if next.sessionExpired, signInRevision == nil, let credential {
+            next.expiredFileDigest = Data(SHA256.hash(data: Data(credential.utf8)))
+        }
         return next
     }
 
@@ -380,8 +408,7 @@ enum ResolvedResearchSession: Equatable, Sendable {
 
     static func resolve(_ profile: ResearchSessionProfile, credentials: String?, source: SessionResolutionSource,
                         now: Date) -> Self {
-        guard !profile.sessionExpired, let credentials,
-              ResearchCookies.usableForResearch(credentials, platform: profile.platform, at: now) else {
+        guard let credentials, profile.accepts(credentials, at: now) else {
             return .needsSignIn(profile: profile, source: source)
         }
         return .authenticated(profile: profile, cookieHeader: credentials, source: source)
@@ -505,16 +532,13 @@ enum ResearchSessionStore {
         _ = saveProfilesResult(profiles, defaults: defaults)
     }
 
-    @MainActor static func markSessionExpired(profileID: String, matching revision: ResearchSessionProfile? = nil, expired: Bool, defaults: UserDefaults = .standard) {
-        guard var profiles = try? editableProfiles(defaults) else { return }
-        guard let idx = profiles.firstIndex(where: { $0.id == profileID }) else { return }
-        if let revision {
-            let current = profiles[idx]
-            guard current.matchesSignIn(revision) else { return }
-        }
-        let updated = profiles[idx].withExpired(expired)
-        guard updated != profiles[idx] else { return }
-        profiles[idx] = updated
+    @MainActor static func expireSession(_ original: ResearchSessionProfile, using credentials: String, defaults: UserDefaults) {
+        guard var profiles = try? editableProfiles(defaults),
+              let index = profiles.firstIndex(where: { $0.id == original.id }) else { return }
+        let current = profiles[index]
+        guard current.matchesSignIn(original), !current.rejectsCredential(credentials),
+              current.loadHeaderValue()?.utf8.elementsEqual(credentials.utf8) == true else { return }
+        profiles[index] = current.withExpired(true, credential: credentials)
         saveProfiles(profiles, defaults: defaults)
     }
 
@@ -718,8 +742,7 @@ enum ResearchSessionStore {
             profiles: allProfiles, topicAssignments: topicAssignments, creatorAssignments: creatorAssignments,
             defaultProfileID: defaultProfileID, fallbackToActive: fallbackToActive
         ) else { return .anonymous }
-        let credentials = profile.sessionExpired ? nil : loadCookie(profile)
-        return .resolve(profile, credentials: credentials, source: source, now: now)
+        return .resolve(profile, credentials: profile.credentialsForRequest(read: loadCookie), source: source, now: now)
     }
 
     private static func selectProfile(
@@ -836,7 +859,8 @@ enum ResearchSessionStore {
         creatorTopics: [String] = [],
         fallbackToActive: Bool = true,
         defaults: UserDefaults = .standard,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        now: Date = Date()
     ) -> ResolvedResearchSession {
         resolveSession(
             forPlatform: platform,
@@ -848,16 +872,9 @@ enum ResearchSessionStore {
             creatorAssignments: allCreatorAssignments(for: platform, defaults: defaults),
             defaultProfileID: activeProfileID(for: platform, defaults: defaults),
             fallbackToActive: fallbackToActive,
+            now: now,
             loadCookie: { $0.loadHeaderValue(fileManager: fileManager) }
         )
-    }
-
-    static func looksLikeExpiredTikTokSession(html: String, markdown: String) -> Bool {
-        let lowerHTML = html.lowercased()
-        let lowerMD = markdown.lowercased()
-        return lowerHTML.contains("login=0")
-            || lowerHTML.contains("login-modal")
-            || lowerMD.contains("log in to tiktok")
     }
 }
 
@@ -1112,7 +1129,7 @@ struct ResearchSessionMenu: View {
 
     var body: some View {
         let isAnon = effectiveProfile == nil
-        let isExpired = effectiveProfile?.sessionExpired == true
+        let isExpired = effectiveProfile.map { $0.sessionExpired && !usableProfileIDs.contains($0.id) } ?? false
         let needsSignIn = effectiveProfile.map { !usableProfileIDs.contains($0.id) } ?? false
         let warnState = isExpired || needsSignIn
         let displayText: String = {
@@ -1137,7 +1154,7 @@ struct ResearchSessionMenu: View {
                     Button {
                         select(profile.id)
                     } label: {
-                        let suffix = profile.sessionExpired ? " (Expired)" : (usableProfileIDs.contains(profile.id) ? "" : " (Not signed in)")
+                        let suffix = usableProfileIDs.contains(profile.id) ? "" : (profile.sessionExpired ? " (Expired)" : " (Not signed in)")
                         if activeProfileID == profile.id {
                             Label("Logged in: \(profile.name)\(suffix)", systemImage: "checkmark")
                         } else {
@@ -1245,7 +1262,7 @@ struct SessionAssignmentMenu: View {
     var body: some View {
         let current = match
         let isAssigned = current.profile != nil
-        let isExpired = current.profile?.sessionExpired == true
+        let isExpired = current.profile.map { $0.sessionExpired && $0.expiredFileDigest == nil } ?? false
         let labelText: String = {
             if let assignedID, let profile = platformProfiles.first(where: { $0.id == assignedID }) {
                 return "\(platform.displayName): \(profile.name)"
@@ -1276,11 +1293,10 @@ struct SessionAssignmentMenu: View {
                     Button {
                         assign(profile.id)
                     } label: {
-                        let suffix = profile.sessionExpired ? " (Expired)" : (FileManager.default.isReadableFile(atPath: profile.authFilePath) ? "" : " (Not signed in)")
                         if assignedID == profile.id {
-                            Label("\(profile.name)\(suffix)", systemImage: "checkmark")
+                            Label(profile.assignmentLabel, systemImage: "checkmark")
                         } else {
-                            Text("\(profile.name)\(suffix)")
+                            Text(profile.assignmentLabel)
                         }
                     }
                 }
@@ -1501,7 +1517,7 @@ struct ResearchSessionManagerSheet: View {
                         Text(profile.name)
                             .font(SwissFont.bodyStrong)
                             .foregroundStyle(SwissColor.ink)
-                        if profile.sessionExpired {
+                        if profile.sessionExpired && !hasCookie {
                             SwissTag("SESSION EXPIRED", tone: .caution)
                         } else if hasCookie {
                             SwissTag("SIGNED IN", tone: .positive)
@@ -1544,7 +1560,7 @@ struct ResearchSessionManagerSheet: View {
 
                 Spacer()
 
-                Button(hasCookie && !profile.sessionExpired ? "Re-Sign In" : "Sign In…") {
+                Button(hasCookie ? "Re-Sign In" : "Sign In…") {
                     signingInProfile = profile
                 }
                 .buttonStyle(SwissPrimaryButtonStyle(compact: true))

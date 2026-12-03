@@ -56,7 +56,7 @@ extension CatalogTests {
             try expectEqual(signed.assignedKeywords, ["tea"])
             try ResearchSessionStore.changeKeywords("", for: original.id, originally: [], defaults: defaults)
             try expect((try? ResearchSessionStore.changeKeywords("stale", for: original.id, originally: [], defaults: defaults)) == nil, "Conflicting keyword edits need a fresh draft")
-            ResearchSessionStore.markSessionExpired(profileID: signed.id, matching: signed, expired: true, defaults: defaults)
+            ResearchSessionStore.expireSession(signed, using: loginJar("first"), defaults: defaults)
             try ResearchSessionStore.changeKeywords("coffee", for: original.id, originally: ["tea"], defaults: defaults)
             try expect((try? ResearchSessionStore.completeSignIn(loginJar("stale"), for: original, at: now, defaults: defaults, directory: directory)) == nil, "Reject an obsolete sign-in")
             try expectEqual(try String(contentsOfFile: signed.authFilePath, encoding: .utf8), loginJar("first"))
@@ -67,7 +67,7 @@ extension CatalogTests {
             try expectEqual(current.last, other)
             // A clock can repeat while both captures use the same managed file.
             try ResearchSessionStore.completeSignIn(loginJar("second"), for: signed, at: now, defaults: defaults, directory: directory)
-            ResearchSessionStore.markSessionExpired(profileID: signed.id, matching: signed, expired: true, defaults: defaults)
+            ResearchSessionStore.expireSession(signed, using: loginJar("first"), defaults: defaults)
             let refreshed = try require(ResearchSessionStore.loadProfiles(defaults: defaults).first)
             try expectEqual(refreshed.lastSignedInAt, signed.lastSignedInAt)
             try expectEqual(refreshed.authFilePath, signed.authFilePath)

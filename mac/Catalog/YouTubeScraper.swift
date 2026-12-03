@@ -811,7 +811,8 @@ enum YouTubeLocalScraper {
             request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
             if platform == .youtube {
                 request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
-            } else if let cookie = ResearchCookies.header(authHeader, for: profile) {
+            } else if let authHeader {
+                guard let cookie = ResearchCookies.authenticatedHeader(authHeader, for: profile) else { return nil }
                 request.setValue(cookie, forHTTPHeaderField: "Cookie")
             }
             do {

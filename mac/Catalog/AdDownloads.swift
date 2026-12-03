@@ -58,9 +58,13 @@ struct MediaDownloadSignIn: LocalizedError {
     var errorDescription: String? { "Sign in to a \(platform.displayName) account to download this video." }
 }
 
-struct MediaDownloadCredential: Equatable {
-    let path: String
-    let label: String?
+enum MediaDownloadCredential: Equatable {
+    case file(path: String)
+    case account(label: String, cookies: Data)
+
+    var label: String? {
+        if case .account(let label, _) = self { label } else { nil }
+    }
 
     static func resolve(platform: Platform, topic: String?, creatorID: String?, fallback: String,
                         defaults: UserDefaults = .standard, now: Date = Date()) throws -> Self? {
@@ -69,7 +73,7 @@ struct MediaDownloadCredential: Equatable {
         let activeID = ResearchSessionStore.activeProfileID(for: platform, defaults: defaults)
         let session: ResolvedResearchSession
         if let profile = profiles.first(where: { $0.platform == platform && $0.id == activeID }) {
-            session = .resolve(profile, credentials: profile.loadHeaderValue(), source: .manualOverride(profile.name), now: now)
+            session = .resolve(profile, credentials: profile.credentialsForRequest(), source: .manualOverride(profile.name), now: now)
         } else {
             session = ResearchSessionStore.resolveSession(forPlatform: platform, term: topic, creatorID: creatorID,
                 profiles: profiles, topicAssignments: ResearchSessionStore.allTopicAssignments(for: platform, defaults: defaults),
@@ -87,10 +91,11 @@ struct MediaDownloadCredential: Equatable {
     static func credential(for session: ResolvedResearchSession, platform: Platform,
                            tikTokFallback: () throws -> String) throws -> Self? {
         switch session {
-        case .authenticated(let profile, _, _): return Self(path: profile.authFilePath, label: profile.name)
+        case .authenticated(let profile, let jar, _):
+            return .account(label: profile.name, cookies: Data(jar.utf8))
         case .needsSignIn: throw MediaDownloadSignIn(platform: platform)
         case .anonymous:
-            return platform == .youtube ? nil : try Self(path: tikTokFallback(), label: nil)
+            return platform == .youtube ? nil : try .file(path: tikTokFallback())
         }
     }
 }

@@ -19,6 +19,15 @@ fn is_jar(raw: &str) -> bool {
     raw.starts_with('#') || raw.contains('\t')
 }
 
+fn valid_pair(name: &str, value: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+        && !value.contains(';')
+        && !value.chars().any(char::is_control)
+}
+
 pub(super) fn read(file: &Path) -> Result<String> {
     let raw = fs::read_to_string(file).context("opening cookie file")?;
     if fs::canonicalize(file)?
@@ -46,6 +55,9 @@ pub(super) fn youtube_jar(file: &Path) -> Result<NamedTempFile> {
             }
             let fields: Vec<_> = entry.split('\t').collect();
             ensure!(fields.len() == 7, "invalid Netscape cookie row");
+            if !valid_pair(fields[5], fields[6]) {
+                continue;
+            }
             let domain = fields[0].trim_start_matches('.').to_lowercase();
             if ["youtube.com", "google.com"]
                 .iter()
@@ -62,7 +74,7 @@ pub(super) fn youtube_jar(file: &Path) -> Result<NamedTempFile> {
                 .split_once('=')
                 .context("invalid legacy cookie header")?;
             ensure!(
-                !name.is_empty() && !pair.chars().any(char::is_control),
+                valid_pair(name, value) && !pair.chars().any(char::is_control),
                 "invalid legacy cookie"
             );
             writeln!(jar, "www.youtube.com\tFALSE\t/\tTRUE\t0\t{name}\t{value}")?;
@@ -73,21 +85,58 @@ pub(super) fn youtube_jar(file: &Path) -> Result<NamedTempFile> {
     Ok(jar)
 }
 
-pub(super) fn tiktok_header(raw: &str, url: &Url) -> Result<String> {
-    let host = url.host_str().unwrap_or_default();
+pub(super) fn tiktok_header(raw: &str, url: &Url, require_login: bool) -> Result<String> {
     ensure!(
-        url.scheme() == "https" && domain_matches(host, "tiktok.com"),
+        url.host_str()
+            .is_some_and(|host| domain_matches(host, "tiktok.com")),
         "invalid TikTok cookie destination"
     );
+    scoped_header(raw, url, require_login)
+}
+
+pub(super) fn require_download_login(raw: &str, url: &str) -> Result<()> {
+    scoped_header(raw, &Url::parse(url)?, true).map(|_| ())
+}
+
+fn scoped_header(raw: &str, url: &Url, require_login: bool) -> Result<String> {
+    let host = url.host_str().unwrap_or_default();
+    let (root, names): (&str, &[&str]) = if domain_matches(host, "youtube.com") {
+        (
+            "youtube.com",
+            &["SAPISID", "SID", "__Secure-3PAPISID", "__Secure-3PSID"],
+        )
+    } else {
+        ("tiktok.com", &["sessionid", "sessionid_ss", "sid_tt"])
+    };
+    ensure!(
+        url.scheme() == "https" && domain_matches(host, root),
+        "invalid cookie destination"
+    );
+    let login = |name: &str, value: &str| !value.is_empty() && names.contains(&name);
     if !is_jar(raw) {
+        let header = raw.trim();
         ensure!(
-            host == "www.tiktok.com" && !raw.trim().chars().any(char::is_control),
+            host == format!("www.{root}") && !header.chars().any(char::is_control),
             "invalid legacy cookie header"
         );
-        return Ok(raw.trim().to_owned());
+        let mut has_login = false;
+        for pair in header.split(';') {
+            let (name, value) = pair
+                .trim()
+                .split_once('=')
+                .context("invalid legacy cookie header")?;
+            ensure!(valid_pair(name, value), "invalid legacy cookie");
+            has_login |= login(name, value);
+        }
+        ensure!(
+            !require_login || has_login,
+            "no usable login cookie for the selected video"
+        );
+        return Ok(header.to_owned());
     }
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
     let mut pairs = Vec::new();
+    let mut has_login = false;
     for line in raw.lines() {
         let row = line.strip_prefix("#HttpOnly_").unwrap_or(line);
         if row.starts_with('#') || row.is_empty() {
@@ -98,7 +147,8 @@ pub(super) fn tiktok_header(raw: &str, url: &Url) -> Result<String> {
         let domain = fields[0].trim_start_matches('.').to_lowercase();
         let path = fields[2];
         let expiry: i64 = fields[4].parse().context("invalid cookie expiry")?;
-        if domain_matches(&domain, "tiktok.com")
+        if valid_pair(fields[5], fields[6])
+            && domain_matches(&domain, root)
             && (host == domain || (fields[1] == "TRUE" && domain_matches(host, &domain)))
             && (expiry == 0 || expiry > now)
             && path.starts_with('/')
@@ -108,9 +158,14 @@ pub(super) fn tiktok_header(raw: &str, url: &Url) -> Result<String> {
                     .strip_prefix(path)
                     .is_some_and(|rest| path.ends_with('/') || rest.starts_with('/')))
         {
+            has_login |= login(fields[5], fields[6]);
             pairs.push((path.len(), format!("{}={}", fields[5], fields[6])));
         }
     }
+    ensure!(
+        !require_login || has_login,
+        "no usable login cookie for the selected video"
+    );
     pairs.sort_by_key(|p| std::cmp::Reverse(p.0));
     Ok(pairs
         .into_iter()
@@ -127,9 +182,12 @@ mod tests {
     fn jar_filters_host_path_and_expiry_and_youtube_uses_a_private_copy() {
         let raw = "# Netscape HTTP Cookie File\n.tiktok.com\tTRUE\t/\tTRUE\t0\tsid\tbase\n#HttpOnly_www.tiktok.com\tFALSE\t/@a\tTRUE\t0\tsid\tscoped\nwww.tiktok.com\tFALSE\t/\tTRUE\t1\told\tx\n.youtube.com\tTRUE\t/\tTRUE\t0\tlogin\tyt\n";
         let url = Url::parse("https://www.tiktok.com/@a/video/42").unwrap();
-        assert_eq!(tiktok_header(raw, &url).unwrap(), "sid=scoped; sid=base");
+        assert_eq!(
+            tiktok_header(raw, &url, false).unwrap(),
+            "sid=scoped; sid=base"
+        );
         let other = Url::parse("https://m.tiktok.com/@abc/video/42").unwrap();
-        assert_eq!(tiktok_header(raw, &other).unwrap(), "sid=base");
+        assert_eq!(tiktok_header(raw, &other, false).unwrap(), "sid=base");
         let input = NamedTempFile::new().unwrap();
         fs::write(input.path(), raw).unwrap();
         let jar = youtube_jar(input.path()).unwrap();

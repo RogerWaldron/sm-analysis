@@ -86,12 +86,18 @@ extension CatalogTests {
         let prefs = UserDefaults(suiteName: suite)!
         defer { prefs.removePersistentDomain(forName: suite) }
         let old = ResearchSessionProfile(id: "research", name: "Research", platform: .tiktok, authFilePath: "old", lastSignedInAt: 100)
-        let new = old.withSignedIn(cookieFilePath: "new", at: Date(timeIntervalSince1970: 200), revision: UUID())
+        let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        try Data("sessionid=fixture".utf8).write(to: file)
+        let new = old.withSignedIn(cookieFilePath: file.path, at: Date(timeIntervalSince1970: 200), revision: UUID())
         ResearchSessionStore.saveProfiles([new], defaults: prefs)
-        FirecrawlLocalScraper.TikTokSessionHealth.expired.apply(to: old, defaults: prefs)
+        let jar = try require(new.loadHeaderValue())
+        let oldSession = ResolvedResearchSession.authenticated(profile: old, cookieHeader: jar, source: .defaultSession)
+        let newSession = ResolvedResearchSession.authenticated(profile: new, cookieHeader: jar, source: .defaultSession)
+        FirecrawlLocalScraper.TikTokSessionHealth.expired.apply(to: oldSession, defaults: prefs)
         try expectEqual(ResearchSessionStore.loadProfiles(defaults: prefs), [new])
-        FirecrawlLocalScraper.TikTokSessionHealth.expired.apply(to: new, defaults: prefs)
-        FirecrawlLocalScraper.TikTokSessionHealth.valid.apply(to: old, defaults: prefs)
+        FirecrawlLocalScraper.TikTokSessionHealth.expired.apply(to: newSession, defaults: prefs)
+        FirecrawlLocalScraper.TikTokSessionHealth.valid.apply(to: oldSession, defaults: prefs)
         try expectEqual(ResearchSessionStore.loadProfiles(defaults: prefs).first?.sessionExpired, true)
         try await withCatalog { _, runner in
             let gate = AsyncGate()
@@ -6072,7 +6078,7 @@ extension CatalogTests {
             let url = "https://www.youtube.com/shorts/" + id
             do {
                 _ = try await store.downloadVideo(MediaDownloadCommand(bucket: .ad, url: url, topic: topic, handle: handle,
-                    credential: MediaDownloadCredential(path: "-missing-" + UUID().uuidString, label: nil)))
+                    credential: .file(path: "-missing-" + UUID().uuidString)))
                 throw TestFailure(description: "Accepted a missing cookie file")
             } catch {
                 try expect(error.localizedDescription.contains("opening cookie file"), error.localizedDescription)
@@ -6302,7 +6308,7 @@ extension CatalogTests {
         var routedTopics: [String?] = [], sent: [MediaDownloadCommand] = [], saved: [PostKey] = []
         let task = try require(coordinator.download([first, second], selectedTopic: "coffee", resolve: { _, topic, _ in
             routedTopics.append(topic)
-            return MediaDownloadCredential(path: "/" + account, label: account)
+            return .account(label: account, cookies: Data(account.utf8))
         }, save: { command in
             sent.append(command)
             if sent.count == 1 { try await gate.signalStartedAndWait() }
@@ -6315,7 +6321,7 @@ extension CatalogTests {
         try expectEqual(routedTopics, ["tea", "coffee"])
         try expectEqual(sent.map(\.topic), ["tea", "coffee"])
         try expectEqual(sent.map { $0.credential?.label }, ["Work", "Work"])
-        try expectEqual(sent.map { $0.credential?.path }, ["/Work", "/Work"])
+        try expectEqual(sent.compactMap(\.credential), Array(repeating: .account(label: "Work", cookies: Data("Work".utf8)), count: 2))
         try expectEqual(saved, [first.id, second.id])
         try expectEqual(coordinator.status, .succeeded("Downloaded 2 of 2 ads."))
     }
@@ -6333,7 +6339,7 @@ extension CatalogTests {
             try coordinator.download(url: url, topic: topic, resolve: { platform, requested, _ in
                 topics.append(requested)
                 platforms.append(platform)
-                return requested.map { MediaDownloadCredential(path: "/" + $0, label: $0) }
+                return requested.map { .account(label: $0, cookies: Data($0.utf8)) }
             }, save: { command in
                 sent.append(command)
                 return MediaDownloadReceipt(savedPath: "/movie")
@@ -6350,7 +6356,7 @@ extension CatalogTests {
         try expectEqual(topics, ["coffee", nil])
         try expectEqual(platforms, [.youtube, .youtube])
         try expectEqual(sent.map(\.topic), topics)
-        try expectEqual(sent.map { $0.credential?.path }, ["/coffee", nil])
+        try expectEqual(sent.map(\.credential), [.account(label: "coffee", cookies: Data("coffee".utf8)), nil])
         try expectEqual(sent.map(\.url), Array(repeating: "https://youtu.be/abc12345", count: 2))
     }
 
@@ -6392,7 +6398,7 @@ extension CatalogTests {
         ResearchSessionStore.saveProfiles([yt, tt], defaults: defaults)
         await (try require(submit())).value
         try expectEqual(sent, [MediaDownloadCommand(bucket: .ad, url: draftURL, topic: draftTopic, handle: nil,
-                                                  credential: MediaDownloadCredential(path: tt.authFilePath, label: "Work"))])
+                                                  credential: .account(label: "Work", cookies: Data(try require(tt.loadHeaderValue()).utf8)))])
         try ResearchSessionStore.setActiveProfileID(nil, for: .youtube, defaults: defaults)
         try ResearchSessionStore.setAssignedProfileID(yt.id, forTopic: "coffee", platform: .youtube, defaults: defaults)
         func resolve(_ platform: Platform, _ topic: String?) throws -> MediaDownloadCredential? {
@@ -6402,7 +6408,7 @@ extension CatalogTests {
         try expectEqual(try resolve(.youtube, "coffee")?.label, "Studio")
         try expectEqual(try resolve(.youtube, nil), nil)
         try ResearchSessionStore.setActiveProfileID(nil, for: .tiktok, defaults: defaults)
-        try expectEqual(try resolve(.tiktok, nil), MediaDownloadCredential(path: tt.authFilePath, label: nil))
+        try expectEqual(try resolve(.tiktok, nil), .file(path: tt.authFilePath))
     }
 
     @MainActor static func testAdPostAdmission() async throws {
@@ -6489,7 +6495,7 @@ extension CatalogTests {
             return Data(#"{"savedPath":"/media/source.mp4","publicationError":"export blocked"}"#.utf8)
         }, defaults: defaults)
         let coordinator = AdExplorerCoordinator(), a = try metricVideo("101", [:]), b = try metricVideo("202", [:])
-        let credential = MediaDownloadCredential(path: "/fixture", label: "Work")
+        let credential = MediaDownloadCredential.account(label: "Work", cookies: Data("sessionid=test".utf8))
         let resolve: AdExplorerCoordinator.Resolve = { _, _, _ in credential }
         await (try require(coordinator.download(url: "https://www.tiktok.com/@101/video/101", topic: "coffee",
                                                 resolve: resolve, save: store.downloadVideo))).value
@@ -6503,7 +6509,7 @@ extension CatalogTests {
         try expectEqual(saved, [a.id])
         let calls = await log.snapshot()
         try expectEqual(calls.compactMap(\.first), ["download-url", "library", "download-url", "library", "download-url"])
-        try expect(calls[0].contains("--session-label=Work") && calls[0].contains("--cookie-file=/fixture")
+        try expect(calls[0].contains("--session-label=Work") && calls[0].contains { $0.hasPrefix("--cookie-file=") }
                    && calls[0].contains("--report"), "Expected a named download receipt request")
     }
 }
@@ -6536,7 +6542,7 @@ extension CatalogTests {
         try expectEqual(picks, 0)
         let external = try command(tiktok)
         try expectEqual(external.bucket, .ad)
-        try expectEqual(external.credential, MediaDownloadCredential(path: file.path, label: nil))
+        try expectEqual(external.credential, .file(path: file.path))
         try expectEqual(try command(tiktok), external)
         try expectEqual(picks, 1, "Only the first TikTok download should need the picker")
 
@@ -6553,14 +6559,13 @@ extension CatalogTests {
             try ResearchSessionStore.setAssignedProfileID(owner.id, forCreatorID: post.creatorId, platform: post.platform, defaults: defaults)
             let selected = try command(post)
             try expectEqual(selected.credential?.label, owner.name)
-            let recorded = RecordingBox<[String]>()
+            let expectedJar = try require(owner.loadHeaderValue())
             _ = try await CatalogClient.downloadVideo(selected) { args in
-                await recorded.append(args)
+                let path = try require(args.first { $0.hasPrefix("--cookie-file=") }).dropFirst("--cookie-file=".count)
+                try expectEqual(try String(contentsOfFile: String(path), encoding: .utf8), expectedJar)
+                try expect(args.contains("--session-label=Owner"), "The cookie selected from the exact source path must travel with its account")
                 return Data(#"{"savedPath":"/media/source.mp4"}"#.utf8)
             }
-            let args = try require(await recorded.snapshot().first)
-            try expect(args.contains("--cookie-file=" + file.path) && args.contains("--session-label=Owner"),
-                       "The command must preserve the validated filename, including its trailing space, and profile")
             ResearchSessionStore.saveProfiles([owner.withExpired(true), topic, active], defaults: defaults)
             do {
                 _ = try command(post)

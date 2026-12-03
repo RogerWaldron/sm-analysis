@@ -419,9 +419,8 @@ final class CatalogStore {
                     httpLoader: httpLoader
                 )
                 guard isCurrent() else { return }
-                if let profile = ttResolved.profile {
-                    outcome.sessionHealth.apply(to: profile, defaults: defaults)
-                }
+                outcome.sessionHealth.apply(to: ttResolved, defaults: defaults)
+                try outcome.requireSessionForResults()
                 if !outcome.posts.isEmpty {
                     _ = try await importNichePosts(outcome.posts, topic: term, source: "Auto refresh TikTok", session: ttResolved.context, skipDroppedFavorites: true, savedTopicRevision: revision)
                 }
@@ -580,7 +579,9 @@ final class CatalogStore {
         let observedAt = now()
         var checks: [AccountCheckPayload] = []
         var resolvedOwners: [String: CreatorHandle] = [:]
-        let ttResolved = ResearchSessionStore.resolveSession(forPlatform: .tiktok, term: topic, defaults: defaults)
+        let ttVideos = eligible.filter { $0.platform == .tiktok }
+        let ttResolved: ResolvedResearchSession = ttVideos.isEmpty ? .anonymous :
+            ResearchSessionStore.resolveSession(forPlatform: .tiktok, term: topic, defaults: defaults, now: observedAt)
         func appendMeasurement(_ video: Video, handle: CreatorHandle, session: SessionContext, title: String?,
                                published: Date?, tags: [String]?, views: Int?, likes: Int?, comments: Int?, shares: Int?) throws {
             let at = try CatalogClient.observationTimestamp(observedAt)
@@ -603,14 +604,12 @@ final class CatalogStore {
             try appendMeasurement(video, handle: handle, session: .anonymous, title: d.title, published: d.publishedAt,
                               tags: nil, views: d.views, likes: d.likes, comments: nil, shares: nil)
         }
-        let ttVideos = eligible.filter { $0.platform == .tiktok }
         let stats = await FirecrawlLocalScraper.enrichTikTokVideoStats(for: ttVideos, authHeader: ttResolved.authHeader,
-                                                                    observedAt: observedAt, httpLoader: httpLoader)
+                                                                    observedAt: observedAt, now: now, httpLoader: httpLoader)
         for video in ttVideos {
             guard let d = stats[video.postKey], d.hasAnyValue else { continue }
-            let requestURL = AnalyticsCore.postURL(for: video)
-            let context = ResearchCookies.header(ttResolved.authHeader, for: requestURL) == nil ? .anonymous : ttResolved.context
-            try appendMeasurement(video, handle: video.handle, session: context, title: d.caption, published: d.publishedAt,
+            // A selected credential yields a detail result only if the request sent a login.
+            try appendMeasurement(video, handle: video.handle, session: ttResolved.context, title: d.caption, published: d.publishedAt,
                               tags: d.observedHashtags, views: d.views, likes: d.likes, comments: d.comments, shares: d.shares)
         }
         let measuredIDs = Set(checks.filter { $0.platform == "youtube" }.compactMap { $0.videos.first?.postId })

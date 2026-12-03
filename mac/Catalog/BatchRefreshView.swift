@@ -217,9 +217,8 @@ struct BatchRefreshDependencies {
                     localBaseURL: baseURL,
                     authHeader: resolved.authHeader
                 )
-                if let profile = resolved.profile {
-                    await MainActor.run { outcome.sessionHealth.apply(to: profile) }
-                }
+                await MainActor.run { outcome.sessionHealth.apply(to: resolved) }
+                try outcome.requireSessionForResults()
                 return outcome.posts
             },
             scrapeYouTube: { term, baseURL, resolved in
@@ -242,9 +241,7 @@ struct BatchRefreshDependencies {
                         authHeader: resolved.authHeader,
                         skipEnrichmentIDs: skipIDs
                     )
-                    if let profile = resolved.profile {
-                        await MainActor.run { outcome.sessionHealth.apply(to: profile) }
-                    }
+                    await MainActor.run { outcome.sessionHealth.apply(to: resolved) }
                     return try outcome.windowScrape
                 case .youtubeShorts, .youtubeLong:
                     return try await YouTubeLocalScraper.scrapeWindowVideos(

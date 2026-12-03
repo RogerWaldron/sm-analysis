@@ -1138,3 +1138,19 @@ FP-720 verification amendment. Foundation Process normalizes argument strings on
 | FP-750 | Preserve UUID destinations and use a stable digest namespace for legacy IDs. Keep existing stored paths readable. | Write distinct legacy IDs including unsafe separators and punctuation-only IDs. Check paths, round trips and original UUID compatibility. |
 
 Follow-up found during verification. For FP-751, check platform and profile identity at the three preference writers. Test stale and wrong-platform selections, the current default and both assignments, and clearing. For FP-743, persist an optional sign-in revision for fresh captures, retain compatibility with existing profiles, and deliver stale health and sign-in callbacks after two same-time captures. For FP-749, establish the private file mode on the open descriptor before writing any bytes.
+
+## Research credential selection and health at f7ea86b
+
+| Finding | Repair | Verification |
+| --- | --- | --- |
+| FP-752 | Label successful detail measurements with the context used at dispatch. Supply the store clock at session selection and request admission. | Expire a synthetic login during a controlled request, check its SQLite series, then try a newly expired request. |
+| FP-753 | Keep the immutable jar for a selected named download and pass it in a private temporary file for the CLI invocation. | Replace the original before execution, inspect the runner's file and mode, and verify removal on success and failure. |
+| FP-754 | Apply a login-wall observation only to a still-current authenticated session, comparing credential bytes and profile revision. Make expiration terminal for an existing sign-in and respect cancellation. | Deliver an old wall after file replacement, a matching wall, a late success, cancellation and a wall after re-sign-in. |
+| FP-755 | Classify visible login evidence on the authenticated search before admitting fallback rankings. Keep public results from independently establishing sign-in health. | Exercise the real scrape entry with an empty ranking and dormant login code, a wall followed by available public results, and authenticated results. |
+| FP-756 | Show assignment names and known profile metadata with no credential file probe in the assignment rows. | Check routing labels for absent, unreadable and preference-only files and a known expired profile. Compile the menu. |
+| FP-757 | Require a nonempty platform login scoped to the canonical movie URL when the CLI would use an account label. | Exercise the CLI with search-only and movie-eligible jars on both platforms. Check rejected writes, successful cached movies and existing anonymous behavior. |
+| FP-758 | Validate independently delimited cookie names and values before formatting or forwarding them. | Use malformed and valid rows in the Swift resolver and Rust cookie reader, with additional equals signs preserved in valid values. |
+| FP-759 | Require an applicable login when the direct TikTok follower request receives a selected credential. | Record outgoing requests for a search-only jar with a general preference, an eligible jar and anonymous selection. |
+
+For FP-754, retain a digest for a newly expired imported credential and check the currently selected file on the next resolution. Test file rotation both before and after the failure is acknowledged, plus legacy and app-managed expiration. For FP-755, propagate a login wall without results as a sign-in error through the unranked batch and array-returning scraper as well as the ranked consumer.
+For FP-755, exercise a reported redirect to public search, a login redirect, and a real ranking with a login navigation link. Use the supplied response location and submitted query when establishing the source of the returned page.

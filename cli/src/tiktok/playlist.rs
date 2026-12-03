@@ -635,6 +635,9 @@ pub(super) fn download_url(
     session_label: Option<&str>,
 ) -> Result<PathBuf> {
     ensure!(!cookie.trim().is_empty(), "TikTok cookie cannot be empty");
+    if session_label.is_some() {
+        super::cookies::require_download_login(cookie, &link.url)?;
+    }
     let root = direct_root(db, database)?;
     let resolved_topic = topic
         .map(str::trim)
@@ -659,7 +662,7 @@ pub(super) fn download_url(
     if !movie.is_file() {
         let staging = tempdir_in(bucket_dir)?;
         let staged_movie = staging.path().join("source.mp4");
-        super::transfer::download_post_url(&link.url, &link.post_id, cookie, &staged_movie)?;
+        super::transfer::download_post_url(&link.url, &link.post_id, cookie, session_label.is_some(), &staged_movie)?;
         helper::<()>(&["verify"], Some(&staged_movie)).context("checking the downloaded movie")?;
         let data = json!({
             "platform": "tiktok",
@@ -929,6 +932,13 @@ pub(super) fn download_youtube_url(
 
     let jar = cookie_file.map(super::cookies::youtube_jar).transpose()?;
     let cookie_file = jar.as_ref().map(|jar| jar.path());
+    let check_login = || -> Result<()> {
+        if let Some(file) = cookie_file.filter(|_| session_label.is_some()) {
+            super::cookies::require_download_login(&fs::read_to_string(file)?, &link.url)?;
+        }
+        Ok(())
+    };
+    check_login()?;
     let channel_handle = existing_owner
         .clone()
         .or_else(|| handle_override.and_then(sanitize_youtube_handle))
@@ -988,6 +998,8 @@ pub(super) fn download_youtube_url(
         }
         cmd.arg(&link.url);
 
+        // The metadata probe may have taken time or updated its private cookie jar.
+        check_login()?;
         let output = cmd.output().context("running yt-dlp")?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);

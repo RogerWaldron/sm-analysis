@@ -5126,6 +5126,24 @@ fn direct_download_receipt_preserves_commits_and_the_acquisition_session() {
         }
         if let Some(label) = label { args.extend(["--session-label", label]); }
         args.push("--report");
+        if let (Some(cookie), Some(_)) = (cookie, label) {
+            let (name, _) = cookie.split_once('=').unwrap();
+            let host = format!("www.{platform}.com");
+            // A search login and a site-wide preference cannot identify a named movie request.
+            for rows in [
+                format!("{host}\tFALSE\t/search\tTRUE\t0\t{name}\tfixture\n{host}\tFALSE\t/\tTRUE\t0\ttheme\tlight"),
+                format!("{host}\tFALSE\t/\tTRUE\t0\ttheme\tlight; {name}=fixture"),
+                format!("{host}\tFALSE\t/\tTRUE\t1\t{name}\texpired"),
+            ] {
+                fs::write(&file, format!("# Netscape HTTP Cookie File\n{rows}\n")).unwrap();
+                let failed = db.cmd(&args);
+                assert!(!failed.status.success());
+                assert!(String::from_utf8_lossy(&failed.stderr).contains("cookie"));
+                assert_eq!(db.json(&["library"])["videos"].as_array().unwrap().len(), 0);
+            }
+            let path = if platform == "tiktok" { "/@author/video" } else { "/watch" };
+            fs::write(&file, format!("# Netscape HTTP Cookie File\n{host}\tFALSE\t{path}\tTRUE\t0\t{name}\tfixture==\n")).unwrap();
+        }
         let receipt = db.json(&args);
         assert_eq!(fs::canonicalize(receipt["savedPath"].as_str().unwrap()).unwrap(), movie);
         assert!(receipt["publicationError"].as_str().unwrap().contains("tea"));

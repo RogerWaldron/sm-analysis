@@ -117,10 +117,10 @@ fn playback_url(html: &str, post: &str) -> Result<String> {
     Ok(urls.pop_first().unwrap())
 }
 
-pub(super) fn download_post_url(post_url: &str, post_id: &str, cookie: &str, movie: &Path) -> Result<()> {
+pub(super) fn download_post_url(post_url: &str, post_id: &str, cookie: &str, require_login: bool, movie: &Path) -> Result<()> {
     const BROWSER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36";
     let page = Url::parse(post_url)?;
-    let header = super::cookies::tiktok_header(cookie, &page)?;
+    let header = super::cookies::tiktok_header(cookie, &page, require_login)?;
     ensure!(
         !header.is_empty(),
         "no session cookies for the selected TikTok post"
